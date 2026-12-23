@@ -1,0 +1,291 @@
+namespace motor_tests
+
+priv fn near(a: f64, b: f64) -> bool { off(a, b) < 0.0000001 }
+priv fn at2(x: f64, y: f64) -> motor.P2 { motor.P2 { x, y } }
+priv fn block(l: f64, w: f64, h: f64, z: f64, op: u32) -> motor.Mesh { let m = motor.box(l, w, h, motor.v3(0.0, 0.0, z)); m.named(op); m }
+priv fn up(op: u32) -> motor.Pick { motor.facing(op, 0.0, 0.0, 1.0) }
+priv fn front(op: u32) -> motor.Pick { motor.facing(op, 0.0, -1.0, 0.0) }
+priv fn right(op: u32) -> motor.Pick { motor.facing(op, 1.0, 0.0, 0.0) }
+
+/// El error que da un perfil, o ninguno.
+priv fn profile_error(outer: motor.Contour, holes: Vec<motor.Contour>, h: f64) -> Option<motor.CutError> {
+    try { let _ = motor.extrude_profile(outer, holes, h, 64)?; Option.None } catch { e => Option.Some(e) }
+}
+priv fn bevel_error(m: motor.Mesh, e: motor.EdgePick, d: f64, op: u32) -> Option<motor.CutError> {
+    try { let _ = motor.bevel(m, [e], d, op)?; Option.None } catch { e => Option.Some(e) }
+}
+priv fn fillet_error(m: motor.Mesh, e: motor.EdgePick, r: f64) -> Option<motor.CutError> {
+    try { let _ = motor.fillet(m, [e], r, 64, 90u32)?; Option.None } catch { e => Option.Some(e) }
+}
+priv fn face_error(m: motor.Mesh, k: motor.Pick) -> Option<motor.CutError> {
+    try { let _ = motor.Topo.of(m)?.face(k)?; Option.None } catch { e => Option.Some(e) }
+}
+priv fn edge_error(m: motor.Mesh, k: motor.EdgePick) -> Option<motor.CutError> {
+    try { let _ = motor.Topo.of(m)?.edge(k)?; Option.None } catch { e => Option.Some(e) }
+}
+priv fn tool_error(h: motor.Hole3) -> Option<motor.CutError> {
+    try { let _ = h.tool()?; Option.None } catch { e => Option.Some(e) }
+}
+
+test "las muestras cierran y miden lo correcto" {
+    for n in 1..motor.SAMPLES + 1 {
+        let m = motor.sample(n)?
+        assert m.open_edges().len() == 0
+        assert near(m.volume(), motor.sample_volume(n))
+    }
+}
+
+test "el sentido del contorno y del hueco no cambia la pieza" {
+    let a = motor.Contour {}
+    a.line(0.0, 0.0); a.line(0.0, 10.0); a.arc(10.0, 10.0, -3.141592653589793); a.line(10.0, 0.0)
+    let b = motor.Contour {}
+    b.line(10.0, 0.0); b.arc(10.0, 10.0, 0.0); b.arc(0.0, 10.0, 3.141592653589793); b.line(0.0, 0.0)
+    let half = 16.0 * 25.0 * std.f64.sin(6.283185307179586 / 64.0)
+    for c in [move a, move b] {
+        let m = motor.extrude_profile(c, [motor.circle(2.0, at2(5.0, 5.0))], 3.0, 64)?
+        assert m.open_edges().len() == 0
+        assert near(m.volume(), 3.0 * (100.0 + half - 128.0 * std.f64.sin(6.283185307179586 / 64.0)))
+        // Abajo, arriba, tres lados rectos, el arco y el hueco completo como una sola cara.
+        assert motor.Topo.of(m)?.patches.len() == 7
+    }
+}
+
+test "los perfiles malos se rechazan con su motivo" {
+    let sq = motor.round_rect(10.0, 10.0, 0.0, at2(0.0, 0.0))
+    assert profile_error(sq, [], 0.0) == .Some(.BadSize)
+    assert profile_error(sq, [motor.circle(2.0, at2(20.0, 0.0))], 1.0) == .Some(.HoleOutside)
+    assert profile_error(sq, [motor.circle(4.0, at2(0.0, 0.0)), motor.circle(1.0, at2(0.0, 0.0))], 1.0) == .Some(.HoleOutside)
+    assert profile_error(sq, [motor.circle(2.0, at2(4.0, 0.0))], 1.0) == .Some(.Crossing)
+    assert profile_error(sq, [motor.circle(2.0, at2(3.0, 0.0))], 1.0) == .Some(.Crossing)
+    let bow = motor.Contour {}
+    bow.line(0.0, 0.0); bow.line(10.0, 10.0); bow.line(10.0, 0.0); bow.line(0.0, 10.0)
+    assert profile_error(bow, [], 1.0) == .Some(.Crossing)
+    let two = motor.Contour {}
+    two.line(0.0, 0.0); two.line(1.0, 0.0)
+    assert profile_error(two, [], 1.0) == .Some(.BadOutline)
+}
+
+test "todos los tornillos, cabezas y ajustes cierran y crecen con la holgura" {
+    for size in [motor.Metric.M2, motor.Metric.M2_5, motor.Metric.M3, motor.Metric.M4] {
+        for head in [motor.Head.Plain, motor.Head.Countersunk, motor.Head.Cylinder, motor.Head.Nut, motor.Head.Insert] {
+            let last: f64 = 0.0
+            for fit in [motor.Fit.Fine, motor.Fit.Medium, motor.Fit.Coarse] {
+                for play in [0.0f64, 0.3] {
+                    let h = motor.Hole3 { size, head, depth: 12.0, fit, play }
+                    // En M4 la serie gruesa con holgura iguala o pasa al inserto supuesto.
+                    if head == .Insert && fit == .Coarse && play > 0.0 { continue }
+                    let t = h.tool()?
+                    assert t.open_edges().len() == 0
+                    if play == 0.0 { last = t.volume() } else { assert t.volume() > last }
+                    let m = motor.drill(block(20.0, 20.0, 12.0, 6.0, 1u32), up(1u32), motor.v3(1.0, 2.0, 12.0), h, 2u32)?
+                    assert m.open_edges().len() == 0
+                    let lone = h.tool()?
+                    lone.move_by(motor.v3(1.0, 2.0, 12.0))
+                    let same = motor.combine(motor.box(20.0, 20.0, 12.0, motor.v3(0.0, 0.0, 6.0)), lone, .Common)?.volume()
+                    assert near(m.volume() + same, 4800.0)
+                }
+            }
+        }
+    }
+}
+
+test "un agujero se puede hacer en cualquiera de las seis caras" {
+    let want: f64 = 0.0
+    for d in [motor.v3(0.0, 0.0, 1.0), motor.v3(0.0, 0.0, -1.0), motor.v3(1.0, 0.0, 0.0), motor.v3(-1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, -1.0, 0.0)] {
+        let m = motor.drill(block(20.0, 20.0, 20.0, 0.0, 1u32), motor.facing(1u32, d.x, d.y, d.z), d.mul(10.0), motor.Hole3 { size: .M3, head: .Nut, depth: 20.0 }, 2u32)?
+        assert m.open_edges().len() == 0
+        if want == 0.0 { want = m.volume() } else { assert near(m.volume(), want) }
+    }
+    assert want > 7000.0 && want < 7800.0
+}
+
+test "las medidas imposibles de un agujero se rechazan" {
+    let ok = motor.Hole3 { size: .M3, depth: 5.0 }
+    assert tool_error(ok) == .None
+    let a = ok; a.play = -0.1
+    assert tool_error(a) == .Some(.BadSize)
+    let b = ok; b.head = .Cylinder; b.depth = 3.0
+    assert tool_error(b) == .Some(.BadSize)
+    let c = ok; c.segs = 5
+    assert tool_error(c) == .Some(.BadSize)
+    let d = motor.Hole3 { size: .M4, head: .Insert, depth: 12.0, fit: .Coarse, play: 0.5 }
+    assert tool_error(d) == .Some(.BadSize)
+}
+
+test "una referencia sobrevive a cortes que no la tocan y a los que la perforan" {
+    let m = block(40.0, 30.0, 10.0, 5.0, 1u32)
+    let t = motor.Topo.of(m)?
+    assert t.patches.len() == 6 && t.edges.len() == 12
+    let face = t.name_face(t.face(up(1u32))?)?
+    let line = t.name_edge(t.edge(motor.EdgePick { a: up(1u32), b: front(1u32) })?)?
+    let cut = motor.drill(m, face, motor.v3(5.0, 5.0, 10.0), motor.Hole3 { size: .M4, depth: 10.0 }, 2u32)?
+    let bite = block(10.0, 10.0, 30.0, 0.0, 3u32)
+    bite.move_by(motor.v3(20.0, 15.0, 0.0))
+    cut = motor.combine(cut, bite, .Cut)?
+    let u = motor.Topo.of(cut)?
+    let f = u.patches[u.face(face)?]
+    assert f.tag.op == 1u32 && f.dir.z > 0.999999 && std.f64.abs(f.at.z - 10.0) < 0.000001
+    let e = u.edges[u.edge(line)?]
+    assert e.straight && near(e.q.sub(e.p).len(), 40.0) && std.f64.abs(e.p.y + 15.0) < 0.000001
+    // El hueco del corte es una cara nueva con su propio origen.
+    let wall = u.patches[u.face(motor.Pick { op: .Some(2u32), kind: .Some(.Round) })?]
+    assert std.f64.abs(wall.dir.z) > 0.999999
+}
+
+test "una referencia partida es ambigua y una borrada no existe" {
+    let m = block(40.0, 30.0, 10.0, 5.0, 1u32)
+    let t = motor.Topo.of(m)?
+    let face = t.name_face(t.face(up(1u32))?)?
+    let line = t.name_edge(t.edge(motor.EdgePick { a: up(1u32), b: front(1u32) })?)?
+    // Una ranura parte la cara de arriba y su arista del frente.
+    let slot = motor.combine(m, block(4.0, 50.0, 6.0, 10.0, 2u32), .Cut)?
+    assert face_error(slot, face) == .Some(.RefAmbiguous)
+    assert edge_error(slot, line) == .Some(.RefAmbiguous)
+    // Con un punto se elige un lado, y ese lado guardado sigue valiendo tras otro corte.
+    let side = up(1u32)
+    side.at = .Some(motor.v3(10.0, 0.0, 10.0))
+    let u = motor.Topo.of(slot)?
+    let half = u.name_face(u.face(side)?)?
+    let more = motor.drill(slot, half, motor.v3(15.0, 9.0, 10.0), motor.Hole3 { size: .M2, depth: 10.0 }, 3u32)?
+    let w = motor.Topo.of(more)?
+    assert w.patches[w.face(half)?].at.x > 2.0
+    // Al quitar justo ese lado no se pasa al otro.
+    let off_side = block(30.0, 40.0, 8.0, 10.0, 4u32)
+    off_side.move_by(motor.v3(16.0, 0.0, 0.0))
+    assert face_error(motor.combine(more, off_side, .Cut)?, half) == .Some(.RefMissing)
+    // Sin la parte de arriba tampoco queda la cara original.
+    let low = motor.combine(m, block(50.0, 50.0, 6.0, 10.0, 5u32), .Cut)?
+    assert face_error(low, face) == .Some(.RefMissing)
+    assert edge_error(low, line) == .Some(.RefMissing)
+}
+
+test "no se guarda una cara sin nombre ni se repite una operación" {
+    let plain = motor.box(10.0, 10.0, 10.0, motor.v3(0.0, 0.0, 0.0))
+    let t = motor.Topo.of(plain)?
+    assert try { let _ = t.name_face(0)?; false } catch { e => e == .Unnamed }
+    let a = block(10.0, 10.0, 10.0, 0.0, 1u32)
+    assert try { let _ = motor.combine(a, block(5.0, 5.0, 20.0, 0.0, 1u32), .Cut)?; false } catch { e => e == .RepeatedOp }
+    assert bevel_error(a, motor.EdgePick { a: up(1u32), b: front(1u32) }, 1.0, 1u32) == .Some(.RepeatedOp)
+}
+
+test "biselar o redondear quita justo lo esperado, también en ángulos que no son rectos" {
+    let c = motor.Contour {}
+    c.line(0.0, 0.0); c.line(20.0, 0.0); c.line(10.0, 17.320508075688775)
+    let m = motor.extrude_profile(c, [], 12.0, 64)?
+    m.named(1u32)
+    let before = m.volume()
+    let tip = motor.EdgePick { a: motor.Pick { part: .Some(2u32) }, b: motor.Pick { part: .Some(3u32) } }
+    // En 60 grados el bisel es un triángulo equilátero.
+    let b = motor.bevel(m, [tip], 2.0, 2u32)?
+    assert b.open_edges().len() == 0 && near(before - b.volume(), 12.0 * 1.7320508075688772)
+    // Rombo de 60 grados menos el sector de 120 en tramos.
+    let f = motor.fillet(m, [tip], 2.0, 96, 2u32)?
+    let sector = 2.0 * 32.0 * std.f64.sin(6.283185307179586 / 96.0)
+    assert f.open_edges().len() == 0 && near(before - f.volume(), 12.0 * (4.0 * 1.7320508075688772 - sector))
+}
+
+test "dos redondeos que se encuentran en una esquina cierran con su inglete" {
+    let m = block(20.0, 30.0, 10.0, 0.0, 1u32)
+    let r = motor.fillet(m, [motor.EdgePick { a: up(1u32), b: front(1u32) }, motor.EdgePick { a: up(1u32), b: right(1u32) }], 3.0, 64, 2u32)?
+    assert r.open_edges().len() == 0
+    let strip = 9.0 - 8.0 * 9.0 * std.f64.sin(6.283185307179586 / 64.0)
+    // Lo que comparten: integral del cuadrado del retiro a cada altura, exacta por tramos rectos.
+    let shared: f64 = 0.0
+    for i in 0..16u64 {
+        let a = 6.283185307179586 / 64.0 * i.to_f64()
+        let b = 6.283185307179586 / 64.0 * (i + 1).to_f64()
+        let x = 3.0 - 3.0 * std.f64.cos(a)
+        let y = 3.0 - 3.0 * std.f64.cos(b)
+        shared += 3.0 * (std.f64.sin(b) - std.f64.sin(a)) * (x * x + x * y + y * y) / 3.0
+    }
+    assert near(m.volume() - r.volume(), strip * 50.0 - shared)
+}
+
+test "un bisel junto a un agujero sirve si cabe y falla si lo toca" {
+    let m = motor.drill(block(20.0, 20.0, 10.0, 5.0, 1u32), up(1u32), motor.v3(0.0, -6.0, 10.0), motor.Hole3 { size: .M3, depth: 10.0 }, 2u32)?
+    let line = motor.EdgePick { a: up(1u32), b: front(1u32) }
+    let b = motor.bevel(m, [line], 2.0, 3u32)?
+    assert b.open_edges().len() == 0 && near(m.volume() - b.volume(), 40.0)
+    assert bevel_error(m, line, 3.0, 3u32) == .Some(.NotClean)
+}
+
+test "los bordes que no quedan limpios fallan con su motivo" {
+    let m = block(20.0, 20.0, 4.0, 2.0, 1u32)
+    let line = motor.EdgePick { a: up(1u32), b: front(1u32) }
+    assert bevel_error(m, line, 5.0, 2u32) == .Some(.NotClean)
+    assert bevel_error(m, line, 0.0, 2u32) == .Some(.BadSize)
+    assert fillet_error(m, line, 6.0) == .Some(.NotClean)
+    // Una arista curva.
+    let c = motor.cylinder(5.0, 8.0, 64)
+    c.named(1u32)
+    assert bevel_error(c, motor.EdgePick { a: up(1u32), b: motor.Pick { kind: .Some(.Round) } }, 1.0, 2u32) == .Some(.NotFlat)
+    // Una arista que termina en la pared hundida de un corte redondo.
+    let hollow = motor.cylinder(4.0, 10.0, 64)
+    hollow.named(2u32)
+    hollow.move_by(motor.v3(0.0, -10.0, 2.0))
+    let part = line
+    part.at = .Some(motor.v3(-8.0, -10.0, 4.0))
+    assert bevel_error(motor.combine(m, hollow, .Cut)?, part, 1.0, 3u32) == .Some(.EndNotFlat)
+    // Dos caras seguidas en el mismo plano no hacen esquina.
+    let next = block(20.0, 20.0, 4.0, 2.0, 2u32)
+    next.move_by(motor.v3(20.0, 0.0, 0.0))
+    assert bevel_error(motor.combine(m, next, .Join)?, motor.EdgePick { a: up(1u32), b: up(2u32) }, 1.0, 3u32) == .Some(.NoCorner)
+}
+
+test "un bisel que llega a una esquina redonda sigue recto hasta salir de la pieza" {
+    let m = motor.fillet(block(20.0, 20.0, 4.0, 2.0, 1u32), motor.uprights(1u32), 3.0, 64, 2u32)?
+    let b = motor.bevel(m, [motor.EdgePick { a: up(1u32), b: front(1u32) }], 1.0, 3u32)?
+    // Integral exacta por tramos rectos: ancho del bisel por largo de la pieza a cada distancia del frente.
+    let want: f64 = 0.0
+    for i in 0..16u64 {
+        let a = 6.283185307179586 / 64.0 * i.to_f64()
+        let b = 6.283185307179586 / 64.0 * (i + 1).to_f64()
+        let y0 = 3.0 - 3.0 * std.f64.cos(a)
+        let y1 = 3.0 - 3.0 * std.f64.cos(b)
+        if y0 >= 1.0 { break }
+        let x0 = 3.0 - 3.0 * std.f64.sin(a)
+        let k = std.f64.min(1.0, (1.0 - y0) / (y1 - y0))
+        let x1 = x0 + (3.0 - 3.0 * std.f64.sin(b) - x0) * k
+        let y = std.f64.min(1.0, y1)
+        want += (y - y0) / 6.0 * ((1.0 - y0) * (20.0 - 2.0 * x0) + 4.0 * (1.0 - (y0 + y) / 2.0) * (20.0 - x0 - x1) + (1.0 - y) * (20.0 - 2.0 * x1))
+    }
+    assert b.open_edges().len() == 0
+    assert near(m.volume() - b.volume(), want)
+}
+
+test "girar la pieza no cambia agujeros, biseles ni redondeos" {
+    let lean = motor.v3(1.0, 2.0, 3.0)
+    let m = block(20.0, 30.0, 10.0, 0.0, 1u32)
+    m.aim(lean, motor.v3(7.0, -4.0, 11.0))
+    let b = motor.bevel(m, motor.all_edges(m)?, 1.5, 2u32)?
+    assert b.open_edges().len() == 0 && near(b.volume(), 5750.25)
+    let t = motor.Topo.of(b)?
+    let top = t.patches[t.face(motor.Pick { op: .Some(1u32), part: .Some(1u32) })?]
+    let d = motor.drill(b, motor.Pick { op: .Some(1u32), dir: .Some(lean) }, top.at, motor.Hole3 { size: .M3, head: .Countersunk, depth: 10.0 }, 3u32)?
+    let flat = motor.drill(block(20.0, 30.0, 10.0, 0.0, 1u32), up(1u32), motor.v3(0.0, 0.0, 5.0), motor.Hole3 { size: .M3, head: .Countersunk, depth: 10.0 }, 3u32)?
+    assert d.open_edges().len() == 0 && near(b.volume() - d.volume(), 6000.0 - flat.volume())
+    let side = motor.EdgePick { a: motor.Pick { part: .Some(2u32) }, b: motor.Pick { part: .Some(5u32) } }
+    let f = motor.fillet(m, [side], 3.0, 64, 2u32)?
+    assert f.open_edges().len() == 0 && near(6000.0 - f.volume(), 10.0 * (9.0 - 72.0 * std.f64.sin(6.283185307179586 / 64.0)))
+}
+
+test "un filete interior no sale de la pared que lo sostiene" {
+    // Escalón de 2 mm: el relleno de 3 mm se saldría.
+    let m = motor.combine(block(20.0, 20.0, 4.0, 2.0, 1u32), block(16.0, 30.0, 6.0, 7.0, 2u32), .Join)?
+    let line = motor.EdgePick { a: up(1u32), b: right(2u32) }
+    assert fillet_error(m, line, 3.0) == .Some(.NotClean)
+    let ok = motor.fillet(m, [line], 1.5, 64, 3u32)?
+    assert ok.open_edges().len() == 0 && ok.volume() > m.volume()
+}
+
+test "el 3MF guarda milímetros y todos los triángulos" {
+    let m = motor.sample(1)?
+    let z = zip.Archive.from_bytes(m.to_3mf()?)?
+    let x = std.text.from_utf8_lossy(z.bytes("3D/3dmodel.model", zip.Options.default())?)
+    let tris: Vec<u32> = []
+    m.triangles(mut tris)
+    assert x.contains("unit=\"millimeter\"")
+    assert x.split("<triangle ").len() == tris.len() / 3 + 1
+    assert x.split("<vertex ").len() == m.pts.len() + 1
+    assert try { let _ = motor.Mesh.new().to_3mf()?; false } catch { e => e == .NotClosed }
+}

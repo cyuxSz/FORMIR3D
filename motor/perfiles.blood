@@ -1,0 +1,198 @@
+/// Contornos 2D de líneas y arcos, con huecos, y su extrusión.
+namespace motor
+
+/// Un punto del contorno. `bulge` es la curva del tramo que sale de él: tan(ángulo / 4),
+/// positivo si gira antihorario y 0 si es recto.
+@derive(Copy)
+pub struct Node { pub p: P2, pub bulge: f64 = 0.0 }
+
+/// Contorno cerrado: el último punto se une solo con el primero.
+pub struct Contour { pub nodes: Vec<Node> = [] }
+
+/// Agrega un punto; el tramo que llega a él es recto.
+pub fn Contour.line(mut c: Contour, x: f64, y: f64) { c.nodes.push(Node { p: P2 { x, y } }) }
+
+/// Agrega un punto al que se llega por un arco de `angle` radianes, positivo si es antihorario.
+pub fn Contour.arc(mut c: Contour, x: f64, y: f64, angle: f64) { c.bend(angle); c.line(x, y) }
+
+/// Curva el tramo que sale del último punto. Después del punto final, curva el cierre.
+pub fn Contour.bend(mut c: Contour, angle: f64) {
+    if c.nodes.len() > 0 { c.nodes[c.nodes.len() - 1].bulge = std.f64.tan(angle / 4.0) }
+}
+
+/// Rectángulo centrado con esquinas de radio `r`. Con `r` igual a medio lado es una ranura o un círculo.
+pub fn round_rect(w: f64, h: f64, r: f64, at: P2) -> Contour {
+    let c = Contour {}
+    let quarter = 1.5707963267948966
+    let x = w / 2.0
+    let y = h / 2.0
+    c.line(at.x + x, at.y + r - y)
+    c.line(at.x + x, at.y + y - r)
+    c.arc(at.x + x - r, at.y + y, quarter)
+    c.line(at.x + r - x, at.y + y)
+    c.arc(at.x - x, at.y + y - r, quarter)
+    c.line(at.x - x, at.y + r - y)
+    c.arc(at.x + r - x, at.y - y, quarter)
+    c.line(at.x + x - r, at.y - y)
+    c.bend(quarter)
+    c
+}
+pub fn circle(r: f64, at: P2) -> Contour { round_rect(2.0 * r, 2.0 * r, r, at) }
+
+/// Contorno ya en puntos; `part[i]` y `kind[i]` son del tramo que sale de `pts[i]`.
+priv struct Path { pts: Vec<P2> = [], part: Vec<u64> = [], kind: Vec<Kind> = [] }
+
+@inline priv fn gap(a: P2, b: P2) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// Arcos con `segs` tramos por vuelta. Los arcos seguidos del mismo círculo son una sola superficie.
+/// `next` es el primer número de superficie libre.
+priv fn flatten(c: Contour, segs: u64, mut next: u64) -> Path {
+    let out = Path {}
+    let n = c.nodes.len()
+    let size: f64 = 0.0
+    for a in c.nodes { size = most(size, gap(c.nodes[0].p, a.p)) }
+    let tol = size * 0.000000001
+    let old = P2 { x: 0.0, y: 0.0 }
+    let old_r: f64 = -1.0
+    let first = next
+    let first_c = old
+    let first_r: f64 = -1.0
+    for i in 0..n {
+        let a = c.nodes[i]
+        let b = c.nodes[(i + 1) % n].p
+        if gap(a.p, b) <= tol { continue }
+        let mid: P2 = a.p
+        let r: f64 = -1.0
+        let steps: u64 = 1
+        let angle: f64 = 0.0
+        if a.bulge != 0.0 {
+            let k = (1.0 - a.bulge * a.bulge) / (4.0 * a.bulge)
+            mid = P2 { x: (a.p.x + b.x) / 2.0 - (b.y - a.p.y) * k, y: (a.p.y + b.y) / 2.0 + (b.x - a.p.x) * k }
+            r = gap(mid, a.p)
+            angle = 4.0 * std.f64.atan(a.bulge)
+            steps = std.f64.ceil(std.f64.abs(angle) * segs.to_f64() / 6.283185307179586 - 0.000001).to_u64()
+            if steps == 0 { steps = 1 }
+        }
+        let same = r > 0.0 && old_r > 0.0 && gap(mid, old) <= size * 0.0000001 && std.f64.abs(r - old_r) <= size * 0.0000001
+        if !same && out.pts.len() > 0 { next += 1 }
+        if out.pts.len() == 0 { first_c = mid; first_r = r }
+        old = mid
+        old_r = r
+        for s in 0..steps {
+            let t = angle * s.to_f64() / steps.to_f64()
+            let dx = a.p.x - mid.x
+            let dy = a.p.y - mid.y
+            let co = std.f64.cos(t)
+            let si = std.f64.sin(t)
+            out.pts.push(if s == 0 { a.p } else { P2 { x: mid.x + dx * co - dy * si, y: mid.y + dx * si + dy * co } })
+            out.part.push(next)
+            out.kind.push(if r > 0.0 { .Round } else { .Flat })
+        }
+    }
+    // El cierre puede seguir el arco con el que empezó.
+    if next > first && old_r > 0.0 && first_r > 0.0 && gap(old, first_c) <= size * 0.0000001 && std.f64.abs(old_r - first_r) <= size * 0.0000001 {
+        for i in 0..out.part.len() { if out.part[i] == next { out.part[i] = first } }
+    }
+    next += 1
+    out
+}
+
+/// Recorre el contorno al revés.
+priv fn Path.turned(p: Path) -> Path {
+    let out = Path {}
+    let n = p.pts.len()
+    for j in 0..n {
+        out.pts.push(p.pts[n - 1 - j])
+        let k = (2 * n - 2 - j) % n
+        out.part.push(p.part[k])
+        out.kind.push(p.kind[k])
+    }
+    out
+}
+
+/// Distancia de `p` al tramo ab.
+priv fn seg_gap(p: P2, a: P2, b: P2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+    gap(p, P2 { x: a.x + dx * t, y: a.y + dy * t })
+}
+
+priv fn segs_touch(a: P2, b: P2, c: P2, d: P2, tol: f64) -> bool {
+    if least(a.x, b.x) > most(c.x, d.x) + tol || least(c.x, d.x) > most(a.x, b.x) + tol { return false }
+    if least(a.y, b.y) > most(c.y, d.y) + tol || least(c.y, d.y) > most(a.y, b.y) + tol { return false }
+    if (turn(a, b, c) > 0.0) != (turn(a, b, d) > 0.0) && (turn(c, d, a) > 0.0) != (turn(c, d, b) > 0.0) { return true }
+    seg_gap(a, c, d) <= tol || seg_gap(b, c, d) <= tol || seg_gap(c, a, b) <= tol || seg_gap(d, a, b) <= tol
+}
+
+/// Rechaza contornos sin área, cruzados, que se tocan, o huecos mal puestos. El primero es el exterior.
+priv fn check_paths(paths: Vec<Path>) fails { CutError } {
+    let size: f64 = 0.0
+    for p in paths {
+        if p.pts.len() < 3 { fail CutError.BadOutline }
+        for q in p.pts {
+            if !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) { fail CutError.BadOutline }
+            size = most(size, gap(paths[0].pts[0], q))
+        }
+    }
+    let tol = size * 0.0000001
+    for a in 0..paths.len() {
+        let p = paths[a].pts.view_of()
+        let n = p.len()
+        for i in 0..n {
+            let j = (i + 1) % n
+            // Regresar por el mismo tramo.
+            let k = (i + 2) % n
+            if seg_gap(p[k], p[i], p[j]) <= tol { fail CutError.Crossing }
+            for b in a..paths.len() {
+                let q = paths[b].pts.view_of()
+                let m = q.len()
+                for h in (if a == b { i + 2 } else { 0 })..m {
+                    if a == b && (h + 1) % m == i { continue }
+                    if segs_touch(p[i], p[j], q[h], q[(h + 1) % m], tol) { fail CutError.Crossing }
+                }
+            }
+        }
+        if std.f64.abs(area2(paths[a].pts)) <= size * tol { fail CutError.BadOutline }
+        for b in 0..paths.len() {
+            if a > 0 && b != a && in_loop(p[0], paths[b].pts) != (b == 0) { fail CutError.HoleOutside }
+        }
+    }
+}
+
+/// Estira un contorno con huecos desde z = 0 hasta `h`; el sentido de cada contorno no importa.
+/// Superficies: 0 abajo, 1 arriba y desde 2 los tramos del contorno y luego los de cada hueco.
+pub fn extrude_profile(outer: Contour, holes: Vec<Contour>, h: f64, segs: u64) -> Mesh fails { CutError } {
+    if !(h > 0.0) || !std.f64.is_finite(h) || segs < 8 || segs > 1024 { fail CutError.BadSize }
+    let next: u64 = 2
+    let paths: Vec<Path> = [flatten(outer, segs, mut next)]
+    for c in holes { paths.push(flatten(c, segs, mut next)) }
+    check_paths(paths)?
+    let top: Vec<Vec<V3>> = []
+    let low: Vec<Vec<V3>> = []
+    for i in 0..paths.len() {
+        if (area2(paths[i].pts) > 0.0) != (i == 0) { paths[i] = paths[i].turned() }
+        let a: Vec<V3> = []
+        let b: Vec<V3> = []
+        for p in paths[i].pts { a.push(v3(p.x, p.y, h)); b.push(v3(p.x, p.y, 0.0)) }
+        b.reverse()
+        top.push(move a)
+        low.push(move b)
+    }
+    let s = Soup {}
+    if !fill_loops(top, v3(0.0, 0.0, 1.0), false, mut s) { fail CutError.BadOutline }
+    s.surface(1, .Flat)
+    if !fill_loops(low, v3(0.0, 0.0, -1.0), false, mut s) { fail CutError.BadOutline }
+    s.surface(0, .Flat)
+    for p in paths {
+        for i in 0..p.pts.len() {
+            let a = p.pts[i]
+            let b = p.pts[(i + 1) % p.pts.len()]
+            s.quad(v3(a.x, a.y, 0.0), v3(b.x, b.y, 0.0), v3(b.x, b.y, h), v3(a.x, a.y, h))
+            s.surface(p.part[i], p.kind[i])
+        }
+    }
+    let m = s.weld(0.0)
+    if m.open_edges().len() > 0 { fail CutError.NotClosed }
+    m
+}

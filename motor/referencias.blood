@@ -1,0 +1,263 @@
+/// Elegir caras y aristas por lo que son, no por su número en la lista, para que la elección
+/// siga valiendo después de un corte. Si hay duda se falla: nunca se elige otra en silencio.
+namespace motor
+
+/// Lo que debe cumplir una cara; lo que quede vacío no se revisa.
+@derive(Copy)
+pub struct Pick {
+    /// Operación y superficie de origen.
+    pub op: Option<u32> = .None
+    pub part: Option<u32> = .None
+    pub kind: Option<Kind> = .None
+    /// Hacia dónde mira una cara plana, o el eje de una curva (en cualquier sentido).
+    pub dir: Option<V3> = .None
+    /// Un punto sobre la cara.
+    pub at: Option<V3> = .None
+    /// Cuántas caras cumplían lo mismo, sin contar el punto, al guardar la referencia. Si después
+    /// hay más, un corte partió alguna y la referencia queda ambigua. 0 = no se sabe.
+    pub of: u64 = 0
+}
+
+/// Una arista por las dos caras que separa.
+@derive(Copy)
+pub struct EdgePick { pub a: Pick, pub b: Pick, pub at: Option<V3> = .None, pub of: u64 = 0 }
+
+/// Cara completa: todos los pedazos seguidos de la malla que vienen de la misma superficie.
+@derive(Copy)
+pub struct Patch { pub tag: Tag, pub dir: V3, pub at: V3, pub area: f64, priv big: f64, priv bent: f64 }
+
+/// Arista completa entre las caras `a` y `b`. Si es recta va de `p` a `q`, en el sentido antihorario de `a`.
+@derive(Copy)
+pub struct Edge { pub a: u64, pub b: u64, pub p: V3, pub q: V3, pub straight: bool }
+
+@derive(Copy) priv struct Half { key: u64, f: u32 }
+@derive(Copy) priv struct Wire { a: u32, b: u32, f: u32, g: u32, edge: u64 }
+@derive(Copy) priv struct End { pair: u64, v: u32, w: u32 }
+
+/// Caras y aristas completas de una malla.
+pub struct Topo { pub m: Mesh, pub patches: Vec<Patch>, pub edges: Vec<Edge>, pub of: Vec<u32>, priv wires: Vec<Wire>, pub tol: f64 }
+
+priv fn root(mut up: Vec<u32>, i: u32) -> u32 {
+    let r = i
+    while up[r.to_u64()] != r { up[r.to_u64()] = up[up[r.to_u64()].to_u64()]; r = up[r.to_u64()] }
+    r
+}
+priv fn tie(mut up: Vec<u32>, a: u32, b: u32) { let x = root(mut up, a); let y = root(mut up, b); if x < y { up[y.to_u64()] = x } else { up[x.to_u64()] = y } }
+priv fn loose(n: u64) -> Vec<u32> { let up: Vec<u32> = []; for i in 0..n { up.push(i.to_u32()) }; up }
+
+pub fn Topo.of(m: Mesh) -> Topo fails { CutError } {
+    if m.faces() == 0 || m.open_edges().len() > 0 { fail CutError.NotClosed }
+    let (lo, hi) = m.bounds()
+    let t = Topo { m: m.clone_flat(), patches: [], edges: [], of: [], wires: [], tol: 0.0000001 * (1.0 + hi.sub(lo).len()) }
+    let normals: Vec<V3> = []
+    let halves: Vec<Half> = []
+    for f in 0..m.faces() {
+        normals.push(m.normal(f))
+        let a = m.from(f)
+        let b = m.to(f)
+        for i in a..b { halves.push(Half { key: edge(m.idx[i], m.idx[if i + 1 < b { i + 1 } else { a }]), f: f.to_u32() }) }
+    }
+    halves.sort_unstable_by({ x, y => x.key.cmp(y.key) })
+    let keys: Vec<u64> = []
+    for h in halves { keys.push(h.key) }
+    let up = loose(m.faces())
+    let wires: Vec<Wire> = []
+    for i in 0..halves.len() {
+        let h = halves[i]
+        let a = (h.key >> 32u64).to_u32()
+        let b = (h.key & 4294967295u64).to_u32()
+        // Donde cuatro caras comparten tramo no se sabe cuál va con cuál: no une ni separa.
+        if a > b || count(keys, h.key) != 1 { continue }
+        let g = halves[lower(keys, edge(b, a))].f
+        let x = h.f.to_u64()
+        let y = g.to_u64()
+        if m.tags[x] == m.tags[y] && (m.tags[x].kind == .Round || normals[x].dot(normals[y]) > 0.99) { tie(mut up, h.f, g) } else { wires.push(Wire { a, b, f: h.f, g, edge: 0 }) }
+    }
+    // Una cara por grupo; manda su pedazo más grande.
+    for f in 0..m.faces() {
+        let r = root(mut up, f.to_u32()).to_u64()
+        let ps = t.ring(f)
+        let c = centroid(ps)
+        let area: f64 = 0.0
+        for i in 1..ps.len() - 1 { area += ps[i].sub(ps[0]).cross(ps[i + 1].sub(ps[0])).len() / 2.0 }
+        if r == f { t.of.push(t.patches.len().to_u32()); t.patches.push(Patch { tag: m.tags[f], dir: normals[f], at: c, area: 0.0, big: 0.0, bent: 0.0 }) } else { t.of.push(t.of[r]) }
+        let p = t.of[f].to_u64()
+        t.patches[p].area += area
+        if area > t.patches[p].big { t.patches[p].big = area; t.patches[p].at = c; t.patches[p].dir = normals[f] }
+    }
+    t.find_axes(normals)
+    // Los tramos seguidos entre las mismas dos caras forman una arista.
+    let ends: Vec<End> = []
+    let kept_wires: Vec<Wire> = []
+    for w in wires {
+        let x = t.of[w.f.to_u64()]
+        let y = t.of[w.g.to_u64()]
+        if x == y { continue }
+        let pair = if x < y { edge(x, y) } else { edge(y, x) }
+        for v in [w.a, w.b] { ends.push(End { pair, v, w: kept_wires.len().to_u32() }) }
+        kept_wires.push(w)
+    }
+    ends.sort_unstable_by({ x, y => if x.pair != y.pair { x.pair.cmp(y.pair) } else { x.v.cmp(y.v) } })
+    let join = loose(kept_wires.len())
+    for i in 1..ends.len() { if ends[i].pair == ends[i - 1].pair && ends[i].v == ends[i - 1].v { tie(mut join, ends[i].w, ends[i - 1].w) } }
+    for i in 0..kept_wires.len() {
+        let w = kept_wires[i]
+        let r = root(mut join, i.to_u32()).to_u64()
+        let p = m.pts[w.a.to_u64()]
+        let q = m.pts[w.b.to_u64()]
+        if r == i { kept_wires[i].edge = t.edges.len(); t.edges.push(Edge { a: t.of[w.f.to_u64()].to_u64(), b: t.of[w.g.to_u64()].to_u64(), p, q, straight: true }); continue }
+        let e = kept_wires[r].edge
+        kept_wires[i].edge = e
+        let old = t.edges[e]
+        let d = old.q.sub(old.p).unit()
+        for v in [p, q] {
+            let o = v.sub(old.p)
+            let s = o.dot(d)
+            if o.sub(d.mul(s)).len() > t.tol { t.edges[e].straight = false }
+            if s < 0.0 && t.edges[e].p.sub(old.p).dot(d) > s { t.edges[e].p = v }
+            if s > 0.0 && t.edges[e].q.sub(old.p).dot(d) < s { t.edges[e].q = v }
+        }
+    }
+    t.wires = move kept_wires
+    t
+}
+
+priv fn Topo.ring(t: Topo, f: u64) -> Vec<V3> { let ps: Vec<V3> = []; for i in t.m.from(f)..t.m.to(f) { ps.push(t.m.at(i)) }; ps }
+
+/// En una cara curva `dir` pasa a ser su eje, o cero si no es un cilindro ni un cono.
+priv fn Topo.find_axes(mut t: Topo, normals: Vec<V3>) {
+    let n = t.patches.len()
+    let base: Vec<V3> = []
+    let axis = std.Vec.filled<V3>(n, v3(0.0, 0.0, 0.0))
+    for p in t.patches { base.push(p.dir) }
+    for f in 0..normals.len() {
+        let p = t.of[f].to_u64()
+        let c = base[p].cross(normals[f])
+        if c.dot(c) > axis[p].dot(axis[p]) { axis[p] = c }
+    }
+    for i in 0..n { axis[i] = axis[i].unit() }
+    for f in 0..normals.len() {
+        let p = t.of[f].to_u64()
+        // En un cono todas las normales guardan el mismo ángulo con el eje; aquí solo se acepta el cilindro.
+        t.patches[p].bent = most(t.patches[p].bent, std.f64.abs(axis[p].dot(normals[f])))
+    }
+    for i in 0..n { if t.patches[i].tag.kind == .Round { t.patches[i].dir = if t.patches[i].bent < 0.0001 { axis[i] } else { v3(0.0, 0.0, 0.0) } } }
+}
+
+/// Si el punto está sobre la cara.
+pub fn Topo.touches(t: Topo, patch: u64, p: V3) -> bool {
+    for f in 0..t.of.len() {
+        if t.of[f].to_u64() != patch { continue }
+        let n = t.m.normal(f)
+        let a = t.m.from(f)
+        let b = t.m.to(f)
+        if std.f64.abs(n.dot(p.sub(t.m.at(a)))) > t.tol { continue }
+        let within = true
+        for i in a..b {
+            let s = t.m.at(i)
+            let e = t.m.at(if i + 1 < b { i + 1 } else { a }).sub(s)
+            if e.cross(n).unit().dot(p.sub(s)) > t.tol { within = false; break }
+        }
+        if within { return true }
+    }
+    false
+}
+
+/// Si la cara `i` cumple todo menos el punto.
+priv fn Topo.fits(t: Topo, i: u64, k: Pick) -> bool {
+    let p = t.patches[i]
+    if k.op is .Some(x) { if p.tag.op != x { return false } }
+    if k.part is .Some(x) { if p.tag.part != x { return false } }
+    if k.kind is .Some(x) { if p.tag.kind != x { return false } }
+    if k.dir is .Some(d) {
+        let c = p.dir.dot(d.unit())
+        if (if p.tag.kind == .Round { std.f64.abs(c) } else { c }) < 0.999999 { return false }
+    }
+    true
+}
+
+/// De las que cumplen, la única que toca el punto. `of` es cuántas había al guardar.
+priv fn single(all: u64, near: Vec<u64>, of: u64) -> u64 fails { CutError } {
+    if near.len() > 1 || (of > 0 && all > of) { fail CutError.RefAmbiguous }
+    if near.len() == 0 { fail CutError.RefMissing }
+    near[0]
+}
+
+/// La única cara que corresponde a `k`.
+pub fn Topo.face(t: Topo, k: Pick) -> u64 fails { CutError } {
+    let all: u64 = 0
+    let near: Vec<u64> = []
+    for i in 0..t.patches.len() {
+        if !t.fits(i, k) { continue }
+        all += 1
+        if k.at is .Some(p) { if !t.touches(i, p) { continue } }
+        near.push(i)
+    }
+    single(all, near, k.of)?
+}
+
+/// Referencia estable de la cara `i`. Lleva un punto solo si hay varias iguales.
+pub fn Topo.name_face(t: Topo, i: u64) -> Pick fails { CutError } {
+    let p = t.patches[i]
+    if p.tag.op == 0u32 { fail CutError.Unnamed }
+    let k = Pick { op: .Some(p.tag.op), part: .Some(p.tag.part), kind: .Some(p.tag.kind) }
+    if p.dir.len() > 0.5 { k.dir = .Some(p.dir) }
+    for j in 0..t.patches.len() { if t.fits(j, k) { k.of += 1 } }
+    if k.of > 1 { k.at = .Some(p.at) }
+    k
+}
+
+priv fn Topo.edge_touches(t: Topo, e: u64, p: V3) -> bool {
+    for w in t.wires {
+        if w.edge != e { continue }
+        let a = t.m.pts[w.a.to_u64()]
+        let d = t.m.pts[w.b.to_u64()].sub(a)
+        let s = std.f64.clamp(p.sub(a).dot(d) / d.dot(d), 0.0, 1.0)
+        if p.sub(a).sub(d.mul(s)).len() <= t.tol { return true }
+    }
+    false
+}
+
+priv fn Topo.edge_fits(t: Topo, e: Edge, k: EdgePick) -> bool {
+    for turned in [false, true] {
+        let a = if turned { e.b } else { e.a }
+        let b = if turned { e.a } else { e.b }
+        if !t.fits(a, k.a) || !t.fits(b, k.b) { continue }
+        if k.a.at is .Some(p) { if !t.touches(a, p) { continue } }
+        if k.b.at is .Some(p) { if !t.touches(b, p) { continue } }
+        return true
+    }
+    false
+}
+
+/// La única arista que corresponde a `k`.
+pub fn Topo.edge(t: Topo, k: EdgePick) -> u64 fails { CutError } {
+    let all: u64 = 0
+    let near: Vec<u64> = []
+    for i in 0..t.edges.len() {
+        if !t.edge_fits(t.edges[i], k) { continue }
+        all += 1
+        if k.at is .Some(p) { if !t.edge_touches(i, p) { continue } }
+        near.push(i)
+    }
+    single(all, near, k.of)?
+}
+
+/// Referencia estable de la arista `i`, por el origen de sus dos caras.
+pub fn Topo.name_edge(t: Topo, i: u64) -> EdgePick fails { CutError } {
+    let e = t.edges[i]
+    let a = t.name_face(e.a)?
+    let b = t.name_face(e.b)?
+    // La cara puede estar partida y la arista no: aquí cuenta la arista.
+    a.at = .None
+    b.at = .None
+    let k = EdgePick { a, b }
+    for j in 0..t.edges.len() { if t.edge_fits(t.edges[j], k) { k.of += 1 } }
+    if k.of > 1 {
+        for w in t.wires { if w.edge == i { k.at = .Some(t.m.pts[w.a.to_u64()].add(t.m.pts[w.b.to_u64()]).mul(0.5)); break } }
+    }
+    k
+}
+
+/// Referencia de una cara plana por la operación que la hizo y hacia dónde mira.
+pub fn facing(op: u32, x: f64, y: f64, z: f64) -> Pick { Pick { op: .Some(op), kind: .Some(.Flat), dir: .Some(v3(x, y, z)) } }

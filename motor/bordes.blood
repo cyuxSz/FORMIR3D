@@ -1,0 +1,244 @@
+/// Bisel y redondeo de aristas rectas entre caras planas. En una esquina saliente quita material y en
+/// una entrante lo agrega. El resultado se comprueba por volumen y apoyo; si no queda limpio, falla.
+/// No sigue curvas: si la arista acaba en un borde ya redondeado, el corte continúa recto hasta salir de la pieza.
+namespace motor
+
+/// Bisel que se aleja `d` de la arista sobre cada cara.
+pub fn bevel(m: Mesh, edges: Vec<EdgePick>, d: f64, op: u32) -> Mesh fails { CutError } { finish(m, edges, d, 0, op)? }
+
+/// Redondeo de radio `r`, con `segs` tramos por vuelta completa.
+pub fn fillet(m: Mesh, edges: Vec<EdgePick>, r: f64, segs: u64, op: u32) -> Mesh fails { CutError } {
+    if segs < 8 || segs > 512 { fail CutError.BadSize }
+    finish(m, edges, r, segs, op)?
+}
+
+priv fn finish(m: Mesh, edges: Vec<EdgePick>, size: f64, segs: u64, op: u32) -> Mesh fails { CutError } {
+    if !(size > 0.0) || !std.f64.is_finite(size) { fail CutError.BadSize }
+    let used: Vec<u32> = []
+    ops_of(m, mut used)
+    if used.contains(op) { fail CutError.RepeatedOp }
+    let cur = m.clone_flat()
+    for i in 0..edges.len() { cur = finish_one(cur, edges[i], size, segs, Tag { op, part: i.to_u32() * 8u32 })? }
+    cur
+}
+
+@derive(Copy) priv struct Plane { n: V3, w: f64 }
+
+/// Dos caras en el mismo plano cuentan una vez.
+priv fn add_plane(mut planes: Vec<Plane>, q: Plane, tol: f64) {
+    for o in planes { if o.n.dot(q.n) > 0.99999999 && std.f64.abs(o.w - q.w) <= tol { return } }
+    planes.push(q)
+}
+
+/// Planos que terminan la herramienta en el extremo `p`; `out` apunta hacia fuera de la arista.
+priv fn end_planes(t: Topo, e: Edge, p: V3, out: V3) -> Vec<Plane> fails { CutError } {
+    let near: Vec<u64> = []
+    for f in 0..t.m.faces() {
+        let x = t.of[f].to_u64()
+        if x == e.a || x == e.b || near.contains(x) { continue }
+        for i in t.m.from(f)..t.m.to(f) { if t.m.at(i) == p { near.push(x); break } }
+    }
+    let planes: Vec<Plane> = []
+    for x in near {
+        let patch = t.patches[x]
+        if patch.tag.kind == .Flat {
+            let k = patch.dir.dot(out)
+            if std.f64.abs(k) < 0.000001 { continue }
+            if std.f64.abs(k) < 0.02 { fail CutError.EndNotFlat }
+            // La herramienta siempre se queda del lado de la arista.
+            let n = if k > 0.0 { patch.dir } else { patch.dir.mul(-1.0) }
+            add_plane(mut planes, Plane { n, w: n.dot(p) }, t.tol)
+            continue
+        }
+        // Una curva solo sirve si es saliente: entonces la pieza está dentro de todos sus planos.
+        let mine: Vec<Plane> = []
+        let along = true
+        for f in 0..t.m.faces() {
+            if t.of[f].to_u64() != x { continue }
+            let n = t.m.normal(f)
+            if std.f64.abs(n.dot(out)) > 0.000001 { along = false }
+            mine.push(Plane { n, w: n.dot(t.m.at(t.m.from(f))) })
+        }
+        if along { continue }
+        for f in 0..t.m.faces() {
+            if t.of[f].to_u64() != x { continue }
+            for q in mine { for i in t.m.from(f)..t.m.to(f) { if q.n.dot(t.m.at(i)) > q.w + t.tol { fail CutError.EndNotFlat } } }
+        }
+        for q in mine {
+            if q.n.dot(out) < 0.02 { fail CutError.EndNotFlat }
+            add_plane(mut planes, q, t.tol)
+        }
+    }
+    if planes.len() == 0 { planes.push(Plane { n: out, w: out.dot(p) }) }
+    planes
+}
+
+/// x·p.x + y·p.y + c.
+@derive(Copy) priv struct Line { x: f64, y: f64, c: f64 }
+@inline priv fn Line.at(l: Line, p: P2) -> f64 { l.x * p.x + l.y * p.y + l.c }
+@inline priv fn Line.less(l: Line, o: Line) -> Line { Line { x: l.x - o.x, y: l.y - o.y, c: l.c - o.c } }
+
+/// La parte de un polígono convexo donde la línea no es negativa.
+priv fn Line.keep(l: Line, ps: Vec<P2>) -> Vec<P2> {
+    let out: Vec<P2> = []
+    for j in 0..ps.len() {
+        let p = ps[j]
+        let q = ps[(j + 1) % ps.len()]
+        let a = l.at(p)
+        let b = l.at(q)
+        if a >= 0.0 { out.push(p) }
+        if (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0) { out.push(between(p, q, a / (a - b))) }
+    }
+    out
+}
+@inline priv fn between(p: P2, q: P2, k: f64) -> P2 { P2 { x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k } }
+
+@derive(Copy) priv struct Frame { o: V3, u: V3, v: V3, w: V3 }
+
+/// Hasta dónde llega un extremo sobre un punto de la sección: manda el plano más cercano.
+priv fn reach_at(tops: Vec<Line>, p: P2) -> f64 {
+    let best = tops[0].at(p)
+    for l in tops { best = least(best, l.at(p)) }
+    best
+}
+
+/// La sección estirada a lo largo de la arista y terminada justo en los planos de cada extremo.
+/// `shape` empieza en el vértice, desde donde se ven todos sus puntos. `cw` si va en sentido horario.
+priv fn blade(shape: Contour, segs: u64, cw: bool, f: Frame, ends: Vec<Vec<Plane>>, tag: Tag, tol: f64) -> Mesh fails { CutError } {
+    let next: u64 = 2
+    let path = flatten(shape, segs, mut next)
+    let ps = path.pts.view_of()
+    let n = ps.len()
+    // Cada plano como altura sobre la sección; en el primer extremo se mide hacia atrás.
+    let tops: Vec<Vec<Line>> = []
+    for i in 0..2u64 {
+        let ls: Vec<Line> = []
+        for q in ends[i] {
+            let k = q.n.dot(f.w) * if i == 0 { -1.0 } else { 1.0 }
+            ls.push(Line { x: -q.n.dot(f.u) / k, y: -q.n.dot(f.v) / k, c: (q.w - q.n.dot(f.o)) / k })
+        }
+        tops.push(move ls)
+    }
+    for p in ps { if reach_at(tops[0], p) + reach_at(tops[1], p) <= tol { fail CutError.NotClean } }
+    let s = Soup {}
+    for i in 0..2u64 {
+        let way: f64 = if i == 0 { -1.0 } else { 1.0 }
+        for j in 1..n - 1 {
+            for a in 0..tops[i].len() {
+                let part: Vec<P2> = [ps[0], ps[j], ps[j + 1]]
+                for b in 0..tops[i].len() { if a != b { part = tops[i][b].less(tops[i][a]).keep(part) } }
+                if part.len() < 3 { continue }
+                let face: Vec<V3> = []
+                for p in part { face.push(f.o.add(f.u.mul(p.x)).add(f.v.mul(p.y)).add(f.w.mul(way * tops[i][a].at(p)))) }
+                s.face(face, cw != (i == 0))
+            }
+        }
+        s.mark(Tag { op: tag.op, part: tag.part + 5u32 + i.to_u32() })
+    }
+    for j in 0..n {
+        let p = ps[j]
+        let q = ps[(j + 1) % n]
+        let wall: Vec<V3> = []
+        for i in 0..2u64 {
+            // Los puntos del costado donde cambia el plano que manda.
+            let cuts: Vec<f64> = [0.0, 1.0]
+            for a in 0..tops[i].len() { for b in 0..a {
+                let l = tops[i][a].less(tops[i][b])
+                let x = l.at(p)
+                let y = l.at(q)
+                if (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0) {
+                    let k = x / (x - y)
+                    let c = between(p, q, k)
+                    if tops[i][a].at(c) <= reach_at(tops[i], c) + tol { cuts.push(k) }
+                }
+            } }
+            cuts.sort_unstable_by({ a, b => order_key(a).cmp(order_key(b)) })
+            if i == 1 { cuts.reverse() }
+            for k in cuts {
+                let c = between(p, q, k)
+                wall.push(f.o.add(f.u.mul(c.x)).add(f.v.mul(c.y)).add(f.w.mul(reach_at(tops[i], c) * if i == 0 { -1.0 } else { 1.0 })))
+            }
+        }
+        s.face(wall, cw)
+        s.mark(Tag { op: tag.op, part: tag.part + path.part[j].to_u32(), kind: path.kind[j] })
+    }
+    let m = s.weld(tol).stitch(tol)
+    if m.open_edges().len() > 0 { fail CutError.NotClean }
+    m
+}
+
+priv fn finish_one(m: Mesh, k: EdgePick, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
+    let t = Topo.of(m)?
+    let e = t.edges[t.edge(k)?]
+    let a = t.patches[e.a]
+    let b = t.patches[e.b]
+    if a.tag.kind != .Flat || b.tag.kind != .Flat || !e.straight { fail CutError.NotFlat }
+    let d = e.q.sub(e.p).unit()
+    // Hacia dentro de cada cara, perpendicular a la arista.
+    let da = a.dir.cross(d)
+    let db = d.cross(b.dir)
+    let c = da.dot(db)
+    let side = a.dir.dot(db)
+    if std.f64.abs(c) > 0.9999 { fail CutError.NoCorner }
+    let open = std.f64.acos(c)
+    let reach = if segs == 0 { size } else { size / std.f64.tan(open / 2.0) }
+    // Sección: el vértice, un punto en cada cara y la recta o el arco entre ellos.
+    let shape = Contour {}
+    shape.line(0.0, 0.0)
+    shape.line(reach, 0.0)
+    if segs > 0 { let turn_by = 3.141592653589793 - open; shape.bend(if side > 0.0 { -turn_by } else { turn_by }) }
+    shape.line(reach * c, reach * side)
+    let tool = blade(shape, if segs == 0 { 8 } else { segs }, side < 0.0, Frame { o: e.p, u: da, v: a.dir, w: d }, [end_planes(t, e, e.p, d.mul(-1.0))?, end_planes(t, e, e.q, d)?], tag, t.tol * 0.01)?
+    let volume = tool.volume()
+    if !(volume > 0.0) || !covers(m, tool, a.dir, a.dir.dot(e.p), t.tol) || !covers(m, tool, b.dir, b.dir.dot(e.p), t.tol) { fail CutError.NotClean }
+    // Saliente: la herramienta debe estar toda dentro de la pieza. Entrante: toda fuera.
+    let r = attempt_closed(m, tool, if side < 0.0 { .Cut } else { .Join })?
+    let before = m.volume()
+    let moved = if side < 0.0 { before - r.volume() } else { r.volume() - before }
+    if std.f64.abs(moved - volume) > 0.000001 * volume + 0.00000000001 * before { fail CutError.NotClean }
+    r
+}
+
+/// Si la parte de la herramienta que está sobre el plano queda cubierta por caras de la pieza que miran a `n`.
+priv fn covers(m: Mesh, tool: Mesh, n: V3, w: f64, tol: f64) -> bool {
+    let strips = on_plane(tool, n, w, tol, true)
+    let faces = on_plane(m, n, w, tol, false)
+    let need: f64 = 0.0
+    let have: f64 = 0.0
+    for s in strips {
+        need += area2(s)
+        for f in faces { have += area2(common(s, f)) }
+    }
+    need > 0.0 && have >= need * 0.999999
+}
+
+/// Las caras que están en el plano, en 2D y antihorarias vistas desde `n`.
+priv fn on_plane(m: Mesh, n: V3, w: f64, tol: f64, both: bool) -> Vec<Vec<P2>> {
+    let x = if std.f64.abs(n.x) < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let u = x.sub(n.mul(n.dot(x))).unit()
+    let v = n.cross(u)
+    let out: Vec<Vec<P2>> = []
+    for f in 0..m.faces() {
+        let flat = true
+        for i in m.from(f)..m.to(f) { if std.f64.abs(n.dot(m.at(i)) - w) > tol { flat = false; break } }
+        if !flat { continue }
+        let r: Vec<P2> = []
+        for i in m.from(f)..m.to(f) { let p = m.at(i); r.push(P2 { x: p.dot(u), y: p.dot(v) }) }
+        if area2(r) < 0.0 { if !both { continue }; r.reverse() }
+        out.push(move r)
+    }
+    out
+}
+
+/// Parte común de dos polígonos convexos antihorarios.
+priv fn common(a: Vec<P2>, b: Vec<P2>) -> Vec<P2> {
+    let cur = a.clone()
+    for i in 0..b.len() {
+        let s = b[i]
+        let e = b[(i + 1) % b.len()]
+        let x = s.y - e.y
+        let y = e.x - s.x
+        cur = Line { x, y, c: -(x * s.x + y * s.y) }.keep(cur)
+    }
+    cur
+}

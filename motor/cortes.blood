@@ -1,0 +1,830 @@
+/// Unir, cortar e intersecar. Por cada cara se calcula solo la región que sobrevive y se cosen
+/// los bordes; lo que no toca al otro cuerpo pasa entero.
+/// Adaptado de Bob (MIT, ver AVISOS.md).
+namespace motor
+
+@derive(Copy, Eq, Show)
+pub enum Op { Join, Cut, Common }
+
+@derive(Copy, Eq, Show)
+pub enum CutError {
+    NotClosed, BadOutline, Crossing, HoleOutside, BadSize, RepeatedOp
+    Unnamed, RefMissing, RefAmbiguous, NotFlat, NoCorner, EndNotFlat, NotClean
+}
+
+/// El motivo en palabras, para mostrarlo tal cual.
+pub fn CutError.text(e: CutError) -> str {
+    match e {
+        .NotClosed => "la malla no queda cerrada"
+        .BadOutline => "el contorno necesita al menos tres puntos, medidas finitas y área"
+        .Crossing => "los contornos se cruzan o se tocan"
+        .HoleOutside => "un hueco queda fuera del contorno o dentro de otro hueco"
+        .BadSize => "una medida está fuera de sus límites"
+        .RepeatedOp => "ese número de operación ya se usó en la pieza"
+        .Unnamed => "la cara no tiene número de operación; ponlo antes con named"
+        .RefMissing => "la cara o arista elegida ya no existe"
+        .RefAmbiguous => "la referencia corresponde a varias caras o aristas; indica cuál"
+        .NotFlat => "solo se trabajan aristas rectas entre dos caras planas"
+        .NoCorner => "las dos caras son casi paralelas: no hay esquina que trabajar"
+        .EndNotFlat => "la arista termina en una curva que no se puede resolver limpia"
+        .NotClean => "la medida no cabe limpia en las caras vecinas"
+    }
+}
+
+/// Una malla con lo que se consulta de cada cara.
+priv struct Side { m: Mesh, n: Vec<V3>, w: Vec<f64>, lo: Vec<V3>, hi: Vec<V3>, all_lo: V3, all_hi: V3 }
+
+priv fn Side.of(m: Mesh) -> Side {
+    let (all_lo, all_hi) = m.bounds()
+    let s = Side { m: m.clone_flat(), n: [], w: [], lo: [], hi: [], all_lo, all_hi }
+    let a: u64 = 0
+    for e in m.ends {
+        let b = e.to_u64()
+        let u = m.normal(s.n.len())
+        let c = v3(0.0, 0.0, 0.0)
+        let lo = m.at(a)
+        let hi = lo
+        for i in a..b {
+            let p = m.at(i)
+            c = c.add(p)
+            lo = lo.low(p)
+            hi = hi.high(p)
+        }
+        s.n.push(u)
+        s.w.push(u.dot(c) / (b - a).to_f64())
+        s.lo.push(lo)
+        s.hi.push(hi)
+        a = b
+    }
+    s
+}
+
+@inline priv fn meet(alo: V3, ahi: V3, blo: V3, bhi: V3, pad: f64) -> bool {
+    alo.x <= bhi.x + pad && blo.x <= ahi.x + pad && alo.y <= bhi.y + pad && blo.y <= ahi.y + pad && alo.z <= bhi.z + pad && blo.z <= ahi.z + pad
+}
+
+@inline priv fn cell(v: f64, lo: f64, size: f64, n: u64) -> u64 {
+    let k = (v - lo) / size
+    if !(k > 0.0) { 0 } else if k >= n.to_f64() { n - 1 } else { k.to_u64() }
+}
+
+/// Rejilla de cajas: dice qué caras del otro cuerpo están cerca.
+priv struct Boxes { n: u64, lo: V3, size: V3, start: Vec<u32>, ids: Vec<u32>, seen: Vec<u32>, turn: u32 }
+
+priv fn Boxes.of(s: Side) -> Boxes {
+    let k = s.lo.len()
+    let n: u64 = 1
+    while n * n * n < k && n < 48 { n += 1 }
+    let ext = s.all_hi.sub(s.all_lo)
+    let f = 1.0 / n.to_f64()
+    let size = v3(most(ext.x * f, 0.000000001), most(ext.y * f, 0.000000001), most(ext.z * f, 0.000000001))
+    let g = Boxes { n, lo: s.all_lo, size, start: std.Vec.filled<u32>(n * n * n + 1, 0u32), ids: [], seen: std.Vec.filled<u32>(k, 0u32), turn: 0u32 }
+    // Dos pasadas: contar y colocar.
+    for i in 0..k { g.each(s.lo[i], s.hi[i], |mut st: Vec<u32>, c: u64| { st[c + 1] += 1u32 }) }
+    for c in 0..n * n * n { g.start[c + 1] = g.start[c + 1] + g.start[c] }
+    g.ids = std.Vec.filled<u32>(g.start[n * n * n].to_u64(), 0u32)
+    let fill = g.start.clone()
+    for i in 0..k {
+        let (x0, y0, z0) = g.coord(s.lo[i])
+        let (x1, y1, z1) = g.coord(s.hi[i])
+        for z in z0..z1 + 1 { for y in y0..y1 + 1 { for x in x0..x1 + 1 {
+            let c = (z * n + y) * n + x
+            let at = fill[c].to_u64()
+            g.ids[at] = i.to_u32()
+            fill[c] += 1u32
+        } } }
+    }
+    g
+}
+
+priv fn Boxes.coord(g: Boxes, p: V3) -> (u64, u64, u64) {
+    (cell(p.x, g.lo.x, g.size.x, g.n), cell(p.y, g.lo.y, g.size.y, g.n), cell(p.z, g.lo.z, g.size.z, g.n))
+}
+
+priv fn Boxes.each(mut g: Boxes, lo: V3, hi: V3, f: |mut Vec<u32>, u64|) {
+    let (x0, y0, z0) = g.coord(lo)
+    let (x1, y1, z1) = g.coord(hi)
+    let n = g.n
+    for z in z0..z1 + 1 { for y in y0..y1 + 1 { for x in x0..x1 + 1 { f(mut g.start, (z * n + y) * n + x) } } }
+}
+
+priv fn Boxes.query(mut g: Boxes, s: Side, lo: V3, hi: V3, pad: f64, mut out: Vec<u32>) {
+    out.clear()
+    g.turn += 1u32
+    let (x0, y0, z0) = g.coord(v3(lo.x - pad, lo.y - pad, lo.z - pad))
+    let (x1, y1, z1) = g.coord(v3(hi.x + pad, hi.y + pad, hi.z + pad))
+    for z in z0..z1 + 1 { for y in y0..y1 + 1 { for x in x0..x1 + 1 {
+        let c = (z * g.n + y) * g.n + x
+        for k in g.start[c].to_u64()..g.start[c + 1].to_u64() {
+            let i = g.ids[k].to_u64()
+            if g.seen[i] == g.turn { continue }
+            g.seen[i] = g.turn
+            if meet(lo, hi, s.lo[i], s.hi[i], pad) { out.push(i.to_u32()) }
+        }
+    } } }
+}
+
+@derive(Copy)
+priv struct Tri { a: V3, b: V3, c: V3 }
+
+/// Punto dentro de un sólido: cuenta cruces de un rayo hacia +x, con las caras repartidas en (y, z).
+priv struct Rays { tris: Vec<Tri>, lo: V3, cy: f64, cz: f64, n: u64, start: Vec<u32>, ids: Vec<u32>, oy: f64, oz: f64 }
+
+priv fn Rays.of(s: Side) -> Rays {
+    let tris: Vec<Tri> = []
+    let a: u64 = 0
+    for e in s.m.ends {
+        let b = e.to_u64()
+        let p = s.m.at(a)
+        for i in a + 1..b - 1 {
+            let t = Tri { a: p, b: s.m.at(i), c: s.m.at(i + 1) }
+            if std.f64.abs(t.b.sub(p).cross(t.c.sub(p)).x) > 0.0 { tris.push(t) }
+        }
+        a = b
+    }
+    let n: u64 = 1
+    while n * n < tris.len() / 2 && n < 128 { n += 1 }
+    let ext = s.all_hi.sub(s.all_lo)
+    let size = most(ext.len(), 0.000000001)
+    let cy = most(ext.y / n.to_f64(), 0.000000001)
+    let cz = most(ext.z / n.to_f64(), 0.000000001)
+    let lo = s.all_lo
+    let start = std.Vec.filled<u32>(n * n + 1, 0u32)
+    for t in tris {
+        let l = t.a.low(t.b).low(t.c)
+        let h = t.a.high(t.b).high(t.c)
+        for z in cell(l.z, lo.z, cz, n)..cell(h.z, lo.z, cz, n) + 1 {
+            for y in cell(l.y, lo.y, cy, n)..cell(h.y, lo.y, cy, n) + 1 { start[z * n + y + 1] += 1u32 }
+        }
+    }
+    for c in 0..n * n { start[c + 1] = start[c + 1] + start[c] }
+    let ids = std.Vec.filled<u32>(start[n * n].to_u64(), 0u32)
+    let fill = start.clone()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let l = t.a.low(t.b).low(t.c)
+        let h = t.a.high(t.b).high(t.c)
+        for z in cell(l.z, lo.z, cz, n)..cell(h.z, lo.z, cz, n) + 1 {
+            for y in cell(l.y, lo.y, cy, n)..cell(h.y, lo.y, cy, n) + 1 {
+                let c = z * n + y
+                let at = fill[c].to_u64()
+                ids[at] = i.to_u32()
+                fill[c] += 1u32
+            }
+        }
+    }
+    Rays { tris, lo, cy, cz, n, start, ids, oy: 0.00000000031415926 * size, oz: 0.00000000027182818 * size }
+}
+
+priv fn Rays.inside(r: Rays, p0: V3) -> bool {
+    // Un corrimiento mínimo saca al rayo de aristas y vértices.
+    let y = p0.y + r.oy
+    let z = p0.z + r.oz
+    if r.tris.len() == 0 { return false }
+    let c = cell(z, r.lo.z, r.cz, r.n) * r.n + cell(y, r.lo.y, r.cy, r.n)
+    let odd = false
+    for k in r.start[c].to_u64()..r.start[c + 1].to_u64() {
+        let t = r.tris[r.ids[k].to_u64()]
+        let d1 = (y - t.b.y) * (t.a.z - t.b.z) - (t.a.y - t.b.y) * (z - t.b.z)
+        let d2 = (y - t.c.y) * (t.b.z - t.c.z) - (t.b.y - t.c.y) * (z - t.c.z)
+        let d3 = (y - t.a.y) * (t.c.z - t.a.z) - (t.c.y - t.a.y) * (z - t.a.z)
+        if (d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0) { continue }
+        let n = t.b.sub(t.a).cross(t.c.sub(t.a))
+        if t.a.x - (n.y * (y - t.a.y) + n.z * (z - t.a.z)) / n.x > p0.x { odd = !odd }
+    }
+    odd
+}
+
+/// Si dos caras convexas pueden cruzarse: cada una llega al plano de la otra.
+priv fn may_cross(p: Side, i: u64, q: Side, j: u64, eps: f64) -> bool {
+    let f = false
+    let b = false
+    for k in p.m.from(i)..p.m.to(i) {
+        let d = q.n[j].dot(p.m.at(k)) - q.w[j]
+        if d > eps { f = true } else if d < -eps { b = true }
+    }
+    if f != b { return false }
+    let f2 = false
+    let b2 = false
+    let on: u64 = 0
+    for k in q.m.from(j)..q.m.to(j) {
+        let d = p.n[i].dot(q.m.at(k)) - p.w[i]
+        if d > eps { f2 = true } else if d < -eps { b2 = true } else { on += 1 }
+    }
+    !(on < 2 && f2 != b2)
+}
+
+priv fn centroid(ps: Vec<V3>) -> V3 {
+    let c = v3(0.0, 0.0, 0.0)
+    let area: f64 = 0.0
+    for i in 1..ps.len() - 1 {
+        let ar = ps[i].sub(ps[0]).cross(ps[i + 1].sub(ps[0])).len()
+        c = c.add(ps[0].add(ps[i]).add(ps[i + 1]).mul(ar / 3.0))
+        area += ar
+    }
+    if area > 0.0 { c.mul(1.0 / area) } else { ps[0] }
+}
+
+@derive(Copy)
+priv struct Seg { a: V3, b: V3 }
+@derive(Copy)
+priv struct OnEdge { e: u64, key: u64, p: V3 }
+@derive(Copy)
+priv struct Rule { out: bool, same: bool, opp: bool }
+
+/// Si `p` se conserva en el punto `c`: manda la cara del otro cuerpo que esté en su mismo plano;
+/// si no hay, lo que haya justo encima del plano.
+priv fn kept(c: V3, np: V3, q: Side, caps: Vec<u32>, rays: Rays, rule: Rule, eps: f64) -> bool {
+    for j in caps {
+        let f = j.to_u64()
+        let a = q.m.from(f)
+        let b = q.m.to(f)
+        let within = true
+        for k in a..b {
+            let s = q.m.at(k)
+            let e = q.m.at(if k + 1 < b { k + 1 } else { a }).sub(s)
+            if e.cross(q.n[f]).dot(c.sub(s)) > 0.0 { within = false; break }
+        }
+        if within { return if q.n[f].dot(np) > 0.0 { rule.same } else { rule.opp } }
+    }
+    rays.inside(c.add(np.mul(eps * 2.0))) != rule.out
+}
+
+/// Parte de la cara `i` de `p` que sobrevive frente a las caras `cross` de `q`. Falso si los
+/// bordes no cierran.
+priv fn survive(p: Side, i: u64, q: Side, cross: Vec<u32>, rays: Rays, rule: Rule, eps: f64, tol: f64, flip: bool, mut out: Soup) -> bool {
+    let np = p.n[i]
+    let wp = p.w[i]
+    let ps: Vec<V3> = []
+    for k in p.m.from(i)..p.m.to(i) { ps.push(p.m.at(k)) }
+    let k = ps.len()
+    let en: Vec<V3> = []
+    for e in 0..k { en.push(ps[(e + 1) % k].sub(ps[e]).cross(np).unit()) }
+    let cands: Vec<Seg> = []
+    let caps: Vec<u32> = []
+    for j32 in cross {
+        let j = j32.to_u64()
+        let a = q.m.from(j)
+        let b = q.m.to(j)
+        let off = false
+        for x in a..b { if std.f64.abs(np.dot(q.m.at(x)) - wp) > eps { off = true } }
+        if !off {
+            // Mismo plano: los bordes de `q` limitan la zona común.
+            caps.push(j32)
+            let same = q.n[j].dot(np) > 0.0
+            let fwd = same == (if same { rule.same } else { rule.opp })
+            for x in a..b {
+                let s = q.m.at(x)
+                let t = q.m.at(if x + 1 < b { x + 1 } else { a })
+                cands.push(if fwd { Seg { a: s, b: t } } else { Seg { a: t, b: s } })
+            }
+            continue
+        }
+        // Lo que está sobre el plano cuenta como debajo.
+        let found: u64 = 0
+        let s0 = np
+        let s1 = np
+        for x in a..b {
+            let u = q.m.at(x)
+            let v = q.m.at(if x + 1 < b { x + 1 } else { a })
+            let du = np.dot(u) - wp
+            let dv = np.dot(v) - wp
+            if (du > eps) == (dv > eps) { continue }
+            let low = if du > eps { v } else { u }
+            let dl = if du > eps { dv } else { du }
+            // Siempre del mismo extremo, para que dos caras vecinas den el mismo punto.
+            let pt = if std.f64.abs(dl) <= eps { low } else if du > dv { u.add(v.sub(u).mul(du / (du - dv))) } else { v.add(u.sub(v).mul(dv / (dv - du))) }
+            if found == 0 { s0 = pt } else { s1 = pt }
+            found += 1
+        }
+        if found != 2 { continue }
+        let dir = q.n[j].cross(np)
+        let ahead = (s1.sub(s0).dot(dir) >= 0.0) == rule.out
+        cands.push(if ahead { Seg { a: s0, b: s1 } } else { Seg { a: s1, b: s0 } })
+    }
+    let edges: Vec<Seg> = []
+    let along: Vec<Seg> = []
+    let ins: Vec<OnEdge> = []
+    for c in cands {
+        // Recorta el segmento a la cara.
+        let t0: f64 = 0.0
+        let t1: f64 = 1.0
+        let dv = c.b.sub(c.a)
+        let empty = false
+        for e in 0..k {
+            let f0 = en[e].dot(c.a.sub(ps[e]))
+            let fd = en[e].dot(dv)
+            if std.f64.abs(fd) <= dv.len() * 0.000000000001 {
+                if f0 > tol { empty = true; break }
+            } else {
+                let t = -f0 / fd
+                if fd > 0.0 { if t < t1 { t1 = t } } else if t > t0 { t0 = t }
+            }
+        }
+        if empty || t1 <= t0 { continue }
+        let a = if t0 == 0.0 { c.a } else { c.a.add(dv.mul(t0)) }
+        let b = if t1 == 1.0 { c.b } else { c.a.add(dv.mul(t1)) }
+        if b.sub(a).len() <= tol { continue }
+        let runs = false
+        for e in 0..k {
+            let ea = ps[e]
+            let ev = ps[(e + 1) % k].sub(ea)
+            let l2 = ev.dot(ev)
+            let on = true
+            for z in [a, b] {
+                if std.f64.abs(en[e].dot(z.sub(ea))) <= tol {
+                    let t = z.sub(ea).dot(ev) / l2
+                    if t * (1.0 - t) * l2 > -tol * std.f64.sqrt(l2) { ins.push(OnEdge { e, key: order_key(t), p: z }) }
+                } else { on = false }
+            }
+            if on { runs = true }
+        }
+        if runs { along.push(Seg { a, b }) } else { edges.push(Seg { a, b }) }
+    }
+    if edges.len() == 0 {
+        if kept(centroid(ps), np, q, caps, rays, rule, eps) { out.face(ps, flip) }
+        return true
+    }
+    ins.sort_unstable_by({ x, y => if x.e != y.e { x.e.cmp(y.e) } else { x.key.cmp(y.key) } })
+    let at: u64 = 0
+    for e in 0..k {
+        let a = ps[e]
+        let b = ps[(e + 1) % k]
+        let prev = a
+        let done = false
+        while !done {
+            let next = b
+            if at < ins.len() && ins[at].e == e { next = ins[at].p; at += 1 } else { done = true }
+            if next.sub(prev).len() <= tol { continue }
+            let mid = prev.add(next).mul(0.5)
+            // Donde un corte corre sobre el borde, manda su sentido.
+            let way: i64 = 0
+            for s in along {
+                let d = s.b.sub(s.a)
+                let c = mid.sub(s.a).cross(d)
+                if c.dot(c) <= tol * tol * d.dot(d) && mid.sub(s.a).dot(mid.sub(s.b)) < 0.0 {
+                    way += if d.dot(b.sub(a)) > 0.0 { 1 } else { -1 }
+                }
+            }
+            let keep = if way != 0 { way > 0 } else { kept(mid.sub(en[e].mul(tol * 2.0)), np, q, caps, rays, rule, eps) }
+            if keep { edges.push(Seg { a: prev, b: next }) }
+            prev = next
+        }
+    }
+    chain(edges, np, tol, flip, mut out)
+}
+
+@derive(Copy)
+priv struct Link { a: u32, b: u32 }
+
+/// Une los tramos dirigidos en contornos y los rellena.
+priv fn chain(edges: Vec<Seg>, n: V3, tol: f64, flip: bool, mut out: Soup) -> bool {
+    let s = Soup {}
+    for e in edges { s.pts.push(e.a); s.pts.push(e.b) }
+    let (pts, to) = join_points(s.pts, tol)
+    let keys: Vec<u64> = []
+    for i in 0..edges.len() {
+        let a = to[i * 2]
+        let b = to[i * 2 + 1]
+        if a != b { keys.push(edge(a, b)) }
+    }
+    keys.sort_u64()
+    keys.dedup()
+    let links: Vec<Link> = []
+    for e in keys {
+        // Un tramo y su contrario se anulan.
+        if count(keys, (e << 32u64) | (e >> 32u64)) == 0 { links.push(Link { a: (e >> 32u64).to_u32(), b: (e & 4294967295u64).to_u32() }) }
+    }
+    // `links` queda ordenado por `a`: first[v]..first[v + 1] son las salidas de v.
+    let first = std.Vec.filled<u32>(pts.len() + 1, 0u32)
+    for l in links { first[l.a.to_u64() + 1] += 1u32 }
+    for i in 0..pts.len() { first[i + 1] = first[i + 1] + first[i] }
+    let used = std.Vec.filled<bool>(links.len(), false)
+    let loops: Vec<Vec<V3>> = []
+    for i in 0..links.len() {
+        if used[i] { continue }
+        let ring: Vec<V3> = []
+        let cur = i
+        loop {
+            used[cur] = true
+            ring.push(pts[links[cur].a.to_u64()])
+            let v = links[cur].b.to_u64()
+            if v == links[i].a.to_u64() && first[v + 1] - first[v] == 1u32 { break }
+            // Donde salen varios tramos se toma el que limita la misma esquina.
+            let back = pts[links[cur].a.to_u64()].sub(pts[v])
+            let best: f64 = 9.0
+            let pick = links.len()
+            for o in first[v].to_u64()..first[v + 1].to_u64() {
+                let d = pts[links[o].b.to_u64()].sub(pts[v])
+                let c = d.dot(back) / (d.len() * back.len())
+                let t = if n.dot(d.cross(back)) > 0.0 { 1.0 - c } else { 3.0 + c }
+                if t < best { best = t; pick = o }
+            }
+            if pick == i { break }
+            if pick == links.len() || used[pick] { return false }
+            cur = pick
+        }
+        loops.push(move ring)
+    }
+    fill_loops(loops, n, flip, mut out)
+}
+
+/// Puntos distintos y a cuál corresponde cada uno.
+priv fn join_points(ps: Vec<V3>, tol: f64) -> (Vec<V3>, Vec<u32>) {
+    let n = ps.len()
+    let dir = v3(0.48735, 0.62193, 0.61296)
+    let ord: Vec<Ranked> = std.Vec.with_capacity<Ranked>(n)
+    for i in 0..n { ord.push(Ranked { key: order_key(ps[i].dot(dir)), id: i.to_u32() }) }
+    ord.sort_unstable_by({ a, b => a.key.cmp(b.key) })
+    let to: Vec<u32> = std.Vec.filled<u32>(n, 4294967295u32)
+    let out: Vec<V3> = []
+    for k in 0..n {
+        let i = ord[k].id.to_u64()
+        if to[i] != 4294967295u32 { continue }
+        let p = ps[i]
+        let limit = p.dot(dir) + tol * 1.001
+        let name = out.len().to_u32()
+        out.push(p)
+        to[i] = name
+        let j = k + 1
+        while j < n {
+            let o = ord[j].id.to_u64()
+            if ps[o].dot(dir) > limit { break }
+            if to[o] == 4294967295u32 { let d = ps[o].sub(p); if d.dot(d) <= tol * tol { to[o] = name } }
+            j += 1
+        }
+    }
+    (out, to)
+}
+
+@inline priv fn turn(o: P2, a: P2, b: P2) -> f64 { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+
+priv fn area2(l: Vec<P2>) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..l.len() { let a = l[i]; let b = l[(i + 1) % l.len()]; s += a.x * b.y - b.x * a.y }
+    s
+}
+
+priv fn in_loop(p: P2, l: Vec<P2>) -> bool {
+    let odd = false
+    for i in 0..l.len() {
+        let a = l[i]
+        let b = l[(i + 1) % l.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+    }
+    odd
+}
+
+/// Si el tramo pq cruza algún borde del contorno.
+priv fn blocks(p: P2, q: P2, l: Vec<P2>) -> bool {
+    let c = l[l.len() - 1]
+    let d1 = turn(p, q, c)
+    for d in l {
+        let d2 = turn(p, q, d)
+        if (d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0) {
+            let d3 = turn(c, d, p)
+            let d4 = turn(c, d, q)
+            if (d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0) { return true }
+        }
+        c = d
+        d1 = d2
+    }
+    false
+}
+
+/// Dirección inclinada: con huecos alineados, el puente no se encima con el borde de otro hueco.
+@inline priv fn slant(p: P2) -> f64 { p.x - p.y * 0.0137 }
+
+@derive(Copy)
+priv struct Hole { id: u64, at: u64, key: u64 }
+
+/// Rellena contornos con sus huecos: los exteriores van antihorarios vistos desde `n`.
+pub fn fill_loops(loops: Vec<Vec<V3>>, n: V3, flip: bool, mut out: Soup) -> bool {
+    let ax = std.f64.abs(n.x)
+    let ay = std.f64.abs(n.y)
+    let az = std.f64.abs(n.z)
+    let u = (if ax <= ay && ax <= az { v3(1.0, 0.0, 0.0) } else if ay <= az { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }).cross(n).unit()
+    let v = n.cross(u)
+    let flat: Vec<Vec<P2>> = []
+    let areas: Vec<f64> = []
+    for l in loops {
+        let f: Vec<P2> = std.Vec.with_capacity<P2>(l.len())
+        for p in l { f.push(P2 { x: p.dot(u), y: p.dot(v) }) }
+        areas.push(area2(f))
+        flat.push(move f)
+    }
+    // Cada hueco va al contorno más chico que lo contiene.
+    let owner = std.Vec.filled<u64>(loops.len(), loops.len())
+    for h in 0..loops.len() {
+        if areas[h] > 0.0 { continue }
+        for o in 0..loops.len() {
+            if areas[o] > 0.0 && in_loop(flat[h][0], flat[o]) && (owner[h] == loops.len() || areas[o] < areas[owner[h]]) { owner[h] = o }
+        }
+        if owner[h] == loops.len() { return false }
+    }
+    for o in 0..loops.len() {
+        if areas[o] <= 0.0 { continue }
+        let ring3 = loops[o].clone()
+        let ring2 = flat[o].clone()
+        let holes: Vec<Hole> = []
+        for h in 0..loops.len() {
+            if owner[h] != o { continue }
+            let at: u64 = 0
+            for i in 1..flat[h].len() { if slant(flat[h][i]) > slant(flat[h][at]) { at = i } }
+            holes.push(Hole { id: h, at, key: order_key(slant(flat[h][at])) })
+        }
+        if holes.len() == 0 && is_convex(ring2) { out.face(ring3, flip); continue }
+        // De derecha a izquierda, cada hueco se une al contorno con un puente.
+        holes.sort_unstable_by({ a, b => b.key.cmp(a.key) })
+        for hi in 0..holes.len() {
+            let h = holes[hi]
+            let pick = bridge(ring2, flat[h.id][h.at], flat, holes, hi)
+            if pick == ring2.len() { return false }
+            let m = flat[h.id].len()
+            let r2: Vec<P2> = std.Vec.with_capacity<P2>(ring2.len() + m + 2)
+            let r3: Vec<V3> = std.Vec.with_capacity<V3>(ring2.len() + m + 2)
+            for j in 0..pick + 1 { r2.push(ring2[j]); r3.push(ring3[j]) }
+            for t in 0..m + 1 { r2.push(flat[h.id][(h.at + t) % m]); r3.push(loops[h.id][(h.at + t) % m]) }
+            for j in pick..ring2.len() { r2.push(ring2[j]); r3.push(ring3[j]) }
+            ring2 = move r2
+            ring3 = move r3
+        }
+        // Con muchos puntos alineados un orden puede atorarse; entonces se prueba el otro.
+        let pts = out.pts.len()
+        let ends = out.ends.len()
+        if !clip_ears(ring2, ring3, flip, true, mut out) {
+            out.pts.truncate(pts)
+            out.ends.truncate(ends)
+            if !clip_ears(ring2, ring3, flip, false, mut out) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_convex(r: Vec<P2>) -> bool {
+    let k = r.len()
+    for i in 0..k {
+        let a = r[i]
+        let b = r[(i + 1) % k]
+        let c = r[(i + 2) % k]
+        let l = std.f64.sqrt(((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)) * ((c.x - b.x) * (c.x - b.x) + (c.y - b.y) * (c.y - b.y)))
+        if turn(a, b, c) < -0.000000001 * l { return false }
+    }
+    true
+}
+
+/// El vértice más cercano al que llega un puente sin cruzar nada; el largo del anillo si no hay.
+priv fn bridge(ring: Vec<P2>, hp: P2, flat: Vec<Vec<P2>>, holes: Vec<Hole>, from: u64) -> u64 {
+    let k = ring.len()
+    let last_d: f64 = -1.0
+    let last_i: u64 = 0
+    for _ in 0..k {
+        let best = k
+        let bd: f64 = 0.0
+        for i in 0..k {
+            let dx = ring[i].x - hp.x
+            let dy = ring[i].y - hp.y
+            let d = dx * dx + dy * dy
+            if d < last_d || (d == last_d && i <= last_i) { continue }
+            if best == k || d < bd { best = i; bd = d }
+        }
+        if best == k { return k }
+        last_d = bd
+        last_i = best
+        let q = ring[best]
+        let pv = ring[(best + k - 1) % k]
+        let nx = ring[(best + 1) % k]
+        let l = turn(pv, q, hp) > 0.0
+        let r = turn(q, nx, hp) > 0.0
+        let cone = if turn(pv, q, nx) > 0.0 { l && r } else { l || r }
+        if !cone || blocks(hp, q, ring) { continue }
+        let hit = false
+        for h in from..holes.len() { if blocks(hp, q, flat[holes[h].id]) { hit = true; break } }
+        if !hit { return best }
+    }
+    k
+}
+
+/// Recorta triángulos de un contorno simple. Una rejilla evita mirar todos los puntos cada vez.
+priv fn clip_ears(r2: Vec<P2>, r3: Vec<V3>, flip: bool, spread: bool, mut out: Soup) -> bool {
+    let k = r2.len()
+    let lo = r2[0]
+    let hi = r2[0]
+    for p in r2 { lo = P2 { x: least(lo.x, p.x), y: least(lo.y, p.y) }; hi = P2 { x: most(hi.x, p.x), y: most(hi.y, p.y) } }
+    let g: u64 = 1
+    while g * g * 2 < k { g += 1 }
+    let sx = most((hi.x - lo.x) / g.to_f64(), 0.000000001)
+    let sy = most((hi.y - lo.y) / g.to_f64(), 0.000000001)
+    let start = std.Vec.filled<u32>(g * g + 1, 0u32)
+    for p in r2 { start[cell(p.y, lo.y, sy, g) * g + cell(p.x, lo.x, sx, g) + 1] += 1u32 }
+    for c in 0..g * g { start[c + 1] = start[c + 1] + start[c] }
+    let ids = std.Vec.filled<u32>(k, 0u32)
+    let fill = start.clone()
+    for i in 0..k {
+        let c = cell(r2[i].y, lo.y, sy, g) * g + cell(r2[i].x, lo.x, sx, g)
+        let at = fill[c].to_u64()
+        ids[at] = i.to_u32()
+        fill[c] += 1u32
+    }
+    let prev: Vec<u32> = []
+    let next: Vec<u32> = []
+    for i in 0..k { prev.push(((i + k - 1) % k).to_u32()); next.push(((i + 1) % k).to_u32()) }
+    let gone = std.Vec.filled<bool>(k, false)
+    let left = k
+    let i: u64 = 0
+    let missed: u64 = 0
+    while left > 3 {
+        if missed > left { return false }
+        let ia = prev[i].to_u64()
+        let ic = next[i].to_u64()
+        let a = r2[ia]
+        let b = r2[i]
+        let c = r2[ic]
+        let l = ((c.x - a.x) * (c.x - a.x) + (c.y - a.y) * (c.y - a.y))
+        let ear = turn(a, b, c) > 0.000000001 * l
+        if ear {
+            // Un punto sobre la línea nueva también estorba: dejarlo fuera acaba en una fila sin área.
+            let pad = 0.000000001 * std.f64.sqrt(l)
+            let x0 = least(a.x, least(b.x, c.x)) - pad
+            let x1 = most(a.x, most(b.x, c.x)) + pad
+            let y0 = least(a.y, least(b.y, c.y)) - pad
+            let y1 = most(a.y, most(b.y, c.y)) + pad
+            for cy in cell(y0, lo.y, sy, g)..cell(y1, lo.y, sy, g) + 1 {
+                for cx in cell(x0, lo.x, sx, g)..cell(x1, lo.x, sx, g) + 1 {
+                    if !ear { break }
+                    for z in start[cy * g + cx].to_u64()..start[cy * g + cx + 1].to_u64() {
+                        let o = ids[z].to_u64()
+                        if gone[o] || o == ia || o == i || o == ic { continue }
+                        let p = r2[o]
+                        if (p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y) || (p.x == c.x && p.y == c.y) { continue }
+                        if turn(a, b, p) >= 0.0 && turn(b, c, p) >= 0.0 && turn(c, a, p) >= -0.000000001 * l { ear = false; break }
+                    }
+                }
+            }
+        }
+        if !ear { i = ic; missed += 1; continue }
+        tri_out(r3[ia], r3[i], r3[ic], flip, mut out)
+        gone[i] = true
+        next[ia] = ic.to_u32()
+        prev[ic] = ia.to_u32()
+        left -= 1
+        missed = 0
+        // Saltar uno reparte los cortes y evita abanicos de triángulos delgados.
+        i = if spread { next[ic].to_u64() } else { ia }
+    }
+    tri_out(r3[prev[i].to_u64()], r3[i], r3[next[i].to_u64()], flip, mut out)
+    true
+}
+
+priv fn tri_out(a: V3, b: V3, c: V3, flip: bool, mut out: Soup) {
+    out.pts.push(a)
+    out.pts.push(if flip { c } else { b })
+    out.pts.push(if flip { b } else { c })
+    out.ends.push(out.pts.len().to_u32())
+}
+
+/// Un intento de operación; el resultado puede no cerrar.
+priv fn attempt(a: Side, b: Side, op: Op) -> Mesh {
+    let scale = 1.0 + a.all_hi.sub(a.all_lo).len() + b.all_hi.sub(b.all_lo).len()
+    let eps = 0.000000001 * scale
+    let tol = eps * 10.0
+    let pad = 0.0000001 * scale
+    let out = Soup {}
+    let near: Vec<u32> = []
+    let cross: Vec<u32> = []
+    for turn_b in [false, true] {
+        let p: view Side = if turn_b { b } else { a }
+        let q: view Side = if turn_b { a } else { b }
+        let rule = if turn_b { Rule { out: op == .Join, same: false, opp: false } } else { Rule { out: op != .Common, same: op != .Cut, opp: op == .Cut } }
+        let flip = turn_b && op == .Cut
+        let rays = Rays.of(q)
+        let grid = Boxes.of(q)
+        for i in 0..p.m.faces() {
+            cross.clear()
+            let far = !meet(p.lo[i], p.hi[i], q.all_lo, q.all_hi, pad)
+            if !far {
+                grid.query(q, p.lo[i], p.hi[i], pad, mut near)
+                for j in near { if may_cross(p, i, q, j.to_u64(), eps) { cross.push(j) } }
+            }
+            if cross.len() > 0 {
+                let mark_p = out.pts.len()
+                let mark_e = out.ends.len()
+                if survive(p, i, q, cross, rays, rule, eps, tol, flip, mut out) { out.mark(p.m.tags[i]); continue }
+                // Se deja el hueco: la revisión de cierre lo detecta y se reintenta.
+                out.pts.truncate(mark_p)
+                out.ends.truncate(mark_e)
+                continue
+            }
+            let ps: Vec<V3> = []
+            for k in p.m.from(i)..p.m.to(i) { ps.push(p.m.at(k)) }
+            if (!far && rays.inside(centroid(ps))) != rule.out { out.face(ps, flip); out.mark(p.m.tags[i]) }
+        }
+    }
+    out.weld(tol).stitch(tol)
+}
+
+/// Para depurar: qué queda mal en el primer intento, sin el plan de respaldo.
+pub fn diagnose(a: Mesh, b: Mesh, op: Op) -> Vec<str> {
+    let sa = Side.of(a)
+    let sb = Side.of(b)
+    let out: Vec<str> = []
+    let scale = 1.0 + sa.all_hi.sub(sa.all_lo).len() + sb.all_hi.sub(sb.all_lo).len()
+    let eps = 0.000000001 * scale
+    for turn_b in [false, true] {
+        let p: view Side = if turn_b { sb } else { sa }
+        let q: view Side = if turn_b { sa } else { sb }
+        let rule = if turn_b { Rule { out: op == .Join, same: false, opp: false } } else { Rule { out: op != .Common, same: op != .Cut, opp: op == .Cut } }
+        let rays = Rays.of(q)
+        for i in 0..p.m.faces() {
+            let cross: Vec<u32> = []
+            for j in 0..q.m.faces() { if meet(p.lo[i], p.hi[i], q.lo[j], q.hi[j], eps * 100.0) && may_cross(p, i, q, j, eps) { cross.push(j.to_u32()) } }
+            let bin = Soup {}
+            if cross.len() > 0 && !survive(p, i, q, cross, rays, rule, eps, eps * 10.0, false, mut bin) {
+                let t = "cara b=$turn_b i=$i cruces=${cross.len()} n=${p.n[i].x},${p.n[i].y},${p.n[i].z}:"
+                for k in p.m.from(i)..p.m.to(i) { let v = p.m.at(k); t.push(" (${v.x},${v.y},${v.z})") }
+                out.push(t)
+            }
+        }
+    }
+    let m = attempt(sa, sb, op)
+    let open = m.open_edges()
+    out.push("abiertas ${open.len()} tol ${eps * 10.0}")
+    for e in open {
+        if out.len() > 40 { break }
+        let x = m.pts[(e >> 32u64)]
+        let y = m.pts[(e & 4294967295u64)]
+        out.push("(${x.x},${x.y},${x.z}) -> (${y.x},${y.y},${y.z})")
+    }
+    out
+}
+
+priv fn ops_of(m: Mesh, mut out: Vec<u32>) {
+    let last: u32 = 0u32
+    for t in m.tags { if t.op != last { last = t.op; if last != 0u32 && !out.contains(last) { out.push(last) } } }
+}
+
+/// Un número de operación repetido haría que una referencia vieja apunte a una cara nueva.
+priv fn fresh_ops(a: Mesh, tools: Vec<Mesh>) fails { CutError } {
+    let old: Vec<u32> = []
+    let new: Vec<u32> = []
+    ops_of(a, mut old)
+    for t in tools { ops_of(t, mut new) }
+    for o in new { if old.contains(o) { fail CutError.RepeatedOp } }
+}
+
+/// Opera dos sólidos cerrados. Falla en vez de devolver un sólido abierto.
+pub fn combine(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } { combine_all(a, [b.clone_flat()], op)? }
+
+priv fn merge(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+    let sa = Side.of(a)
+    let sb = Side.of(b)
+    if !meet(sa.all_lo, sa.all_hi, sb.all_lo, sb.all_hi, 0.0) || a.faces() == 0 || b.faces() == 0 {
+        let m = if op == .Common { Mesh {} } else { a.clone_flat() }
+        if op == .Join { m.append(b) }
+        return m
+    }
+    let r = attempt(sa, sb, op)
+    if r.open_edges().len() == 0 { return r }
+    // Coincidencias exactas muy raras: se mueve la herramienta una cienmilésima de su tamaño.
+    let k = 0.00001 * sb.all_hi.sub(sb.all_lo).len()
+    let moved = b.clone_flat()
+    moved.move_by(v3(0.31 * k, 0.57 * k, 0.76 * k))
+    let r2 = attempt(sa, Side.of(moved), op)
+    if r2.open_edges().len() == 0 { return r2 }
+    fail CutError.NotClosed
+}
+
+/// Sin el plan de respaldo de `merge`, que mueve un poco la herramienta.
+priv fn attempt_closed(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+    let r = attempt(Side.of(a), Side.of(b), op)
+    if r.open_edges().len() > 0 { fail CutError.NotClean }
+    r
+}
+
+/// Aplica muchas herramientas. Las que no se tocan entre sí van en una sola pasada.
+pub fn combine_all(a: Mesh, tools: Vec<Mesh>, op: Op) -> Mesh fails { CutError } {
+    fresh_ops(a, tools)?
+    let cur = a.clone_flat()
+    let done = std.Vec.filled<bool>(tools.len(), false)
+    let left = tools.len()
+    while left > 0 {
+        let group = Mesh {}
+        let lows: Vec<V3> = []
+        let highs: Vec<V3> = []
+        for i in 0..tools.len() {
+            if done[i] { continue }
+            let (lo, hi) = tools[i].bounds()
+            let pad = hi.sub(lo).len() * 0.0001
+            let free = true
+            for j in 0..lows.len() { if meet(lo, hi, lows[j], highs[j], pad) { free = false; break } }
+            if !free { continue }
+            lows.push(lo)
+            highs.push(hi)
+            group.append(tools[i])
+            done[i] = true
+            left -= 1
+        }
+        cur = merge(cur, group, op)?
+    }
+    cur
+}

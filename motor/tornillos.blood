@@ -1,0 +1,103 @@
+/// Agujeros para tornillo: se arma la herramienta y se corta de la pieza.
+///
+/// Medidas en milímetros. Origen de cada columna:
+/// - Paso libre: ISO 273, series fina, media y gruesa.
+/// - Cabeza avellanada: ISO 7046-2, diámetro teórico máximo, cono de 90 grados.
+///   Un avellanado con hueco Allen (ISO 10642) tiene otra cabeza: compruébala antes de usarlo.
+/// - Cabeza cilíndrica: ISO 4762, diámetro máximo sin moletear y altura máxima.
+/// - Tuerca hexagonal: ISO 4032, ancho entre caras y altura máximos.
+/// - Inserto térmico: SUPUESTO. No hay norma y cambia por fabricante; usa la hoja del que compres.
+/// - Holgura de impresión y espacio bajo el inserto: SUPUESTOS.
+namespace motor
+
+@derive(Copy, Eq, Show) pub enum Metric { M2, M2_5, M3, M4 }
+@derive(Copy, Eq, Show) pub enum Fit { Fine, Medium, Coarse }
+@derive(Copy, Eq, Show) pub enum Head { Plain, Countersunk, Cylinder, Nut, Insert }
+
+@derive(Copy)
+pub struct Screw {
+    pub fine: f64, pub medium: f64, pub coarse: f64
+    pub sink_d: f64
+    pub cap_d: f64, pub cap_h: f64
+    pub nut_s: f64, pub nut_h: f64
+    /// Supuestos.
+    pub insert_d: f64, pub insert_h: f64
+}
+
+pub fn Metric.screw(m: Metric) -> Screw {
+    match m {
+        .M2 => Screw { fine: 2.2, medium: 2.4, coarse: 2.6, sink_d: 4.4, cap_d: 3.8, cap_h: 2.0, nut_s: 4.0, nut_h: 1.6, insert_d: 3.2, insert_h: 4.0 }
+        .M2_5 => Screw { fine: 2.7, medium: 2.9, coarse: 3.1, sink_d: 5.5, cap_d: 4.5, cap_h: 2.5, nut_s: 5.0, nut_h: 2.0, insert_d: 3.7, insert_h: 5.0 }
+        .M3 => Screw { fine: 3.2, medium: 3.4, coarse: 3.6, sink_d: 6.3, cap_d: 5.5, cap_h: 3.0, nut_s: 5.5, nut_h: 2.4, insert_d: 4.0, insert_h: 5.7 }
+        .M4 => Screw { fine: 4.3, medium: 4.5, coarse: 4.8, sink_d: 9.4, cap_d: 7.0, cap_h: 4.0, nut_s: 7.0, nut_h: 3.2, insert_d: 5.3, insert_h: 8.0 }
+    }
+}
+
+/// Espacio bajo el inserto para el plástico que se desplaza.
+pub const INSERT_ROOM: f64 = 1.0
+
+@derive(Copy)
+pub struct Hole3 {
+    pub size: Metric
+    pub head: Head = Head.Plain
+    /// Largo total desde la superficie; en un agujero pasante, el grosor de la pared.
+    pub depth: f64
+    pub through: bool = true
+    pub fit: Fit = Fit.Medium
+    /// Se suma a cada diámetro, ancho y profundidad de alojamiento, menos al diámetro del inserto, que va justo.
+    pub play: f64 = 0.2
+    pub segs: u64 = 64
+    /// Cuánto sale la herramienta por cada lado abierto.
+    pub over: f64 = 0.5
+}
+
+/// Herramienta con la boca en z = 0, que baja hacia -z.
+pub fn Hole3.tool(h: Hole3) -> Mesh fails { CutError } {
+    if !(h.play >= 0.0 && h.play <= 2.0 && h.over >= 0.0 && h.over <= 10.0 && h.depth > 0.0 && h.depth <= 1000.0) || h.segs < 12 || h.segs > 1024 { fail CutError.BadSize }
+    let s = h.size.screw()
+    let r = (match h.fit { .Fine => s.fine, .Medium => s.medium, .Coarse => s.coarse } + h.play) / 2.0
+    // Radio y fondo del alojamiento; el del avellanado es la punta del cono.
+    let (big, floor): (f64, f64) = match h.head {
+        .Plain => (r, 0.0)
+        .Countersunk => ((s.sink_d + h.play) / 2.0, (s.sink_d + h.play) / 2.0 - r)
+        .Cylinder => ((s.cap_d + h.play) / 2.0, s.cap_h + h.play)
+        .Nut => ((s.nut_s + h.play) / 2.0, s.nut_h + h.play)
+        .Insert => (s.insert_d / 2.0, s.insert_h + INSERT_ROOM)
+    }
+    if h.depth <= floor || (h.head != .Plain && big <= r) { fail CutError.BadSize }
+    let end = -h.depth - if h.through { h.over } else { 0.0 }
+    let low = P2 { x: r, y: end }
+    if h.head == .Plain { return lathe([P2 { x: r, y: h.over }, low], h.segs) }
+    if h.head == .Nut {
+        let hex: Vec<P2> = []
+        for i in 0..6u64 {
+            let a = 1.0471975511965976 * i.to_f64()
+            hex.push(P2 { x: big / 0.8660254037844386 * std.f64.cos(a), y: big / 0.8660254037844386 * std.f64.sin(a) })
+        }
+        let m = extrude(hex, floor + h.over)?
+        m.move_by(v3(0.0, 0.0, -floor))
+        let shaft = lathe([P2 { x: r, y: -floor / 2.0 }, low], h.segs)
+        // Las caras del hexágono son 0 a 7; las del paso siguen desde 8.
+        for i in 0..shaft.tags.len() { shaft.tags[i].part += 8u32 }
+        return combine(m, shaft, .Join)?
+    }
+    let steps: Vec<P2> = [P2 { x: big, y: h.over }]
+    if h.head == .Countersunk {
+        if h.over > 0.0 { steps.push(P2 { x: big, y: 0.0 }) }
+    } else { steps.push(P2 { x: big, y: -floor }) }
+    steps.push(P2 { x: r, y: -floor })
+    steps.push(low)
+    lathe(steps, h.segs)
+}
+
+/// Hace el agujero en el punto `at` de una cara plana, perpendicular a ella. `op` nombra sus caras.
+pub fn drill(m: Mesh, face: Pick, at: V3, hole: Hole3, op: u32) -> Mesh fails { CutError } {
+    let t = Topo.of(m)?
+    let i = t.face(face)?
+    if t.patches[i].tag.kind != .Flat { fail CutError.NotFlat }
+    if !t.touches(i, at) { fail CutError.RefMissing }
+    let tool = hole.tool()?
+    tool.named(op)
+    tool.aim(t.patches[i].dir, at)
+    combine(m, tool, .Cut)?
+}
