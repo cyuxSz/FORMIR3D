@@ -1,8 +1,8 @@
 # FORMIR3D
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
-[Blood](https://github.com/anomalyco/blood) 0.0.20 y se encuentra en desarrollo. Por ahora se usa desde la terminal;
-todavía no tiene ventana.
+[Blood](https://github.com/anomalyco/blood) 0.0.21 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
+ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 
 ## Qué hace hoy
 
@@ -11,6 +11,7 @@ todavía no tiene ventana.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
+- **Ventana:** gira con el botón izquierdo, mueve con el derecho o Mayús y acerca con la rueda. Doble clic encuadra. En Windows, Blood 0.0.21 sin modificar no avisa del botón derecho: ahí usa Mayús.
 - **Archivos:** STL y 3MF en milímetros.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
 
@@ -22,17 +23,19 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 ```
 
 - `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
+- `visor/` dibuja la malla con el procesador y manda la imagen a la ventana solo cuando algo cambia.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
 
-Necesitas Blood 0.0.20 compilado o descargado junto a su código fuente, y LLVM en Windows.
+Necesitas Blood 0.0.21 compilado o descargado junto a su código fuente, y LLVM en Windows.
 
 ```sh
 export BLOOD_DIR=/ruta/a/blood
 ./construir.sh revisar    # revisa el código
 ./construir.sh probar     # pruebas del motor
-./construir.sh compilar   # crea ./salida/motor
+./construir.sh ventana    # crea ./salida/formir3d
+./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ```
 

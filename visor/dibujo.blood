@@ -1,0 +1,354 @@
+/// Dibuja una malla en memoria, sin tarjeta gráfica. No conoce la ventana.
+namespace visor.dibujo
+
+@derive(Copy)
+pub struct F3 { pub x: f32, pub y: f32, pub z: f32 }
+
+priv fn f3(x: f32, y: f32, z: f32) -> F3 { F3 { x, y, z } }
+priv fn narrow(p: motor.V3) -> F3 { f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+pub fn F3.dot(a: F3, b: F3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// Una esquina: su punto y su dirección de luz.
+@derive(Copy)
+priv struct Corner { p: u32, n: u32 }
+
+/// La malla lista para dibujar: triángulos, luces y las aristas que se marcan.
+pub struct Solid {
+    pub pts: Vec<F3> = []
+    normals: Vec<F3> = []
+    corners: Vec<Corner> = []
+    /// Extremos de cada arista, de dos en dos.
+    pub lines: Vec<u32> = []
+    pub center: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub radius: f32 = 1.0
+}
+
+pub fn Solid.triangles(s: Solid) -> u64 { s.corners.len() / 3 }
+
+pub fn Solid.of(m: motor.Mesh) -> Solid {
+    let s = Solid {}
+    let n = m.pts.len()
+    let faces = m.faces()
+    for p in m.pts { s.pts.push(narrow(p)) }
+    // Las superficies curvas comparten luz en sus puntos y se ven lisas; las planas llevan la suya por cara.
+    let soft = std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0))
+    let flat: Vec<motor.V3> = []
+    for f in 0..faces {
+        let d = m.normal(f)
+        flat.push(d)
+        if m.tags[f].kind == .Round { for i in m.from(f)..m.to(f) { let k = m.idx[i].to_u64(); soft[k] = soft[k].add(d) } }
+    }
+    for d in soft { s.normals.push(narrow(d.unit())) }
+    for d in flat { s.normals.push(narrow(d)) }
+    let idx: Vec<u32> = []
+    m.triangles(mut idx)
+    // `triangles` entrega las caras en orden, con dos triángulos menos que sus puntos.
+    let at: u64 = 0
+    for f in 0..faces {
+        let round = m.tags[f].kind == .Round
+        let own = (n + f).to_u32()
+        for _ in 0..(m.to(f) - m.from(f) - 2) * 3 {
+            s.corners.push(Corner { p: idx[at], n: if round { idx[at] } else { own } })
+            at += 1
+        }
+    }
+    s.lines = edges(m, flat)
+    let (lo, hi) = m.bounds()
+    s.center = narrow(lo.add(hi).mul(0.5))
+    let r = hi.sub(lo).len() / 2.0
+    s.radius = if r > 0.0 { r.to_f32() } else { 1.0 }
+    s
+}
+
+/// Aristas donde la pieza cambia de dirección. Las divisiones de una cara plana o de una curva no se marcan.
+priv fn edges(m: motor.Mesh, flat: Vec<motor.V3>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    // Cada arista cabe en un número: 21 bits por punto y 22 para la cara.
+    if m.pts.len() >= 2097152 || m.faces() >= 4194304 { return out }
+    let all: Vec<u64> = []
+    for f in 0..m.faces() {
+        let a = m.from(f)
+        let b = m.to(f)
+        for i in a..b {
+            let p = m.idx[i].to_u64()
+            let q = m.idx[if i + 1 < b { i + 1 } else { a }].to_u64()
+            let (lo, hi) = if p < q { (p, q) } else { (q, p) }
+            all.push((lo << 43u64) | (hi << 22u64) | f)
+        }
+    }
+    all.sort_u64()
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        if (all[i] >> 22u64) != (all[i + 1] >> 22u64) { i += 1; continue }
+        let f = all[i] & 4194303u64
+        let g = all[i + 1] & 4194303u64
+        let same = flat[f].dot(flat[g])
+        let curve = m.tags[f].kind == .Round && m.tags[g].kind == .Round
+        if same < (if curve { 0.7 } else { 0.9995 }) {
+            out.push((all[i] >> 43u64).to_u32())
+            out.push(((all[i] >> 22u64) & 2097151u64).to_u32())
+        }
+        i += 2
+    }
+    out
+}
+
+/// Cámara que gira alrededor de un punto. Los ángulos van en radianes y Z apunta hacia arriba.
+@derive(Copy)
+pub struct Orbit { pub yaw: f32 = -0.9, pub pitch: f32 = 0.5, pub dist: f32 = 100.0, pub to: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// Alto de la imagen a una unidad de distancia: 35 grados de abertura.
+const LENS: f32 = 1.5858
+
+priv struct Axes { right: F3, up: F3, out: F3 }
+
+priv fn Orbit.axes(c: Orbit) -> Axes {
+    let cy = std.f32.cos(c.yaw)
+    let sy = std.f32.sin(c.yaw)
+    let cp = std.f32.cos(c.pitch)
+    let sp = std.f32.sin(c.pitch)
+    Axes { right: f3(0.0 - sy, cy, 0.0), up: f3(0.0 - sp * cy, 0.0 - sp * sy, cp), out: f3(cp * cy, cp * sy, sp) }
+}
+
+/// Encuadra la pieza completa sin cambiar el ángulo.
+pub fn Orbit.fit(c: Orbit, s: Solid, w: f32, h: f32) -> Orbit {
+    let narrow_side: f32 = if w < h { w / h } else { 1.0 }
+    Orbit { dist: s.radius * 3.6 / narrow_side, to: s.center, ..c }
+}
+
+/// Gira con un arrastre en puntos de pantalla. No pasa por encima de los polos.
+pub fn Orbit.turn(c: Orbit, dx: f32, dy: f32) -> Orbit {
+    let p = c.pitch + dy * 0.008
+    Orbit { yaw: c.yaw - dx * 0.008, pitch: if p > 1.55 { 1.55 } else if p < -1.55 { -1.55 } else { p }, ..c }
+}
+
+/// Mueve la vista: el punto bajo el ratón lo acompaña. `h` es el alto de la imagen.
+pub fn Orbit.slide(c: Orbit, dx: f32, dy: f32, h: f32) -> Orbit {
+    let a = c.axes()
+    let k = c.dist / (h * LENS)
+    let x = 0.0 - dx * k
+    let y = dy * k
+    Orbit { to: f3(c.to.x + a.right.x * x + a.up.x * y, c.to.y + a.right.y * x + a.up.y * y, c.to.z + a.right.z * x + a.up.z * y), ..c }
+}
+
+/// Acerca o aleja sin atravesar la pieza ni perderla de vista.
+pub fn Orbit.zoom(c: Orbit, s: Solid, by: f32) -> Orbit {
+    let d = c.dist * by
+    let near = s.radius * 0.15
+    let far = s.radius * 40.0
+    Orbit { dist: if d < near { near } else if d > far { far } else { d }, ..c }
+}
+
+/// Un punto en pantalla, en dieciseisavos de píxel para que dos triángulos vecinos no dejen huecos.
+@derive(Copy)
+priv struct Spot { x: i64, y: i64, q: f32, ok: bool }
+
+pub const BACK: u64 = 0xffffffffff15171bu64
+const LINE: u64 = 0xff20252cu64
+
+/// Qué toca cada franja de la imagen, para que ninguna recorra la pieza completa.
+/// La franja `b` usa `items[starts[b]..starts[b + 1]]`.
+priv struct Bins { first: Vec<u32> = [], last: Vec<u32> = [], starts: Vec<u64> = [], items: Vec<u32> = [] }
+
+const NONE: u32 = 4294967295u32
+
+/// Anota que el siguiente elemento ocupa de `y0` a `y1`, en dieciseisavos de píxel.
+priv fn Bins.add(mut b: Bins, shown: bool, y0: i64, y1: i64, rows: u64, h: u64) {
+    let high = h.to_i64() * 16i64
+    if !shown || y1 < 0i64 || y0 >= high { b.first.push(NONE); b.last.push(0u32); return }
+    b.first.push((most(y0, 0i64).to_u64() / 16 / rows).to_u32())
+    b.last.push((least(y1, high - 1i64).to_u64() / 16 / rows).to_u32())
+}
+
+/// Reparte lo anotado en `bands` franjas.
+priv fn Bins.sort(mut b: Bins, bands: u64) {
+    b.starts.clear()
+    for _ in 0..bands + 2 { b.starts.push(0) }
+    for i in 0..b.first.len() {
+        if b.first[i] == NONE { continue }
+        for k in b.first[i].to_u64()..b.last[i].to_u64() + 1 { b.starts[k + 2] += 1 }
+    }
+    for k in 2..bands + 2 { b.starts[k] += b.starts[k - 1] }
+    b.items.clear()
+    for _ in 0..b.starts[bands + 1] { b.items.push(0u32) }
+    // Al llenar, cada inicio avanza hasta quedar donde empieza la franja siguiente.
+    for i in 0..b.first.len() {
+        if b.first[i] == NONE { continue }
+        for k in b.first[i].to_u64()..b.last[i].to_u64() + 1 { b.items[b.starts[k + 1]] = i.to_u32(); b.starts[k + 1] += 1 }
+    }
+}
+
+/// Imagen en construcción. Cada píxel guarda su profundidad arriba y su color abajo.
+pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, px: Vec<u64> = [], spots: Vec<Spot> = [], light: Vec<f32> = [], faces: Bins = Bins {}, lines: Bins = Bins {}, pub bytes: Vec<u8> = [] }
+
+/// Dibuja la pieza y deja en `bytes` la imagen, con azul, verde, rojo y opacidad por píxel.
+pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 { return }
+    if o.w != w || o.h != h {
+        o.w = w
+        o.h = h
+        o.px = std.Vec.filled<u64>(w * h, BACK)
+        o.bytes = std.Vec.filled<u8>(w * h * 4, 0u8)
+    }
+    let a = cam.axes()
+    let lens = h.to_f32() * LENS
+    let near = cam.dist * 0.02
+    o.spots.clear()
+    for p in s.pts {
+        let d = f3(p.x - cam.to.x, p.y - cam.to.y, p.z - cam.to.z)
+        let z = cam.dist - d.dot(a.out)
+        if z < near { o.spots.push(Spot { x: 0i64, y: 0i64, q: 0.0, ok: false }); continue }
+        let x = w.to_f32() * 0.5 + d.dot(a.right) / z * lens
+        let y = h.to_f32() * 0.5 - d.dot(a.up) / z * lens
+        o.spots.push(Spot { x: (x * 16.0).to_i64(), y: (y * 16.0).to_i64(), q: near / z, ok: true })
+    }
+    o.light.clear()
+    for n in s.normals {
+        // La luz acompaña a la cámara, un poco desde arriba a la izquierda.
+        let l = n.dot(a.right) * -0.36 + n.dot(a.up) * 0.48 + n.dot(a.out) * 0.8
+        o.light.push(if l > 0.0 { 0.28 + 0.72 * l } else { 0.28 })
+    }
+    let rows = std.num.max<u64>(h / 32, 8)
+    let bands = (h - 1) / rows + 1
+    o.faces.first.clear()
+    o.faces.last.clear()
+    let t: u64 = 0
+    while t < s.corners.len() {
+        let a = o.spots[s.corners[t].p.to_u64()]
+        let b = o.spots[s.corners[t + 1].p.to_u64()]
+        let c = o.spots[s.corners[t + 2].p.to_u64()]
+        // Lo que mira hacia atrás no se dibuja. En pantalla Y baja, así que una cara de frente da área negativa.
+        let shown = a.ok && b.ok && c.ok && side(a, b, c.x, c.y) < 0i64
+        o.faces.add(shown, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
+        t += 3
+    }
+    o.faces.sort(bands)
+    o.lines.first.clear()
+    o.lines.last.clear()
+    t = 0
+    while t < s.lines.len() {
+        let a = o.spots[s.lines[t].to_u64()]
+        let b = o.spots[s.lines[t + 1].to_u64()]
+        o.lines.add(a.ok && b.ok, least(a.y, b.y), most(a.y, b.y), rows, h)
+        t += 2
+    }
+    o.lines.sort(bands)
+    let faces: [u32] = o.faces.items.view_of()
+    let face_at: [u64] = o.faces.starts.view_of()
+    let lines: [u32] = o.lines.items.view_of()
+    let line_at: [u64] = o.lines.starts.view_of()
+    let spots: [Spot] = o.spots.view_of()
+    let light: [f32] = o.light.view_of()
+    std.tasks.par_for_chunks_mut<u64>(mut o.px.view_of_mut(), rows * w, |ci: u64, mut band: [u64]| -> () {
+        for k in 0..band.len { band[k] = BACK }
+        let top = ci * rows
+        let have = band.len / w
+        for k in face_at[ci]..face_at[ci + 1] {
+            let i = faces[k].to_u64() * 3
+            let c0 = s.corners[i]
+            let c1 = s.corners[i + 1]
+            let c2 = s.corners[i + 2]
+            fill(spots[c0.p.to_u64()], spots[c1.p.to_u64()], spots[c2.p.to_u64()], [light[c0.n.to_u64()], light[c1.n.to_u64()], light[c2.n.to_u64()]], w, top, have, mut band)
+        }
+        for k in line_at[ci]..line_at[ci + 1] {
+            let j = lines[k].to_u64() * 2
+            stroke(spots[s.lines[j].to_u64()], spots[s.lines[j + 1].to_u64()], w, top, have, mut band)
+        }
+    })
+    let px: [u64] = o.px.view_of()
+    std.tasks.par_for_chunks_mut<u8>(mut o.bytes.view_of_mut(), rows * w * 4, |ci: u64, mut out: [u8]| -> () {
+        let from = ci * rows * w
+        for k in 0..out.len / 4 {
+            let v = px[from + k]
+            out[k * 4] = (v & 255u64).to_u8()
+            out[k * 4 + 1] = ((v >> 8u64) & 255u64).to_u8()
+            out[k * 4 + 2] = ((v >> 16u64) & 255u64).to_u8()
+            out[k * 4 + 3] = 255u8
+        }
+    })
+}
+
+pub fn Picture.color(o: Picture, x: u64, y: u64) -> u64 { o.px[y * o.w + x] & 0xffffffu64 }
+
+priv fn deep(q: f32) -> u64 {
+    let d = (1.0 - q) * 4000000000.0
+    (if d > 0.0 { d.to_u64() } else { 0 }) << 32u64
+}
+priv fn least(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn most(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn side(a: Spot, b: Spot, x: i64, y: i64) -> i64 { (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) }
+
+/// Un triángulo dentro de las filas `top..top + have`.
+priv fn fill(a: Spot, b: Spot, c: Spot, l: [f32; 3], w: u64, top: u64, have: u64, mut band: [u64]) {
+    let area = 0i64 - side(a, b, c.x, c.y)
+    let x0 = most(least(least(a.x, b.x), c.x) / 16i64, 0i64)
+    let x1 = least(most(most(a.x, b.x), c.x) / 16i64 + 1i64, w.to_i64())
+    let y0 = most(least(least(a.y, b.y), c.y) / 16i64, top.to_i64())
+    let y1 = least(most(most(a.y, b.y), c.y) / 16i64 + 1i64, (top + have).to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let inv: f32 = 1.0 / area.to_f32()
+    let sa = (c.y - b.y) * 16i64
+    let sb = (a.y - c.y) * 16i64
+    let sc = (b.y - a.y) * 16i64
+    let px = x0 * 16i64 + 8i64
+    // Profundidad y luz cambian parejo a lo largo de una fila.
+    let dq = (a.q * sa.to_f32() + b.q * sb.to_f32() + c.q * sc.to_f32()) * inv
+    let dl = (l[0] * sa.to_f32() + l[1] * sb.to_f32() + l[2] * sc.to_f32()) * inv
+    let y = y0
+    while y < y1 {
+        let py = y * 16i64 + 8i64
+        let ea = 0i64 - side(b, c, px, py)
+        let eb = 0i64 - side(c, a, px, py)
+        let ec = area - ea - eb
+        // Solo el tramo de la fila que cae dentro: un triángulo largo y delgado no recorre todo su rectángulo.
+        let from = most(enter(ea, sa), most(enter(eb, sb), enter(ec, sc)))
+        let to = least(x1 - x0, least(leave(ea, sa), least(leave(eb, sb), leave(ec, sc))))
+        if from < to {
+            let q = (a.q * ea.to_f32() + b.q * eb.to_f32() + c.q * ec.to_f32()) * inv
+            let t = (l[0] * ea.to_f32() + l[1] * eb.to_f32() + l[2] * ec.to_f32()) * inv
+            let row = (y.to_u64() - top) * w + x0.to_u64()
+            for k in from.to_u64()..to.to_u64() {
+                let step = k.to_f32()
+                let d = deep(q + dq * step)
+                if d < band[row + k] {
+                    let v = t + dl * step
+                    // El redondeo puede sacar la luz un pelo de su rango.
+                    if v > 1.0 { v = 1.0 } else if v < 0.0 { v = 0.0 }
+                    band[row + k] = d | 0xff000000u64 | ((v * 150.0).to_u64() << 16u64) | ((v * 184.0).to_u64() << 8u64) | (v * 232.0).to_u64()
+                }
+            }
+        }
+        y += 1i64
+    }
+}
+
+const FAR: i64 = 1000000000i64
+
+/// Primer paso donde un borde que vale `e` y cambia `s` por paso deja de ser negativo.
+priv fn enter(e: i64, s: i64) -> i64 { if e >= 0i64 { 0i64 } else if s <= 0i64 { FAR } else { (s - 1i64 - e) / s } }
+/// Paso donde ese borde vuelve a ser negativo.
+priv fn leave(e: i64, s: i64) -> i64 { if s >= 0i64 { FAR } else if e < 0i64 { 0i64 } else { e / (0i64 - s) + 1i64 } }
+
+/// Una arista de un píxel, apenas por delante de las caras que une.
+priv fn stroke(a: Spot, b: Spot, w: u64, top: u64, have: u64, mut band: [u64]) {
+    let y_low = top.to_i64() * 16i64
+    let y_high = (top + have).to_i64() * 16i64
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = most(if dx < 0i64 { 0i64 - dx } else { dx }, if dy < 0i64 { 0i64 - dy } else { dy })
+    let n = long / 16i64 + 1i64
+    // Muy cerca, una arista puede medir miles de píxeles fuera de la ventana.
+    if n > 40000i64 { return }
+    let i: i64 = 0i64
+    while i <= n {
+        let x = a.x + dx * i / n
+        let y = a.y + dy * i / n
+        if y >= y_low && y < y_high && x >= 0i64 && x < w.to_i64() * 16i64 {
+            let q = a.q + (b.q - a.q) * i.to_f32() / n.to_f32()
+            let at = ((y / 16i64).to_u64() - top) * w + (x / 16i64).to_u64()
+            let d = deep(q * 1.004)
+            if d < band[at] { band[at] = d | LINE }
+        }
+        i += 1i64
+    }
+}
