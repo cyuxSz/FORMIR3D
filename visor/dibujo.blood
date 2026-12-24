@@ -21,6 +21,8 @@ pub struct Solid {
     pub lines: Vec<u32> = []
     pub center: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
     pub radius: f32 = 1.0
+    /// Media caja: del centro a cada lado.
+    pub half: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
 }
 
 pub fn Solid.triangles(s: Solid) -> u64 { s.corners.len() / 3 }
@@ -56,6 +58,7 @@ pub fn Solid.of(m: motor.Mesh) -> Solid {
     let (lo, hi) = m.bounds()
     s.center = narrow(lo.add(hi).mul(0.5))
     let r = hi.sub(lo).len() / 2.0
+    s.half = narrow(hi.sub(lo).mul(0.5))
     s.radius = if r > 0.0 { r.to_f32() } else { 1.0 }
     s
 }
@@ -100,6 +103,7 @@ pub struct Orbit { pub yaw: f32 = -0.9, pub pitch: f32 = 0.5, pub dist: f32 = 10
 /// Alto de la imagen a una unidad de distancia: 35 grados de abertura.
 const LENS: f32 = 1.5858
 
+@derive(Copy)
 priv struct Axes { right: F3, up: F3, out: F3 }
 
 priv fn Orbit.axes(c: Orbit) -> Axes {
@@ -131,17 +135,94 @@ pub fn Orbit.slide(c: Orbit, dx: f32, dy: f32, h: f32) -> Orbit {
     Orbit { to: f3(c.to.x + a.right.x * x + a.up.x * y, c.to.y + a.right.y * x + a.up.y * y, c.to.z + a.right.z * x + a.up.z * y), ..c }
 }
 
+/// Deja la cámara fuera de la caja de la pieza, con un poco de aire. Si quedó dentro, retrocede hasta salir.
+pub fn Orbit.outside(c: Orbit, s: Solid) -> Orbit {
+    let out = c.axes().out
+    let air = s.radius * 0.05
+    let x = exit(c.to.x - s.center.x, out.x, c.dist, s.half.x + air)
+    let y = exit(c.to.y - s.center.y, out.y, c.dist, s.half.y + air)
+    let z = exit(c.to.z - s.center.z, out.z, c.dist, s.half.z + air)
+    let d = if x < y { x } else { y }
+    Orbit { dist: if z < d { z } else { d }, ..c }
+}
+
+const NEVER: f32 = 1000000000000.0
+
+/// Distancia a la que una cámara que parte de `p` y avanza `v` por unidad sale de `-e..e`; `d` si ya está fuera.
+priv fn exit(p: f32, v: f32, d: f32, e: f32) -> f32 {
+    let at = p + v * d
+    if at >= e || at <= 0.0 - e { return d }
+    if v > 0.000001 { (e - p) / v } else if v < -0.000001 { (0.0 - e - p) / v } else { NEVER }
+}
+
 /// Acerca o aleja sin atravesar la pieza ni perderla de vista.
 pub fn Orbit.zoom(c: Orbit, s: Solid, by: f32) -> Orbit {
     let d = c.dist * by
     let near = s.radius * 0.15
     let far = s.radius * 40.0
-    Orbit { dist: if d < near { near } else if d > far { far } else { d }, ..c }
+    Orbit { dist: if d < near { near } else if d > far { far } else { d }, ..c }.outside(s)
 }
 
 /// Un punto en pantalla, en dieciseisavos de píxel para que dos triángulos vecinos no dejen huecos.
 @derive(Copy)
 priv struct Spot { x: i64, y: i64, q: f32, ok: bool }
+
+/// Lo que ve la cámara: ejes, punto que mira, distancia, plano más cercano y tamaño de la imagen.
+@derive(Copy)
+priv struct Eye { a: Axes, to: F3, dist: f32, near: f32, lens: f32, w: f32, h: f32 }
+
+/// Un punto visto desde la cámara: a la derecha, hacia arriba y hacia adelante.
+priv fn Eye.see(e: Eye, p: F3) -> F3 {
+    let d = f3(p.x - e.to.x, p.y - e.to.y, p.z - e.to.z)
+    f3(d.dot(e.a.right), d.dot(e.a.up), e.dist - d.dot(e.a.out))
+}
+
+priv fn Eye.spot(e: Eye, v: F3) -> Spot {
+    if v.z < e.near { return Spot { x: 0i64, y: 0i64, q: 0.0, ok: false } }
+    let x = e.w * 0.5 + v.x / v.z * e.lens
+    let y = e.h * 0.5 - v.y / v.z * e.lens
+    Spot { x: (x * 16.0).to_i64(), y: (y * 16.0).to_i64(), q: e.near / v.z, ok: true }
+}
+
+/// Dónde cruza el plano cercano el tramo de `a` a `b`, y qué parte del camino lleva.
+priv fn Eye.cross(e: Eye, a: F3, b: F3) -> (F3, f32) {
+    let t = (e.near - a.z) / (b.z - a.z)
+    (f3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, e.near), t)
+}
+
+/// Pedazo de un triángulo que pasaba por detrás de la cámara.
+@derive(Copy)
+priv struct Piece { a: Spot, b: Spot, c: Spot, l: [f32; 3] }
+
+/// Recorta un triángulo en el plano cercano. Queda uno, o dos si se pierde una sola esquina.
+priv fn Eye.cut(e: Eye, v: [F3; 3], l: [f32; 3], mut out: Vec<Piece>) {
+    let first = Spot { x: 0i64, y: 0i64, q: 0.0, ok: false }
+    let last = first
+    let l0: f32 = 0.0
+    let l1: f32 = 0.0
+    let n: u64 = 0
+    for i in 0..3u64 {
+        let j = if i == 2 { 0 } else { i + 1 }
+        for k in 0..2u64 {
+            let at = v[i]
+            let glow = l[i]
+            if k == 0 {
+                if at.z < e.near { continue }
+            } else {
+                if (v[i].z < e.near) == (v[j].z < e.near) { continue }
+                let (p, t) = e.cross(v[i], v[j])
+                at = p
+                glow = l[i] + (l[j] - l[i]) * t
+            }
+            let s = e.spot(at)
+            if n == 0 { first = s; l0 = glow }
+            if n >= 2 { out.push(Piece { a: first, b: last, c: s, l: [l0, l1, glow] }) }
+            last = s
+            l1 = glow
+            n += 1
+        }
+    }
+}
 
 pub const BACK: u64 = 0xffffffffff15171bu64
 const LINE: u64 = 0xff20252cu64
@@ -179,7 +260,7 @@ priv fn Bins.sort(mut b: Bins, bands: u64) {
 }
 
 /// Imagen en construcción. Cada píxel guarda su profundidad arriba y su color abajo.
-pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, px: Vec<u64> = [], spots: Vec<Spot> = [], light: Vec<f32> = [], faces: Bins = Bins {}, lines: Bins = Bins {}, pub bytes: Vec<u8> = [] }
+pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, px: Vec<u64> = [], spots: Vec<Spot> = [], light: Vec<f32> = [], faces: Bins = Bins {}, lines: Bins = Bins {}, cuts: Vec<Piece> = [], ends: Vec<Spot> = [], pub bytes: Vec<u8> = [] }
 
 /// Dibuja la pieza y deja en `bytes` la imagen, con azul, verde, rojo y opacidad por píxel.
 pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs { std.tasks.Tasks } {
@@ -192,16 +273,13 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs 
     }
     let a = cam.axes()
     let lens = h.to_f32() * LENS
-    let near = cam.dist * 0.02
+    // El plano cercano se queda a medio camino de la pieza: así la profundidad conserva detalle.
+    let far = f3(cam.to.x + a.out.x * cam.dist - s.center.x, cam.to.y + a.out.y * cam.dist - s.center.y, cam.to.z + a.out.z * cam.dist - s.center.z)
+    let free = (std.f32.sqrt(far.dot(far)) - s.radius) * 0.5
+    let near = if free > s.radius * 0.02 { free } else { s.radius * 0.02 }
+    let eye = Eye { a, to: cam.to, dist: cam.dist, near, lens, w: w.to_f32(), h: h.to_f32() }
     o.spots.clear()
-    for p in s.pts {
-        let d = f3(p.x - cam.to.x, p.y - cam.to.y, p.z - cam.to.z)
-        let z = cam.dist - d.dot(a.out)
-        if z < near { o.spots.push(Spot { x: 0i64, y: 0i64, q: 0.0, ok: false }); continue }
-        let x = w.to_f32() * 0.5 + d.dot(a.right) / z * lens
-        let y = h.to_f32() * 0.5 - d.dot(a.up) / z * lens
-        o.spots.push(Spot { x: (x * 16.0).to_i64(), y: (y * 16.0).to_i64(), q: near / z, ok: true })
-    }
+    for p in s.pts { o.spots.push(eye.spot(eye.see(p))) }
     o.light.clear()
     for n in s.normals {
         // La luz acompaña a la cámara, un poco desde arriba a la izquierda.
@@ -210,6 +288,8 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs 
     }
     let rows = std.num.max<u64>(h / 32, 8)
     let bands = (h - 1) / rows + 1
+    o.cuts.clear()
+    o.ends.clear()
     o.faces.first.clear()
     o.faces.last.clear()
     let t: u64 = 0
@@ -220,8 +300,16 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs 
         // Lo que mira hacia atrás no se dibuja. En pantalla Y baja, así que una cara de frente da área negativa.
         let shown = a.ok && b.ok && c.ok && side(a, b, c.x, c.y) < 0i64
         o.faces.add(shown, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
+        if (a.ok || b.ok || c.ok) && !(a.ok && b.ok && c.ok) {
+            let c0 = s.corners[t]
+            let c1 = s.corners[t + 1]
+            let c2 = s.corners[t + 2]
+            eye.cut([eye.see(s.pts[c0.p.to_u64()]), eye.see(s.pts[c1.p.to_u64()]), eye.see(s.pts[c2.p.to_u64()])], [o.light[c0.n.to_u64()], o.light[c1.n.to_u64()], o.light[c2.n.to_u64()]], mut o.cuts)
+        }
         t += 3
     }
+    // Los pedazos van después de los triángulos enteros.
+    for p in o.cuts { o.faces.add(side(p.a, p.b, p.c.x, p.c.y) < 0i64, least(least(p.a.y, p.b.y), p.c.y), most(most(p.a.y, p.b.y), p.c.y), rows, h) }
     o.faces.sort(bands)
     o.lines.first.clear()
     o.lines.last.clear()
@@ -230,6 +318,16 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs 
         let a = o.spots[s.lines[t].to_u64()]
         let b = o.spots[s.lines[t + 1].to_u64()]
         o.lines.add(a.ok && b.ok, least(a.y, b.y), most(a.y, b.y), rows, h)
+        if a.ok != b.ok {
+            let (p, _) = eye.cross(eye.see(s.pts[s.lines[t].to_u64()]), eye.see(s.pts[s.lines[t + 1].to_u64()]))
+            o.ends.push(if a.ok { a } else { b })
+            o.ends.push(eye.spot(p))
+        }
+        t += 2
+    }
+    t = 0
+    while t < o.ends.len() {
+        o.lines.add(true, least(o.ends[t].y, o.ends[t + 1].y), most(o.ends[t].y, o.ends[t + 1].y), rows, h)
         t += 2
     }
     o.lines.sort(bands)
@@ -239,19 +337,27 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64) needs 
     let line_at: [u64] = o.lines.starts.view_of()
     let spots: [Spot] = o.spots.view_of()
     let light: [f32] = o.light.view_of()
+    let cuts: [Piece] = o.cuts.view_of()
+    let ends: [Spot] = o.ends.view_of()
+    let whole = s.corners.len() / 3
+    let edges = s.lines.len() / 2
     std.tasks.par_for_chunks_mut<u64>(mut o.px.view_of_mut(), rows * w, |ci: u64, mut band: [u64]| -> () {
         for k in 0..band.len { band[k] = BACK }
         let top = ci * rows
         let have = band.len / w
         for k in face_at[ci]..face_at[ci + 1] {
-            let i = faces[k].to_u64() * 3
+            let i = faces[k].to_u64()
+            if i >= whole { let p = cuts[i - whole]; fill(p.a, p.b, p.c, p.l, w, top, have, mut band); continue }
+            i *= 3
             let c0 = s.corners[i]
             let c1 = s.corners[i + 1]
             let c2 = s.corners[i + 2]
             fill(spots[c0.p.to_u64()], spots[c1.p.to_u64()], spots[c2.p.to_u64()], [light[c0.n.to_u64()], light[c1.n.to_u64()], light[c2.n.to_u64()]], w, top, have, mut band)
         }
         for k in line_at[ci]..line_at[ci + 1] {
-            let j = lines[k].to_u64() * 2
+            let j = lines[k].to_u64()
+            if j >= edges { stroke(ends[(j - edges) * 2], ends[(j - edges) * 2 + 1], w, top, have, mut band); continue }
+            j *= 2
             stroke(spots[s.lines[j].to_u64()], spots[s.lines[j + 1].to_u64()], w, top, have, mut band)
         }
     })
@@ -329,6 +435,14 @@ priv fn enter(e: i64, s: i64) -> i64 { if e >= 0i64 { 0i64 } else if s <= 0i64 {
 /// Paso donde ese borde vuelve a ser negativo.
 priv fn leave(e: i64, s: i64) -> i64 { if s >= 0i64 { FAR } else if e < 0i64 { 0i64 } else { e / (0i64 - s) + 1i64 } }
 
+/// Pasos de `0..=n` en los que `from + by * paso / n` puede caer en `lo..hi`. Sobra uno por lado, por el redondeo.
+priv fn inside(from: i64, by: i64, n: i64, lo: i64, hi: i64) -> (i64, i64) {
+    if by == 0i64 { return if from >= lo && from < hi { (0i64, n) } else { (1i64, 0i64) } }
+    let p = (lo - from) * n / by
+    let q = (hi - from) * n / by
+    (most(least(p, q) - 1i64, 0i64), least(most(p, q) + 1i64, n))
+}
+
 /// Una arista de un píxel, apenas por delante de las caras que une.
 priv fn stroke(a: Spot, b: Spot, w: u64, top: u64, have: u64, mut band: [u64]) {
     let y_low = top.to_i64() * 16i64
@@ -337,10 +451,12 @@ priv fn stroke(a: Spot, b: Spot, w: u64, top: u64, have: u64, mut band: [u64]) {
     let dy = b.y - a.y
     let long = most(if dx < 0i64 { 0i64 - dx } else { dx }, if dy < 0i64 { 0i64 - dy } else { dy })
     let n = long / 16i64 + 1i64
-    // Muy cerca, una arista puede medir miles de píxeles fuera de la ventana.
-    if n > 40000i64 { return }
-    let i: i64 = 0i64
-    while i <= n {
+    // Muy cerca, una arista puede medir miles de píxeles: solo se recorre el tramo que cae en esta franja.
+    let (y0, y1) = inside(a.y, dy, n, y_low, y_high)
+    let (x0, x1) = inside(a.x, dx, n, 0i64, w.to_i64() * 16i64)
+    let i = most(y0, x0)
+    let stop = least(y1, x1)
+    while i <= stop {
         let x = a.x + dx * i / n
         let y = a.y + dy * i / n
         if y >= y_low && y < y_high && x >= 0i64 && x < w.to_i64() * 16i64 {
