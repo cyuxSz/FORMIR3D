@@ -20,7 +20,9 @@ case "$1" in
   ventana)
     SALIDA="$(ruta "$AQUI")/salida/formir3d$(case "$BLOOD" in *.exe) echo .exe ;; esac)"
     mkdir -p "$AQUI/salida"; "$BLOOD" build --release visor.main -o "$SALIDA"
-    case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" ;; esac ;;
+    # La app busca sus letras junto al ejecutable.
+    mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$AQUI/salida/letras/"
+    case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" "$(ruta "$AQUI")/visor/recursos/formir3d.ico" ;; esac ;;
   fisica)
     mkdir -p "$BLOOD_DIR/apps/simulacion"
     cp -r "$AQUI"/simulacion/*.blood "$AQUI/simulacion/c" "$AQUI/simulacion/terceros" "$BLOOD_DIR/apps/simulacion/"
