@@ -1,11 +1,15 @@
 #!/bin/sh
-# Copia el código al árbol de Blood y lo revisa, prueba o compila.
-# Uso: BLOOD_DIR=/ruta/a/blood ./construir.sh [revisar|probar|compilar|ventana|fisica]
+# Copia el código al árbol de Blood y lo revisa, prueba o compila. La primera vez prepara Blood.
+# Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.21)
 set -e
-: "${BLOOD_DIR:?Indica dónde está Blood 0.0.21 con BLOOD_DIR}"
 AQUI="$(cd "$(dirname "$0")" && pwd)"
+case "$1" in revisar | probar | compilar | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]" >&2; exit 2 ;; esac
+if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in motor visor simulacion; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
+BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
+# Usa este compilador y no otro que haya instalado en la cuenta.
+export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
 for p in motor visor; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
 cd "$BLOOD_DIR"
@@ -21,5 +25,4 @@ case "$1" in
     mkdir -p "$BLOOD_DIR/apps/simulacion"
     cp -r "$AQUI"/simulacion/*.blood "$AQUI/simulacion/c" "$AQUI/simulacion/terceros" "$BLOOD_DIR/apps/simulacion/"
     "$BLOOD" test apps/simulacion/ ;;
-  *) echo "Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]" >&2; exit 2 ;;
 esac
