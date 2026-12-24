@@ -1,0 +1,214 @@
+diff --git a/pkg/ui/field/host.blood b/pkg/ui/field/host.blood
+index 153886f..5402040 100644
+--- a/pkg/ui/field/host.blood
++++ b/pkg/ui/field/host.blood
+@@ -57,6 +57,7 @@ pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) ->
+ /// The parent chooses the hit target (including padding) on pointer-down.
+ pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engine.HostEvent) -> bool {
+     let x = ev.a.to_f32() / 16.0
++    if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
+     if ev.kind == ui.engine.EV_DOWN {
+         let local = x - viewport.x
+         let at = f.hit(local)
+diff --git a/pkg/ui/terminal/input.blood b/pkg/ui/terminal/input.blood
+index 7664c01..5e957e1 100644
+--- a/pkg/ui/terminal/input.blood
++++ b/pkg/ui/terminal/input.blood
+@@ -552,6 +552,16 @@ priv fn in_accum_scroll(delta: f32, mut accum_y: f32) -> i64 {
+     }
+ }
+ 
++/// The terminal button of a host `EV_DOWN` / `EV_UP`.
++@budget(max_heap_allocs: 0)
++priv fn in_mouse_button(mods: u32) -> vt.MouseButton {
++    match ui.engine.button_from_mods(mods) {
++        .Left => vt.MouseButton.Left
++        .Right => vt.MouseButton.Right
++        .Middle => vt.MouseButton.Middle
++    }
++}
++
+ priv fn in_scroll_lines(raw_b: i32, mods: u32, cell_h: f32, mut tracker: InputTracker) -> i64 {
+     let precise: bool = ui.engine.wheel_precise(mods)
+     if precise {
+@@ -635,7 +645,7 @@ pub fn translate_host_event(
+         let x_pt: f32 = ev.a.to_f32() / 16.0
+         let y_pt: f32 = ev.b.to_f32() / 16.0
+         let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+-        let button: vt.MouseButton = vt.MouseButton.Left
++        let button = in_mouse_button(ev.mods)
+         let kind: ClickKind = tracker.clicks.record(button, x_pt, y_pt, ev.t_ns)
+         return .Some(PaneInput.PointerDown { button, col, row, x_pt, y_pt, clicks: kind, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+     }
+@@ -643,7 +653,7 @@ pub fn translate_host_event(
+         let x_pt: f32 = ev.a.to_f32() / 16.0
+         let y_pt: f32 = ev.b.to_f32() / 16.0
+         let (col, row) = metrics.hit_cell(x_pt, y_pt, size)
+-        return .Some(PaneInput.PointerUp { button: vt.MouseButton.Left, col, row, x_pt, y_pt, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
++        return .Some(PaneInput.PointerUp { button: in_mouse_button(ev.mods), col, row, x_pt, y_pt, mods: mods_from_host_for(ev.mods | tracker.tracked_mods, context.platform) })
+     }
+     if ev.kind == ui.engine.EV_SCROLL {
+         let delta_lines: i64 = in_scroll_lines(ev.b, ev.mods, metrics.cell_h, mut tracker)
+diff --git a/pkg/ui/win/shell_win.c b/pkg/ui/win/shell_win.c
+index d1e0ae4..2aa3a19 100644
+--- a/pkg/ui/win/shell_win.c
++++ b/pkg/ui/win/shell_win.c
+@@ -1002,6 +1002,25 @@ static inline LRESULT def_window_proc_unborrowed(
+     return DefWindowProcW(hwnd, msg, wp, lp);
+ }
+ 
++static uint32_t win_button_bits(UINT msg) {
++    switch (msg) {
++        case WM_RBUTTONDOWN: case WM_RBUTTONUP: return 1u << 16;
++        case WM_MBUTTONDOWN: case WM_MBUTTONUP: return 2u << 16;
++        default: return 0u;
++    }
++}
++
++static void push_button(WinShell *s, uint32_t kind, uint32_t button_bits, LPARAM lp) {
++    double es = (double)effective_scale(s);
++    (void)push_event_shell(s, (HostEvent){
++        .kind = kind,
++        .mods = win_current_mods() | button_bits,
++        .a = clamp_fp16((double)win_lparam_x(lp) / es),
++        .b = clamp_fp16((double)win_lparam_y(lp) / es),
++        .t_ns = mono_ns(),
++    });
++}
++
+ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+     UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+     if (msg == WM_NCCREATE) {
+@@ -1229,34 +1248,21 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
+             s->mouse_tracked = false;
+             return 0;
+ 
+-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
+-        case WM_LBUTTONDOWN: {
++        // Bits 16..17 of EV_DOWN/EV_UP mods carry the button (0 left, 1 right, 2 middle).
++        case WM_LBUTTONDOWN:
++        case WM_RBUTTONDOWN:
++        case WM_MBUTTONDOWN: {
+             SetCapture(hwnd);
+-            float es = effective_scale(s);
+-            double x_pt = (double)win_lparam_x(lp) / (double)es;
+-            double y_pt = (double)win_lparam_y(lp) / (double)es;
+-            (void)push_event_shell(s, (HostEvent){
+-                .kind = EV_DOWN,
+-                .mods = win_current_mods(),
+-                .a = clamp_fp16(x_pt),
+-                .b = clamp_fp16(y_pt),
+-                .t_ns = mono_ns(),
+-            });
++            push_button(s, EV_DOWN, win_button_bits(msg), lp);
+             return 0;
+         }
+ 
+-        case WM_LBUTTONUP: {
+-            if (GetCapture() == hwnd) ReleaseCapture();
+-            float es = effective_scale(s);
+-            double x_pt = (double)win_lparam_x(lp) / (double)es;
+-            double y_pt = (double)win_lparam_y(lp) / (double)es;
+-            (void)push_event_shell(s, (HostEvent){
+-                .kind = EV_UP,
+-                .mods = win_current_mods(),
+-                .a = clamp_fp16(x_pt),
+-                .b = clamp_fp16(y_pt),
+-                .t_ns = mono_ns(),
+-            });
++        case WM_LBUTTONUP:
++        case WM_RBUTTONUP:
++        case WM_MBUTTONUP: {
++            // Keep capture while another button is still held, so its release is not lost.
++            if ((wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0u && GetCapture() == hwnd) ReleaseCapture();
++            push_button(s, EV_UP, win_button_bits(msg), lp);
+             return 0;
+         }
+ 
+diff --git a/pkg/ui/win/smoke_shell_win.c b/pkg/ui/win/smoke_shell_win.c
+index a9488dd..d81ff43 100644
+--- a/pkg/ui/win/smoke_shell_win.c
++++ b/pkg/ui/win/smoke_shell_win.c
+@@ -687,6 +687,44 @@ static bool test_set_logical_size_clamp(void) {
+            rect_ok, resize_ok, exp_w, exp_h, patch_ok, quiet_ok, ok ? "ok" : "FAILED");
+     return ok;
+ }
++// 2b. Every mouse button arrives with its identity, through the real window procedure.
++static bool test_mouse_buttons(void) {
++    static const uint8_t title[] = "Blood Mouse";
++    uint64_t h = blood_ui_open(320uLL, 200uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
++    if (h == 0uLL) return false;
++    HWND hw = (HWND)ui_win_hwnd_for_host(h);
++    HostEvent evs[32];
++    while (blood_ui_poll(h, 0uLL, evs, 32uLL) != 0uLL) { }
++
++    double es = (double)GetDpiForWindow(hw) / 96.0;
++    LPARAM at = MAKELPARAM((WORD)lround(40.0 * es), (WORD)lround(24.0 * es));
++    const struct { UINT msg; WPARAM held; uint32_t kind; uint32_t button; bool captured; } steps[] = {
++        { WM_LBUTTONDOWN, MK_LBUTTON, 4u, 0u, true },
++        { WM_RBUTTONDOWN, MK_LBUTTON | MK_RBUTTON, 4u, 1u, true },
++        { WM_RBUTTONUP, MK_LBUTTON, 5u, 1u, true },
++        { WM_LBUTTONUP, 0u, 5u, 0u, false },
++        { WM_MBUTTONDOWN, MK_MBUTTON, 4u, 2u, true },
++        { WM_MBUTTONUP, 0u, 5u, 2u, false },
++    };
++    bool buttons_ok = true;
++    for (size_t i = 0u; i < sizeof(steps) / sizeof(steps[0]); i++) {
++        (void)SendMessageW(hw, steps[i].msg, steps[i].held, at);
++        buttons_ok &= (GetCapture() == hw) == steps[i].captured;
++        uint32_t seen = 0u;
++        uint64_t n = blood_ui_poll(h, 0uLL, evs, 32uLL);
++        for (uint64_t e = 0uLL; e < n; e++) {
++            if (evs[e].kind != 4u && evs[e].kind != 5u) continue;
++            seen++;
++            buttons_ok &= evs[e].kind == steps[i].kind && ((evs[e].mods >> 16) & 3u) == steps[i].button
++                       && abs(evs[e].a - 40 * 16) <= 16 && abs(evs[e].b - 24 * 16) <= 16;
++        }
++        buttons_ok &= seen == 1u;
++    }
++    (void)blood_ui_close(h);
++    printf("smoke_shell_win[mouse_buttons]: %s\n", buttons_ok ? "ok" : "FAILED");
++    return buttons_ok;
++}
++
+ // 3. C23 UI Automation provider COM verification
+ // -----------------------------------------------------------------------------
+ static bool test_uia_provider_com(void) {
+@@ -1592,6 +1630,7 @@ int main(void) {
+     ok &= test_clipboard_utf8();
+     ok &= test_live_hidden_win32_dcomp_and_leaks();
+     ok &= test_set_logical_size_clamp();
++    ok &= test_mouse_buttons();
+     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
+     return ok ? 0 : 1;
+ }
+diff --git a/pkg/ui/win_shell_tests.blood b/pkg/ui/win_shell_tests.blood
+index 7f4977e..1dbdc81 100644
+--- a/pkg/ui/win_shell_tests.blood
++++ b/pkg/ui/win_shell_tests.blood
+@@ -523,17 +523,16 @@ test "Windows render helpers match FACE_ID_CAP, chunk >128 script runs, reverse-
+     }
+ }
+ 
+-test "Windows shell routes only WM_LBUTTON* to EV_DOWN/EV_UP so secondary clicks do not activate buttons" {
++test "Windows shell sends every mouse button with its identity in EV_DOWN/EV_UP mods" {
+     provide { std.sys.FsSys, std.sys.SystemFs } {
+         let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+-        assert sh.contains("case WM_LBUTTONDOWN:")
+-        assert sh.contains("case WM_LBUTTONUP:")
+-        assert sh.contains("SetCapture(hwnd);")
+-        assert sh.contains("if (GetCapture() == hwnd) ReleaseCapture();")
+-        assert !sh.contains("WM_RBUTTONDOWN")
+-        assert !sh.contains("WM_MBUTTONDOWN")
+-        assert !sh.contains("WM_RBUTTONUP")
+-        assert !sh.contains("WM_MBUTTONUP")
++        for row in ["case WM_LBUTTONDOWN:", "case WM_RBUTTONDOWN:", "case WM_MBUTTONDOWN:", "case WM_LBUTTONUP:", "case WM_RBUTTONUP:", "case WM_MBUTTONUP:"] {
++            assert sh.contains(row)
++        }
++        assert sh.contains("case WM_RBUTTONDOWN: case WM_RBUTTONUP: return 1u << 16;")
++        assert sh.contains("case WM_MBUTTONDOWN: case WM_MBUTTONUP: return 2u << 16;")
++        assert ui.engine.button_from_mods(1u32 << 16u32) is .Right
++        assert ui.engine.button_from_mods(2u32 << 16u32) is .Middle
+     }
+ }
+ 
