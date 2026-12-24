@@ -33,7 +33,9 @@ git -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false -c advice.detac
 git -C "$OBRA/blood" config core.autocrlf false
 case "$PAQUETE" in
   *.zip)
-    unzip -q "$OBRA/$PAQUETE" 'bin/*' 'share/blood/std-store/*' -d "$OBRA/paquete"
+    # El tar de Windows abre archivos .zip; el de Git Bash no.
+    mkdir "$OBRA/paquete"
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -m "$OBRA/$PAQUETE")" -C "$(cygpath -m "$OBRA/paquete")" bin share
     mv "$OBRA/paquete/bin/blood.exe" "$OBRA/blood/"; mv "$OBRA/paquete/share/blood/std-store" "$OBRA/blood/" ;;
   *) tar -xzf "$OBRA/$PAQUETE" -C "$OBRA/blood" blood blood-dev std-store ;;
 esac
