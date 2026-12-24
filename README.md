@@ -1,3 +1,5 @@
+<img src="visor/recursos/icono.svg" alt="Logo de FORMIR3D: una hormiga inclinada" width="96">
+
 # FORMIR3D
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
@@ -11,9 +13,43 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
-- **Ventana:** gira con el botón izquierdo, mueve con el derecho o Mayús y acerca con la rueda. Doble clic encuadra.
+- **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+
+## La ventana
+
+```
+┌───────────────────────────────────────────────┐
+│ FORMIR3D   pieza abierta              paneles │
+├──────────┬───────────────────────┬────────────┤
+│ Piezas   │ Vista 3D              │ Propiedades│
+│          │                       │  Medidas   │
+│          │                       │  Vista     │
+│          │ ejes             nota │  Exportar  │
+└──────────┴───────────────────────┴────────────┘
+```
+
+| Ratón, dentro de la vista | Qué hace |
+|---|---|
+| Izquierdo o central | Gira |
+| Derecho, Mayús + izquierdo o Mayús + central | Mueve |
+| Rueda o Ctrl + central | Acerca y aleja |
+| Doble clic | Encuadra la pieza |
+
+| Tecla | Qué hace |
+|---|---|
+| `1` `3` `7` | Frente, derecha y arriba; con `Ctrl`, la vista opuesta |
+| `2` `4` `6` `8` | Gira 15° |
+| `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
+| `T` `N` | Oculta o muestra Piezas y Propiedades |
+| `Ctrl+S` | Guarda en STL o 3MF |
+
+Para abrir en una pieza (1 a 17) y una vista (`frente`, `derecha` o `arriba`):
+
+```sh
+./salida/formir3d --pieza 9 --vista arriba
+```
 
 ## Cómo funciona
 
@@ -23,7 +59,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 ```
 
 - `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
-- `visor/` dibuja la malla con el procesador y manda la imagen a la ventana solo cuando algo cambia.
+- `visor/` dibuja la malla con el procesador y manda la imagen a la ventana solo cuando algo cambia. Los
+  colores, letras y luces están en `visor/tema.blood`; las piezas y los archivos exportados no dependen de ellos.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -34,7 +71,7 @@ Python, con el comando `python` disponible.
 ```sh
 ./construir.sh revisar    # revisa el código
 ./construir.sh probar     # pruebas del motor
-./construir.sh ventana    # crea ./salida/formir3d
+./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ```
