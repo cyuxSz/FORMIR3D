@@ -11,7 +11,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
-- **Ventana:** gira con el botón izquierdo, mueve con el derecho o Mayús y acerca con la rueda. Doble clic encuadra. En Windows, Blood 0.0.21 sin modificar no avisa del botón derecho: ahí usa Mayús.
+- **Ventana:** gira con el botón izquierdo, mueve con el derecho o Mayús y acerca con la rueda. Doble clic encuadra.
 - **Archivos:** STL y 3MF en milímetros.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
 
@@ -28,16 +28,19 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 
 ## Usarlo
 
-Necesitas Blood 0.0.21 compilado o descargado junto a su código fuente. En Windows también LLVM y Python, con el comando `python` disponible.
+Necesitas Git, `curl` y Clang (LLVM). En Windows usa Git Bash y ten también las herramientas de C++ de Visual Studio y
+Python, con el comando `python` disponible.
 
 ```sh
-export BLOOD_DIR=/ruta/a/blood
 ./construir.sh revisar    # revisa el código
 ./construir.sh probar     # pruebas del motor
 ./construir.sh ventana    # crea ./salida/formir3d
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ```
+
+La primera vez, `preparar.sh` descarga Blood 0.0.21 a `blood/`, comprueba que sea exactamente la versión esperada y le
+aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.21 ya preparado, indica su carpeta en `BLOOD_DIR`.
 
 Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 [descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa
