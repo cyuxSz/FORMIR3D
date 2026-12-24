@@ -28,7 +28,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 
 ## Usarlo
 
-Necesitas Blood 0.0.21 compilado o descargado junto a su código fuente, y LLVM en Windows.
+Necesitas Blood 0.0.21 compilado o descargado junto a su código fuente. En Windows también LLVM y Python, con el comando `python` disponible.
 
 ```sh
 export BLOOD_DIR=/ruta/a/blood
