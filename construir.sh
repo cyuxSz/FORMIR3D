@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copia el código al árbol de Blood y lo revisa, prueba o compila. La primera vez prepara Blood.
-# Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.21)
+# Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.22)
 set -e
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 case "$1" in revisar | probar | compilar | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]" >&2; exit 2 ;; esac

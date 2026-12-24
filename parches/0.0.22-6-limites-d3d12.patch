@@ -1,0 +1,257 @@
+diff --git a/pkg/ui/win/d3d12_win.c b/pkg/ui/win/d3d12_win.c
+index 45a4013..22054f5 100644
+--- a/pkg/ui/win/d3d12_win.c
++++ b/pkg/ui/win/d3d12_win.c
+@@ -40,12 +40,13 @@
+ #define SWAPCHAIN_BUFFERS     3u
+ #define SWAPCHAIN_MAX_LATENCY 1u
+ #define FRAME_LATENCY_WAIT_MS 100u
+-#define MAX_QUADS          4096u
+-#define MAX_TRIS           4096u
++// Like the Linux renderer, buffers start small and grow: these are ceilings, not allocations.
++#define MAX_QUADS          65536u
++#define MAX_TRIS           65536u
+ #define MAX_GLYPHS         32768u
+ #define MAX_CLIPS          16384u
+ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
+-#define MAX_STROKES        4096u
++#define MAX_STROKES        65536u
+ #define MAX_IMAGE_INSTS    1024u
+ #define MAX_IMAGES         256u
+ #define MAX_IMAGE_DIM      16384u
+@@ -67,7 +68,8 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
+ 
+ // 1280 = lcm(256, 80, 64, 32, 16), so every CBV address and StructuredBuffer FirstElement is exact.
+ #define RING_ALIGN         1280uLL
+-#define RING_START_SHIFT   4u   // The ring starts with 1/16 of every maximum.
++#define RING_START_SHIFT   4u   // Glyphs, clips and images start with 1/16 of their maximum.
++#define SHAPE_START_SHIFT  8u   // Quads, triangles and strokes start with 1/256: 256 of each.
+ #define ATLAS_ROWS_STEP    256u
+ 
+ #define COM_RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
+@@ -494,7 +496,8 @@ struct UiGpu {
+     uint8_t                    *ring_ptr;
+     D3D12_GPU_VIRTUAL_ADDRESS   ring_gpu;
+     uint64_t                    ring_slot_bytes;
+-    uint32_t                    ring_shift;    // Every section holds its maximum >> ring_shift.
++    uint32_t                    ring_shift;    // Glyphs, clips and images hold their maximum >> ring_shift.
++    uint32_t                    shape_shift;   // Quads, triangles and strokes hold theirs >> shape_shift.
+     uint64_t                    off_uni;
+     uint64_t                    off_quads;
+     uint64_t                    off_tris;
+@@ -532,6 +535,7 @@ struct UiGpu {
+     ClipRect                   *clips;
+     StrokeInst                 *strokes;
+     ImageInst                  *imgs;
++    uint32_t                    quad_cap, tri_cap, stroke_cap;
+     uint32_t                    prev_clip_count;
+     uint32_t                    icon_run_prefix;
+ };
+@@ -945,14 +949,14 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
+     COM_RELEASE(g->srv_heap);
+ }
+ 
+-// Builds a ring whose sections hold their maximum >> shift. The old ring, if any, is replaced only
++// Builds a ring whose sections hold their maximum >> their shift. The old ring, if any, is replaced only
+ // on success; the caller makes sure that the GPU no longer reads it.
+-static bool create_ring(UiGpu *g, uint32_t shift) {
++static bool create_ring(UiGpu *g, uint32_t shapes, uint32_t shift) {
+     ID3D12Device *dev = g->shared->device;
+     const uint64_t sizes[6] = {
+-        (uint64_t)(MAX_QUADS >> shift) * sizeof(QuadInst), (uint64_t)(MAX_TRIS >> shift) * sizeof(TriInst),
++        (uint64_t)(MAX_QUADS >> shapes) * sizeof(QuadInst), (uint64_t)(MAX_TRIS >> shapes) * sizeof(TriInst),
+         (uint64_t)(MAX_GLYPHS >> shift) * sizeof(GlyphInst), (uint64_t)(MAX_CLIPS >> shift) * sizeof(ClipRect),
+-        (uint64_t)(MAX_STROKES >> shift) * sizeof(StrokeInst), (uint64_t)(MAX_IMAGE_INSTS >> shift) * sizeof(ImageInst),
++        (uint64_t)(MAX_STROKES >> shapes) * sizeof(StrokeInst), (uint64_t)(MAX_IMAGE_INSTS >> shift) * sizeof(ImageInst),
+     };
+     uint64_t at[6];
+     uint64_t off = align_up_any(256uLL, RING_ALIGN); // Uniforms go first.
+@@ -975,6 +979,7 @@ static bool create_ring(UiGpu *g, uint32_t shift) {
+     g->ring_gpu = ID3D12Resource_GetGPUVirtualAddress(buf);
+     g->ring_slot_bytes = off;
+     g->ring_shift = shift;
++    g->shape_shift = shapes;
+     g->off_uni = 0uLL;
+     g->off_quads = at[0];
+     g->off_tris = at[1];
+@@ -985,11 +990,11 @@ static bool create_ring(UiGpu *g, uint32_t shift) {
+     for (uint32_t ri = 0u; ri < RING_COUNT; ri++) {
+         uint64_t base = (uint64_t)ri * off;
+         uint32_t s = ri * SRV_RING_STRIDE;
+-        write_buf_srv(dev, buf, base + at[0], MAX_QUADS >> shift,       sizeof(QuadInst),   srv_cpu(g, s + 0u));
+-        write_buf_srv(dev, buf, base + at[1], MAX_TRIS >> shift,        sizeof(TriInst),    srv_cpu(g, s + 1u));
++        write_buf_srv(dev, buf, base + at[0], MAX_QUADS >> shapes,      sizeof(QuadInst),   srv_cpu(g, s + 0u));
++        write_buf_srv(dev, buf, base + at[1], MAX_TRIS >> shapes,       sizeof(TriInst),    srv_cpu(g, s + 1u));
+         write_buf_srv(dev, buf, base + at[2], MAX_GLYPHS >> shift,      sizeof(GlyphInst),  srv_cpu(g, s + 2u));
+         write_buf_srv(dev, buf, base + at[3], MAX_CLIPS >> shift,       sizeof(ClipRect),   srv_cpu(g, s + 3u));
+-        write_buf_srv(dev, buf, base + at[4], MAX_STROKES >> shift,     sizeof(StrokeInst), srv_cpu(g, s + 4u));
++        write_buf_srv(dev, buf, base + at[4], MAX_STROKES >> shapes,    sizeof(StrokeInst), srv_cpu(g, s + 4u));
+         write_buf_srv(dev, buf, base + at[5], MAX_IMAGE_INSTS >> shift, sizeof(ImageInst),  srv_cpu(g, s + 5u));
+     }
+     return true;
+@@ -1015,6 +1020,18 @@ static bool ensure_atlas_upload(UiGpu *g, uint32_t rows) {
+     return true;
+ }
+ 
++// Grows a CPU staging array that is refilled every frame. When memory runs out, the old one stays.
++static void reserve_cpu(void **buf, uint32_t *cap, uint64_t need, uint32_t max, size_t size) {
++    if (need <= *cap || *cap >= max) return;
++    uint32_t next = *cap > 0u ? *cap : 256u;
++    while (next < need && next < max) next *= 2u;
++    void *grown = calloc(next, size);
++    if (!grown) return;
++    free(*buf);
++    *buf = grown;
++    *cap = next;
++}
++
+ static bool create_gpu_objects(UiGpu *g) {
+     ID3D12Device *dev = g->shared->device;
+     g->dev_gen = g->shared->generation;
+@@ -1054,7 +1071,7 @@ static bool create_gpu_objects(UiGpu *g) {
+     (void)ID3D12GraphicsCommandList_Close(g->cmd);
+ 
+     // 3. Persistent triple-buffered UPLOAD ring. Starts small; `ui_gpu_render` grows it.
+-    if (!create_ring(g, RING_START_SHIFT)) return false;
++    if (!create_ring(g, SHAPE_START_SHIFT, RING_START_SHIFT)) return false;
+ 
+     // 4. R8 2048x2048 glyph atlas texture. Its upload buffer is created with the first rows.
+     g->atlas_tex = create_tex2d(dev, UI_ATLAS_DIM, UI_ATLAS_DIM, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL);
+@@ -1079,8 +1096,8 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
+     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
+ 
+     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+-    g->quads    = calloc(MAX_QUADS, sizeof(QuadInst));
+-    g->tris     = calloc(MAX_TRIS, sizeof(TriInst));
++    reserve_cpu((void **)&g->quads, &g->quad_cap, 256u, MAX_QUADS, sizeof(QuadInst));
++    reserve_cpu((void **)&g->tris, &g->tri_cap, 256u, MAX_TRIS, sizeof(TriInst));
+     g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
+     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
+     g->imgs     = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
+@@ -1452,6 +1469,8 @@ uint64_t ui_gpu_render(
+ 
+     // 1. Partition quads (base then overlay, band-sorted), prepending opaque sidebar backing if requested.
+     uint32_t qn = 0u;
++    reserve_cpu((void **)&g->quads, &g->quad_cap, (uint64_t)quad_count + 1u, MAX_QUADS, sizeof(QuadInst));
++    reserve_cpu((void **)&g->tris, &g->tri_cap, tri_count, MAX_TRIS, sizeof(TriInst));
+     if (isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f) {
+         QuadInst bg;
+         memset(&bg, 0, sizeof(bg));
+@@ -1466,7 +1485,7 @@ uint64_t ui_gpu_render(
+     uint32_t base_mask[UI_BAND_MASK_WORDS], ov_mask[UI_BAND_MASK_WORDS];
+     uint32_t part_base_m[UI_BAND_MASK_WORDS], part_ov_m[UI_BAND_MASK_WORDS];
+     uint32_t part_base_q = 0u, base_q_max = 0u, ov_q = 0u, ov_q_max = 0u;
+-    uint32_t q_cap = (MAX_QUADS > qn) ? (MAX_QUADS - qn) : 0u;
++    uint32_t q_cap = (g->quad_cap > qn) ? (g->quad_cap - qn) : 0u;
+     ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads + qn, q_cap,
+         &part_base_q, &base_q_max, base_mask, &ov_q, &ov_q_max, ov_mask);
+     if (qn > 0u) ui_band_mask_set(base_mask, 0u);
+@@ -1483,7 +1502,7 @@ uint64_t ui_gpu_render(
+ 
+     // 3. Partition triangles (base then overlay, band-sorted, dropping out-of-range clip slots).
+     uint32_t base_t = 0u, base_t_max = 0u, ov_t = 0u, ov_t_max = 0u;
+-    ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, MAX_TRIS,
++    ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, g->tri_cap,
+         &base_t, &base_t_max, part_base_m, &ov_t, &ov_t_max, part_ov_m);
+     ui_band_mask_or(base_mask, part_base_m);
+     ui_band_mask_or(ov_mask, part_ov_m);
+@@ -1502,9 +1521,9 @@ uint64_t ui_gpu_render(
+             ui_band_mask_or(base_mask, part_base_m);
+             ui_band_mask_or(ov_mask, part_ov_m);
+         } else {
+-            if (!g->strokes) g->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
++            reserve_cpu((void **)&g->strokes, &g->stroke_cap, stroke_count, MAX_STROKES, sizeof(StrokeInst));
+             if (g->strokes) {
+-                ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, MAX_STROKES,
++                ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, g->stroke_cap,
+                     &base_s, &base_s_max, part_base_m, &ov_s, &ov_s_max, part_ov_m);
+                 ui_band_mask_or(base_mask, part_base_m);
+                 ui_band_mask_or(ov_mask, part_ov_m);
+@@ -1588,12 +1607,12 @@ uint64_t ui_gpu_render(
+ 
+     // 7. Acquire ring slot (wait for GPU to finish with this slot's previous submission).
+     uint64_t t0 = now_us();
+-    uint32_t shift = g->ring_shift;
+-    while (shift > 0u && (qn > (MAX_QUADS >> shift) || tn > (MAX_TRIS >> shift) || gn > (MAX_GLYPHS >> shift)
+-        || upload_cn > (MAX_CLIPS >> shift) || sn > (MAX_STROKES >> shift) || in_n > (MAX_IMAGE_INSTS >> shift))) shift--;
+-    if (shift != g->ring_shift) {
++    uint32_t shift = g->ring_shift, shapes = g->shape_shift;
++    while (shapes > 0u && (qn > (MAX_QUADS >> shapes) || tn > (MAX_TRIS >> shapes) || sn > (MAX_STROKES >> shapes))) shapes--;
++    while (shift > 0u && (gn > (MAX_GLYPHS >> shift) || upload_cn > (MAX_CLIPS >> shift) || in_n > (MAX_IMAGE_INSTS >> shift))) shift--;
++    if (shift != g->ring_shift || shapes != g->shape_shift) {
+         for (uint32_t i = 0u; i < RING_COUNT; i++) wait_fence_value(g, g->ring_fence[i]);
+-        if (!create_ring(g, shift)) return 0uLL;
++        if (!create_ring(g, shapes, shift)) return 0uLL;
+     }
+     uint32_t ri = g->ring_ix;
+     g->ring_ix = (g->ring_ix + 1u) % RING_COUNT;
+diff --git a/pkg/ui/win/smoke_win.c b/pkg/ui/win/smoke_win.c
+index acebf48..2f2abff 100644
+--- a/pkg/ui/win/smoke_win.c
++++ b/pkg/ui/win/smoke_win.c
+@@ -103,6 +103,49 @@ static double ink_centre_bgra(const uint8_t *bgra, uint32_t w, uint32_t h, float
+     return sum;
+ }
+ 
++// Every shape of a crowded frame arrives: one 1x1 quad, one stroke and one triangle per cell, far past 4096.
++static bool test_crowded_frame(bool prefer_warp) {
++    enum { COLS = 100, ROWS = 90, CELLS = COLS * ROWS };
++    const uint32_t W = COLS * 4u, H = ROWS * 4u;
++    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
++    UiGpu *g = ui_gpu_create(&surf, W, H, 1.0f);
++    QuadInst *quads = calloc(CELLS + 1u, sizeof(*quads));
++    TriInst *tris = calloc(CELLS, sizeof(*tris));
++    StrokeInst *strokes = calloc(CELLS, sizeof(*strokes));
++    uint8_t *px = calloc((size_t)W * H, 4u);
++    bool ok = g && quads && tris && strokes && px;
++    uint32_t seen[3] = { 0u, 0u, 0u };
++    for (uint32_t kind = 0u; ok && kind < 3u; kind++) {
++        quads[0] = make_quad(0.0f, 0.0f, (float)W, (float)H, 0u, 0u, 0u, 0.0f);
++        for (uint32_t i = 0u; i < CELLS; i++) {
++            float x = (float)(i % COLS) * 4.0f, y = (float)(i / COLS) * 4.0f;
++            quads[i + 1u] = make_quad(x + 1.0f, y + 1.0f, 2.0f, 2.0f, 255u, 255u, 255u, 0.0f);
++            tris[i].a = (blood_f32x2){ x, y };
++            tris[i].b = (blood_f32x2){ x + 4.0f, y };
++            tris[i].c = (blood_f32x2){ x + 2.0f, y + 4.0f };
++            tris[i].ink_a = tris[i].ink_b = tris[i].ink_c = ui_f16x4(1.0f, 1.0f, 1.0f, 1.0f);
++            tris[i].meta = (blood_u32x4){ UI_NO_CLIP, 0u, 0u, 0u };
++            strokes[i].ctrl = (blood_f32x4){ x, y + 2.0f, x + 2.0f, y + 2.0f };
++            strokes[i].end_w = (blood_f32x4){ x + 4.0f, y + 2.0f, 3.0f, 4.0f };
++            strokes[i].arc = ui_f16x4(0.0f, 1.0f, 0.0f, 0.0f);
++            strokes[i].ink = ui_f16x4(1.0f, 1.0f, 1.0f, 1.0f);
++            strokes[i].meta = (blood_u32x4){ UI_NO_CLIP, 255u, 1u, i };
++        }
++        ui_gpu_render(g, quads, kind == 0u ? CELLS + 1u : 1u, tris, kind == 1u ? CELLS : 0u, NULL, 0u, NULL, 0u,
++            strokes, kind == 2u ? CELLS : 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
++        ok = ui_gpu_read_pixels(g, px, (uint64_t)W * H * 4u) == (uint64_t)W * H * 4u;
++        for (uint32_t i = 0u; ok && i < CELLS; i++) seen[kind] += px_at(px, W, (i % COLS) * 4u + 1u, (i / COLS) * 4u + 1u)[1] > 100u;
++    }
++    ok = ok && seen[0] == CELLS && seen[1] == CELLS && seen[2] == CELLS && ui_gpu_debug_error_count(g) == 0uLL;
++    printf("smoke_win[crowded]: quads=%u tris=%u strokes=%u of %u -> %s\n", seen[0], seen[1], seen[2], (uint32_t)CELLS, ok ? "ok" : "FAILED");
++    free(px);
++    free(strokes);
++    free(tris);
++    free(quads);
++    if (g) ui_gpu_destroy(g);
++    return ok;
++}
++
+ static bool test_odd_width_257x193(bool prefer_warp) {
+     const uint32_t W = 257u, H = 193u;
+     UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
+@@ -764,6 +807,7 @@ int main(int argc, char **argv) {
+     bool all_ok = true;
+     if (run_warp) {
+         all_ok = test_odd_width_257x193(true) && all_ok;
++        all_ok = test_crowded_frame(true) && all_ok;
+         all_ok = test_text_shift_and_multiframe(true, png_path, frames) && all_ok;
+         all_ok = test_unicode_png_path(true) && all_ok;
+         all_ok = test_two_window_shared_recovery(true) && all_ok;
+@@ -775,6 +819,7 @@ int main(int argc, char **argv) {
+     }
+     if (run_hw) {
+         all_ok = test_odd_width_257x193(false) && all_ok;
++        all_ok = test_crowded_frame(false) && all_ok;
+         all_ok = test_text_shift_and_multiframe(false, run_warp ? NULL : png_path, frames) && all_ok;
+         all_ok = test_unicode_png_path(false) && all_ok;
+         all_ok = test_two_window_shared_recovery(false) && all_ok;
