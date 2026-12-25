@@ -58,6 +58,28 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
 
+## Acabados
+
+Trabajan la pieza que ya hay en ese momento. No llevan `modo` ni posición.
+
+| Tipo | Medida | Qué elige |
+|---|---|---|
+| `redondeo` | `radio` | `aristas`: las que redondea |
+| `bisel` | `largo`, desde la arista sobre cada cara | `aristas`: las que corta |
+| `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado |
+
+Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son `arriba`, `abajo`, `izquierda` (−X), `derecha`,
+`frente` (−Y) y `atras`. Una arista son las dos caras que separa:
+
+```json
+{ "tipo": "redondeo", "medidas": { "radio": 4 }, "aristas": [["base.frente", "base.derecha"]] }
+```
+
+- Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
+- Solo se trabajan aristas rectas entre caras planas. Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca
+  elige otra.
+- Se vacía una pieza sin entrantes. Hazlo antes de agregar torres o agujeros.
+
 ## Consejos
 
 - Para hacer un agujero, el cuerpo que quita debe salir un poco por los dos lados: con una placa de 5, un cilindro de alto 7 que
