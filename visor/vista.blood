@@ -23,8 +23,13 @@ pub enum Hand { Turn, Slide, Zoom }
 
 @derive(Copy, Eq, Show)
 pub enum Msg {
-    /// `h` es el alto de la vista en puntos.
-    Down { x: f32, y: f32, h: f32, hand: Hand, twice: bool }
+    /// `w` y `h` son lo que mide la vista en puntos. `pick`: si se suelta sin arrastrar, elige lo que haya ahí.
+    Down { x: f32, y: f32, w: f32, h: f32, hand: Hand, twice: bool, pick: bool }
+    /// El ratón pasa por la vista sin botones.
+    Hover { x: f32, y: f32, w: f32, h: f32 }
+    Leave
+    /// Suelta lo elegido.
+    Clear
     Move { x: f32, y: f32 }
     Up
     Wheel { dy: f32 }
@@ -56,6 +61,13 @@ pub struct App {
     pub volume: f64 = 0.0
     pub note: str = ""
     pub drag: Drag = Drag.None
+    pub picker: visor.elegir.Picker = visor.elegir.Picker {}
+    /// Dónde empezó un clic que todavía no es arrastre, y lo que mide la vista.
+    pub tap: Option<(f32, f32, f32, f32)> = Option.None
+    /// La cara bajo el ratón y las dos elegidas.
+    pub over: Option<visor.elegir.Hit> = Option.None
+    pub first: Option<visor.elegir.Hit> = Option.None
+    pub second: Option<visor.elegir.Hit> = Option.None
     /// Paneles laterales a la vista.
     pub left: bool = true
     pub right: bool = true
@@ -129,12 +141,45 @@ pub fn Zones.pixels(z: Zones, scale: f32) -> (u64, u64) { ((z.view.w * scale + 0
 
 pub fn on(mut s: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { update(mut s, msg) }
 
+priv fn mark(h: Option<visor.elegir.Hit>, ink: u32, part: f32) -> visor.dibujo.Mark {
+    if h is .Some(k) { visor.dibujo.Mark { face: k.face, ink, part } } else { visor.dibujo.Mark {} }
+}
+
+/// Tiñe las caras elegidas y la que está bajo el ratón. Solo se redibuja si alguna cambió.
+priv fn App.shine(mut s: App) {
+    let next = [mark(s.first, visor.tema.YELLOW, 0.75), mark(s.second, visor.tema.RED, 0.65), mark(s.over, visor.tema.PAPER, 0.3)]
+    if next == s.solid.marks { return }
+    s.solid.marks = next
+    s.dirty = true
+}
+
+/// Otra pieza: lo elegido en la anterior ya no vale.
+pub fn App.forget(mut s: App) { s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.shine() }
+
+/// El primer clic elige una cara, el segundo mide hasta otra y el tercero empieza de nuevo. En el vacío suelta todo.
+priv fn App.choose(mut s: App, hit: Option<visor.elegir.Hit>) {
+    if hit.is_none() || s.first.is_none() || !s.second.is_none() { s.first = hit; s.second = .None } else { s.second = hit }
+    s.shine()
+}
+
 pub fn update(mut s: App, msg: Msg) {
     match msg {
-        .Down { twice: true, .. } => { s.fit = true; s.dirty = true }
-        .Down { x, y, h, hand, .. } => { s.tall = h; s.drag = .On { hand, x, y } }
+        .Down { twice: true, .. } => { s.tap = .None; s.fit = true; s.dirty = true }
+        .Down { x, y, w, h, hand, pick, .. } => {
+            s.tall = h
+            s.drag = .On { hand, x, y }
+            s.tap = if pick { .Some((x, y, w, h)) } else { .None }
+        }
+        .Hover { x, y, w, h } => { s.over = s.picker.hit(s.solid, s.cam, x, y, w, h); s.shine() }
+        .Leave => { s.over = .None; s.shine() }
+        .Clear => { s.first = .None; s.second = .None; s.shine() }
         .Move { x, y } => {
             let .On { hand, x: x0, y: y0 } = s.drag else { return }
+            // Una mano que tiembla no es un arrastre.
+            if s.tap is .Some((tx, ty, _, _)) {
+                if (x - tx) * (x - tx) + (y - ty) * (y - ty) <= 9.0 { return }
+                s.tap = .None
+            }
             s.cam = match hand {
                 .Turn => s.cam.turn(x - x0, y - y0).outside(s.solid)
                 .Slide => s.cam.slide(x - x0, y - y0, s.tall).outside(s.solid)
@@ -143,7 +188,10 @@ pub fn update(mut s: App, msg: Msg) {
             s.drag = .On { hand, x, y }
             s.dirty = true
         }
-        .Up => { s.drag = .None }
+        .Up => {
+            s.drag = .None
+            if s.tap is .Some((x, y, w, h)) { s.tap = .None; s.choose(s.picker.hit(s.solid, s.cam, x, y, w, h)) }
+        }
         .Wheel { dy } => { s.cam = s.cam.zoom(s.solid, std.f32.exp(dy * 0.003)); s.dirty = true }
         .Piece { n } => { s.wanted = n }
         .Face { side } => { s.cam = s.cam.face(side); s.fit = true; s.dirty = true }
@@ -162,10 +210,11 @@ priv fn hand(button: ui.Button, mods: ui.Mods) -> Hand {
     if button == .Right || mods.shift { .Slide } else if button == .Middle && mods.cmd { .Zoom } else { .Turn }
 }
 
-priv fn listen(busy: bool, h: f32, move e: ui.InputEvent) -> ui.Reply<Msg> {
+priv fn listen(busy: bool, w: f32, h: f32, move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Down { button, clicks } => .Send(.Down { x: e.x, y: e.y, h, hand: hand(button, e.mods), twice: button == .Left && clicks == 2u32 })
-        .Move => if busy { .Send(.Move { x: e.x, y: e.y }) } else { .Pass }
+        .Down { button, clicks } => .Send(.Down { x: e.x, y: e.y, w, h, hand: hand(button, e.mods), twice: button == .Left && clicks == 2u32, pick: button == .Left && !e.mods.shift })
+        .Move => if busy { .Send(.Move { x: e.x, y: e.y }) } else { .Send(.Hover { x: e.x, y: e.y, w, h }) }
+        .Leave => .Send(.Leave)
         .Up { .. } | .Cancel => if busy { .Send(.Up) } else { .Pass }
         .Wheel { dy, .. } => .Send(.Wheel { dy })
         _ => .Pass
@@ -182,6 +231,7 @@ priv fn keys(mut v: ui.View<Msg>) {
     let turns: [(u32, f32, f32); 4] = [(50u32, 0.0, -1.0), (52u32, -1.0, 0.0), (54u32, 1.0, 0.0), (56u32, 0.0, 1.0)]
     for (ch, yaw, pitch) in turns { v.key(.Char { ch }, ui.Mods {}, .Nudge { yaw, pitch }) }
     v.key(.Home, ui.Mods {}, .Fit)
+    v.key(.Escape, ui.Mods {}, .Clear)
     v.key(.Char { ch: 46u32 }, ui.Mods {}, .Fit)
     v.key(.Char { ch: 48u32 }, ctrl, .Fit)
     v.key(.Char { ch: 115u32 }, ctrl, .Save)
@@ -287,6 +337,10 @@ priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     let clip = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.Look {}.back)), radius: 6.0, clip_children: true })
     v.stack("vista", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: clip }) { mut v =>
         v.image("pieza", ui.Size { w: z.w, h: z.h }, if s.image.is_none() { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { s.image })
+        if s.first is .Some(a) {
+            let b: Option<(f32, f32)> = if s.second is .Some(k) { s.cam.spot(s.solid, k.at, z.w, z.h) } else { .None }
+            visor.iconos.ruler(mut v, ui.Size { w: z.w, h: z.h }, [s.cam.spot(s.solid, a.at, z.w, z.h), b])
+        }
         v.row("pie", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), align: .End, pad: .all(PAD) }) { mut v =>
             visor.iconos.compass(mut v, 76.0, s.cam)
             v.space()
@@ -299,7 +353,7 @@ priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
         }
     }
     let busy = !(s.drag is .None)
-    v.on_input { move e => listen(busy, z.h, move e) }
+    v.on_input { move e => listen(busy, z.w, z.h, move e) }
 }
 
 priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
@@ -316,6 +370,12 @@ priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
         measure(mut v, "n", "Triángulos", grouped(s.solid.triangles()), .None)
         v.spacer("a1", .Fill, .Fixed(10.0))
         v.rect("r1", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+        heading(mut v, "t4", "Medir", 13.0, 34.0)
+        let (one, two) = s.picker.lines(s.first, s.second)
+        measure(mut v, "m1", one.name, one.value, .None)
+        measure(mut v, "m2", two.name, two.value, .None)
+        v.spacer("a3", .Fill, .Fixed(10.0))
+        v.rect("r3", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
         heading(mut v, "t2", "Vista", 13.0, 34.0)
         tool(mut v, s.still, "frente", .Front, "Frente", "1", w, false, .Face { side: .Front })
         tool(mut v, s.still, "derecha", .Right, "Derecha", "3", w, false, .Face { side: .Right })
