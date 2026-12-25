@@ -1,0 +1,170 @@
+/// El archivo del proyecto, sus versiones, sus variantes y lo que cambia entre ellas.
+namespace proyecto_tests
+
+const O: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// Una placa con un agujero y una caja redondeada. Ids: placa 1, pasos 2 y 3; caja 4, paso 5.
+priv fn placa() -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.Proyecto.nuevo()
+    let a = p.pieza("Placa")
+    let _ = p.paso(a, "caja", .Unir, [60.0, 40.0, 5.0], O)?
+    let _ = p.paso(a, "cilindro", .Quitar, [6.0, 7.0], motor.v3(20.0, 0.0, -1.0))?
+    let b = p.pieza("Caja ñ \"dos\"")
+    let _ = p.paso(b, "caja redondeada", .Unir, [30.0, 20.0, 10.0, 2.0], O)?
+    p
+}
+priv fn mala(texto: str) -> Option<proyecto.Falla> { try { let _ = proyecto.de_texto(texto)?; .None } catch { f => .Some(f) } }
+priv fn textos(cs: Vec<proyecto.cambios.Cambio>) -> Vec<str> { let out: Vec<str> = []; for c in cs { out.push(c.texto()) }; out }
+
+test "un proyecto se guarda en texto, se abre igual y construye sus mallas" {
+    let p = placa()?
+    assert proyecto.de_texto(p.a_texto())? == p
+    let m = p.piezas[0].malla()?
+    // 60 × 40 × 5 menos un círculo de 64 lados y radio 3.
+    let hole = 32.0 * 9.0 * std.f64.sin(6.283185307179586 / 64.0) * 5.0
+    assert std.f64.abs(m.volume() - (12000.0 - hole)) < 0.000001
+    let (lo, hi) = m.bounds()
+    assert lo.z == 0.0 && hi.z == 5.0
+    // Cada cara dice qué paso la hizo.
+    for t in m.tags { assert t.op == 2u32 || t.op == 3u32 }
+    assert p.piezas[1].malla()?.volume() > 5000.0
+}
+
+test "un archivo que no sirve se rechaza con su motivo" {
+    let p = placa()?
+    assert mala("") == .Some(.NoEsProyecto) && mala("hola") == .Some(.NoEsProyecto) && mala("{}") == .Some(.NoEsProyecto)
+    let t = p.a_texto()
+    for i in 0..t.len { if (t.byte(i) & 192u8) != 128u8 { assert !mala(t[0..i].clone()).is_none() } }
+    p.formato = 99
+    assert mala(p.a_texto()) == .Some(.MuyNuevo)
+    p.formato = proyecto.FORMATO
+    p.siguiente = 3
+    assert mala(p.a_texto()) == .Some(.NoEsProyecto)
+    p.siguiente = 9
+    p.piezas[1].id = 2
+    assert mala(p.a_texto()) == .Some(.NoEsProyecto)
+    p.piezas[1].id = 4
+    assert mala(p.a_texto()).is_none()
+    p.piezas[0].pasos[0].medidas[1].valor = -3.0
+    assert mala(p.a_texto()) == .Some(.PasoMalo)
+    p.piezas[0].pasos[0].medidas[1].valor = 40.0
+    p.piezas[0].pasos[0].tipo = "esfera"
+    assert mala(p.a_texto()) == .Some(.PasoMalo)
+    let q = placa()?
+    assert try { q.medir(1, 2, "ancho", 0.0)?; false } catch { f => f == .PasoMalo }
+    assert try { q.medir(1, 2, "radio", 1.0)?; false } catch { f => f == .NoEsta }
+    assert q == placa()?
+}
+
+test "comparar dice qué piezas, pasos y medidas cambiaron" {
+    let a = placa()?
+    let b = placa()?
+    assert proyecto.cambios.entre(a, b).len() == 0 && proyecto.cambios.resumen([]) == "sin cambios"
+    b.medir(1, 3, "diametro", 8.25)?
+    b.piezas[0].pasos[1].x = 15.0
+    b.piezas[0].nombre = "Base"
+    let _ = b.paso(1, "cilindro", .Unir, [4.0, 9.0], O)?
+    b.piezas.truncate(1)
+    let c = b.pieza("Tapa")
+    b.piezas[1].x = 5.0
+    let cs = proyecto.cambios.entre(a, b)
+    assert textos(cs) == ["Caja ñ \"dos\": pieza quitada", "Base: antes se llamaba Placa", "Base: diametro de cilindro 6 mm → 8.25 mm",
+        "Base: cilindro, posición X 20 mm → 15 mm", "Base: paso nuevo, cilindro", "Tapa: pieza nueva"]
+    assert c == 7 && proyecto.cambios.resumen(cs) == "3 cambios de pieza, 1 cambio de paso, 2 medidas"
+    // Al revés, lo nuevo es lo quitado.
+    let back = proyecto.cambios.entre(b, a)
+    assert back.len() == cs.len() && textos(back).contains("Placa: paso quitado, cilindro")
+    // El mismo contenido en otro orden: no es un paso nuevo ni quitado.
+    let d = placa()?
+    let first = d.piezas[0].pasos[0].clone()
+    d.piezas[0].pasos[0] = d.piezas[0].pasos[1].clone()
+    d.piezas[0].pasos[1] = first
+    assert textos(proyecto.cambios.entre(a, d)) == ["Placa: los pasos cambiaron de orden"]
+}
+
+test "volver a una versión no pierde la actual" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        let one = proyecto.historia.guardar("a.formir", p, "Primera", 1)?
+        p.medir(1, 2, "ancho", 80.0)?
+        let two = proyecto.historia.guardar("a.formir", p, "", 2)?
+        assert one.resumen == "primera versión" && two.resumen == "1 medida"
+        assert textos(proyecto.historia.comparar("a.formir", one.id, two.id)?) == ["Placa: ancho de caja 60 mm → 80 mm"]
+        // Alguien cambió el archivo por fuera, sin guardar versión.
+        p.medir(1, 2, "ancho", 90.0)?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert proyecto.historia.volver("a.formir", one.id, 3)? == placa()? && proyecto.historia.abrir("a.formir")? == placa()?
+        let l = proyecto.historia.listar("a.formir")?
+        assert l.versiones.len() == 3 && proyecto.historia.version("a.formir", l.versiones[0].id)? == p
+        assert proyecto.historia.version("a.formir", two.id)?.piezas[0].pasos[0].medidas[0].valor == 80.0
+        // Pedir una que no existe no toca nada.
+        assert try { let _ = proyecto.historia.volver("a.formir", 99, 4)?; false } catch { versiones.Falla.NoEsta => true, _ => false }
+        assert proyecto.historia.abrir("a.formir")? == placa()? && proyecto.historia.listar("a.formir")?.versiones.len() == 3
+    }
+}
+
+/// Un disco que falla cada vez que un archivo iba a tomar su nombre.
+priv layer SinRenombrar: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, from.display_safe()) }
+    ..
+}
+
+test "un corte a medio guardar deja el proyecto y sus versiones como estaban" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        let one = proyecto.historia.guardar("a.formir", p, "", 1)?
+        p.medir(1, 2, "alto", 6.0)?
+        let two = proyecto.historia.guardar("a.formir", p, "", 2)?
+        provide { SinRenombrar } {
+            let q = placa()?
+            assert try { let _ = proyecto.historia.guardar("a.formir", q, "", 3)?; false } catch { _ => true }
+            assert try { let _ = proyecto.historia.volver("a.formir", one.id, 3)?; false } catch { _ => true }
+            assert try { let _ = proyecto.historia.variante("a.formir", q, "Rota", 3)?; false } catch { _ => true }
+        }
+        assert proyecto.historia.abrir("a.formir")? == p && proyecto.historia.listar("a.formir")?.versiones == [two, one.clone()]
+        assert proyecto.historia.variantes("a.formir")?.len() == 0
+        // Después todo sigue sirviendo.
+        assert proyecto.historia.volver("a.formir", one.id, 4)? == placa()?
+        assert proyecto.historia.variante("a.formir", p, "Buena", 5)?.nombre == "Buena" && proyecto.historia.variantes("a.formir")?.len() == 1
+    }
+}
+
+test "dos variantes avanzan sin mezclarse y se vuelve a la principal" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        let _ = proyecto.historia.guardar("d/a.formir", p, "", 1)?
+        let one = proyecto.historia.variante("d/a.formir", p, "Con ñ", 2)?
+        // Desde una variante también sale otra, al lado y no adentro.
+        let two = proyecto.historia.variante(one.ruta, p, "", 3)?
+        assert one.numero == 1 && two.numero == 2 && two.nombre == "Variante 2" && proyecto.historia.principal(two.ruta) == "d/a.formir"
+        for (ruta, wide) in [(one.ruta, 70.0f64), (two.ruta, 75.0), ("d/a.formir", 65.0), (one.ruta, 71.0)] {
+            let q = proyecto.historia.abrir(ruta)?
+            q.medir(1, 2, "ancho", wide)?
+            let _ = proyecto.historia.guardar(ruta, q, "", 4)?
+        }
+        for (ruta, wide, many) in [(one.ruta, 71.0f64, 3u64), (two.ruta, 75.0, 2), (proyecto.historia.principal(one.ruta), 65.0, 2)] {
+            assert proyecto.historia.abrir(ruta)?.piezas[0].pasos[0].medidas[0].valor == wide && proyecto.historia.listar(ruta)?.versiones.len() == many
+        }
+        assert proyecto.historia.variantes(two.ruta)? == [one.clone(), two.clone()]
+        // La principal contra una variante.
+        assert textos(proyecto.cambios.entre(proyecto.historia.abrir("d/a.formir")?, proyecto.historia.abrir(two.ruta)?)) == ["Placa: ancho de caja 65 mm → 75 mm"]
+    }
+}
+
+test "en un disco de verdad se guarda, se vuelve y se abre una variante" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let raiz = "${std.text.replace(std.sys.Env.var("TEMP") ?? "/tmp", "\\", "/")}/formir-prueba-ñ"
+        try { std.sys.Fs.remove_tree(raiz)? } catch { _ => {} }
+        std.sys.Fs.make_dir_all(raiz)?
+        let p = placa()?
+        let ruta = "$raiz/a.formir"
+        let one = proyecto.historia.guardar(ruta, p, "", 1)?
+        p.medir(1, 2, "ancho", 80.0)?
+        let _ = proyecto.historia.guardar(ruta, p, "", 2)?
+        let v = proyecto.historia.variante(ruta, p, "Otra", 3)?
+        assert proyecto.historia.volver(ruta, one.id, 4)? == placa()? && proyecto.historia.abrir(v.ruta)? == p
+        assert proyecto.historia.variantes(ruta)? == [v]
+        std.sys.Fs.remove_tree(raiz)?
+    }
+}

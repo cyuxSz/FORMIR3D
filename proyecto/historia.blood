@@ -1,0 +1,100 @@
+/// El archivo de un proyecto en disco, con sus versiones y sus variantes en la carpeta `<archivo>.historial`.
+/// Una variante es otro proyecto completo, con su propio archivo y sus propias versiones: por eso no se mezclan.
+namespace proyecto.historia
+
+const COLA: str = ".historial"
+const VARIANTES: str = ".historial/variantes/"
+const ARCHIVO: str = "proyecto.formir"
+
+priv fn carpeta(ruta: str) -> str { "$ruta$COLA/versiones" }
+
+pub fn abrir(ruta: str) -> proyecto.Proyecto needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla } {
+    proyecto.de_texto(texto(std.sys.Fs.read(ruta)?)?)?
+}
+priv fn texto(b: Vec<u8>) -> str fails { proyecto.Falla } {
+    let s = std.text.from_utf8_lossy(b.view_of())
+    // Si algún byte no era texto, no se adivina.
+    if std.bytes.of_str(s).view_of() != b.view_of() { fail proyecto.Falla.NoEsProyecto }
+    s
+}
+
+/// Guarda el proyecto y su versión. Primero la versión: si se corta a la mitad, el archivo queda como estaba y no se pierde nada.
+pub fn guardar(ruta: str, p: proyecto.Proyecto, nombre: str, ahora: i64) -> versiones.Version needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
+    let datos = std.bytes.of_str(p.a_texto())
+    // Lo que no se podría volver a abrir no se guarda.
+    let _ = proyecto.de_texto(p.a_texto())?
+    let l = versiones.listar(carpeta(ruta))?
+    let resumen = "primera versión"
+    if l.versiones.len() > 0 { resumen = try { proyecto.cambios.resumen(proyecto.cambios.entre(version(ruta, l.versiones[0].id)?, p)) } catch { _ => "" } }
+    let v = versiones.guardar(carpeta(ruta), datos.view_of(), nombre, resumen, ahora, versiones.Topes {})?
+    std.sys.Fs.write_durable(ruta, datos.view_of(), .Stable)?
+    v
+}
+
+/// De la más nueva a la más vieja.
+pub fn listar(ruta: str) -> versiones.Lista needs { std.sys.Fs } fails { std.sys.IoError } { versiones.listar(carpeta(ruta))? }
+
+pub fn version(ruta: str, id: u64) -> proyecto.Proyecto needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
+    proyecto.de_texto(texto(versiones.leer(carpeta(ruta), id)?)?)?
+}
+
+/// Vuelve a una versión. Lo que había en el archivo queda antes como otra versión, aunque se haya cambiado por fuera.
+pub fn volver(ruta: str, id: u64, ahora: i64) -> proyecto.Proyecto needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
+    let p = version(ruta, id)?
+    if std.sys.Fs.exists(ruta)? {
+        let _ = versiones.guardar(carpeta(ruta), std.sys.Fs.read(ruta)?.view_of(), "", "antes de volver a otra versión", ahora, versiones.Topes {})?
+    }
+    std.sys.Fs.write_durable(ruta, std.bytes.of_str(p.a_texto()).view_of(), .Stable)?
+    p
+}
+
+/// Qué cambió de la versión `a` a la `b`.
+pub fn comparar(ruta: str, a: u64, b: u64) -> Vec<proyecto.cambios.Cambio> needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
+    proyecto.cambios.entre(version(ruta, a)?, version(ruta, b)?)
+}
+
+@derive(Eq, Show)
+pub struct Variante { pub numero: u64, pub nombre: str, pub ruta: str }
+
+/// El archivo principal de un proyecto, también si `ruta` es la de una de sus variantes.
+pub fn principal(ruta: str) -> str {
+    let n = try { std.text.find(ruta, VARIANTES)? } catch { _ => return ruta.clone() }
+    ruta[0..n].clone()
+}
+
+/// Las variantes de un proyecto, de la más vieja a la más nueva. Una que se quedó a medio crear no aparece.
+pub fn variantes(ruta: str) -> Vec<Variante> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raiz = "${principal(ruta)}$VARIANTES"
+    let out: Vec<Variante> = []
+    let entradas = try { std.sys.Fs.list(raiz[0..raiz.len - 1].clone())? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return out,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    for e in entradas {
+        let numero = numero(e.name)
+        if numero == 0 { continue }
+        let nombre = try { texto(std.sys.Fs.read("$raiz$numero/nombre.txt")?)? } catch { _ => continue }
+        out.push(Variante { numero, nombre, ruta: "$raiz$numero/$ARCHIVO" })
+    }
+    out.sort_by(|a: Variante, b: Variante| -> Ordering { a.numero.cmp(b.numero) })
+    out
+}
+priv fn numero(nombre: str) -> u64 { let n = try { std.text.parse_u64(nombre)? } catch { _ => 0u64 }; if n < 1000000 && "$n" == nombre { n } else { 0 } }
+
+/// Abre una variante que empieza en `p`. Desde ahí se guarda en su propia `ruta`; el archivo de donde salió no cambia.
+pub fn variante(ruta: str, p: proyecto.Proyecto, nombre: str, ahora: i64) -> Variante needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
+    let base = "${principal(ruta)}$VARIANTES"
+    let raiz = base[0..base.len - 1].clone()
+    std.sys.Fs.make_dir_all(raiz)?
+    // Dos ventanas no pueden tomar el mismo número.
+    let .Some(turno) = std.sys.Fs.try_lock_path("$raiz/turno")? else { fail versiones.Falla.Ocupado }
+    defer turno.release()
+    let n: u64 = 1
+    for e in std.sys.Fs.list(raiz)? { if numero(e.name) >= n { n = numero(e.name) + 1 } }
+    let v = Variante { numero: n, nombre: if nombre.len == 0 { "Variante $n" } else { nombre.clone() }, ruta: "$raiz/$n/$ARCHIVO" }
+    std.sys.Fs.make_dir_all("$raiz/$n")?
+    let _ = guardar(v.ruta, p, v.nombre, ahora)?
+    // El nombre va al final: sin él la variante no existe.
+    std.sys.Fs.write_durable("$raiz/$n/nombre.txt", std.bytes.of_str(v.nombre).view_of(), .Stable)?
+    v
+}
