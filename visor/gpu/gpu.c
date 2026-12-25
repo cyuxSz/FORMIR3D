@@ -20,8 +20,8 @@ uint64_t fg_why(uint8_t *out, size_t cap) {
 
 uint64_t fg_open(uint64_t queue) { (void)queue; snprintf(why, sizeof why, "solo hay Direct3D 12 en Windows"); return 0; }
 uint32_t fg_mesh(uint64_t h, const float *p, size_t np, const float *n, size_t nn, const uint32_t *c, size_t nc, const uint32_t *l, size_t nl,
-                 const uint32_t *t, size_t nt, const uint8_t *s, size_t ns, uint32_t flat) {
-    (void)h; (void)p; (void)np; (void)n; (void)nn; (void)c; (void)nc; (void)l; (void)nl; (void)t; (void)nt; (void)s; (void)ns; (void)flat;
+                 const uint32_t *t, size_t nt, const uint8_t *s, size_t ns, const uint32_t *k, size_t nk, uint32_t flat) {
+    (void)h; (void)p; (void)np; (void)n; (void)nn; (void)c; (void)nc; (void)l; (void)nl; (void)t; (void)nt; (void)s; (void)ns; (void)k; (void)nk; (void)flat;
     return 0;
 }
 uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t, const float *sheet, size_t len, uint32_t floor) {
@@ -45,9 +45,9 @@ void fg_close(uint64_t h) { (void)h; }
 #include "sombras.inc"
 
 #define SIDE_MAX 16384u
-#define PARTS 6 // Puntos, normales, esquinas, aristas, aristas suaves y sombra.
+#define PARTS 7 // Puntos, normales, esquinas, aristas, aristas suaves, sombra y cara de cada triángulo.
 #define BACK 60  // Dónde empieza el color de fondo en `sheet`.
-#define SHEET 84 // Números de `Solid.sheet`; detrás van cuatro enteros.
+#define SHEET 100 // Números de `Solid.sheet`; detrás van cuatro enteros.
 #define DROP(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
 typedef struct {
@@ -225,11 +225,11 @@ uint32_t fg_same(uint64_t h, uint64_t queue) {
 
 // Sube la pieza a la memoria de video y suelta la anterior. Las listas llegan contadas en elementos, no en números.
 uint32_t fg_mesh(uint64_t handle, const float *pts, size_t npts, const float *normals, size_t nnormals, const uint32_t *corners, size_t ncorners,
-                 const uint32_t *lines, size_t nlines, const uint32_t *turns, size_t nturns, const uint8_t *cover, size_t ncover, uint32_t flat) {
+                 const uint32_t *lines, size_t nlines, const uint32_t *turns, size_t nturns, const uint8_t *cover, size_t ncover, const uint32_t *skin, size_t nskin, uint32_t flat) {
     Gpu *g = of(handle);
     if (!g) return 0;
-    const void *from[PARTS] = { pts, normals, corners, lines, turns, cover };
-    uint64_t size[PARTS] = { npts * 12ull, nnormals * 12ull, ncorners * 8ull, nlines * 4ull, nturns * 16ull, ncover };
+    const void *from[PARTS] = { pts, normals, corners, lines, turns, cover, skin };
+    uint64_t size[PARTS] = { npts * 12ull, nnormals * 12ull, ncorners * 8ull, nlines * 4ull, nturns * 16ull, ncover, nskin * 4ull };
     uint64_t all = 0;
     DROP(g->mesh);
     g->corners = g->edges = g->turns = 0;

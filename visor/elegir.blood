@@ -1,0 +1,116 @@
+/// Elegir caras con el ratón y medir entre ellas. Las medidas salen de la malla exacta del motor, no de la imagen.
+namespace visor.elegir
+
+/// A cuántos puntos de pantalla de una esquina se toma la esquina.
+const CATCH: f32 = 8.0
+
+/// La cara bajo el ratón y el punto exacto. `corner`: el punto es una esquina de la malla.
+@derive(Copy)
+pub struct Hit { pub face: u32, pub at: motor.V3, pub corner: bool }
+
+/// Lo que hace falta para elegir en una pieza.
+pub struct Picker {
+    priv tree: visor.arbol.Arbol = visor.arbol.Arbol {}
+    /// Sin esto no se elige nada: la malla está vacía o abierta.
+    priv topo: Option<motor.Topo> = .None
+    /// Cara de la malla a la que pertenece cada triángulo.
+    priv of: Vec<u32> = []
+}
+
+/// Prepara `s`, que se hizo con la malla `m`, y le anota a qué cara completa pertenece cada triángulo.
+pub fn Picker.new(m: motor.Mesh, mut s: visor.dibujo.Solid) -> Picker {
+    let p = Picker {}
+    try {
+        let t = motor.Topo.of(m)?
+        s.skin.clear()
+        for f in 0..m.faces() {
+            for _ in 0..m.to(f) - m.from(f) - 2 { p.of.push(f.to_u32()); s.skin.push(t.of[f]) }
+        }
+        p.topo = .Some(move t)
+        p.tree = visor.arbol.Arbol.nuevo(s)
+    } catch { _ => {} }
+    p
+}
+
+priv fn wide(p: visor.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+/// Lo que hay en el punto (x, y) de una vista de `w` por `h`, todo en puntos de pantalla.
+pub fn Picker.hit(p: Picker, s: visor.dibujo.Solid, cam: visor.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Option<Hit> {
+    let .Some(t) = p.topo else { return .None }
+    let ray = cam.ray(s, x, y, w, h)
+    let .Some((k, _)) = p.tree.elegir(ray, s) else { return .None }
+    let f = p.of[k].to_u64()
+    // El punto se calcula sobre el plano exacto de la cara.
+    let o = wide(ray.o)
+    let d = wide(ray.d)
+    let n = t.m.normal(f)
+    let at = o.add(d.mul(n.dot(t.m.at(t.m.from(f)).sub(o)) / n.dot(d)))
+    let best = CATCH
+    let corner = false
+    for i in t.m.from(f)..t.m.to(f) {
+        let v = t.m.at(i)
+        if cam.spot(s, v, w, h) is .Some((px, py)) {
+            let off = std.f32.sqrt((px - x) * (px - x) + (py - y) * (py - y))
+            if off < best { best = off; at = v; corner = true }
+        }
+    }
+    .Some(Hit { face: t.of[f], at, corner })
+}
+
+/// Una línea del panel: qué es y cuánto mide.
+pub struct Line { pub name: str = "", pub value: str = "" }
+
+priv fn mm(v: f64) -> str { "${std.text.fmt_f64_fixed(v, 2)} mm" }
+
+/// Centro y radio de un cilindro; nada si la cara no lo es.
+priv fn round(t: motor.Topo, face: u64) -> Option<(motor.V3, f64)> {
+    let q = t.patches[face]
+    if q.tag.kind != .Round || !(q.dir.len() > 0.5) { return .None }
+    // Las esquinas vistas a lo largo del eje caen en un círculo.
+    let ps: Vec<motor.V3> = []
+    for f in 0..t.of.len() {
+        if t.of[f].to_u64() != face { continue }
+        for i in t.m.from(f)..t.m.to(f) { let v = t.m.at(i); ps.push(v.sub(q.dir.mul(v.dot(q.dir)))) }
+    }
+    let a = ps[0]
+    let b = a
+    for v in ps { if v.sub(a).len() > b.sub(a).len() { b = v } }
+    let c = a
+    let big: f64 = 0.0
+    for v in ps { let k = v.sub(a).cross(b.sub(a)).len(); if k > big { big = k; c = v } }
+    if !(big > 0.0) { return .None }
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let n = u.cross(v)
+    let mid = a.add(n.cross(u).mul(v.dot(v)).add(v.cross(n).mul(u.dot(u))).mul(1.0 / (2.0 * n.dot(n))))
+    let r = mid.sub(a).len()
+    // Un corte puede dejar esquinas a media faceta, apenas dentro del círculo. Más lejos ya no es un cilindro.
+    for v in ps { let k = v.sub(mid).len(); if k > r * 1.001 || k < r * 0.97 { return .None } }
+    .Some((mid, r))
+}
+
+/// Las dos líneas de medidas: de una cara, o entre dos.
+pub fn Picker.lines(p: Picker, a: Option<Hit>, b: Option<Hit>) -> (Line, Line) {
+    let .Some(one) = a else { return (Line { name: "Haz clic en una cara" }, Line {}) }
+    let .Some(t) = p.topo else { return (Line {}, Line {}) }
+    let f = one.face.to_u64()
+    let q = t.patches[f]
+    let .Some(two) = b else {
+        let area = Line { name: "Área", value: "${std.text.fmt_f64_fixed(q.area / 100.0, 2)} cm²" }
+        if q.tag.kind == .Flat { return (Line { name: "Cara", value: "Plana" }, area) }
+        if round(t, f) is .Some((_, r)) { return (Line { name: "Cilindro", value: "Ø ${mm(r * 2.0)}" }, area) }
+        return (Line { name: "Cara", value: "Curva" }, area)
+    }
+    let far = Line { name: "Entre puntos", value: mm(two.at.sub(one.at).len()) }
+    let g = two.face.to_u64()
+    let o = t.patches[g]
+    let same = std.f64.abs(q.dir.dot(o.dir))
+    if q.tag.kind == .Flat && o.tag.kind == .Flat {
+        if same > 0.9999999 { return (Line { name: "Distancia", value: mm(std.f64.abs(q.dir.dot(o.at.sub(q.at)))) }, far) }
+        return (Line { name: "Ángulo", value: "${std.text.fmt_f64_fixed(std.f64.acos(motor.least(same, 1.0)) * 57.29577951308232, 1)}°" }, far)
+    }
+    if same > 0.999999 {
+        if round(t, f) is .Some((m, _)) { if round(t, g) is .Some((n, _)) { return (Line { name: "Entre ejes", value: mm(n.sub(m).len()) }, far) } }
+    }
+    (far, Line {})
+}

@@ -1,7 +1,7 @@
 // La vista 3D en la tarjeta gráfica. Las cuentas son las de visor/dibujo.blood, para que las dos imágenes salgan iguales.
 // Tras cambiar este archivo: sh visor/gpu/generar.sh
 
-#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5)"
+#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6)"
 
 // El mismo orden que `Solid.sheet` en visor/dibujo.blood; `counts` lo llena gpu.c.
 cbuffer Sheet : register(b0) {
@@ -17,6 +17,7 @@ cbuffer Sheet : register(b0) {
     float3 sun_dir; float inside;   // 1 si alguna cara puede cruzar el plano cercano.
     float4 sun; float4 fill; float4 sky; float4 ground;
     float4 body; float4 back; float4 ink; float4 grid; float4 strong; float4 axis_x; float4 axis_y; // De 0 a 255.
+    float4 marks[3]; float4 marked; // Color y fuerza de las caras resaltadas, y cuáles son.
     uint4 counts;                   // Aristas marcadas y dónde empiezan las normales de las caras.
 };
 ByteAddressBuffer pts : register(t0);
@@ -25,6 +26,7 @@ ByteAddressBuffer corners : register(t2);
 ByteAddressBuffer lines : register(t3);
 ByteAddressBuffer turns : register(t4);
 ByteAddressBuffer cover : register(t5);
+ByteAddressBuffer skin : register(t6);
 
 float3 point_at(uint i) { return asfloat(pts.Load3(i * 12)); }
 float3 normal_at(uint i) { return asfloat(normals.Load3(i * 12)); }
@@ -57,7 +59,12 @@ Face cara_vs(uint id : SV_VertexID) {
     // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
     float2 xy = v.z < near_z ? float2(v.x * lens * 2.0 / size.x, v.y * lens * 2.0 / size.y) : to_clip(spot(v)) * v.z;
     o.pos = float4(xy, v.z - near_z, v.z);
-    o.color = o.real = lit(normal_at(c.y));
+    float3 l = lit(normal_at(c.y));
+    if (any(marked.xyz >= 0.0)) {
+        float own = (float)skin.Load(id / 3 * 4);
+        for (uint j = 0; j < 3; j++) if (marked[j] == own) { l += (marks[j].rgb - l) * marks[j].a; break; }
+    }
+    o.color = o.real = l;
     o.cut = 0.0;
     // Parejo en pantalla no significa nada para una esquina detrás de la cámara: ahí la luz se reparte según la distancia.
     if (inside > 0.0) {
