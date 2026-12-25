@@ -4,19 +4,19 @@
 set -e
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 case "$1" in revisar | probar | compilar | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|ventana|fisica]" >&2; exit 2 ;; esac
-if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in motor visor simulacion; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
+if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in motor visor simulacion versiones proyecto; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
 BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 # Usa este compilador y no otro que haya instalado en la cuenta.
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
-for p in motor visor; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+for p in motor visor versiones proyecto; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
 cp -r "$AQUI/visor/gpu" "$BLOOD_DIR/apps/visor/"
 cd "$BLOOD_DIR"
 case "$1" in
-  revisar) "$BLOOD" check --all-errors apps/motor/ apps/visor/ ;;
-  probar) "$BLOOD" test apps/motor/ apps/visor/ ;;
+  revisar) "$BLOOD" check --all-errors apps/motor/ apps/visor/ apps/versiones/ apps/proyecto/ ;;
+  probar) "$BLOOD" test apps/motor/ apps/visor/ apps/versiones/ apps/proyecto/ ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   ventana)
     SALIDA="$(ruta "$AQUI")/salida/formir3d$(case "$BLOOD" in *.exe) echo .exe ;; esac)"
