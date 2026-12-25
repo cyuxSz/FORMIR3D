@@ -1,0 +1,86 @@
+/// Lee un proyecto, cambia medidas si se piden y guarda STL, 3MF, GLB o una imagen. Solo lee datos: no ejecuta nada del archivo.
+namespace orden
+
+const USO: str = "Uso: formir proyecto.formir [pieza.stl|.3mf|.glb|.png ...] [--pieza nombre] [--medida paso.medida=valor ...]\nSin archivos de salida, solo revisa el proyecto y dice cuánto mide cada pieza."
+/// Un proyecto es texto escrito por una persona o por la app; nada razonable pesa más.
+const TOPE: u64 = 16777216
+const ANCHO: u64 = 1600
+const ALTO: u64 = 1200
+
+/// Lo que se le dice a la persona y cómo termina: 0 bien, 1 algo falló, 2 no se entendió la orden.
+pub struct Salida { pub codigo: u8, pub texto: str }
+
+priv fn fmt(v: f64) -> str { std.text.fmt_f64_fixed(v, 2) }
+
+priv fn imagen(m: motor.Mesh) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    let s = visor.dibujo.Solid.of(m)
+    let o = visor.dibujo.Picture {}
+    o.draw(s, visor.dibujo.Orbit {}.fit(s, ANCHO.to_f32(), ALTO.to_f32()), ANCHO, ALTO, visor.tema.Look {}, 2.0)
+    o.to_rgba()
+    image.png_encode(image.Image { w: ANCHO.to_u32(), h: ALTO.to_u32(), pixels: o.bytes.clone() })?
+}
+
+/// Guarda solo si todo salió bien: si una medida no sirve no queda ningún archivo a medias.
+pub fn correr(args: Vec<str>) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
+    let entrada = ""
+    let salidas: Vec<str> = []
+    let medidas: Vec<str> = []
+    let sola = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--medida" || a == "--pieza" {
+            i += 1
+            if i >= args.len() { return Salida { codigo: 2, texto: "Falta el valor de $a.\n$USO" } }
+            if a == "--medida" { medidas.push(args[i].clone()) } else { sola = args[i].clone() }
+        } else if std.text.starts_with(a, "--") { return Salida { codigo: 2, texto: "No conozco $a.\n$USO" }
+        } else if entrada.len == 0 { entrada = a.clone() } else {
+            let low = std.text.ascii_lower_str(a)
+            let known = false
+            for end in [".stl", ".3mf", ".glb", ".png"] { if std.text.ends_with(low, end) { known = true } }
+            if !known { return Salida { codigo: 2, texto: "$a: la salida debe terminar en .stl, .3mf, .glb o .png" } }
+            salidas.push(a.clone())
+        }
+        i += 1
+    }
+    if entrada.len == 0 { return Salida { codigo: 2, texto: USO.clone() } }
+    try {
+        if std.sys.Fs.stat(entrada)?.len > TOPE { return Salida { codigo: 1, texto: "$entrada: es demasiado grande para ser un proyecto" } }
+        let p = proyecto.historia.abrir(entrada)?
+        for m in medidas { p.ajustar(m)? }
+        let m = motor.Mesh.new()
+        let out = ""
+        let found = false
+        for a in p.piezas {
+            if sola.len > 0 && a.nombre != sola { continue }
+            found = true
+            let one = a.malla()?
+            let (lo, hi) = one.bounds()
+            let size = hi.sub(lo)
+            out.push("${a.nombre}: ${fmt(size.x)} × ${fmt(size.y)} × ${fmt(size.z)} mm, ${fmt(one.volume() / 1000.0)} cm³\n")
+            if sola.len == 0 { one.move_by(motor.v3(a.x, a.y, a.z)) }
+            m.append(one)
+        }
+        if !found { return Salida { codigo: 1, texto: if sola.len > 0 { "$entrada: no hay una pieza «$sola»" } else { "$entrada: el proyecto no tiene piezas" } } }
+        let listos: Vec<Vec<u8>> = []
+        for s in salidas { listos.push(if std.text.ends_with(std.text.ascii_lower_str(s), ".png") { imagen(m)? } else { visor.encoded(m, s)? }) }
+        for k in 0..salidas.len() {
+            std.sys.Fs.write_atomic(salidas[k], listos[k].view_of())?
+            out.push("Guardado ${salidas[k]}\n")
+        }
+        Salida { codigo: 0, texto: out }
+    } catch {
+        std.sys.IoError { kind, path } => Salida { codigo: 1, texto: "$path: ${if path == entrada && kind is .NotFound { "ese archivo no existe" } else { visor.reason(kind) }}" },
+        proyecto.Falla f => Salida { codigo: 1, texto: "$entrada: ${f.texto()}" },
+        motor.CutError e => Salida { codigo: 1, texto: "$entrada: ${e.text()}" },
+        _ => Salida { codigo: 1, texto: "$entrada: no se pudo crear la imagen" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let s = correr(std.os.args())
+        if s.codigo == 0 { let _ = try std.os.print(s.texto) } else { let _ = try std.os.eprint("${s.texto}\n") }
+        s.codigo
+    }
+}

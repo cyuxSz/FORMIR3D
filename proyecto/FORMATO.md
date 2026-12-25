@@ -1,0 +1,76 @@
+# El archivo `.formir`
+
+Un proyecto es un texto JSON en UTF-8. Lo puede escribir la app, una persona u otro programa. Solo lleva datos: FORMIR3D nunca
+ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z apunta hacia arriba.
+
+```json
+{
+  "formato": 1,
+  "piezas": [
+    {
+      "nombre": "Placa",
+      "pasos": [
+        { "nombre": "base", "tipo": "caja", "medidas": { "ancho": 60, "fondo": 40, "alto": 5 } },
+        { "nombre": "agujero", "tipo": "cilindro", "modo": "quitar", "medidas": { "diametro": 6, "alto": 7 }, "x": 20, "z": -1 }
+      ]
+    }
+  ]
+}
+```
+
+## Proyecto
+
+| Campo | Qué es |
+|---|---|
+| `formato` | Siempre `1`. Obligatorio |
+| `piezas` | Lista de piezas. Obligatorio |
+| `siguiente` | Próximo id libre. Lo lleva la app; a mano se omite |
+
+## Pieza
+
+| Campo | Qué es |
+|---|---|
+| `nombre` | Obligatorio |
+| `pasos` | Lista de pasos, en orden. El primero debe `unir` |
+| `x`, `y`, `z` | Dónde va en el proyecto. 0 si se omite |
+| `id` | Número que no se repite en todo el proyecto. Si se omite, la app pone uno |
+
+## Paso
+
+Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
+
+| Campo | Qué es |
+|---|---|
+| `tipo` | Uno de la tabla de abajo. Obligatorio |
+| `medidas` | Todas las de su tipo y ninguna más, en cualquier orden. Mayores que 0 y hasta 1,000,000 |
+| `modo` | `unir` (si se omite), `quitar` o `cruzar`, que deja solo lo común |
+| `x`, `y`, `z` | El centro de su base. 0 si se omite; pueden ser negativos |
+| `nombre` | Para encontrarlo y cambiarle medidas. Conviene que no se repita |
+| `id` | Como en la pieza |
+
+| Tipo | Medidas |
+|---|---|
+| `caja` | `ancho` (X), `fondo` (Y), `alto` (Z) |
+| `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
+| `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
+
+## Consejos
+
+- Para hacer un agujero, el cuerpo que quita debe salir un poco por los dos lados: con una placa de 5, un cilindro de alto 7 que
+  empieza en `z` -1.
+- Dos cuerpos que se unen deben compartir volumen, no solo tocarse.
+- Un campo mal escrito se rechaza y se dice cuál fue, para que un error de dedo no pase en silencio.
+
+## Construirlo sin ventana
+
+```sh
+./construir.sh orden                                   # crea ./salida/formir
+./salida/formir ejemplos/placa.formir                  # revisa y dice cuánto mide
+./salida/formir ejemplos/placa.formir placa.stl placa.png
+./salida/formir ejemplos/caja.formir tapa.3mf --pieza Tapa
+./salida/formir ejemplos/placa.formir ancha.glb --medida base.ancho=80 --medida "agujero derecho.diametro=8"
+```
+
+`--medida` cambia una medida o una posición solo en esa salida; el archivo no se toca. El paso se nombra por su nombre o su `id`; si
+dos piezas tienen un paso que se llama igual, escribe antes la pieza: `Tapa/borde.alto=4`. Si algo no sirve, dice en qué paso y
+medida, termina con código 1 y no guarda ningún archivo.

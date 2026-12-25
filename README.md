@@ -83,7 +83,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
 - `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
   anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana todavía no
-  lo usa. `versiones/` es el historial en disco y no sabe qué guarda.
+  lo usa. El formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
+- `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -95,6 +96,8 @@ Python, con el comando `python` disponible.
 ./construir.sh revisar    # revisa el código
 ./construir.sh probar     # pruebas del motor
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
+./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
+./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
