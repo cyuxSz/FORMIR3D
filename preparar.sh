@@ -2,16 +2,16 @@
 # Descarga Blood en la versión exacta que usa la app, comprueba su huella y aplica los parches de `parches/`.
 # Uso: ./preparar.sh   (queda en BLOOD_DIR o, si no se indica, en blood/)
 set -e
-VERSION=0.0.22
-COMMIT=0d07ddcf89721ce27cff19f8a346029fc0f28937
+VERSION=0.0.23
+COMMIT=f3fc22cb0beab5bef698feaf274a7d472deb61af
 ORIGEN=https://github.com/anomalyco/blood
 AQUI="$(cd "$(dirname "$0")" && pwd)"
 DESTINO="${BLOOD_DIR:-$AQUI/blood}"
 falla() { echo "preparar: $*" >&2; exit 1; }
 
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) PAQUETE=blood-$VERSION-linux-x86_64.tar.gz HUELLA=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
-  MINGW*-x86_64 | MSYS*-x86_64) PAQUETE=blood-$VERSION-windows-x86_64.zip HUELLA=52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff ;;
+  Linux-x86_64) PAQUETE=blood-$VERSION-linux-x86_64.tar.gz HUELLA=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;
+  MINGW*-x86_64 | MSYS*-x86_64) PAQUETE=blood-$VERSION-windows-x86_64.zip HUELLA=5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc ;;
   *) falla "no hay un paquete fijado para $(uname -s) $(uname -m)" ;;
 esac
 PARCHES="$(cat "$AQUI"/parches/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)"

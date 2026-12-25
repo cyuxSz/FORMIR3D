@@ -1,6 +1,6 @@
 // Dibuja la vista 3D con Direct3D 12 en una textura que la ventana muestra tal cual, sin copiarla por la RAM.
 // Usa el dispositivo y la cola de la ventana. Lo que se acuerda con ella está en `ui_gpu_bind_external_texture`
-// (parches/0.0.22-7-textura-propia.patch). Fuera de Windows no hace nada y lo dice.
+// (parches/0.0.23-7-textura-propia.patch). Fuera de Windows no hace nada y lo dice.
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
