@@ -14,7 +14,7 @@ cbuffer Sheet : register(b0) {
     float3 mid;   float step_mm;
     float fade_near; float fade_far; float shade_alpha; float shade_side;
     float3 shade; float has_shade;  // Esquina de la sombra y lo que mide un cuadro.
-    float4 sun_dir;
+    float3 sun_dir; float inside;   // 1 si alguna cara puede cruzar el plano cercano.
     float4 sun; float4 fill; float4 sky; float4 ground;
     float4 body; float4 back; float4 ink; float4 grid; float4 strong; float4 axis_x; float4 axis_y; // De 0 a 255.
     uint4 counts;                   // Aristas marcadas y dónde empiezan las normales de las caras.
@@ -41,13 +41,13 @@ float2 spot(float3 v) {
 float2 to_clip(float2 px) { return float2(px.x / size.x * 2.0 - 1.0, 1.0 - px.y / size.y * 2.0); }
 
 float3 lit(float3 n) {
-    float s = max(dot(n, sun_dir.xyz), 0.0);
+    float s = max(dot(n, sun_dir), 0.0);
     float f = max(dot(n, float3(0.82, 0.52, 0.24)), 0.0);
     float u = n.z * 0.5 + 0.5;
     return clamp(body.rgb * (ground.rgb + (sky.rgb - ground.rgb) * u + sun.rgb * s + fill.rgb * f) + 14.0 * s, 0.0, 255.0);
 }
 
-struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; };
+struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float cut : CUT; };
 
 [RootSignature(RAIZ)]
 Face cara_vs(uint id : SV_VertexID) {
@@ -57,11 +57,17 @@ Face cara_vs(uint id : SV_VertexID) {
     // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
     float2 xy = v.z < near_z ? float2(v.x * lens * 2.0 / size.x, v.y * lens * 2.0 / size.y) : to_clip(spot(v)) * v.z;
     o.pos = float4(xy, v.z - near_z, v.z);
-    o.color = lit(normal_at(c.y));
+    o.color = o.real = lit(normal_at(c.y));
+    o.cut = 0.0;
+    // Parejo en pantalla no significa nada para una esquina detrás de la cámara: ahí la luz se reparte según la distancia.
+    if (inside > 0.0) {
+        uint t = id / 3 * 3;
+        for (uint k = 0; k < 3; k++) if (see(point_at(corners.Load((t + k) * 8))).z < near_z) o.cut = 1.0;
+    }
     return o;
 }
 [RootSignature(RAIZ)]
-float4 cara_ps(Face i) : SV_Target { return float4(floor(clamp(i.color, 0.0, 255.0)) / 255.0, 1.0); }
+float4 cara_ps(Face i) : SV_Target { return float4(floor(clamp(i.cut > 0.0 ? i.real : i.color, 0.0, 255.0)) / 255.0, 1.0); }
 
 struct Stroke { float4 pos : SV_Position; noperspective float off : OFF; };
 
