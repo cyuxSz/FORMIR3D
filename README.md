@@ -43,7 +43,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 | `2` `4` `6` `8` | Gira 15° |
 | `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
-| `Ctrl+S` | Guarda en STL o 3MF |
+| `Ctrl+S` | Guarda en STL, 3MF o GLB |
 
 Para abrir en una pieza (1 a 17) y una vista (`frente`, `derecha` o `arriba`):
 
