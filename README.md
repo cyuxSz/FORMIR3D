@@ -81,6 +81,9 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   envío. Elegir y medir también distinguen de qué copia es cada cara.
 - Lo transparente se junta por píxel, se ordena de cerca a lejos y se mezcla sobre lo opaco: el orden de las piezas no cambia la
   imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
+- `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
+  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana todavía no
+  lo usa. `versiones/` es el historial en disco y no sabe qué guarda.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
