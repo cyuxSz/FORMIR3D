@@ -30,30 +30,80 @@ test "un proyecto se guarda en texto, se abre igual y construye sus mallas" {
     assert p.piezas[1].malla()?.volume() > 5000.0
 }
 
-test "un archivo que no sirve se rechaza con su motivo" {
+test "un archivo que no sirve se rechaza y dice dónde" {
     let p = placa()?
-    assert mala("") == .Some(.NoEsProyecto) && mala("hola") == .Some(.NoEsProyecto) && mala("{}") == .Some(.NoEsProyecto)
+    for bad in ["", "hola", "{}", "[]", "{\"formato\":0,\"piezas\":[]}"] { assert mala(bad) is .Some(.NoEsProyecto { .. }) }
     let t = p.a_texto()
     for i in 0..t.len { if (t.byte(i) & 192u8) != 128u8 { assert !mala(t[0..i].clone()).is_none() } }
     p.formato = 99
     assert mala(p.a_texto()) == .Some(.MuyNuevo)
+    assert mala("{\"formato\":2,\"piezas\":[],\"algo nuevo\":[1]}") == .Some(.MuyNuevo)
     p.formato = proyecto.FORMATO
-    p.siguiente = 3
-    assert mala(p.a_texto()) == .Some(.NoEsProyecto)
-    p.siguiente = 9
     p.piezas[1].id = 2
-    assert mala(p.a_texto()) == .Some(.NoEsProyecto)
+    assert por(p.a_texto()) == "el id 2 se repite"
     p.piezas[1].id = 4
-    assert mala(p.a_texto()).is_none()
     p.piezas[0].pasos[0].medidas[1].valor = -3.0
-    assert mala(p.a_texto()) == .Some(.PasoMalo)
+    assert por(p.a_texto()) == "Placa, paso 1: «fondo» vale -3 y debe ser mayor que 0 y hasta 1000000 mm"
     p.piezas[0].pasos[0].medidas[1].valor = 40.0
-    p.piezas[0].pasos[0].tipo = "esfera"
-    assert mala(p.a_texto()) == .Some(.PasoMalo)
+    p.piezas[0].pasos[1].nombre = "agujero"
+    p.piezas[0].pasos[1].tipo = "esfera"
+    assert por(p.a_texto()) == "Placa, paso 2 (agujero): no hay un tipo «esfera»; hay caja, caja redondeada, cilindro"
     let q = placa()?
-    assert try { q.medir(1, 2, "ancho", 0.0)?; false } catch { f => f == .PasoMalo }
-    assert try { q.medir(1, 2, "radio", 1.0)?; false } catch { f => f == .NoEsta }
+    assert try { q.medir(1, 2, "ancho", 0.0)?; false } catch { f => f is .PasoMalo { .. } }
+    assert try { q.medir(1, 2, "radio", 1.0)?; false } catch { f => f is .NoEsta { .. } }
     assert q == placa()?
+}
+
+const A_MANO: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Placa\", \"pasos\": [\n  { \"nombre\": \"base\", \"tipo\": \"caja\", \"medidas\": { \"alto\": 5, \"ancho\": 60, \"fondo\": 40 } },\n  { \"nombre\": \"agujero\", \"tipo\": \"cilindro\", \"modo\": \"quitar\", \"medidas\": { \"diametro\": 6, \"alto\": 7 }, \"x\": 20, \"z\": -1 }\n] }] }"
+
+priv fn por(texto: str) -> str { if mala(texto) is .Some(f) { f.texto() } else { "" } }
+priv fn cambiado(de: str, a: str) -> str { por(std.text.replace(A_MANO, de, a)) }
+
+test "un proyecto escrito a mano no necesita ids ni un orden, y los errores dicen paso y medida" {
+    let p = proyecto.de_texto(A_MANO)?
+    assert p.piezas[0].id == 1 && p.piezas[0].pasos[0].id == 2 && p.piezas[0].pasos[1].id == 3 && p.siguiente == 4
+    assert p.piezas[0].malla()?.volume() == placa()?.piezas[0].malla()?.volume()
+    // Escrito y vuelto a leer es lo mismo, y da siempre el mismo texto.
+    assert proyecto.de_texto(p.a_texto())? == p && proyecto.de_texto(p.a_texto())?.a_texto() == p.a_texto()
+    assert cambiado("\"diametro\": 6, ", "") == "Placa, paso 2 (agujero): falta la medida «diametro» de cilindro"
+    assert cambiado("\"diametro\": 6", "\"diametro\": 6, \"largo\": 2") == "Placa, paso 2 (agujero): «largo» no es una medida de cilindro; lleva diametro, alto"
+    assert cambiado("quitar", "restar") == "Placa, paso 2 (agujero): no hay un modo «restar»; hay unir, quitar, cruzar"
+    assert std.text.starts_with(cambiado("\"ancho\": 60", "\"ancho\": \"60\""), "renglón 2, ")
+    assert std.text.contains(cambiado("\"x\": 20", "\"xx\": 20"), "«xx»")
+}
+
+test "una medida se cambia con un texto" {
+    let p = proyecto.de_texto(A_MANO)?
+    p.ajustar("agujero.diametro=8")?
+    p.ajustar("2.ancho=80.5")?
+    p.ajustar("Placa/agujero.x=-10")?
+    assert p.piezas[0].pasos[1].medidas[0].valor == 8.0 && p.piezas[0].pasos[0].medidas[0].valor == 80.5 && p.piezas[0].pasos[1].x == -10.0
+    let was = p.a_texto()
+    for (orden, dice) in [("agujero.radio=3", "Placa, paso 2 (agujero): «radio» no es una medida de cilindro; lleva diametro, alto, x, y, z"),
+        ("agujero.diametro=0", "Placa, paso 2 (agujero): «diametro» vale 0 y debe ser mayor que 0 y hasta 1000000 mm"),
+        ("tapa.alto=3", "no hay un paso «tapa»"), ("Caja/agujero.x=3", "no hay un paso «agujero» en una pieza «Caja»")] {
+        assert try { p.ajustar(orden)?; "" } catch { f => f.texto() } == dice
+    }
+    for bad in ["", "=", "agujero", "agujero.diametro", "agujero=3", "agujero.diametro=", "agujero.diametro=ocho", "agujero.diametro=NaN"] {
+        assert try { p.ajustar(bad)?; false } catch { f => f is .NoEsta { .. } }
+    }
+    let _ = p.pieza("Otra")
+    let _ = p.paso(4, "caja", .Unir, [1.0, 1.0, 1.0], O)?
+    p.piezas[1].pasos[0].nombre = "agujero"
+    assert try { p.ajustar("agujero.alto=9")?; false } catch { f => std.text.starts_with(f.texto(), "hay 2 pasos") }
+    p.ajustar("Otra/agujero.alto=9")?
+    p.piezas.truncate(1)
+    p.siguiente = 4
+    assert p.a_texto() == was
+}
+
+test "lo que no da una pieza dice en qué paso" {
+    let p = proyecto.de_texto(A_MANO)?
+    p.piezas[0].pasos[1] = proyecto.Paso { id: 3, nombre: "todo", tipo: "caja", modo: "quitar", medidas: [proyecto.Medida { nombre: "ancho", valor: 90.0 }, proyecto.Medida { nombre: "fondo", valor: 90.0 }, proyecto.Medida { nombre: "alto", valor: 90.0 }], z: -9.0 }
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Placa, paso 2 (todo): después de este paso no queda pieza"
+    p.piezas[0].pasos[0].modo = "quitar"
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Placa, paso 1 (base): el primer paso debe ser unir"
+    assert try { let _ = proyecto.Proyecto.nuevo().malla()?; false } catch { f => f is .NoSale { .. } }
 }
 
 test "comparar dice qué piezas, pasos y medidas cambiaron" {
