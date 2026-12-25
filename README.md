@@ -43,7 +43,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 | `2` `4` `6` `8` | Gira 15° |
 | `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
-| `Ctrl+S` | Guarda en STL o 3MF |
+| `Ctrl+S` | Guarda en STL, 3MF o GLB |
 
 Para abrir en una pieza (1 a 17) y una vista (`frente`, `derecha` o `arriba`):
 
@@ -80,6 +80,7 @@ Python, con el comando `python` disponible.
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
+./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
 ```
 
 La primera vez, `preparar.sh` descarga Blood 0.0.22 a `blood/`, comprueba que sea exactamente la versión esperada y le
