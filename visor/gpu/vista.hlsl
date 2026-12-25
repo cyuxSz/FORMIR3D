@@ -1,7 +1,7 @@
 // La vista 3D en la tarjeta gráfica. Las cuentas son las de visor/dibujo.blood, para que las dos imágenes salgan iguales.
 // Tras cambiar este archivo: sh visor/gpu/generar.sh
 
-#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6)"
+#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7)"
 
 // El mismo orden que `Solid.sheet` en visor/dibujo.blood; `counts` lo llena gpu.c.
 cbuffer Sheet : register(b0) {
@@ -18,9 +18,10 @@ cbuffer Sheet : register(b0) {
     float4 sun; float4 fill; float4 sky; float4 ground;
     float4 body; float4 back; float4 ink; float4 grid; float4 strong; float4 axis_x; float4 axis_y; // De 0 a 255.
     float4 marks[3]; float4 marked; // Color y fuerza de las caras resaltadas, y cuáles son.
+    float4 marked_on;               // En qué copia está cada una.
     float4 cut;                     // Plano de corte: hacia dónde quita y desde dónde.
     float4 cap; float4 hatch;       // Color de la tapa y de sus rayas; `a` dice cada cuánto van y cuánto miden.
-    uint4 counts;                   // Aristas marcadas y dónde empiezan las normales de las caras.
+    uint4 counts;                   // Aristas marcadas, dónde empiezan las normales de las caras y aristas de los dos tipos.
 };
 ByteAddressBuffer pts : register(t0);
 ByteAddressBuffer normals : register(t1);
@@ -30,8 +31,25 @@ ByteAddressBuffer turns : register(t4);
 ByteAddressBuffer cover : register(t5);
 ByteAddressBuffer skin : register(t6);
 
-float3 point_at(uint i) { return asfloat(pts.Load3(i * 12)); }
-float3 normal_at(uint i) { return asfloat(normals.Load3(i * 12)); }
+ByteAddressBuffer places : register(t7);
+
+// Dónde va la copia `k`: tres renglones con un giro y lo que se mueve.
+struct Seat { float4 x, y, z; };
+Seat seat_at(uint k) {
+    Seat s;
+    s.x = asfloat(places.Load4(k * 48));
+    s.y = asfloat(places.Load4(k * 48 + 16));
+    s.z = asfloat(places.Load4(k * 48 + 32));
+    return s;
+}
+float3 point_at(Seat s, uint i) {
+    float3 p = asfloat(pts.Load3(i * 12));
+    return float3(dot(s.x.xyz, p) + s.x.w, dot(s.y.xyz, p) + s.y.w, dot(s.z.xyz, p) + s.z.w);
+}
+float3 normal_at(Seat s, uint i) {
+    float3 n = asfloat(normals.Load3(i * 12));
+    return float3(dot(s.x.xyz, n), dot(s.y.xyz, n), dot(s.z.xyz, n));
+}
 
 // Desde la cámara: a la derecha, hacia arriba y hacia adelante.
 float3 see(float3 p) {
@@ -54,26 +72,27 @@ float3 lit(float3 n) {
 struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float split : SPLIT; float keep : SV_ClipDistance0; };
 
 [RootSignature(RAIZ)]
-Face cara_vs(uint id : SV_VertexID) {
+Face cara_vs(uint id : SV_VertexID, uint copy : SV_InstanceID) {
+    Seat s = seat_at(copy);
     uint2 c = corners.Load2(id * 8);
-    float3 p = point_at(c.x), v = see(p);
+    float3 p = point_at(s, c.x), v = see(p);
     Face o;
     // La tarjeta recorta lo que da negativo.
     o.keep = cut.w - dot(p, cut.xyz);
     // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
     float2 xy = v.z < near_z ? float2(v.x * lens * 2.0 / size.x, v.y * lens * 2.0 / size.y) : to_clip(spot(v)) * v.z;
     o.pos = float4(xy, v.z - near_z, v.z);
-    float3 l = lit(normal_at(c.y));
+    float3 l = lit(normal_at(s, c.y));
     if (any(marked.xyz >= 0.0)) {
         float own = (float)skin.Load(id / 3 * 4);
-        for (uint j = 0; j < 3; j++) if (marked[j] == own) { l += (marks[j].rgb - l) * marks[j].a; break; }
+        for (uint j = 0; j < 3; j++) if (marked[j] == own && marked_on[j] == (float)copy) { l += (marks[j].rgb - l) * marks[j].a; break; }
     }
     o.color = o.real = l;
     o.split = 0.0;
     // Parejo en pantalla no significa nada para una esquina detrás de la cámara: ahí la luz se reparte según la distancia.
     if (inside > 0.0) {
         uint t = id / 3 * 3;
-        for (uint k = 0; k < 3; k++) if (see(point_at(corners.Load((t + k) * 8))).z < near_z) o.split = 1.0;
+        for (uint k = 0; k < 3; k++) if (see(point_at(s, corners.Load((t + k) * 8))).z < near_z) o.split = 1.0;
     }
     return o;
 }
@@ -98,10 +117,12 @@ Stroke linea_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {
     o.pos = float4(2.0, 2.0, 0.0, 1.0);
     o.off = 0.0;
     float3 a, b;
+    Seat s = seat_at(n / counts.z);
+    n %= counts.z;
     if (n < counts.x) {
         uint2 e = lines.Load2(n * 8);
-        a = point_at(e.x);
-        b = point_at(e.y);
+        a = point_at(s, e.x);
+        b = point_at(s, e.y);
         if (!trim(a, b)) return o;
         a = see(a);
         b = see(b);
@@ -113,11 +134,11 @@ Stroke linea_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {
     } else {
         // Arista suave: solo si una cara mira a la cámara y la otra no.
         uint4 e = turns.Load4((n - counts.x) * 16);
-        float3 p = point_at(e.x);
+        float3 p = point_at(s, e.x);
         float3 ray = from - p;
-        if ((dot(normal_at(counts.y + e.z), ray) > 0.0) == (dot(normal_at(counts.y + e.w), ray) > 0.0)) return o;
+        if ((dot(normal_at(s, counts.y + e.z), ray) > 0.0) == (dot(normal_at(s, counts.y + e.w), ray) > 0.0)) return o;
         a = p;
-        b = point_at(e.y);
+        b = point_at(s, e.y);
         if (see(a).z < near_z || see(b).z < near_z || !trim(a, b)) return o;
         a = see(a);
         b = see(b);

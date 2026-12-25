@@ -28,7 +28,24 @@ priv fn Cut.on(c: Cut) -> bool { c.n.dot(c.n) > 0.0 }
 /// Sombra de la pieza sobre el suelo, vista desde arriba: cuadros de `cell` milímetros con 255 donde no llega el sol.
 priv struct Shade { x: f32 = 0.0, y: f32 = 0.0, cell: f32 = 1.0, cover: Vec<u8> = [] }
 
+/// Dónde va una copia de la pieza: hacia dónde quedan sus tres ejes y su origen. Solo gira y mueve; no estira.
+@derive(Copy, Eq)
+pub struct Place { pub u: motor.V3 = motor.V3 { x: 1.0, y: 0.0, z: 0.0 }, pub v: motor.V3 = motor.V3 { x: 0.0, y: 1.0, z: 0.0 }, pub w: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 1.0 }, pub o: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+pub fn Place.turn(k: Place, d: motor.V3) -> motor.V3 { k.u.mul(d.x).add(k.v.mul(d.y)).add(k.w.mul(d.z)) }
+pub fn Place.point(k: Place, p: motor.V3) -> motor.V3 { k.o.add(k.turn(p)) }
+
+/// Lo mismo con la precisión del dibujo, por renglones.
+@derive(Copy)
+priv struct Seat { x: F3, y: F3, z: F3, o: F3 }
+priv fn Seat.of(k: Place) -> Seat { Seat { x: narrow(motor.v3(k.u.x, k.v.x, k.w.x)), y: narrow(motor.v3(k.u.y, k.v.y, k.w.y)), z: narrow(motor.v3(k.u.z, k.v.z, k.w.z)), o: narrow(k.o) } }
+@inline
+priv fn Seat.turn(k: Seat, d: F3) -> F3 { f3(k.x.dot(d), k.y.dot(d), k.z.dot(d)) }
+@inline
+priv fn Seat.point(k: Seat, p: F3) -> F3 { let d = k.turn(p); f3(d.x + k.o.x, d.y + k.o.y, d.z + k.o.z) }
+
 /// La malla lista para dibujar: triángulos, luces y las aristas que se marcan.
+/// Se guarda una vez aunque se repita; `center`, `half`, `radius` y la sombra son de todas las copias juntas.
 pub struct Solid {
     pub pts: Vec<F3> = []
     normals: Vec<F3> = []
@@ -48,22 +65,23 @@ pub struct Solid {
     /// Caras resaltadas. Si una se repite, manda la primera.
     pub marks: [Mark; 3] = [Mark {}, Mark {}, Mark {}]
     pub cut: Cut = Cut {}
+    pub places: Vec<Place> = [Place {}]
 }
 
-/// Una cara de `skin` teñida: con qué color y qué tanto, de 0 a 1.
+/// Una cara de `skin` teñida en una de las copias: con qué color y qué tanto, de 0 a 1.
 @derive(Copy, Eq)
-pub struct Mark { pub face: u32 = NONE, pub ink: u32 = 0u32, pub part: f32 = 0.0 }
+pub struct Mark { pub face: u32 = NONE, pub copy: u32 = 0u32, pub ink: u32 = 0u32, pub part: f32 = 0.0 }
 
 pub fn Solid.triangle(s: Solid, i: u64) -> (F3, F3, F3) {
     (s.pts[s.corners[i * 3].p.to_u64()], s.pts[s.corners[i * 3 + 1].p.to_u64()], s.pts[s.corners[i * 3 + 2].p.to_u64()])
 }
 
-/// La luz de las esquinas del triángulo `i`, teñida si su cara está resaltada.
-priv fn Solid.tint(s: Solid, i: u64, l: [F3; 3]) -> [F3; 3] {
+/// La luz de las esquinas del triángulo `i` de una copia, teñida si su cara está resaltada.
+priv fn Solid.tint(s: Solid, copy: u64, i: u64, l: [F3; 3]) -> [F3; 3] {
     if s.skin.len() == 0 { return l }
     let own = s.skin[i]
     for m in s.marks {
-        if m.face != own { continue }
+        if m.face != own || m.copy.to_u64() != copy { continue }
         let ink = parts(m.ink)
         let out = l
         for k in 0..3u64 { out[k] = f3(l[k].x + (ink[0] - l[k].x) * m.part, l[k].y + (ink[1] - l[k].y) * m.part, l[k].z + (ink[2] - l[k].z) * m.part) }
@@ -84,7 +102,39 @@ priv fn F3.only(a: F3, axis: u64) -> F3 { f3(if axis == 0 { a.x } else { 0.0 }, 
 /// Altura del suelo: donde se apoya la pieza.
 pub fn Solid.floor(s: Solid) -> f32 { s.center.z - s.half.z }
 
+/// Triángulos de una copia.
 pub fn Solid.triangles(s: Solid) -> u64 { s.corners.len() / 3 }
+
+/// Repite la pieza en cada lugar.
+pub fn Solid.repeat(mut s: Solid, move places: Vec<Place>) {
+    s.places = move places
+    let lo = f3(NEVER, NEVER, NEVER)
+    let hi = f3(0.0 - NEVER, 0.0 - NEVER, 0.0 - NEVER)
+    for k in s.places {
+        let seat = Seat.of(k)
+        for p in s.pts {
+            let q = seat.point(p)
+            lo = f3(std.f32.min(lo.x, q.x), std.f32.min(lo.y, q.y), std.f32.min(lo.z, q.z))
+            hi = f3(std.f32.max(hi.x, q.x), std.f32.max(hi.y, q.y), std.f32.max(hi.z, q.z))
+        }
+    }
+    if !(hi.x >= lo.x) { return }
+    s.center = mix(lo, hi, 0.5)
+    s.half = f3((hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5, (hi.z - lo.z) * 0.5)
+    let r = std.f32.sqrt(s.half.dot(s.half))
+    s.radius = if r > 0.0 { r } else { 1.0 }
+    s.shade = cast(s)
+}
+
+/// Los lugares como los lee la tarjeta: tres renglones de cuatro números por copia.
+pub fn Solid.seats(s: Solid) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for k in s.places {
+        let a = Seat.of(k)
+        for v in [a.x.x, a.x.y, a.x.z, a.o.x, a.y.x, a.y.y, a.y.z, a.o.y, a.z.x, a.z.y, a.z.z, a.o.z] { out.push(v) }
+    }
+    out
+}
 
 pub fn Solid.of(m: motor.Mesh) -> Solid {
     let s = Solid {}
@@ -138,12 +188,16 @@ priv fn cast(s: Solid) -> Shade {
     let y0 = NEVER
     let x1 = 0.0 - NEVER
     let y1 = 0.0 - NEVER
-    for p in s.pts {
-        let up = p.z - floor
-        let q = f3(p.x - kx * up, p.y - ky * up, 0.0)
-        x0 = std.f32.min(x0, q.x); x1 = std.f32.max(x1, q.x)
-        y0 = std.f32.min(y0, q.y); y1 = std.f32.max(y1, q.y)
-        at.push(q)
+    for k in s.places {
+        let seat = Seat.of(k)
+        for o in s.pts {
+            let p = seat.point(o)
+            let up = p.z - floor
+            let q = f3(p.x - kx * up, p.y - ky * up, 0.0)
+            x0 = std.f32.min(x0, q.x); x1 = std.f32.max(x1, q.x)
+            y0 = std.f32.min(y0, q.y); y1 = std.f32.max(y1, q.y)
+            at.push(q)
+        }
     }
     let wide = std.f32.max(x1 - x0, y1 - y0)
     if !(wide > 0.0) { return Shade {} }
@@ -153,9 +207,11 @@ priv fn cast(s: Solid) -> Shade {
     let hard = std.Vec.filled<u8>(SIDE * SIDE, 0u8)
     for i in 0..at.len() { at[i] = f3((at[i].x - out.x) / cell, (at[i].y - out.y) / cell, 0.0) }
     let t: u64 = 0
-    while t < s.corners.len() {
-        let v: [F3; 3] = [at[s.corners[t].p.to_u64()], at[s.corners[t + 1].p.to_u64()], at[s.corners[t + 2].p.to_u64()]]
+    let base: u64 = 0
+    while base < at.len() {
+        let v: [F3; 3] = [at[base + s.corners[t].p.to_u64()], at[base + s.corners[t + 1].p.to_u64()], at[base + s.corners[t + 2].p.to_u64()]]
         t += 3
+        if t == s.corners.len() { t = 0; base += s.pts.len() }
         // Vista desde el sol, una cara iluminada gira en sentido antihorario. Las demás repetirían la misma sombra.
         if (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[1].y - v[0].y) * (v[2].x - v[0].x) <= 0.0 { continue }
         let low = std.f32.min(v[0].y, std.f32.min(v[1].y, v[2].y))
@@ -550,12 +606,18 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     if o.bytes.len() != w * h * 4 { o.bytes = std.Vec.filled<u8>(w * h * 4, 0u8) }
     let eye = Eye.of(s, cam, w.to_f32(), h.to_f32())
     o.spots.clear()
-    for p in s.pts { o.spots.push(eye.spot(eye.see(p))) }
+    let np = s.pts.len()
+    let nn = s.normals.len()
+    let whole = s.corners.len() / 3
+    let edges = s.lines.len() / 2
+    let seats: Vec<Seat> = []
+    for k in s.places { seats.push(Seat.of(k)) }
+    for k in seats { for p in s.pts { o.spots.push(eye.spot(eye.see(k.point(p)))) } }
     let slice = Slice.of(eye, s.cut)
     o.over.clear()
-    if slice.on { for p in s.pts { o.over.push(s.cut.over(p)) } }
+    if slice.on { for k in seats { for p in s.pts { o.over.push(s.cut.over(k.point(p))) } } }
     o.light.clear()
-    for n in s.normals { o.light.push(lit(n, look)) }
+    for k in seats { for n in s.normals { o.light.push(lit(k.turn(n), look)) } }
     let rows = 8
     let bands = (h - 1) / rows + 1
     o.cuts.clear()
@@ -563,23 +625,30 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     o.faces.first.clear()
     o.faces.last.clear()
     let t: u64 = 0
-    while t < s.corners.len() {
-        let a = o.spots[s.corners[t].p.to_u64()]
-        let b = o.spots[s.corners[t + 1].p.to_u64()]
-        let c = o.spots[s.corners[t + 2].p.to_u64()]
-        // Lo que mira hacia atrás no se dibuja. En pantalla Y baja, así que una cara de frente da área negativa.
-        // Con el corte de frente hacen falta las dos: una cara vista por dentro dice dónde va la tapa.
-        let turn = side(a, b, c.x, c.y)
-        let gone = slice.on && o.over[s.corners[t].p.to_u64()] > 0.0 && o.over[s.corners[t + 1].p.to_u64()] > 0.0 && o.over[s.corners[t + 2].p.to_u64()] > 0.0
-        let shown = a.ok && b.ok && c.ok && !gone && (turn < 0i64 || (slice.cap && turn > 0i64))
-        o.faces.add(shown, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
-        if (a.ok || b.ok || c.ok) && !(a.ok && b.ok && c.ok) {
+    for copy in 0..seats.len() {
+        let base = copy * np
+        let glow = copy * nn
+        let seat = seats[copy]
+        t = 0
+        while t < s.corners.len() {
             let c0 = s.corners[t]
             let c1 = s.corners[t + 1]
             let c2 = s.corners[t + 2]
-            eye.cut([eye.see(s.pts[c0.p.to_u64()]), eye.see(s.pts[c1.p.to_u64()]), eye.see(s.pts[c2.p.to_u64()])], s.tint(t / 3, [o.light[c0.n.to_u64()], o.light[c1.n.to_u64()], o.light[c2.n.to_u64()]]), mut o.cuts)
+            let a = o.spots[base + c0.p.to_u64()]
+            let b = o.spots[base + c1.p.to_u64()]
+            let c = o.spots[base + c2.p.to_u64()]
+            // Lo que mira hacia atrás no se dibuja. En pantalla Y baja, así que una cara de frente da área negativa.
+            // Con el corte de frente hacen falta las dos: una cara vista por dentro dice dónde va la tapa.
+            let turn = side(a, b, c.x, c.y)
+            let gone = slice.on && o.over[base + c0.p.to_u64()] > 0.0 && o.over[base + c1.p.to_u64()] > 0.0 && o.over[base + c2.p.to_u64()] > 0.0
+            let shown = a.ok && b.ok && c.ok && !gone && (turn < 0i64 || (slice.cap && turn > 0i64))
+            o.faces.add(shown, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
+            if (a.ok || b.ok || c.ok) && !(a.ok && b.ok && c.ok) {
+                eye.cut([eye.see(seat.point(s.pts[c0.p.to_u64()])), eye.see(seat.point(s.pts[c1.p.to_u64()])), eye.see(seat.point(s.pts[c2.p.to_u64()]))],
+                    s.tint(copy, t / 3, [o.light[glow + c0.n.to_u64()], o.light[glow + c1.n.to_u64()], o.light[glow + c2.n.to_u64()]]), mut o.cuts)
+            }
+            t += 3
         }
-        t += 3
     }
     // Los pedazos van después de los triángulos enteros.
     for p in o.cuts { let turn = side(p.a, p.b, p.c.x, p.c.y); o.faces.add(turn < 0i64 || (slice.cap && turn > 0i64), least(least(p.a.y, p.b.y), p.c.y), most(most(p.a.y, p.b.y), p.c.y), rows, h) }
@@ -589,36 +658,46 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     let half = 0.6 * scale
     // Lo que una línea puede salirse de sus dos extremos, en dieciseisavos.
     let room = ((half + 0.5) * 24.0).to_i64() + 16i64
-    t = 0
-    while t < s.lines.len() {
-        let a = o.spots[s.lines[t].to_u64()]
-        let b = o.spots[s.lines[t + 1].to_u64()]
-        if slice.on && (o.over[s.lines[t].to_u64()] > 0.0 || o.over[s.lines[t + 1].to_u64()] > 0.0) {
-            o.lines.add(false, 0i64, 0i64, rows, h)
-            if eye.span(s.cut, s.pts[s.lines[t].to_u64()], s.pts[s.lines[t + 1].to_u64()]) is .Some((u, v)) { o.ends.push(u); o.ends.push(v) }
+    for copy in 0..seats.len() {
+        let base = copy * np
+        let seat = seats[copy]
+        t = 0
+        while t < s.lines.len() {
+            let p = s.lines[t].to_u64()
+            let q = s.lines[t + 1].to_u64()
+            let a = o.spots[base + p]
+            let b = o.spots[base + q]
+            if slice.on && (o.over[base + p] > 0.0 || o.over[base + q] > 0.0) {
+                o.lines.add(false, 0i64, 0i64, rows, h)
+                if eye.span(s.cut, seat.point(s.pts[p]), seat.point(s.pts[q])) is .Some((u, v)) { o.ends.push(u); o.ends.push(v) }
+                t += 2
+                continue
+            }
+            o.lines.add(a.ok && b.ok, least(a.y, b.y) - room, most(a.y, b.y) + room, rows, h)
+            if a.ok != b.ok {
+                let (mid, _) = eye.cross(eye.see(seat.point(s.pts[p])), eye.see(seat.point(s.pts[q])))
+                o.ends.push(if a.ok { a } else { b })
+                o.ends.push(eye.spot(mid))
+            }
             t += 2
-            continue
         }
-        o.lines.add(a.ok && b.ok, least(a.y, b.y) - room, most(a.y, b.y) + room, rows, h)
-        if a.ok != b.ok {
-            let (p, _) = eye.cross(eye.see(s.pts[s.lines[t].to_u64()]), eye.see(s.pts[s.lines[t + 1].to_u64()]))
-            o.ends.push(if a.ok { a } else { b })
-            o.ends.push(eye.spot(p))
-        }
-        t += 2
     }
     // El contorno de las superficies curvas cambia con la cámara.
     let from = eye.from()
-    for e in s.turns {
-        let p = s.pts[e.p.to_u64()]
-        let ray = f3(from.x - p.x, from.y - p.y, from.z - p.z)
-        if (s.normals[s.flat_from + e.f.to_u64()].dot(ray) > 0.0) == (s.normals[s.flat_from + e.g.to_u64()].dot(ray) > 0.0) { continue }
-        let a = o.spots[e.p.to_u64()]
-        let b = o.spots[e.q.to_u64()]
-        if !(a.ok && b.ok) { continue }
-        if slice.on { if eye.span(s.cut, p, s.pts[e.q.to_u64()]) is .Some((u, v)) { a = u; b = v } else { continue } }
-        o.ends.push(a)
-        o.ends.push(b)
+    for copy in 0..seats.len() {
+        let base = copy * np
+        let seat = seats[copy]
+        for e in s.turns {
+            let p = seat.point(s.pts[e.p.to_u64()])
+            let ray = f3(from.x - p.x, from.y - p.y, from.z - p.z)
+            if (seat.turn(s.normals[s.flat_from + e.f.to_u64()]).dot(ray) > 0.0) == (seat.turn(s.normals[s.flat_from + e.g.to_u64()]).dot(ray) > 0.0) { continue }
+            let a = o.spots[base + e.p.to_u64()]
+            let b = o.spots[base + e.q.to_u64()]
+            if !(a.ok && b.ok) { continue }
+            if slice.on { if eye.span(s.cut, p, seat.point(s.pts[e.q.to_u64()])) is .Some((u, v)) { a = u; b = v } else { continue } }
+            o.ends.push(a)
+            o.ends.push(b)
+        }
     }
     t = 0
     while t < o.ends.len() {
@@ -635,8 +714,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     let light: [F3] = o.light.view_of()
     let cuts: [Piece] = o.cuts.view_of()
     let ends: [Spot] = o.ends.view_of()
-    let whole = s.corners.len() / 3
-    let edges = s.lines.len() / 2
+    let every = whole * seats.len()
     let ground = Ground.of(s, eye, from, look, scale)
     let blank = (EMPTY << 32u64) | 0xff000000u64 | look.back.to_u64()
     let pen = Pen { half, ink: look.line.to_u64(), alpha: look.line_alpha }
@@ -648,22 +726,27 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
         let have = band.len / w
         for k in face_at[ci]..face_at[ci + 1] {
             let i = faces[k].to_u64()
-            if i >= whole { let p = cuts[i - whole]; fill(p.a, p.b, p.c, p.l, slice, w, top, have, mut band); continue }
-            i *= 3
+            if i >= every { let p = cuts[i - every]; fill(p.a, p.b, p.c, p.l, slice, w, top, have, mut band); continue }
+            let copy = i / whole
+            let base = copy * np
+            let glow = copy * nn
+            i = i % whole * 3
             let c0 = s.corners[i]
             let c1 = s.corners[i + 1]
             let c2 = s.corners[i + 2]
-            let trim = Slice { on: slice.on && (over_by[c0.p.to_u64()] > 0.0 || over_by[c1.p.to_u64()] > 0.0 || over_by[c2.p.to_u64()] > 0.0), ..slice }
-            fill(spots[c0.p.to_u64()], spots[c1.p.to_u64()], spots[c2.p.to_u64()], s.tint(i / 3, [light[c0.n.to_u64()], light[c1.n.to_u64()], light[c2.n.to_u64()]]), trim, w, top, have, mut band)
+            let trim = Slice { on: slice.on && (over_by[base + c0.p.to_u64()] > 0.0 || over_by[base + c1.p.to_u64()] > 0.0 || over_by[base + c2.p.to_u64()] > 0.0), ..slice }
+            fill(spots[base + c0.p.to_u64()], spots[base + c1.p.to_u64()], spots[base + c2.p.to_u64()], s.tint(copy, i / 3, [light[glow + c0.n.to_u64()], light[glow + c1.n.to_u64()], light[glow + c2.n.to_u64()]]), trim, w, top, have, mut band)
         }
         if slice.cap { slice.paint(look, scale, w, top, have, mut band) }
         // El suelo solo llena lo que la pieza dejó libre, así que siempre queda detrás.
         if look.floor { ground.paint(s.shade, look, w, top, have, mut band) }
         for k in line_at[ci]..line_at[ci + 1] {
             let j = lines[k].to_u64()
-            if j >= edges { stroke(ends[(j - edges) * 2], ends[(j - edges) * 2 + 1], pen, w, top, have, mut band); continue }
-            j *= 2
-            stroke(spots[s.lines[j].to_u64()], spots[s.lines[j + 1].to_u64()], pen, w, top, have, mut band)
+            let strokes = edges * seats.len()
+            if j >= strokes { stroke(ends[(j - strokes) * 2], ends[(j - strokes) * 2 + 1], pen, w, top, have, mut band); continue }
+            let base = j / edges * np
+            j = j % edges * 2
+            stroke(spots[base + s.lines[j].to_u64()], spots[base + s.lines[j + 1].to_u64()], pen, w, top, have, mut band)
         }
         for k in 0..band.len {
             let v = band[k]
@@ -907,14 +990,14 @@ priv fn Ground.paint(g: Ground, shade: Shade, look: visor.tema.Look, w: u64, top
 }
 
 /// Lo que miden los datos de `Solid.sheet`.
-pub const SHEET: u64 = 112
+pub const SHEET: u64 = 116
 
 /// Cámara, luces y colores de un cuadro para la tarjeta gráfica, en el orden de `Sheet` en visor/gpu/vista.hlsl.
-pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, scale: f32) -> [f32; 112] {
+pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, scale: f32) -> [f32; 116] {
     let e = Eye.of(s, cam, w.to_f32(), h.to_f32())
     let from = e.from()
     let g = Ground.of(s, e, from, look, scale)
-    let out: [f32; 112] = [0.0f32; 112]
+    let out: [f32; 116] = [0.0f32; 116]
     let (gap, wide) = hatch(scale)
     let at: u64 = 0
     // Fuera de la esfera que rodea la pieza, el plano cercano no la toca.
@@ -927,6 +1010,7 @@ pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, 
         [visor.tema.SUN_X, visor.tema.SUN_Y, visor.tema.SUN_Z, inside], four(look.sun), four(look.fill), four(look.sky), four(look.ground),
         parts(look.body), parts(look.back), parts(look.line), parts(look.grid), parts(look.strong), parts(look.axis_x), parts(look.axis_y),
         stain(s.marks[0]), stain(s.marks[1]), stain(s.marks[2]), [face(s.marks[0]), face(s.marks[1]), face(s.marks[2]), 0.0f32],
+        [s.marks[0].copy.to_f32(), s.marks[1].copy.to_f32(), s.marks[2].copy.to_f32(), 0.0f32],
         [s.cut.n.x, s.cut.n.y, s.cut.n.z, s.cut.at], [parts(look.cap)[0], parts(look.cap)[1], parts(look.cap)[2], gap.to_f32()], [parts(look.hatch)[0], parts(look.hatch)[1], parts(look.hatch)[2], wide.to_f32()],
     ] {
         for v in row { out[at] = v; at += 1 }
