@@ -24,8 +24,8 @@ uint32_t fg_mesh(uint64_t h, const float *p, size_t np, const float *n, size_t n
     (void)h; (void)p; (void)np; (void)n; (void)nn; (void)c; (void)nc; (void)l; (void)nl; (void)t; (void)nt; (void)s; (void)ns; (void)k; (void)nk; (void)flat;
     return 0;
 }
-uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t, const float *sheet, size_t len, uint32_t parts) {
-    (void)h; (void)queue; (void)w; (void)t; (void)sheet; (void)len; (void)parts;
+uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t, const float *sheet, size_t len, const float *seats, size_t nseats, uint32_t parts) {
+    (void)h; (void)queue; (void)w; (void)t; (void)sheet; (void)len; (void)seats; (void)nseats; (void)parts;
     return 0;
 }
 uint64_t fg_read(uint64_t h, uint8_t *out, size_t cap) { (void)h; (void)out; (void)cap; return 0; }
@@ -49,7 +49,8 @@ void fg_close(uint64_t h) { (void)h; }
 #define SIDE_MAX 16384u
 #define PARTS 7 // Puntos, normales, esquinas, aristas, aristas suaves, sombra y cara de cada triángulo.
 #define BACK 60  // Dónde empieza el color de fondo en `sheet`.
-#define SHEET 112 // Números de `Solid.sheet`; detrás van cuatro enteros.
+#define SEAT 12  // Números por copia en `Solid.seats`.
+#define SHEET 116 // Números de `Solid.sheet`; detrás van cuatro enteros.
 #define FLOOR 1u // Lo que pide `fg_draw`: el suelo y la tapa del corte.
 #define CAP 2u
 #define DROP(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
@@ -68,6 +69,9 @@ typedef struct {
     ID3D12DescriptorHeap *deeps;
     ID3D12Resource *sheet;     // Datos del cuadro. Se reescriben sin más porque cada dibujo espera a la GPU.
     uint8_t *sheet_at;
+    ID3D12Resource *seats;     // Dónde va cada copia. También se reescribe en cada dibujo; crece cuando hace falta.
+    uint8_t *seats_at;
+    uint64_t seats_cap;
     ID3D12Resource *mesh;      // Toda la pieza en un solo bloque; `at` dice dónde empieza cada lista.
     uint64_t at[PARTS], mesh_bytes;
     uint32_t corners, edges, turns, flat;
@@ -113,6 +117,7 @@ void fg_close(uint64_t h) {
     DROP(g->deep);
     DROP(g->mesh);
     DROP(g->sheet);
+    DROP(g->seats);
     DROP(g->floor);
     DROP(g->lines);
     DROP(g->cap);
@@ -334,19 +339,31 @@ static void turn(Gpu *g, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     ID3D12GraphicsCommandList_ResourceBarrier(g->cmd, 1, &b);
 }
 
-// Dibuja la pieza, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla. `sheet` es `Solid.sheet`.
+// Dibuja la pieza en todos sus lugares con un solo envío por tipo de trazo, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla. `sheet` es `Solid.sheet`.
 // La espera permite reutilizar la lista de órdenes y medir; la ventana no la necesita, porque usa la misma cola.
-uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const float *sheet, size_t len, uint32_t parts) {
+uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const float *sheet, size_t len, const float *seats, size_t nseats, uint32_t parts) {
     Gpu *g = of(handle);
     if (!g || !fg_same(handle, queue)) { snprintf(why, sizeof why, "la ventana cambió de dispositivo o la GPU dejó de responder"); return 0; }
     if (w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX) { snprintf(why, sizeof why, "tamaño imposible: %ux%u", w, h); return 0; }
     if (!g->mesh || len != SHEET) { snprintf(why, sizeof why, "falta la pieza o sobran datos"); return 0; }
+    uint64_t copies = nseats / SEAT, strokes = (uint64_t)g->edges + g->turns;
+    if (copies == 0 || strokes * copies > UINT_MAX) { snprintf(why, sizeof why, "demasiadas copias o ninguna"); return 0; }
     LARGE_INTEGER rate, t0, t1;
     QueryPerformanceFrequency(&rate);
     QueryPerformanceCounter(&t0);
     float back[4] = { sheet[BACK] / 255, sheet[BACK + 1] / 255, sheet[BACK + 2] / 255, 1 };
     if ((!g->tex || g->w != w || g->h != h) && !make_texture(g, w, h, back)) return 0;
-    uint32_t counts[4] = { g->edges, g->flat, 0, 0 };
+    if (nseats * 4 > g->seats_cap) {
+        D3D12_RESOURCE_DESC d = plain(nseats * 4);
+        D3D12_RANGE none = { 0, 0 };
+        DROP(g->seats);
+        g->seats_cap = 0;
+        if (!(g->seats = make(g, D3D12_HEAP_TYPE_UPLOAD, &d, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, "falta memoria para las copias"))
+            || bad(ID3D12Resource_Map(g->seats, 0, &none, (void **)&g->seats_at), "no se pudieron abrir las copias")) return 0;
+        g->seats_cap = nseats * 4;
+    }
+    memcpy(g->seats_at, seats, nseats * 4);
+    uint32_t counts[4] = { g->edges, g->flat, strokes ? (uint32_t)strokes : 1, 0 };
     memcpy(g->sheet_at, sheet, SHEET * 4);
     memcpy(g->sheet_at + SHEET * 4, counts, sizeof counts);
     if (!begin(g)) return 0;
@@ -368,11 +385,12 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
     ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(g->cmd, 0, ID3D12Resource_GetGPUVirtualAddress(g->sheet));
     D3D12_GPU_VIRTUAL_ADDRESS base = ID3D12Resource_GetGPUVirtualAddress(g->mesh);
     for (UINT i = 0; i < PARTS; i++) ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(g->cmd, 1 + i, base + g->at[i]);
+    ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(g->cmd, 1 + PARTS, ID3D12Resource_GetGPUVirtualAddress(g->seats));
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D12GraphicsCommandList_OMSetStencilRef(g->cmd, 1);
     if (g->corners) {
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, parts & CAP ? g->both : g->faces);
-        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, g->corners, 1, 0, 0);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, g->corners, (UINT)copies, 0, 0);
     }
     if (parts & CAP) {
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->cap);
@@ -382,10 +400,10 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->floor);
         ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3, 1, 0, 0);
     }
-    if (g->edges + g->turns) {
+    if (strokes) {
         ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->lines);
-        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 4, g->edges + g->turns, 0, 0);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 4, (UINT)(strokes * copies), 0, 0);
     }
     turn(g, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (!finish(g)) return 0;

@@ -4,9 +4,9 @@ namespace visor.elegir
 /// A cuántos puntos de pantalla de una esquina se toma la esquina.
 const CATCH: f32 = 8.0
 
-/// La cara bajo el ratón y el punto exacto. `corner`: el punto es una esquina de la malla.
+/// La cara bajo el ratón, de qué copia es y el punto exacto. `corner`: el punto es una esquina de la malla.
 @derive(Copy)
-pub struct Hit { pub face: u32, pub at: motor.V3, pub corner: bool }
+pub struct Hit { pub face: u32, pub copy: u32 = 0u32, pub at: motor.V3, pub corner: bool }
 
 /// Lo que hace falta para elegir en una pieza.
 pub struct Picker {
@@ -34,28 +34,44 @@ pub fn Picker.new(m: motor.Mesh, mut s: visor.dibujo.Solid) -> Picker {
 
 priv fn wide(p: visor.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
 
+/// Un rayo del mundo visto desde los ejes de una copia.
+priv fn within(r: visor.arbol.Rayo, k: visor.dibujo.Place) -> visor.arbol.Rayo {
+    let o = wide(r.o).sub(k.o)
+    let d = wide(r.d)
+    visor.arbol.Rayo { o: visor.dibujo.narrow(motor.v3(o.dot(k.u), o.dot(k.v), o.dot(k.w))), d: visor.dibujo.narrow(motor.v3(d.dot(k.u), d.dot(k.v), d.dot(k.w))), ..r }
+}
+
 /// Lo que hay en el punto (x, y) de una vista de `w` por `h`, todo en puntos de pantalla.
 pub fn Picker.hit(p: Picker, s: visor.dibujo.Solid, cam: visor.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Option<Hit> {
     let .Some(t) = p.topo else { return .None }
     let ray = cam.ray(s, x, y, w, h)
-    let .Some((k, _)) = p.tree.elegir(ray, s) else { return .None }
+    let best_of: Option<(u64, u64)> = .None
+    for c in 0..s.places.len() {
+        // Cada copia mira el rayo desde sus propios ejes: las distancias no cambian.
+        let near = within(ray, s.places[c])
+        if p.tree.elegir(near, s) is .Some((k, t)) { if t < ray.far || best_of.is_none() { ray.far = t; best_of = .Some((c, k)) } }
+    }
+    let .Some((copy, k)) = best_of else { return .None }
+    let place = s.places[copy]
+    // Lo primero es una cara por dentro: ahí está la tapa del corte, que no es una cara de la pieza.
+    if visor.arbol.dentro(within(ray, place), s, k) { return .None }
     let f = p.of[k].to_u64()
     // El punto se calcula sobre el plano exacto de la cara.
     let o = wide(ray.o)
     let d = wide(ray.d)
-    let n = t.m.normal(f)
-    let at = o.add(d.mul(n.dot(t.m.at(t.m.from(f)).sub(o)) / n.dot(d)))
+    let n = place.turn(t.m.normal(f))
+    let at = o.add(d.mul(n.dot(place.point(t.m.at(t.m.from(f))).sub(o)) / n.dot(d)))
     let best = CATCH
     let corner = false
     for i in t.m.from(f)..t.m.to(f) {
-        let v = t.m.at(i)
+        let v = place.point(t.m.at(i))
         if s.cut.over(visor.dibujo.narrow(v)) > 0.0 { continue }
         if cam.spot(s, v, w, h) is .Some((px, py)) {
             let off = std.f32.sqrt((px - x) * (px - x) + (py - y) * (py - y))
             if off < best { best = off; at = v; corner = true }
         }
     }
-    .Some(Hit { face: t.of[f], at, corner })
+    .Some(Hit { face: t.of[f], copy: copy.to_u32(), at, corner })
 }
 
 /// Una línea del panel: qué es y cuánto mide.
@@ -90,8 +106,8 @@ priv fn round(t: motor.Topo, face: u64) -> Option<(motor.V3, f64)> {
     .Some((mid, r))
 }
 
-/// Las dos líneas de medidas: de una cara, o entre dos.
-pub fn Picker.lines(p: Picker, a: Option<Hit>, b: Option<Hit>) -> (Line, Line) {
+/// Las dos líneas de medidas: de una cara, o entre dos, que pueden ser de copias distintas de `s`.
+pub fn Picker.lines(p: Picker, s: visor.dibujo.Solid, a: Option<Hit>, b: Option<Hit>) -> (Line, Line) {
     let .Some(one) = a else { return (Line { name: "Haz clic en una cara" }, Line {}) }
     let .Some(t) = p.topo else { return (Line {}, Line {}) }
     let f = one.face.to_u64()
@@ -105,13 +121,20 @@ pub fn Picker.lines(p: Picker, a: Option<Hit>, b: Option<Hit>) -> (Line, Line) {
     let far = Line { name: "Entre puntos", value: mm(two.at.sub(one.at).len()) }
     let g = two.face.to_u64()
     let o = t.patches[g]
-    let same = std.f64.abs(q.dir.dot(o.dir))
+    let here = s.places[one.copy.to_u64()]
+    let there = s.places[two.copy.to_u64()]
+    let dir = here.turn(q.dir)
+    let same = std.f64.abs(dir.dot(there.turn(o.dir)))
     if q.tag.kind == .Flat && o.tag.kind == .Flat {
-        if same > 0.9999999 { return (Line { name: "Distancia", value: mm(std.f64.abs(q.dir.dot(o.at.sub(q.at)))) }, far) }
+        if same > 0.9999999 { return (Line { name: "Distancia", value: mm(std.f64.abs(dir.dot(there.point(o.at).sub(here.point(q.at))))) }, far) }
         return (Line { name: "Ángulo", value: "${std.text.fmt_f64_fixed(std.f64.acos(motor.least(same, 1.0)) * 57.29577951308232, 1)}°" }, far)
     }
     if same > 0.999999 {
-        if round(t, f) is .Some((m, _)) { if round(t, g) is .Some((n, _)) { return (Line { name: "Entre ejes", value: mm(n.sub(m).len()) }, far) } }
+        if round(t, f) is .Some((m, _)) { if round(t, g) is .Some((n, _)) {
+            // De un eje al otro, sin contar lo que avanzan a lo largo.
+            let gap = there.point(n).sub(here.point(m))
+            return (Line { name: "Entre ejes", value: mm(gap.sub(dir.mul(gap.dot(dir))).len()) }, far)
+        } }
     }
     (far, Line {})
 }
