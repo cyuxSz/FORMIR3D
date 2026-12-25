@@ -18,6 +18,8 @@ cbuffer Sheet : register(b0) {
     float4 sun; float4 fill; float4 sky; float4 ground;
     float4 body; float4 back; float4 ink; float4 grid; float4 strong; float4 axis_x; float4 axis_y; // De 0 a 255.
     float4 marks[3]; float4 marked; // Color y fuerza de las caras resaltadas, y cuáles son.
+    float4 cut;                     // Plano de corte: hacia dónde quita y desde dónde.
+    float4 cap; float4 hatch;       // Color de la tapa y de sus rayas; `a` dice cada cuánto van y cuánto miden.
     uint4 counts;                   // Aristas marcadas y dónde empiezan las normales de las caras.
 };
 ByteAddressBuffer pts : register(t0);
@@ -49,13 +51,15 @@ float3 lit(float3 n) {
     return clamp(body.rgb * (ground.rgb + (sky.rgb - ground.rgb) * u + sun.rgb * s + fill.rgb * f) + 14.0 * s, 0.0, 255.0);
 }
 
-struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float cut : CUT; };
+struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float split : SPLIT; float keep : SV_ClipDistance0; };
 
 [RootSignature(RAIZ)]
 Face cara_vs(uint id : SV_VertexID) {
     uint2 c = corners.Load2(id * 8);
-    float3 v = see(point_at(c.x));
+    float3 p = point_at(c.x), v = see(p);
     Face o;
+    // La tarjeta recorta lo que da negativo.
+    o.keep = cut.w - dot(p, cut.xyz);
     // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
     float2 xy = v.z < near_z ? float2(v.x * lens * 2.0 / size.x, v.y * lens * 2.0 / size.y) : to_clip(spot(v)) * v.z;
     o.pos = float4(xy, v.z - near_z, v.z);
@@ -65,18 +69,27 @@ Face cara_vs(uint id : SV_VertexID) {
         for (uint j = 0; j < 3; j++) if (marked[j] == own) { l += (marks[j].rgb - l) * marks[j].a; break; }
     }
     o.color = o.real = l;
-    o.cut = 0.0;
+    o.split = 0.0;
     // Parejo en pantalla no significa nada para una esquina detrás de la cámara: ahí la luz se reparte según la distancia.
     if (inside > 0.0) {
         uint t = id / 3 * 3;
-        for (uint k = 0; k < 3; k++) if (see(point_at(corners.Load((t + k) * 8))).z < near_z) o.cut = 1.0;
+        for (uint k = 0; k < 3; k++) if (see(point_at(corners.Load((t + k) * 8))).z < near_z) o.split = 1.0;
     }
     return o;
 }
 [RootSignature(RAIZ)]
-float4 cara_ps(Face i) : SV_Target { return float4(floor(clamp(i.cut > 0.0 ? i.real : i.color, 0.0, 255.0)) / 255.0, 1.0); }
+float4 cara_ps(Face i) : SV_Target { return float4(floor(clamp(i.split > 0.0 ? i.real : i.color, 0.0, 255.0)) / 255.0, 1.0); }
 
 struct Stroke { float4 pos : SV_Position; noperspective float off : OFF; };
+
+// Deja de la arista lo que queda tras el corte.
+bool trim(inout float3 a, inout float3 b) {
+    float u = dot(a, cut.xyz) - cut.w, v = dot(b, cut.xyz) - cut.w;
+    if (u > 0.0 && v > 0.0) return false;
+    if (u > 0.0) a += (b - a) * (u / (u - v));
+    else if (v > 0.0) b += (a - b) * (v / (v - u));
+    return true;
+}
 
 // Una arista fina: un paralelogramo que cubre lo mismo que `stroke`.
 [RootSignature(RAIZ)]
@@ -87,8 +100,11 @@ Stroke linea_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {
     float3 a, b;
     if (n < counts.x) {
         uint2 e = lines.Load2(n * 8);
-        a = see(point_at(e.x));
-        b = see(point_at(e.y));
+        a = point_at(e.x);
+        b = point_at(e.y);
+        if (!trim(a, b)) return o;
+        a = see(a);
+        b = see(b);
         bool back_a = a.z < near_z, back_b = b.z < near_z;
         if (back_a && back_b) return o;
         // Se corta donde cruza el plano cercano.
@@ -100,8 +116,11 @@ Stroke linea_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {
         float3 p = point_at(e.x);
         float3 ray = from - p;
         if ((dot(normal_at(counts.y + e.z), ray) > 0.0) == (dot(normal_at(counts.y + e.w), ray) > 0.0)) return o;
-        a = see(p);
-        b = see(point_at(e.y));
+        a = p;
+        b = point_at(e.y);
+        if (see(a).z < near_z || see(b).z < near_z || !trim(a, b)) return o;
+        a = see(a);
+        b = see(b);
         if (a.z < near_z || b.z < near_z) return o;
     }
     float2 pa = spot(a), pb = spot(b), d = pb - pa;
@@ -145,6 +164,17 @@ float calm(float part) { return clamp(1.6 - part * 5.0, 0.0, 1.0); }
 uint3 over(uint3 under, float3 top, float a) {
     uint k = (uint)(a * 256.0);
     return (under * (256u - k) + (uint3)top * k) >> 8u;
+}
+
+// La tapa del corte, donde lo primero que se ve es una cara por dentro (lo dice el esténcil). Es `Slice.paint`.
+struct Lid { float4 color : SV_Target; float depth : SV_Depth; };
+[RootSignature(RAIZ)]
+Lid tapa_ps(float4 pos : SV_Position) {
+    float3 ray = right * ((pos.x - size.x * 0.5) / lens) + up * ((size.y * 0.5 - pos.y) / lens) - out_;
+    Lid o;
+    o.depth = saturate(1.0 - near_z * dot(cut.xyz, ray) / (cut.w - dot(cut.xyz, from)));
+    o.color = float4(((uint)pos.x + (uint)pos.y) % (uint)cap.a < (uint)hatch.a ? hatch.rgb / 255.0 : cap.rgb / 255.0, 1.0);
+    return o;
 }
 
 // Solo llena lo que la pieza dejó libre: la prueba de profundidad descarta lo demás.
