@@ -12,18 +12,19 @@ BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
 for p in motor visor versiones proyecto orden; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
-cp -r "$AQUI/visor/gpu" "$BLOOD_DIR/apps/visor/"
+cp -r "$AQUI/visor/gpu" "$AQUI/visor/recursos/letras" "$BLOOD_DIR/apps/visor/"
+# Los programas buscan las letras en una carpeta junto a ellos.
+letras() { mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$AQUI/salida/letras/"; }
 cd "$BLOOD_DIR"
 case "$1" in
   revisar) "$BLOOD" check --all-errors apps/motor/ apps/visor/ apps/versiones/ apps/proyecto/ apps/orden/ ;;
   probar) "$BLOOD" test apps/motor/ apps/visor/ apps/versiones/ apps/proyecto/ apps/orden/ ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
-  orden) mkdir -p "$AQUI/salida"; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  orden) letras; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   ventana)
     SALIDA="$(ruta "$AQUI")/salida/formir3d$(case "$BLOOD" in *.exe) echo .exe ;; esac)"
     mkdir -p "$AQUI/salida"; "$BLOOD" build --release visor.main -o "$SALIDA"
-    # La app busca sus letras junto al ejecutable.
-    mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$AQUI/salida/letras/"
+    letras
     case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" "$(ruta "$AQUI")/visor/recursos/formir3d.ico" ;; esac ;;
   fisica)
     mkdir -p "$BLOOD_DIR/apps/simulacion"

@@ -57,6 +57,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja` | `ancho` (X), `fondo` (Y), `alto` (Z) |
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
+| `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
 
 ## Acabados
 
