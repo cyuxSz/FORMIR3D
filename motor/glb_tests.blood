@@ -1,0 +1,176 @@
+namespace motor_tests
+
+@derive(std.Json)
+priv struct View {
+    buffer: u64
+    @std.Json(rename: "byteOffset") offset: u64 = 0
+    @std.Json(rename: "byteLength") size: u64
+}
+
+@derive(std.Json)
+priv struct Access {
+    @std.Json(rename: "bufferView") view: u64
+    @std.Json(rename: "componentType") component: u64
+    @std.Json(rename: "type") shape: str
+    count: u64
+    min: Vec<f32> = []
+    max: Vec<f32> = []
+}
+
+@derive(std.Json)
+priv struct Buffer { @std.Json(rename: "byteLength") size: u64 }
+
+@derive(std.Json)
+priv struct Document {
+    buffers: Vec<Buffer>
+    @std.Json(rename: "bufferViews") views: Vec<View>
+    accessors: Vec<Access>
+}
+
+priv fn word(data: [u8], i: u64) -> u64 { std.bytes.load_u32_le(data, i).to_u64() }
+
+priv fn number(data: [u8], i: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(data, i)).to_f64() }
+
+priv fn vector(data: [u8], i: u64) -> motor.V3 {
+    motor.v3(number(data, i), number(data, i + 4), number(data, i + 8))
+}
+
+priv struct Geometry {
+    points: Vec<motor.V3> = []
+    normals: Vec<motor.V3> = []
+    indices: Vec<u64> = []
+}
+
+priv fn read_glb(data: [u8]) -> Geometry needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert word(data, 0) == 0x46546c67 && word(data, 4) == 2 && word(data, 8) == data.len()
+    let end = 20 + word(data, 12)
+    assert end % 4 == 0 && end + 8 <= data.len() && word(data, 16) == 0x4e4f534a
+    let doc = std.json.decode_bytes<Document>(data[20..end])?
+    let start = end + 8
+    let size = word(data, end)
+    assert size % 4 == 0 && start + size == data.len() && word(data, end + 4) == 0x004e4942
+    assert doc.buffers.len() == 1 && doc.buffers[0].size == size
+    assert doc.views.len() == 3 && doc.accessors.len() == 3
+    let g = Geometry {}
+    for i in 0..3u64 {
+        let a = doc.accessors[i]
+        let v = doc.views[a.view]
+        assert v.buffer == 0 && v.offset % 4 == 0 && v.offset + v.size <= size
+        let base = start + v.offset
+        if i == 2 {
+            assert a.component == 5125 && a.shape == "SCALAR" && v.size == a.count * 4
+            assert a.count > 0 && a.count % 3 == 0
+            for k in 0..a.count {
+                let id = word(data, base + k * 4)
+                assert id < g.points.len()
+                g.indices.push(id)
+            }
+        } else {
+            assert a.component == 5126 && a.shape == "VEC3" && v.size == a.count * 12
+            assert a.count > 0 && a.count == doc.accessors[0].count
+            let lo = vector(data, base)
+            let hi = lo
+            for k in 0..a.count {
+                let p = vector(data, base + k * 12)
+                assert std.f64.is_finite(p.x + p.y + p.z)
+                if i == 0 {
+                    lo = lo.low(p)
+                    hi = hi.high(p)
+                    g.points.push(p)
+                } else {
+                    assert std.f64.abs(p.len() - 1.0) < 0.000001
+                    g.normals.push(p)
+                }
+            }
+            if i == 0 {
+                assert a.min.len() == 3 && a.max.len() == 3
+                assert lo == motor.v3(a.min[0].to_f64(), a.min[1].to_f64(), a.min[2].to_f64())
+                assert hi == motor.v3(a.max[0].to_f64(), a.max[1].to_f64(), a.max[2].to_f64())
+            }
+        }
+    }
+    g
+}
+
+priv fn cube() -> motor.Mesh { motor.box(10.0, 10.0, 10.0, motor.v3(10.0, 20.0, 30.0)) }
+
+test "GLB de un cubo desplazado: metros, Y arriba, esquinas vivas y caras hacia fuera" {
+    let m = cube()
+    m.named(77u32)
+    let data = m.to_glb()?
+    let again = m.to_glb()?
+    assert data.len() == again.len()
+    for i in 0..data.len() { assert data[i] == again[i] }
+    let json = std.text.from_utf8_lossy(data[20..20 + word(data.view_of(), 12)])
+    assert json.contains(r#""POSITION":0,"NORMAL":1"#) && json.contains(r#""indices":2"#)
+    assert json.contains(r#""op":77,"part":5"#) && json.contains("pbrMetallicRoughness")
+    let g = read_glb(data.view_of())?
+    assert g.points.len() == 24 && g.indices.len() == 36
+    let center = motor.v3(0.01, 0.03, -0.02)
+    for p in g.points {
+        let d = p.sub(center)
+        for x in [d.x, d.y, d.z] { assert std.f64.abs(std.f64.abs(x) - 0.005) < 0.00000001 }
+    }
+    for t in 0..12u64 {
+        let a = g.points[g.indices[t * 3]]
+        let b = g.points[g.indices[t * 3 + 1]]
+        let c = g.points[g.indices[t * 3 + 2]]
+        let n = b.sub(a).cross(c.sub(a)).unit()
+        assert n.dot(a.sub(center)) > 0.0
+        for k in 0..3u64 { assert n.dot(g.normals[g.indices[t * 3 + k]]) > 0.999999 }
+    }
+}
+
+test "GLB rechaza mallas vacías y abiertas como 3MF" {
+    let m = motor.Mesh.new()
+    assert try { let _ = m.to_glb()?; false } catch { e => e == .NotClosed }
+    let open = cube()
+    open.ends.truncate(5)
+    open.idx.truncate(20)
+    open.tags.truncate(5)
+    assert try { let _ = open.to_glb()?; false } catch { e => e == .NotClosed }
+}
+
+test "GLB rechaza números inválidos incluso fuera de las caras y desbordamientos de float32" {
+    let m = cube()
+    m.pts.push(motor.v3(0.0, std.f64.NAN, 0.0))
+    assert try { let _ = m.to_glb()?; false } catch { e => e == .BadSize }
+    let huge = cube()
+    huge.pts[0].x = 1.0e42
+    assert try { let _ = huge.to_glb()?; false } catch { e => e == .BadSize }
+}
+
+test "GLB rechaza índices y finales de cara fuera de rango antes de triangular" {
+    let m = cube()
+    m.ends[5] = 4294967295u32
+    assert try { let _ = m.to_glb()?; false } catch { e => e == .BadSize }
+    let bad = cube()
+    for i in 0..bad.idx.len() { if bad.idx[i] == 0u32 { bad.idx[i] = 4294967295u32 } }
+    assert try { let _ = bad.to_glb()?; false } catch { e => e == .BadSize }
+}
+
+test "GLB comparte vértices coplanares aunque cambie la etiqueta e ignora puntos sueltos al medir" {
+    let m = cube()
+    let tris: Vec<u32> = []
+    m.triangles(mut tris)
+    let split = motor.Mesh { pts: m.pts.clone(), idx: tris }
+    for i in 0..12u64 {
+        split.ends.push(((i + 1) * 3).to_u32())
+        split.tags.push(motor.Tag { part: i.to_u32() })
+    }
+    split.pts.push(motor.v3(-900.0, 1000.0, 0.0))
+    let data = split.to_glb()?
+    let g = read_glb(data.view_of())?
+    assert g.points.len() == 24 && g.indices.len() == 36
+}
+
+test "GLB conserva los triángulos de todas las piezas y muestras" {
+    for n in 1..motor.PIECES + motor.SAMPLES + 1 {
+        let m = if n > motor.PIECES { motor.sample(n - motor.PIECES)? } else { motor.piece(n)? }
+        let data = m.to_glb()?
+        let g = read_glb(data.view_of())?
+        let tris: Vec<u32> = []
+        m.triangles(mut tris)
+        assert g.indices.len() == tris.len()
+    }
+}

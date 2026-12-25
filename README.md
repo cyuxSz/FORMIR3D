@@ -74,6 +74,7 @@ Python, con el comando `python` disponible.
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
+./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
 ```
 
 La primera vez, `preparar.sh` descarga Blood 0.0.22 a `blood/`, comprueba que sea exactamente la versión esperada y le
