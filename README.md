@@ -42,13 +42,17 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 | `1` `3` `7` | Frente, derecha y arriba; con `Ctrl`, la vista opuesta |
 | `2` `4` `6` `8` | Gira 15° |
 | `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
+| `C` | Pone o quita el corte |
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
 | `Ctrl+S` | Guarda en STL, 3MF o GLB |
 
-Para abrir en una pieza (1 a 17) y una vista (`frente`, `derecha` o `arriba`):
+La tira **Corte**, sobre la vista, parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
+último botón quita el otro lado. La sección se ve rayada. Lo cortado no se puede elegir, y cortar no cambia lo que se guarda.
+
+Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`) y un corte (`x`, `y` o `z`):
 
 ```sh
-./salida/formir3d --pieza 9 --vista arriba
+./salida/formir3d --pieza 9 --vista arriba --corte x
 ```
 
 ## Cómo funciona
@@ -67,6 +71,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   `--procesador`. Con `--medir`, la app escribe quién dibujó cada imagen y cuánto tardó.
 - `visor/elegir.blood` encuentra la cara bajo el ratón y mide con la malla exacta: un clic da su área o su diámetro; otro,
   la distancia, el ángulo o la separación entre ejes. Cerca de una esquina se toma la esquina. Esc suelta lo elegido.
+- El corte se resuelve por píxel, sin tocar la malla: si lo primero que se ve tras el plano es una cara por dentro, el plano
+  pasa ahí por el material y se pinta la tapa. Moverlo no vuelve a subir la pieza a la tarjeta.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo

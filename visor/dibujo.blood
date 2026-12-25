@@ -1,11 +1,11 @@
 /// Dibuja una malla en memoria, sin tarjeta gráfica. No conoce la ventana.
 namespace visor.dibujo
 
-@repr(C) @derive(Copy)
+@repr(C) @derive(Copy, Eq)
 pub struct F3 { pub x: f32, pub y: f32, pub z: f32 }
 
 pub fn f3(x: f32, y: f32, z: f32) -> F3 { F3 { x, y, z } }
-priv fn narrow(p: motor.V3) -> F3 { f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+pub fn narrow(p: motor.V3) -> F3 { f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
 pub fn F3.dot(a: F3, b: F3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
 
 /// Una esquina: su punto y su dirección de luz.
@@ -15,6 +15,15 @@ pub struct Corner { pub p: u32, pub n: u32 }
 /// Una arista suave entre dos caras: solo se marca cuando una mira a la cámara y la otra no.
 @repr(C) @derive(Copy)
 pub struct Turn { pub p: u32, pub q: u32, pub f: u32, pub g: u32 }
+
+/// Plano de corte: se quita todo punto que quede más allá de `at` hacia `n`. Sin dirección no corta nada.
+@derive(Copy, Eq)
+pub struct Cut { pub n: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }, pub at: f32 = 1.0 }
+
+/// Cuánto se pasa un punto del plano; lo positivo se quita.
+@inline
+pub fn Cut.over(c: Cut, p: F3) -> f32 { c.n.dot(p) - c.at }
+priv fn Cut.on(c: Cut) -> bool { c.n.dot(c.n) > 0.0 }
 
 /// Sombra de la pieza sobre el suelo, vista desde arriba: cuadros de `cell` milímetros con 255 donde no llega el sol.
 priv struct Shade { x: f32 = 0.0, y: f32 = 0.0, cell: f32 = 1.0, cover: Vec<u8> = [] }
@@ -38,6 +47,7 @@ pub struct Solid {
     pub skin: Vec<u32> = []
     /// Caras resaltadas. Si una se repite, manda la primera.
     pub marks: [Mark; 3] = [Mark {}, Mark {}, Mark {}]
+    pub cut: Cut = Cut {}
 }
 
 /// Una cara de `skin` teñida: con qué color y qué tanto, de 0 a 1.
@@ -61,6 +71,15 @@ priv fn Solid.tint(s: Solid, i: u64, l: [F3; 3]) -> [F3; 3] {
     }
     l
 }
+
+/// Un corte de lado a lado sobre el eje `axis` (0 a 2), a la parte `part` de su largo. Quita lo de adelante o, con `flip`, lo de atrás.
+pub fn Solid.slice(s: Solid, axis: u64, part: f32, flip: bool) -> Cut {
+    let way: f32 = if flip { -1.0 } else { 1.0 }
+    let n = f3(if axis == 0 { way } else { 0.0 }, if axis == 1 { way } else { 0.0 }, if axis == 2 { way } else { 0.0 })
+    // Un pelo más allá: así el plano nunca coincide con una cara y no hay duda de qué lado queda.
+    Cut { n, at: n.dot(s.center) + s.half.dot(f3(1.0, 1.0, 1.0).only(axis)) * (part * 2.0 - 1.0) * way + s.radius * 0.00001 }
+}
+priv fn F3.only(a: F3, axis: u64) -> F3 { f3(if axis == 0 { a.x } else { 0.0 }, if axis == 1 { a.y } else { 0.0 }, if axis == 2 { a.z } else { 0.0 }) }
 
 /// Altura del suelo: donde se apoya la pieza.
 pub fn Solid.floor(s: Solid) -> f32 { s.center.z - s.half.z }
@@ -302,7 +321,16 @@ pub fn Orbit.ray(c: Orbit, s: Solid, x: f32, y: f32, w: f32, h: f32) -> visor.ar
     let u = (x - w * 0.5) / e.lens
     let v = (h * 0.5 - y) / e.lens
     let a = e.a
-    visor.arbol.Rayo { o: e.from(), d: f3(a.right.x * u + a.up.x * v - a.out.x, a.right.y * u + a.up.y * v - a.out.y, a.right.z * u + a.up.z * v - a.out.z), near: e.near }
+    let r = visor.arbol.Rayo { o: e.from(), d: f3(a.right.x * u + a.up.x * v - a.out.x, a.right.y * u + a.up.y * v - a.out.y, a.right.z * u + a.up.z * v - a.out.z), near: e.near }
+    if !s.cut.on() { return r }
+    // El rayo solo cuenta en el lado que queda. Si empieza en el que se quitó, puede entrar por la tapa.
+    let start = s.cut.over(r.o)
+    let pace = s.cut.n.dot(r.d)
+    if start > 0.0 {
+        r.lid = true
+        r.near = if pace < 0.0 { std.f32.max(r.near, start / (0.0 - pace)) } else { NEVER }
+    } else if pace > 0.0 { r.far = (0.0 - start) / pace }
+    r
 }
 
 /// Dónde se ve un punto de la pieza en una vista de `w` por `h`; nada si queda detrás de la cámara.
@@ -380,6 +408,48 @@ priv fn Eye.cross(e: Eye, a: F3, b: F3) -> (F3, f32) {
     (f3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, e.near), t)
 }
 
+/// El tramo de `p` a `q` que queda tras el corte y delante de la cámara.
+priv fn Eye.span(e: Eye, cut: Cut, p: F3, q: F3) -> Option<(Spot, Spot)> {
+    let u = cut.over(p)
+    let v = cut.over(q)
+    if u > 0.0 && v > 0.0 { return .None }
+    let a = e.see(if u > 0.0 { mix(p, q, u / (u - v)) } else { p })
+    let b = e.see(if v > 0.0 { mix(q, p, v / (v - u)) } else { q })
+    if a.z < e.near && b.z < e.near { return .None }
+    if a.z < e.near { let (c, _) = e.cross(a, b); a = c } else if b.z < e.near { let (c, _) = e.cross(b, a); b = c }
+    .Some((e.spot(a), e.spot(b)))
+}
+priv fn mix(a: F3, b: F3, t: f32) -> F3 { f3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) }
+
+/// El plano de corte por cada píxel. Lo que un punto se pasa del plano, por su `q`, es `far * q + base + dx * x + dy * y`.
+@derive(Copy)
+priv struct Slice { on: bool, cap: bool, far: f32, base: f32, dx: f32, dy: f32 }
+
+priv fn Slice.of(e: Eye, cut: Cut) -> Slice {
+    let k = e.near / e.lens
+    let dx = cut.n.dot(e.a.right) * k
+    let dy = 0.0 - cut.n.dot(e.a.up) * k
+    let far = cut.over(e.from())
+    // La tapa solo se ve desde el lado que se quitó.
+    Slice { on: cut.on(), cap: cut.on() && far > 0.0, far, base: 0.0 - cut.n.dot(e.a.out) * e.near - dx * e.w * 0.5 - dy * e.h * 0.5, dx, dy }
+}
+
+/// Pinta el plano donde lo primero que quedó a la vista es una cara por dentro: ahí el corte pasa por el material.
+priv fn Slice.paint(s: Slice, look: visor.tema.Look, scale: f32, w: u64, top: u64, have: u64, mut band: [u64]) {
+    let (gap, wide) = hatch(scale)
+    for row in 0..have {
+        let from = s.base + s.dy * ((top + row).to_f32() + 0.5)
+        for x in 0..w {
+            let at = row * w + x
+            if band[at] & INSIDE != 0 { continue }
+            let q = (0.0 - from - s.dx * (x.to_f32() + 0.5)) / s.far
+            band[at] = deep(q) | INSIDE | (if (x + top + row) % gap < wide { look.hatch } else { look.cap }).to_u64()
+        }
+    }
+}
+/// Cada cuántos píxeles va una raya de la tapa y cuánto mide.
+priv fn hatch(scale: f32) -> (u64, u64) { ((9.0 * scale + 0.5).to_u64(), std.num.max<u64>((1.5 * scale + 0.5).to_u64(), 1)) }
+
 /// Pedazo de un triángulo que pasaba por detrás de la cámara.
 @derive(Copy)
 priv struct Piece { a: Spot, b: Spot, c: Spot, l: [F3; 3] }
@@ -416,6 +486,8 @@ priv fn Eye.cut(e: Eye, v: [F3; 3], l: [F3; 3], mut out: Vec<Piece>) {
 
 /// Profundidad de un píxel donde no hay pieza.
 const EMPTY: u64 = 0xffffffffu64
+/// Estos bits van apagados mientras un píxel muestra una cara por dentro.
+const INSIDE: u64 = 0xff000000u64
 
 /// Color de una cara, de 0 a 255 por canal, según hacia dónde mira. Las luces no se mueven con la cámara.
 priv fn lit(n: F3, look: visor.tema.Look) -> F3 {
@@ -467,7 +539,7 @@ priv fn Bins.sort(mut b: Bins, bands: u64) {
 }
 
 /// La última imagen y las listas que se reutilizan entre un dibujo y otro.
-pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, spots: Vec<Spot> = [], light: Vec<F3> = [], faces: Bins = Bins {}, lines: Bins = Bins {}, cuts: Vec<Piece> = [], ends: Vec<Spot> = [], pub bytes: Vec<u8> = [] }
+pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, spots: Vec<Spot> = [], over: Vec<f32> = [], light: Vec<F3> = [], faces: Bins = Bins {}, lines: Bins = Bins {}, cuts: Vec<Piece> = [], ends: Vec<Spot> = [], pub bytes: Vec<u8> = [] }
 
 /// Dibuja la pieza y deja en `bytes` la imagen, con azul, verde, rojo y opacidad por píxel.
 /// `scale` son los píxeles por punto: con ella las líneas se ven igual de finas en cualquier pantalla.
@@ -479,6 +551,9 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     let eye = Eye.of(s, cam, w.to_f32(), h.to_f32())
     o.spots.clear()
     for p in s.pts { o.spots.push(eye.spot(eye.see(p))) }
+    let slice = Slice.of(eye, s.cut)
+    o.over.clear()
+    if slice.on { for p in s.pts { o.over.push(s.cut.over(p)) } }
     o.light.clear()
     for n in s.normals { o.light.push(lit(n, look)) }
     let rows = 8
@@ -493,7 +568,10 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
         let b = o.spots[s.corners[t + 1].p.to_u64()]
         let c = o.spots[s.corners[t + 2].p.to_u64()]
         // Lo que mira hacia atrás no se dibuja. En pantalla Y baja, así que una cara de frente da área negativa.
-        let shown = a.ok && b.ok && c.ok && side(a, b, c.x, c.y) < 0i64
+        // Con el corte de frente hacen falta las dos: una cara vista por dentro dice dónde va la tapa.
+        let turn = side(a, b, c.x, c.y)
+        let gone = slice.on && o.over[s.corners[t].p.to_u64()] > 0.0 && o.over[s.corners[t + 1].p.to_u64()] > 0.0 && o.over[s.corners[t + 2].p.to_u64()] > 0.0
+        let shown = a.ok && b.ok && c.ok && !gone && (turn < 0i64 || (slice.cap && turn > 0i64))
         o.faces.add(shown, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
         if (a.ok || b.ok || c.ok) && !(a.ok && b.ok && c.ok) {
             let c0 = s.corners[t]
@@ -504,7 +582,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
         t += 3
     }
     // Los pedazos van después de los triángulos enteros.
-    for p in o.cuts { o.faces.add(side(p.a, p.b, p.c.x, p.c.y) < 0i64, least(least(p.a.y, p.b.y), p.c.y), most(most(p.a.y, p.b.y), p.c.y), rows, h) }
+    for p in o.cuts { let turn = side(p.a, p.b, p.c.x, p.c.y); o.faces.add(turn < 0i64 || (slice.cap && turn > 0i64), least(least(p.a.y, p.b.y), p.c.y), most(most(p.a.y, p.b.y), p.c.y), rows, h) }
     o.faces.sort(bands)
     o.lines.first.clear()
     o.lines.last.clear()
@@ -515,6 +593,12 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     while t < s.lines.len() {
         let a = o.spots[s.lines[t].to_u64()]
         let b = o.spots[s.lines[t + 1].to_u64()]
+        if slice.on && (o.over[s.lines[t].to_u64()] > 0.0 || o.over[s.lines[t + 1].to_u64()] > 0.0) {
+            o.lines.add(false, 0i64, 0i64, rows, h)
+            if eye.span(s.cut, s.pts[s.lines[t].to_u64()], s.pts[s.lines[t + 1].to_u64()]) is .Some((u, v)) { o.ends.push(u); o.ends.push(v) }
+            t += 2
+            continue
+        }
         o.lines.add(a.ok && b.ok, least(a.y, b.y) - room, most(a.y, b.y) + room, rows, h)
         if a.ok != b.ok {
             let (p, _) = eye.cross(eye.see(s.pts[s.lines[t].to_u64()]), eye.see(s.pts[s.lines[t + 1].to_u64()]))
@@ -531,7 +615,10 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
         if (s.normals[s.flat_from + e.f.to_u64()].dot(ray) > 0.0) == (s.normals[s.flat_from + e.g.to_u64()].dot(ray) > 0.0) { continue }
         let a = o.spots[e.p.to_u64()]
         let b = o.spots[e.q.to_u64()]
-        if a.ok && b.ok { o.ends.push(a); o.ends.push(b) }
+        if !(a.ok && b.ok) { continue }
+        if slice.on { if eye.span(s.cut, p, s.pts[e.q.to_u64()]) is .Some((u, v)) { a = u; b = v } else { continue } }
+        o.ends.push(a)
+        o.ends.push(b)
     }
     t = 0
     while t < o.ends.len() {
@@ -544,6 +631,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     let lines: [u32] = o.lines.items.view_of()
     let line_at: [u64] = o.lines.starts.view_of()
     let spots: [Spot] = o.spots.view_of()
+    let over_by: [f32] = o.over.view_of()
     let light: [F3] = o.light.view_of()
     let cuts: [Piece] = o.cuts.view_of()
     let ends: [Spot] = o.ends.view_of()
@@ -560,13 +648,15 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
         let have = band.len / w
         for k in face_at[ci]..face_at[ci + 1] {
             let i = faces[k].to_u64()
-            if i >= whole { let p = cuts[i - whole]; fill(p.a, p.b, p.c, p.l, w, top, have, mut band); continue }
+            if i >= whole { let p = cuts[i - whole]; fill(p.a, p.b, p.c, p.l, slice, w, top, have, mut band); continue }
             i *= 3
             let c0 = s.corners[i]
             let c1 = s.corners[i + 1]
             let c2 = s.corners[i + 2]
-            fill(spots[c0.p.to_u64()], spots[c1.p.to_u64()], spots[c2.p.to_u64()], s.tint(i / 3, [light[c0.n.to_u64()], light[c1.n.to_u64()], light[c2.n.to_u64()]]), w, top, have, mut band)
+            let trim = Slice { on: slice.on && (over_by[c0.p.to_u64()] > 0.0 || over_by[c1.p.to_u64()] > 0.0 || over_by[c2.p.to_u64()] > 0.0), ..slice }
+            fill(spots[c0.p.to_u64()], spots[c1.p.to_u64()], spots[c2.p.to_u64()], s.tint(i / 3, [light[c0.n.to_u64()], light[c1.n.to_u64()], light[c2.n.to_u64()]]), trim, w, top, have, mut band)
         }
+        if slice.cap { slice.paint(look, scale, w, top, have, mut band) }
         // El suelo solo llena lo que la pieza dejó libre, así que siempre queda detrás.
         if look.floor { ground.paint(s.shade, look, w, top, have, mut band) }
         for k in line_at[ci]..line_at[ci + 1] {
@@ -627,9 +717,12 @@ priv fn over(under: u64, ink: u64, a: f32) -> u64 {
     (under & 0xffffffffff000000u64) | rb | g
 }
 
-/// Un triángulo dentro de las filas `top..top + have`.
-priv fn fill(a: Spot, b: Spot, c: Spot, l: [F3; 3], w: u64, top: u64, have: u64, mut band: [u64]) {
+/// Un triángulo dentro de las filas `top..top + have`, sin lo que quita el corte. Visto por dentro solo deja su marca.
+priv fn fill(a: Spot, b: Spot, c: Spot, l: [F3; 3], slice: Slice, w: u64, top: u64, have: u64, mut band: [u64]) {
     let area = 0i64 - side(a, b, c.x, c.y)
+    let back = area < 0i64
+    let (b, c) = if back { (c, b) } else { (b, c) }
+    if back { area = 0i64 - area }
     let x0 = most(least(least(a.x, b.x), c.x) / 16i64, 0i64)
     let x1 = least(most(most(a.x, b.x), c.x) / 16i64 + 1i64, w.to_i64())
     let y0 = most(least(least(a.y, b.y), c.y) / 16i64, top.to_i64())
@@ -656,11 +749,13 @@ priv fn fill(a: Spot, b: Spot, c: Spot, l: [F3; 3], w: u64, top: u64, have: u64,
             let q = (a.q * ea.to_f32() + b.q * eb.to_f32() + c.q * ec.to_f32()) * inv
             let t = blend3(l, ea.to_f32() * inv, eb.to_f32() * inv, ec.to_f32() * inv)
             let row = (y.to_u64() - top) * w + x0.to_u64()
+            let past = slice.base + slice.dx * (x0.to_f32() + 0.5) + slice.dy * (y.to_f32() + 0.5)
             for k in from.to_u64()..to.to_u64() {
                 let step = k.to_f32()
+                if slice.on && slice.far * (q + dq * step) + past + slice.dx * step > 0.0 { continue }
                 let d = deep(q + dq * step)
                 if d < band[row + k] {
-                    band[row + k] = d | 0xff000000u64 | (level(t.x + dl.x * step) << 16u64) | (level(t.y + dl.y * step) << 8u64) | level(t.z + dl.z * step)
+                    band[row + k] = if back { d } else { d | 0xff000000u64 | (level(t.x + dl.x * step) << 16u64) | (level(t.y + dl.y * step) << 8u64) | level(t.z + dl.z * step) }
                 }
             }
         }
@@ -812,14 +907,15 @@ priv fn Ground.paint(g: Ground, shade: Shade, look: visor.tema.Look, w: u64, top
 }
 
 /// Lo que miden los datos de `Solid.sheet`.
-pub const SHEET: u64 = 100
+pub const SHEET: u64 = 112
 
 /// Cámara, luces y colores de un cuadro para la tarjeta gráfica, en el orden de `Sheet` en visor/gpu/vista.hlsl.
-pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, scale: f32) -> [f32; 100] {
+pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, scale: f32) -> [f32; 112] {
     let e = Eye.of(s, cam, w.to_f32(), h.to_f32())
     let from = e.from()
     let g = Ground.of(s, e, from, look, scale)
-    let out: [f32; 100] = [0.0f32; 100]
+    let out: [f32; 112] = [0.0f32; 112]
+    let (gap, wide) = hatch(scale)
     let at: u64 = 0
     // Fuera de la esfera que rodea la pieza, el plano cercano no la toca.
     let inside: f32 = if e.near > s.radius * 0.02 { 0.0 } else { 1.0 }
@@ -831,11 +927,14 @@ pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, 
         [visor.tema.SUN_X, visor.tema.SUN_Y, visor.tema.SUN_Z, inside], four(look.sun), four(look.fill), four(look.sky), four(look.ground),
         parts(look.body), parts(look.back), parts(look.line), parts(look.grid), parts(look.strong), parts(look.axis_x), parts(look.axis_y),
         stain(s.marks[0]), stain(s.marks[1]), stain(s.marks[2]), [face(s.marks[0]), face(s.marks[1]), face(s.marks[2]), 0.0f32],
+        [s.cut.n.x, s.cut.n.y, s.cut.n.z, s.cut.at], [parts(look.cap)[0], parts(look.cap)[1], parts(look.cap)[2], gap.to_f32()], [parts(look.hatch)[0], parts(look.hatch)[1], parts(look.hatch)[2], wide.to_f32()],
     ] {
         for v in row { out[at] = v; at += 1 }
     }
     out
 }
+/// Si hay que dibujar la tapa: la cámara está en el lado que se quitó.
+pub fn Solid.capped(s: Solid, cam: Orbit) -> bool { let e = Eye.of(s, cam, 1.0, 1.0); s.cut.on() && s.cut.over(e.from()) > 0.0 }
 priv fn stain(m: Mark) -> [f32; 4] { let c = parts(m.ink); [c[0], c[1], c[2], m.part] }
 /// Un número entero cabe exacto en `f32` hasta 16 millones, muy por encima de las caras de una pieza.
 priv fn face(m: Mark) -> f32 { if m.face == NONE { -1.0 } else { m.face.to_f32() } }

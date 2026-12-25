@@ -24,8 +24,8 @@ uint32_t fg_mesh(uint64_t h, const float *p, size_t np, const float *n, size_t n
     (void)h; (void)p; (void)np; (void)n; (void)nn; (void)c; (void)nc; (void)l; (void)nl; (void)t; (void)nt; (void)s; (void)ns; (void)k; (void)nk; (void)flat;
     return 0;
 }
-uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t, const float *sheet, size_t len, uint32_t floor) {
-    (void)h; (void)queue; (void)w; (void)t; (void)sheet; (void)len; (void)floor;
+uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t, const float *sheet, size_t len, uint32_t parts) {
+    (void)h; (void)queue; (void)w; (void)t; (void)sheet; (void)len; (void)parts;
     return 0;
 }
 uint64_t fg_read(uint64_t h, uint8_t *out, size_t cap) { (void)h; (void)out; (void)cap; return 0; }
@@ -49,7 +49,9 @@ void fg_close(uint64_t h) { (void)h; }
 #define SIDE_MAX 16384u
 #define PARTS 7 // Puntos, normales, esquinas, aristas, aristas suaves, sombra y cara de cada triángulo.
 #define BACK 60  // Dónde empieza el color de fondo en `sheet`.
-#define SHEET 100 // Números de `Solid.sheet`; detrás van cuatro enteros.
+#define SHEET 112 // Números de `Solid.sheet`; detrás van cuatro enteros.
+#define FLOOR 1u // Lo que pide `fg_draw`: el suelo y la tapa del corte.
+#define CAP 2u
 #define DROP(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
 typedef struct {
@@ -62,7 +64,7 @@ typedef struct {
     HANDLE done;
     uint64_t sent;
     ID3D12RootSignature *root;
-    ID3D12PipelineState *faces, *lines, *floor;
+    ID3D12PipelineState *faces, *both, *cap, *lines, *floor;
     ID3D12DescriptorHeap *deeps;
     ID3D12Resource *sheet;     // Datos del cuadro. Se reescriben sin más porque cada dibujo espera a la GPU.
     uint8_t *sheet_at;
@@ -113,6 +115,8 @@ void fg_close(uint64_t h) {
     DROP(g->sheet);
     DROP(g->floor);
     DROP(g->lines);
+    DROP(g->cap);
+    DROP(g->both);
     DROP(g->faces);
     DROP(g->root);
     DROP(g->fence);
@@ -157,11 +161,11 @@ static int finish(Gpu *g) {
     return !bad(ID3D12Device_GetDeviceRemovedReason(g->device), "la GPU dejó de responder");
 }
 
-// Las tres formas de pintar: caras, aristas encima y suelo donde no hubo pieza.
+// Las formas de pintar: caras, tapa del corte, aristas encima y suelo donde no hubo pieza.
 static int make_pipes(Gpu *g) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {
         .pRootSignature = g->root, .SampleMask = UINT_MAX, .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        .NumRenderTargets = 1, .RTVFormats = { DXGI_FORMAT_B8G8R8A8_UNORM }, .DSVFormat = DXGI_FORMAT_D32_FLOAT, .SampleDesc = { 1, 0 },
+        .NumRenderTargets = 1, .RTVFormats = { DXGI_FORMAT_B8G8R8A8_UNORM }, .DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT, .SampleDesc = { 1, 0 },
     };
     d.VS = (D3D12_SHADER_BYTECODE){ cara_vs, sizeof cara_vs };
     d.PS = (D3D12_SHADER_BYTECODE){ cara_ps, sizeof cara_ps };
@@ -169,6 +173,20 @@ static int make_pipes(Gpu *g) {
     d.RasterizerState = (D3D12_RASTERIZER_DESC){ .FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_BACK, .FrontCounterClockwise = TRUE, .DepthClipEnable = TRUE };
     d.DepthStencilState = (D3D12_DEPTH_STENCIL_DESC){ .DepthEnable = TRUE, .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL, .DepthFunc = D3D12_COMPARISON_FUNC_LESS };
     if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->faces), "no se pudieron preparar las caras")) return 0;
+    // Con un corte de frente también se pintan las caras por dentro: donde una queda a la vista, el esténcil vale 1 y ahí va la tapa.
+    D3D12_DEPTH_STENCIL_DESC plain_depth = d.DepthStencilState;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.DepthStencilState.StencilEnable = TRUE;
+    d.DepthStencilState.StencilReadMask = d.DepthStencilState.StencilWriteMask = 0xFF;
+    d.DepthStencilState.FrontFace = (D3D12_DEPTH_STENCILOP_DESC){ D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_ZERO, D3D12_COMPARISON_FUNC_ALWAYS };
+    d.DepthStencilState.BackFace = (D3D12_DEPTH_STENCILOP_DESC){ D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS };
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->both), "no se pudieron preparar las caras del corte")) return 0;
+    d.VS = (D3D12_SHADER_BYTECODE){ suelo_vs, sizeof suelo_vs };
+    d.PS = (D3D12_SHADER_BYTECODE){ tapa_ps, sizeof tapa_ps };
+    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    d.DepthStencilState.FrontFace = d.DepthStencilState.BackFace = (D3D12_DEPTH_STENCILOP_DESC){ D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL };
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->cap), "no se pudo preparar la tapa del corte")) return 0;
+    d.DepthStencilState = plain_depth;
     d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     // Una arista pegada a la cámara queda apenas delante del plano cercano: se conserva.
@@ -298,9 +316,9 @@ static int make_texture(Gpu *g, uint32_t w, uint32_t h, const float back[4]) {
     D3D12_CLEAR_VALUE clear = { .Format = DXGI_FORMAT_B8G8R8A8_UNORM };
     memcpy(clear.Color, back, sizeof clear.Color);
     if (!(g->tex = make(g, D3D12_HEAP_TYPE_DEFAULT, &d, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear, "no se pudo crear la textura"))) return 0;
-    d.Format = DXGI_FORMAT_D32_FLOAT;
+    d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-    D3D12_CLEAR_VALUE empty = { .Format = DXGI_FORMAT_D32_FLOAT, .DepthStencil = { 1, 0 } };
+    D3D12_CLEAR_VALUE empty = { .Format = DXGI_FORMAT_D24_UNORM_S8_UINT, .DepthStencil = { 1, 0 } };
     if (!(g->deep = make(g, D3D12_HEAP_TYPE_DEFAULT, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, &empty, "no se pudo crear la profundidad"))) { DROP(g->tex); return 0; }
     g->w = w;
     g->h = h;
@@ -318,7 +336,7 @@ static void turn(Gpu *g, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
 
 // Dibuja la pieza, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla. `sheet` es `Solid.sheet`.
 // La espera permite reutilizar la lista de órdenes y medir; la ventana no la necesita, porque usa la misma cola.
-uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const float *sheet, size_t len, uint32_t floor) {
+uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const float *sheet, size_t len, uint32_t parts) {
     Gpu *g = of(handle);
     if (!g || !fg_same(handle, queue)) { snprintf(why, sizeof why, "la ventana cambió de dispositivo o la GPU dejó de responder"); return 0; }
     if (w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX) { snprintf(why, sizeof why, "tamaño imposible: %ux%u", w, h); return 0; }
@@ -342,7 +360,7 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
     D3D12_RECT whole = { 0, 0, (LONG)w, (LONG)h };
     turn(g, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     ID3D12GraphicsCommandList_ClearRenderTargetView(g->cmd, view, back, 0, NULL);
-    ID3D12GraphicsCommandList_ClearDepthStencilView(g->cmd, deep, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, NULL);
+    ID3D12GraphicsCommandList_ClearDepthStencilView(g->cmd, deep, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, NULL);
     ID3D12GraphicsCommandList_OMSetRenderTargets(g->cmd, 1, &view, FALSE, &deep);
     ID3D12GraphicsCommandList_RSSetViewports(g->cmd, 1, &port);
     ID3D12GraphicsCommandList_RSSetScissorRects(g->cmd, 1, &whole);
@@ -351,11 +369,16 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
     D3D12_GPU_VIRTUAL_ADDRESS base = ID3D12Resource_GetGPUVirtualAddress(g->mesh);
     for (UINT i = 0; i < PARTS; i++) ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(g->cmd, 1 + i, base + g->at[i]);
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_OMSetStencilRef(g->cmd, 1);
     if (g->corners) {
-        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->faces);
+        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, parts & CAP ? g->both : g->faces);
         ID3D12GraphicsCommandList_DrawInstanced(g->cmd, g->corners, 1, 0, 0);
     }
-    if (floor) {
+    if (parts & CAP) {
+        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->cap);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3, 1, 0, 0);
+    }
+    if (parts & FLOOR) {
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->floor);
         ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3, 1, 0, 0);
     }

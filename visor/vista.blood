@@ -37,6 +37,11 @@ pub enum Msg {
     Face { side: visor.dibujo.Side }
     /// Pasos de 15 grados hacia la derecha y hacia arriba.
     Nudge { yaw: f32, pitch: f32 }
+    /// Pone el corte sobre un eje (0 a 2) o lo quita si ya estaba ahí.
+    Cut { axis: u64 }
+    /// Mueve el corte, de 0 a 1 a lo largo de la pieza.
+    CutAt { part: f32 }
+    CutFlip
     Fit
     Save
     Left
@@ -68,6 +73,11 @@ pub struct App {
     pub over: Option<visor.elegir.Hit> = Option.None
     pub first: Option<visor.elegir.Hit> = Option.None
     pub second: Option<visor.elegir.Hit> = Option.None
+    /// El corte: si está puesto, sobre qué eje, a qué parte del largo y si quita lo de atrás.
+    pub cutting: bool = false
+    pub axis: u64 = 2
+    pub part: f32 = 0.5
+    pub flip: bool = false
     /// Paneles laterales a la vista.
     pub left: bool = true
     pub right: bool = true
@@ -83,11 +93,12 @@ pub struct App {
     pub image: ui.ImageId = ui.ImageId { raw: 0u32 }
 }
 
-/// Lo que se pidió al abrir con `--pieza N`, `--vista frente|derecha|arriba`, `--procesador` y `--medir`.
+/// Lo que se pidió al abrir con `--pieza N`, `--vista frente|derecha|arriba`, `--corte x|y|z`, `--procesador` y `--medir`.
 @derive(Copy)
 pub struct Start {
     pub piece: u64 = 17
     pub side: Option<visor.dibujo.Side> = Option.None
+    pub cut: Option<u64> = Option.None
     pub still: bool = false
     /// Dibuja la vista con el procesador aunque haya tarjeta gráfica.
     pub cpu: bool = false
@@ -105,8 +116,9 @@ pub fn start(args: Vec<str>) -> Start {
         if args[i] == "--medir" { out.timed = true }
         let piece = args[i] == "--pieza"
         let side = args[i] == "--vista"
+        let cut = args[i] == "--corte"
         i += 1
-        if !(piece || side) || i >= args.len() { continue }
+        if !(piece || side || cut) || i >= args.len() { continue }
         // Lo que sigue es su valor, aunque parezca otra opción.
         if piece { for n in 1..NAMES.len + 1 { if args[i] == "$n" { out.piece = n } } }
         if side {
@@ -114,6 +126,7 @@ pub fn start(args: Vec<str>) -> Start {
             if args[i] == "derecha" { out.side = .Some(.Right) }
             if args[i] == "arriba" { out.side = .Some(.Top) }
         }
+        if cut { for k in 0..3u64 { if args[i] == ["x", "y", "z"][k] { out.cut = .Some(k) } } }
         i += 1
     }
     out
@@ -154,7 +167,28 @@ priv fn App.shine(mut s: App) {
 }
 
 /// Otra pieza: lo elegido en la anterior ya no vale.
-pub fn App.forget(mut s: App) { s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.shine() }
+pub fn App.forget(mut s: App) { s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.shine(); s.slice() }
+
+/// Lleva el corte a la pieza. Lo elegido que quedó en la parte quitada se suelta.
+priv fn App.slice(mut s: App) {
+    let next = if s.cutting { s.solid.slice(s.axis, s.part, s.flip) } else { visor.dibujo.Cut {} }
+    if next == s.solid.cut { return }
+    s.solid.cut = next
+    s.dirty = true
+    s.over = .None
+    if gone(next, s.second) { s.second = .None }
+    if gone(next, s.first) { s.first = s.second; s.second = .None }
+    s.shine()
+}
+priv fn gone(c: visor.dibujo.Cut, h: Option<visor.elegir.Hit>) -> bool { if h is .Some(k) { c.over(visor.dibujo.narrow(k.at)) > 0.0 } else { false } }
+
+/// Dónde va el corte, en milímetros sobre su eje.
+pub fn App.cut_at(s: App) -> f32 {
+    let c = s.solid.center
+    let h = s.solid.half
+    let (mid, half) = if s.axis == 0 { (c.x, h.x) } else if s.axis == 1 { (c.y, h.y) } else { (c.z, h.z) }
+    mid + half * (s.part * 2.0 - 1.0)
+}
 
 /// El primer clic elige una cara, el segundo mide hasta otra y el tercero empieza de nuevo. En el vacío suelta todo.
 priv fn App.choose(mut s: App, hit: Option<visor.elegir.Hit>) {
@@ -196,6 +230,15 @@ pub fn update(mut s: App, msg: Msg) {
         .Piece { n } => { s.wanted = n }
         .Face { side } => { s.cam = s.cam.face(side); s.fit = true; s.dirty = true }
         .Nudge { yaw, pitch } => { s.cam = s.cam.spin(yaw * NUDGE, pitch * NUDGE).outside(s.solid); s.dirty = true }
+        .Cut { axis } => {
+            s.cutting = !(s.cutting && s.axis == axis)
+            s.axis = axis
+            // Se quita lo que queda de frente, para ver la tapa.
+            if s.cutting { s.flip = s.cam.compass()[axis].z < 0.0 }
+            s.slice()
+        }
+        .CutAt { part } => { s.part = std.f32.clamp(part, 0.0, 1.0); s.slice() }
+        .CutFlip => { s.flip = !s.flip; s.slice() }
         .Fit => { s.fit = true; s.dirty = true }
         .Save => { s.save = true }
         // La vista cambia de tamaño y `main` la vuelve a dibujar.
@@ -221,7 +264,7 @@ priv fn listen(busy: bool, w: f32, h: f32, move e: ui.InputEvent) -> ui.Reply<Ms
     }
 }
 
-priv fn keys(mut v: ui.View<Msg>) {
+priv fn keys(s: App, mut v: ui.View<Msg>) {
     let ctrl = ui.Mods { cmd: true }
     let faces: [(u32, visor.dibujo.Side); 3] = [(49u32, .Front), (51u32, .Right), (55u32, .Top)]
     for (ch, side) in faces {
@@ -235,6 +278,8 @@ priv fn keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 46u32 }, ui.Mods {}, .Fit)
     v.key(.Char { ch: 48u32 }, ctrl, .Fit)
     v.key(.Char { ch: 115u32 }, ctrl, .Save)
+    v.key(.Char { ch: 99u32 }, ui.Mods {}, .Cut { axis: s.axis })
+    v.key(.Char { ch: 67u32 }, ui.Mods {}, .Cut { axis: s.axis })
     // La segunda es la misma letra con Bloq Mayús.
     v.key(.Char { ch: 116u32 }, ui.Mods {}, .Left)
     v.key(.Char { ch: 84u32 }, ui.Mods {}, .Left)
@@ -333,9 +378,60 @@ priv fn list(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
     }
 }
 
+/// Un deslizador de 0 a 1. Con el teclado avanza de uno en uno por ciento.
+priv fn slider(mut v: ui.View<Msg>, still: bool, key: str, label: str, part: f32, w: f32, send: |f32| -> Msg) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+        if !still {
+            let clear = v.style(ui.Style { radius: 5.0 })
+            v.button_box("mano", label, .Fixed(w), .Fixed(26.0), clear, send(part + 0.01))
+            v.describe_u64(0u8, (part * 100.0 + 0.5).to_u64())
+            v.on_drag { e => if e.kind is .Cancel { .None } else { .Some(send(std.f32.clamp((e.x - e.rect.x - 7.0) / (e.rect.w - 14.0), 0.0, 1.0))) } }
+            v.on_key(.Left, ui.Mods {}, send(part - 0.01))
+            v.on_key(.Right, ui.Mods {}, send(part + 0.01))
+        }
+        visor.iconos.rail(mut v, w, part)
+    }
+}
+
+/// Lo que cambia cómo se ve la pieza sin cambiarla: una tira sobre la vista.
+priv fn strip(s: App, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.PAPER)), radius: 6.0 })
+    let small = v.style(letter(13.0, visor.tema.TITLE, visor.tema.INK))
+    let value = v.style(letter(13.0, visor.tema.STRONG, visor.tema.INK))
+    v.row("corte", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 6.0, pad: ui.Insets { left: PAD, right: 6.0 }, style: card }) { mut v =>
+        v.text_box("nombre", "Corte", .Fixed(42.0), .Fixed(18.0), small)
+        for k in 0..3u64 {
+            let mine = s.cutting && s.axis == k
+            v.stack(["x", "y", "z"][k], ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+                let text = ui.Style { pad: .xy(9.0, 0.0), ..letter(13.0, visor.tema.STRONG, visor.tema.INK) }
+                press(mut v, s.still, ["X", "Y", "Z"][k], 26.0, 26.0, if mine { visor.tema.YELLOW } else { visor.tema.SOFT }, if mine { visor.tema.YELLOW } else { visor.tema.RULE }, text, .Cut { axis: k })
+            }
+        }
+        if s.cutting {
+            slider(mut v, s.still, "lugar", "Mover el corte", s.part, 120.0) { part => .CutAt { part } }
+            v.text_box("valor", "${std.text.fmt_f32_fixed(s.cut_at(), 1)} mm", .Fixed(62.0), .Fixed(18.0), value)
+            v.stack("lado", ui.Box { w: .Fixed(28.0), h: .Fixed(26.0) }) { mut v =>
+                press(mut v, s.still, "", 28.0, 26.0, visor.tema.SOFT, visor.tema.RULE, ui.Style {}, .CutFlip)
+                v.describe(0u8, "Quitar el otro lado")
+                v.row("i", ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, pad: .xy(5.0, 0.0) }) { mut v => visor.iconos.icon(mut v, "icono", .Flip, visor.tema.INK, visor.tema.YELLOW) }
+            }
+        }
+    }
+    // La tira no deja pasar el ratón a la pieza que tiene detrás.
+    v.on_input { move e => match e.kind { .Down { .. } | .Up { .. } | .Wheel { .. } => .Take, .Move => .Send(.Leave), _ => .Pass } }
+}
+
 priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     let clip = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.Look {}.back)), radius: 6.0, clip_children: true })
     v.stack("vista", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: clip }) { mut v =>
+        scene(s, mut v, z)
+        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => strip(s, mut v) }
+    }
+}
+
+/// La imagen de la pieza y lo que hace el ratón en ella.
+priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
+    v.stack("escena", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h) }) { mut v =>
         v.image("pieza", ui.Size { w: z.w, h: z.h }, if s.image.is_none() { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { s.image })
         if s.first is .Some(a) {
             let b: Option<(f32, f32)> = if s.second is .Some(k) { s.cam.spot(s.solid, k.at, z.w, z.h) } else { .None }
@@ -397,7 +493,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     let badge = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.YELLOW)), radius: 5.0 })
     let brand = v.style(letter(19.0, visor.tema.LOGO, visor.tema.INK))
     let name = v.style(letter(15.0, visor.tema.STRONG, visor.tema.PAPER))
-    keys(mut v)
+    keys(s, mut v)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.row("barra", ui.Box { w: .Fixed(w), h: .Fixed(z.bar), align: .Center, gap: 14.0, pad: .xy(z.gap, 0.0) }) { mut v =>
             v.row("placa", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 6.0, right: 11.0 }, style: badge }) { mut v =>
