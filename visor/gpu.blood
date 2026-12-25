@@ -1,9 +1,12 @@
-/// Textura dibujada con Direct3D 12 y mostrada por la ventana sin copiarla por la RAM. Por ahora solo una prueba.
+/// La vista 3D dibujada con Direct3D 12 y mostrada por la ventana sin copiarla por la RAM. Fuera de Windows no está disponible.
 namespace visor.gpu
 
 pub extern service Puente {
     priv fn open(queue: u64) -> u64 = "fg_open";
-    priv fn draw(h: u64, queue: u64, w: u32, t: u32) -> u64 = "fg_draw";
+    priv fn mesh(h: u64, pts: [visor.dibujo.F3], normals: [visor.dibujo.F3], corners: [visor.dibujo.Corner], lines: [u32], turns: [visor.dibujo.Turn], cover: [u8], flat: u32) -> u32 = "fg_mesh";
+    priv fn draw(h: u64, queue: u64, w: u32, t: u32, sheet: [f32], floor: u32) -> u64 = "fg_draw";
+    priv fn read(h: u64, mut out: [u8]) -> u64 = "fg_read";
+    priv fn bytes(h: u64) -> u64 = "fg_bytes";
     priv fn micros(h: u64) -> u64 = "fg_micros";
     priv fn same(h: u64, queue: u64) -> u32 = "fg_same";
     priv fn live() -> u32 = "fg_live";
@@ -21,8 +24,8 @@ pub enum Shown { New, Same, Failed }
 /// Lo que se dibuja con la GPU de la ventana. Cerrarlo con `close`, antes o después que la ventana.
 pub struct Lienzo {
     priv h: u64 = 0
-    /// La textura que ya recibió la ventana; 0 si ninguna.
-    priv given: u64 = 0
+    /// La pieza ya está en la memoria de video.
+    priv loaded: bool = false
     priv w: u64 = 0
     priv t: u64 = 0
     /// Lo que tardó el último dibujo, hasta que la GPU terminó.
@@ -39,28 +42,47 @@ priv fn reason() -> str needs { Puente } {
     std.text.from_utf8_lossy(text[0..n])
 }
 
-/// Texturas que siguen vivas, las conserve quien las conserve.
+/// Texturas y mallas que siguen vivas, las conserve quien las conserve.
 pub fn alive() -> u32 needs { Puente } { Puente.live() }
 
+/// La pieza cambió: el siguiente dibujo la vuelve a subir.
+pub fn Lienzo.renew(mut c: Lienzo) { c.loaded = false }
+
 /// Dibuja con `w` por `t` píxeles si cambió el tamaño, si se perdió el dispositivo o si `again`, y se lo da a la ventana.
-pub fn Lienzo.show(mut c: Lienzo, mut win: ui.Window, w: u64, t: u64, again: bool) -> Shown needs { Puente, ui.WindowHost, ui.NativeWindowHost } {
+pub fn Lienzo.show(mut c: Lienzo, mut win: ui.Window, s: visor.dibujo.Solid, cam: visor.dibujo.Orbit, w: u64, t: u64, again: bool, look: visor.tema.Look = visor.tema.Look {}, scale: f32 = 1.0) -> Shown needs { Puente, ui.WindowHost, ui.NativeWindowHost } {
     let queue = win.gpu_queue()
-    if c.h != 0 && !again && c.w == w && c.t == t && Puente.same(c.h, queue) == 1u32 { return .Same }
+    // Con otro dispositivo nada de lo anterior sirve: se empieza de cero.
+    if c.h != 0 && Puente.same(c.h, queue) != 1u32 { c.close() }
+    if c.h != 0 && c.loaded && !again && c.w == w && c.t == t { return .Same }
     if c.h == 0 { c.h = Puente.open(queue) }
     if c.h == 0 { c.why = reason(); return .Failed }
-    let tex = Puente.draw(c.h, queue, w.to_u32(), t.to_u32())
+    if !c.loaded {
+        c.loaded = Puente.mesh(c.h, s.pts.view_of(), s.normals.view_of(), s.corners.view_of(), s.lines.view_of(), s.turns.view_of(), s.shade.cover.view_of(), s.flat_from.to_u32()) == 1u32
+        if !c.loaded { c.why = reason(); return .Failed }
+    }
+    let sheet = s.sheet(cam, w, t, look, scale)
+    let tex = Puente.draw(c.h, queue, w.to_u32(), t.to_u32(), sheet[0..visor.dibujo.SHEET], if look.floor { 1u32 } else { 0u32 })
     if tex == 0 { c.why = reason(); return .Failed }
-    // La misma textura ya está en la ventana: comparten cola, así que el dibujo nuevo sale en el siguiente cuadro.
-    if tex != c.given && !win.bind_texture(SLOT, tex) { c.why = "la ventana no aceptó la textura"; return .Failed }
-    c.given = tex
+    // Se entrega aunque sea la misma textura: así la ventana sabe que debe pintarse otra vez.
+    if !win.bind_texture(SLOT, tex) { c.why = "la ventana no aceptó la textura"; return .Failed }
     c.w = w
     c.t = t
     c.micros = Puente.micros(c.h)
     .New
 }
 
+/// Copia la última imagen, con azul, verde, rojo y opacidad por píxel. Solo para compararla: la ventana no la necesita.
+pub fn Lienzo.read(c: Lienzo) -> Vec<u8> needs { Puente } {
+    let out = std.Vec.filled<u8>(c.w * c.t * 4, 0u8)
+    if c.h == 0 || Puente.read(c.h, mut out.view_of_mut()) != c.w * c.t * 4 { return [] }
+    out
+}
+
+/// Memoria de video que ocupan la pieza y su imagen.
+pub fn Lienzo.bytes(c: Lienzo) -> u64 needs { Puente } { Puente.bytes(c.h) }
+
 pub fn Lienzo.close(mut c: Lienzo) needs { Puente } {
     if c.h != 0 { Puente.close(c.h) }
     c.h = 0
-    c.given = 0
+    c.loaded = false
 }

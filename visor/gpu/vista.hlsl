@@ -1,0 +1,168 @@
+// La vista 3D en la tarjeta gráfica. Las cuentas son las de visor/dibujo.blood, para que las dos imágenes salgan iguales.
+// Tras cambiar este archivo: sh visor/gpu/generar.sh
+
+#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5)"
+
+// El mismo orden que `Solid.sheet` en visor/dibujo.blood; `counts` lo llena gpu.c.
+cbuffer Sheet : register(b0) {
+    float3 right; float lens;
+    float3 up;    float near_z;
+    float3 out_;  float dist;
+    float3 to;    float high;       // Altura de la cámara sobre el suelo.
+    float3 from;  float line_alpha;
+    float2 size;  float pen; float thick;
+    float3 mid;   float step_mm;
+    float fade_near; float fade_far; float shade_alpha; float shade_side;
+    float3 shade; float has_shade;  // Esquina de la sombra y lo que mide un cuadro.
+    float3 sun_dir; float inside;   // 1 si alguna cara puede cruzar el plano cercano.
+    float4 sun; float4 fill; float4 sky; float4 ground;
+    float4 body; float4 back; float4 ink; float4 grid; float4 strong; float4 axis_x; float4 axis_y; // De 0 a 255.
+    uint4 counts;                   // Aristas marcadas y dónde empiezan las normales de las caras.
+};
+ByteAddressBuffer pts : register(t0);
+ByteAddressBuffer normals : register(t1);
+ByteAddressBuffer corners : register(t2);
+ByteAddressBuffer lines : register(t3);
+ByteAddressBuffer turns : register(t4);
+ByteAddressBuffer cover : register(t5);
+
+float3 point_at(uint i) { return asfloat(pts.Load3(i * 12)); }
+float3 normal_at(uint i) { return asfloat(normals.Load3(i * 12)); }
+
+// Desde la cámara: a la derecha, hacia arriba y hacia adelante.
+float3 see(float3 p) {
+    float3 d = p - to;
+    return float3(dot(d, right), dot(d, up), dist - dot(d, out_));
+}
+// En píxeles, en dieciseisavos como `Eye.spot`.
+float2 spot(float3 v) {
+    return trunc(float2(size.x * 0.5 + v.x / v.z * lens, size.y * 0.5 - v.y / v.z * lens) * 16.0) / 16.0;
+}
+float2 to_clip(float2 px) { return float2(px.x / size.x * 2.0 - 1.0, 1.0 - px.y / size.y * 2.0); }
+
+float3 lit(float3 n) {
+    float s = max(dot(n, sun_dir), 0.0);
+    float f = max(dot(n, float3(0.82, 0.52, 0.24)), 0.0);
+    float u = n.z * 0.5 + 0.5;
+    return clamp(body.rgb * (ground.rgb + (sky.rgb - ground.rgb) * u + sun.rgb * s + fill.rgb * f) + 14.0 * s, 0.0, 255.0);
+}
+
+struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float cut : CUT; };
+
+[RootSignature(RAIZ)]
+Face cara_vs(uint id : SV_VertexID) {
+    uint2 c = corners.Load2(id * 8);
+    float3 v = see(point_at(c.x));
+    Face o;
+    // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
+    float2 xy = v.z < near_z ? float2(v.x * lens * 2.0 / size.x, v.y * lens * 2.0 / size.y) : to_clip(spot(v)) * v.z;
+    o.pos = float4(xy, v.z - near_z, v.z);
+    o.color = o.real = lit(normal_at(c.y));
+    o.cut = 0.0;
+    // Parejo en pantalla no significa nada para una esquina detrás de la cámara: ahí la luz se reparte según la distancia.
+    if (inside > 0.0) {
+        uint t = id / 3 * 3;
+        for (uint k = 0; k < 3; k++) if (see(point_at(corners.Load((t + k) * 8))).z < near_z) o.cut = 1.0;
+    }
+    return o;
+}
+[RootSignature(RAIZ)]
+float4 cara_ps(Face i) : SV_Target { return float4(floor(clamp(i.cut > 0.0 ? i.real : i.color, 0.0, 255.0)) / 255.0, 1.0); }
+
+struct Stroke { float4 pos : SV_Position; noperspective float off : OFF; };
+
+// Una arista fina: un paralelogramo que cubre lo mismo que `stroke`.
+[RootSignature(RAIZ)]
+Stroke linea_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {
+    Stroke o;
+    o.pos = float4(2.0, 2.0, 0.0, 1.0);
+    o.off = 0.0;
+    float3 a, b;
+    if (n < counts.x) {
+        uint2 e = lines.Load2(n * 8);
+        a = see(point_at(e.x));
+        b = see(point_at(e.y));
+        bool back_a = a.z < near_z, back_b = b.z < near_z;
+        if (back_a && back_b) return o;
+        // Se corta donde cruza el plano cercano.
+        if (back_a) a = float3(a.xy + (b.xy - a.xy) * ((near_z - a.z) / (b.z - a.z)), near_z);
+        if (back_b) b = float3(b.xy + (a.xy - b.xy) * ((near_z - b.z) / (a.z - b.z)), near_z);
+    } else {
+        // Arista suave: solo si una cara mira a la cámara y la otra no.
+        uint4 e = turns.Load4((n - counts.x) * 16);
+        float3 p = point_at(e.x);
+        float3 ray = from - p;
+        if ((dot(normal_at(counts.y + e.z), ray) > 0.0) == (dot(normal_at(counts.y + e.w), ray) > 0.0)) return o;
+        a = see(p);
+        b = see(point_at(e.y));
+        if (a.z < near_z || b.z < near_z) return o;
+    }
+    float2 pa = spot(a), pb = spot(b), d = pb - pa;
+    float len = length(d);
+    if (!(len > 0.0)) return o;
+    bool flat_ = abs(d.x) >= abs(d.y);
+    float lean = (flat_ ? abs(d.x) : abs(d.y)) / len;
+    float edge = (id & 2) ? pen + 0.5 : -(pen + 0.5);
+    float2 px = ((id & 1) ? pb : pa) + (flat_ ? float2(0.0, edge / lean) : float2(edge / lean, 0.0));
+    o.pos = float4(to_clip(px), 1.0 - near_z / ((id & 1) ? b.z : a.z) * 1.002, 1.0);
+    o.off = edge;
+    return o;
+}
+[RootSignature(RAIZ)]
+float4 linea_ps(Stroke i) : SV_Target {
+    float part = min(pen + 0.5 - abs(i.off), 1.0);
+    if (part <= 0.0) discard;
+    return float4(ink.rgb / 255.0, floor(part * line_alpha * 256.0) / 256.0);
+}
+
+[RootSignature(RAIZ)]
+float4 suelo_vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 1.0, 1.0); }
+
+float cell_at(uint k) { return (float)((cover.Load(k & ~3u) >> ((k & 3u) * 8u)) & 255u); }
+
+float shade_at(float x, float y, float foot) {
+    float u = (x - shade.x) / shade.z - 0.5, v = (y - shade.y) / shade.z - 0.5;
+    if (has_shade == 0.0 || !(u >= 0.0 && v >= 0.0 && u < shade_side - 1.0 && v < shade_side - 1.0)) return 0.0;
+    uint side = (uint)shade_side, i = (uint)u, j = (uint)v, k = j * side + i;
+    float fu = u - i, fv = v - j;
+    float a = cell_at(k) * (1.0 - fu) + cell_at(k + 1) * fu;
+    float b = cell_at(k + side) * (1.0 - fu) + cell_at(k + side + 1) * fu;
+    float gain = clamp(2.0 * shade.z / foot, 1.0, 5.0);
+    return clamp(((a + (b - a) * fv) / 255.0 - 0.5) * gain + 0.5, 0.0, 1.0);
+}
+float ruled(float x, float s, float foot) {
+    float n = x / s;
+    return clamp(thick + 0.5 - abs(n - floor(n + 0.5)) * s / foot, 0.0, 1.0);
+}
+float calm(float part) { return clamp(1.6 - part * 5.0, 0.0, 1.0); }
+uint3 over(uint3 under, float3 top, float a) {
+    uint k = (uint)(a * 256.0);
+    return (under * (256u - k) + (uint3)top * k) >> 8u;
+}
+
+// Solo llena lo que la pieza dejó libre: la prueba de profundidad descarta lo demás.
+[RootSignature(RAIZ)]
+float4 suelo_ps(float4 pos : SV_Position) : SV_Target {
+    float sy = (size.y * 0.5 - pos.y) / lens;
+    float fall = up.z * sy - out_.z;
+    if (abs(fall) < 0.00001) discard;
+    float t = -high / fall;
+    if (!(t > 0.0) || t > 1e12) discard;
+    float2 a = right.xy * t / lens;
+    float2 g = from.xy + t * (up.xy * sy - out_.xy) + a * (pos.x - size.x * 0.5);
+    float fade = clamp((fade_far - length(g - mid.xy)) / (fade_far - fade_near), 0.0, 1.0);
+    if (fade <= 0.0) discard;
+    float lean = -up.z / fall;
+    float2 b = ((g - from.xy) * lean + t * up.xy) / lens;
+    float2 f = sqrt(a * a + b * b);
+    uint3 v = (uint3)back.rgb;
+    float thin = max(ruled(g.x, step_mm, f.x) * calm(f.x / step_mm), ruled(g.y, step_mm, f.y) * calm(f.y / step_mm));
+    v = over(v, grid.rgb, thin * fade);
+    float ten = step_mm * 10.0;
+    float bold = max(ruled(g.x, ten, f.x) * calm(f.x / ten), ruled(g.y, ten, f.y) * calm(f.y / ten));
+    v = over(v, strong.rgb, bold * fade);
+    v = over(v, axis_x.rgb, clamp(thick * 1.6 + 0.5 - abs(g.y) / f.y, 0.0, 1.0) * fade);
+    v = over(v, axis_y.rgb, clamp(thick * 1.6 + 0.5 - abs(g.x) / f.x, 0.0, 1.0) * fade);
+    if (shade_alpha > 0.0 && high > 0.0) v = over(v, 0.0, shade_at(g.x, g.y, max(f.x, f.y)) * shade_alpha);
+    return float4(v / 255.0, 1.0);
+}
