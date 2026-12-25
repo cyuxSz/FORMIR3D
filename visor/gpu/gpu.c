@@ -1,4 +1,4 @@
-// Dibujo de prueba con Direct3D 12 en una textura que la ventana muestra tal cual, sin copiarla por la RAM.
+// Dibuja la vista 3D con Direct3D 12 en una textura que la ventana muestra tal cual, sin copiarla por la RAM.
 // Usa el dispositivo y la cola de la ventana. Lo que se acuerda con ella está en `ui_gpu_bind_external_texture`
 // (parches/0.0.22-7-textura-propia.patch). Fuera de Windows no hace nada y lo dice.
 #include <stddef.h>
@@ -19,7 +19,17 @@ uint64_t fg_why(uint8_t *out, size_t cap) {
 #ifndef _WIN32
 
 uint64_t fg_open(uint64_t queue) { (void)queue; snprintf(why, sizeof why, "solo hay Direct3D 12 en Windows"); return 0; }
-uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t) { (void)h; (void)queue; (void)w; (void)t; return 0; }
+uint32_t fg_mesh(uint64_t h, const float *p, size_t np, const float *n, size_t nn, const uint32_t *c, size_t nc, const uint32_t *l, size_t nl,
+                 const uint32_t *t, size_t nt, const uint8_t *s, size_t ns, uint32_t flat) {
+    (void)h; (void)p; (void)np; (void)n; (void)nn; (void)c; (void)nc; (void)l; (void)nl; (void)t; (void)nt; (void)s; (void)ns; (void)flat;
+    return 0;
+}
+uint64_t fg_draw(uint64_t h, uint64_t queue, uint32_t w, uint32_t t, const float *sheet, size_t len, uint32_t floor) {
+    (void)h; (void)queue; (void)w; (void)t; (void)sheet; (void)len; (void)floor;
+    return 0;
+}
+uint64_t fg_read(uint64_t h, uint8_t *out, size_t cap) { (void)h; (void)out; (void)cap; return 0; }
+uint64_t fg_bytes(uint64_t h) { (void)h; return 0; }
 uint64_t fg_micros(uint64_t h) { (void)h; return 0; }
 uint32_t fg_same(uint64_t h, uint64_t queue) { (void)h; (void)queue; return 0; }
 uint32_t fg_live(void) { return 0; }
@@ -32,8 +42,12 @@ void fg_close(uint64_t h) { (void)h; }
 #include <windows.h>
 #include <d3d12.h>
 #include <stdlib.h>
+#include "sombras.inc"
 
 #define SIDE_MAX 16384u
+#define PARTS 6 // Puntos, normales, esquinas, aristas, aristas suaves y sombra.
+#define BACK 60  // Dónde empieza el color de fondo en `sheet`.
+#define SHEET 84 // Números de `Solid.sheet`; detrás van cuatro enteros.
 #define DROP(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
 typedef struct {
@@ -45,13 +59,22 @@ typedef struct {
     ID3D12Fence *fence;
     HANDLE done;
     uint64_t sent;
+    ID3D12RootSignature *root;
+    ID3D12PipelineState *faces, *lines, *floor;
+    ID3D12DescriptorHeap *deeps;
+    ID3D12Resource *sheet;     // Datos del cuadro. Se reescriben sin más porque cada dibujo espera a la GPU.
+    uint8_t *sheet_at;
+    ID3D12Resource *mesh;      // Toda la pieza en un solo bloque; `at` dice dónde empieza cada lista.
+    uint64_t at[PARTS], mesh_bytes;
+    uint32_t corners, edges, turns, flat;
+    ID3D12Resource *deep;      // Siempre en DEPTH_WRITE.
     ID3D12Resource *tex;       // Entre dibujos queda en PIXEL_SHADER_RESOURCE.
     uint32_t w, h;
     uint64_t micros;
 } Gpu;
 
-// Testigo que cada textura lleva dentro: Direct3D lo suelta al destruirla de verdad, así que sus
-// referencias dicen cuántas texturas siguen vivas, también las que solo conserva la ventana.
+// Testigo que cada textura y cada malla lleva dentro: Direct3D lo suelta al destruirla de verdad, así que sus
+// referencias dicen cuántas siguen vivas, también las que solo conserva la ventana.
 static LONG live;
 static ULONG STDMETHODCALLTYPE mark_add(IUnknown *u) { (void)u; return (ULONG)InterlockedIncrement(&live); }
 static ULONG STDMETHODCALLTYPE mark_release(IUnknown *u) { (void)u; return (ULONG)InterlockedDecrement(&live); }
@@ -83,7 +106,15 @@ void fg_close(uint64_t h) {
     if (!g) return;
     // `fg_draw` ya esperó a su lista de órdenes; la ventana conserva su propia referencia a la textura.
     DROP(g->tex);
+    DROP(g->deep);
+    DROP(g->mesh);
+    DROP(g->sheet);
+    DROP(g->floor);
+    DROP(g->lines);
+    DROP(g->faces);
+    DROP(g->root);
     DROP(g->fence);
+    DROP(g->deeps);
     DROP(g->views);
     DROP(g->cmd);
     DROP(g->alloc);
@@ -93,6 +124,66 @@ void fg_close(uint64_t h) {
     free(g);
 }
 
+static D3D12_RESOURCE_DESC plain(uint64_t bytes) {
+    return (D3D12_RESOURCE_DESC){ .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+        .SampleDesc = { 1, 0 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+}
+
+static ID3D12Resource *make(Gpu *g, D3D12_HEAP_TYPE kind, const D3D12_RESOURCE_DESC *d, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear, const char *what) {
+    D3D12_HEAP_PROPERTIES heap = { .Type = kind, .CreationNodeMask = 1, .VisibleNodeMask = 1 };
+    ID3D12Resource *r = NULL;
+    if (bad(ID3D12Device_CreateCommittedResource(g->device, &heap, D3D12_HEAP_FLAG_NONE, d, state, clear, &IID_ID3D12Resource, (void **)&r), what)) return NULL;
+    if (kind == D3D12_HEAP_TYPE_DEFAULT && bad(ID3D12Resource_SetPrivateDataInterface(r, &MARK_KEY, &mark), what)) DROP(r);
+    return r;
+}
+
+static int begin(Gpu *g) {
+    return !bad(ID3D12CommandAllocator_Reset(g->alloc), "no se pudo reutilizar la memoria de órdenes")
+        && !bad(ID3D12GraphicsCommandList_Reset(g->cmd, g->alloc, NULL), "no se pudo reutilizar la lista de órdenes");
+}
+
+// Manda la lista de órdenes y espera a que la GPU termine.
+static int finish(Gpu *g) {
+    if (bad(ID3D12GraphicsCommandList_Close(g->cmd), "Direct3D no aceptó el dibujo")) return 0;
+    ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
+    ID3D12CommandQueue_ExecuteCommandLists(g->queue, 1, lists);
+    g->sent++;
+    if (bad(ID3D12CommandQueue_Signal(g->queue, g->fence, g->sent), "la cola no respondió")) return 0;
+    // Si el dispositivo se pierde, la valla salta a su valor máximo y la espera termina.
+    if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(g->fence, g->sent, g->done))) WaitForSingleObject(g->done, INFINITE);
+    else while (ID3D12Fence_GetCompletedValue(g->fence) < g->sent) SwitchToThread();
+    return !bad(ID3D12Device_GetDeviceRemovedReason(g->device), "la GPU dejó de responder");
+}
+
+// Las tres formas de pintar: caras, aristas encima y suelo donde no hubo pieza.
+static int make_pipes(Gpu *g) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {
+        .pRootSignature = g->root, .SampleMask = UINT_MAX, .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        .NumRenderTargets = 1, .RTVFormats = { DXGI_FORMAT_B8G8R8A8_UNORM }, .DSVFormat = DXGI_FORMAT_D32_FLOAT, .SampleDesc = { 1, 0 },
+    };
+    d.VS = (D3D12_SHADER_BYTECODE){ cara_vs, sizeof cara_vs };
+    d.PS = (D3D12_SHADER_BYTECODE){ cara_ps, sizeof cara_ps };
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.RasterizerState = (D3D12_RASTERIZER_DESC){ .FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_BACK, .FrontCounterClockwise = TRUE, .DepthClipEnable = TRUE };
+    d.DepthStencilState = (D3D12_DEPTH_STENCIL_DESC){ .DepthEnable = TRUE, .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL, .DepthFunc = D3D12_COMPARISON_FUNC_LESS };
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->faces), "no se pudieron preparar las caras")) return 0;
+    d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    // Una arista pegada a la cámara queda apenas delante del plano cercano: se conserva.
+    d.RasterizerState.DepthClipEnable = FALSE;
+    d.VS = (D3D12_SHADER_BYTECODE){ linea_vs, sizeof linea_vs };
+    d.PS = (D3D12_SHADER_BYTECODE){ linea_ps, sizeof linea_ps };
+    d.BlendState.RenderTarget[0] = (D3D12_RENDER_TARGET_BLEND_DESC){ .BlendEnable = TRUE,
+        .SrcBlend = D3D12_BLEND_SRC_ALPHA, .DestBlend = D3D12_BLEND_INV_SRC_ALPHA, .BlendOp = D3D12_BLEND_OP_ADD,
+        .SrcBlendAlpha = D3D12_BLEND_ZERO, .DestBlendAlpha = D3D12_BLEND_ONE, .BlendOpAlpha = D3D12_BLEND_OP_ADD, .RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL };
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->lines), "no se pudieron preparar las aristas")) return 0;
+    d.BlendState.RenderTarget[0].BlendEnable = FALSE;
+    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    d.VS = (D3D12_SHADER_BYTECODE){ suelo_vs, sizeof suelo_vs };
+    d.PS = (D3D12_SHADER_BYTECODE){ suelo_ps, sizeof suelo_ps };
+    return !bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->floor), "no se pudo preparar el suelo");
+}
+
 uint64_t fg_open(uint64_t queue) {
     if (!queue) { snprintf(why, sizeof why, "la ventana no da su cola de Direct3D 12"); return 0; }
     Gpu *g = calloc(1, sizeof *g);
@@ -100,11 +191,19 @@ uint64_t fg_open(uint64_t queue) {
     g->queue = (ID3D12CommandQueue *)(uintptr_t)queue;
     ID3D12CommandQueue_AddRef(g->queue);
     D3D12_DESCRIPTOR_HEAP_DESC views = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1 };
+    D3D12_DESCRIPTOR_HEAP_DESC deeps = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1 };
+    D3D12_RESOURCE_DESC sheet = plain((SHEET + 4) * 4);
+    D3D12_RANGE none = { 0, 0 };
     if (bad(ID3D12CommandQueue_GetDevice(g->queue, &IID_ID3D12Device, (void **)&g->device), "la cola no da su dispositivo")
         || bad(ID3D12Device_CreateCommandAllocator(g->device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&g->alloc), "no se pudo crear la memoria de órdenes")
         || bad(ID3D12Device_CreateCommandList(g->device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, g->alloc, NULL, &IID_ID3D12GraphicsCommandList, (void **)&g->cmd), "no se pudo crear la lista de órdenes")
         || bad(ID3D12GraphicsCommandList_Close(g->cmd), "no se pudo cerrar la lista de órdenes")
         || bad(ID3D12Device_CreateDescriptorHeap(g->device, &views, &IID_ID3D12DescriptorHeap, (void **)&g->views), "no se pudo crear la vista")
+        || bad(ID3D12Device_CreateDescriptorHeap(g->device, &deeps, &IID_ID3D12DescriptorHeap, (void **)&g->deeps), "no se pudo crear la vista de profundidad")
+        || bad(ID3D12Device_CreateRootSignature(g->device, 0, cara_vs, sizeof cara_vs, &IID_ID3D12RootSignature, (void **)&g->root), "no se pudo leer la firma de los shaders")
+        || !make_pipes(g)
+        || !(g->sheet = make(g, D3D12_HEAP_TYPE_UPLOAD, &sheet, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, "falta memoria para los datos del cuadro"))
+        || bad(ID3D12Resource_Map(g->sheet, 0, &none, (void **)&g->sheet_at), "no se pudieron abrir los datos del cuadro")
         || bad(ID3D12Device_CreateFence(g->device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&g->fence), "no se pudo crear la valla")) {
         fg_close((uint64_t)(uintptr_t)g);
         return 0;
@@ -124,10 +223,51 @@ uint32_t fg_same(uint64_t h, uint64_t queue) {
     return g && (uint64_t)(uintptr_t)g->queue == queue && ID3D12Device_GetDeviceRemovedReason(g->device) == S_OK;
 }
 
+// Sube la pieza a la memoria de video y suelta la anterior. Las listas llegan contadas en elementos, no en números.
+uint32_t fg_mesh(uint64_t handle, const float *pts, size_t npts, const float *normals, size_t nnormals, const uint32_t *corners, size_t ncorners,
+                 const uint32_t *lines, size_t nlines, const uint32_t *turns, size_t nturns, const uint8_t *cover, size_t ncover, uint32_t flat) {
+    Gpu *g = of(handle);
+    if (!g) return 0;
+    const void *from[PARTS] = { pts, normals, corners, lines, turns, cover };
+    uint64_t size[PARTS] = { npts * 12ull, nnormals * 12ull, ncorners * 8ull, nlines * 4ull, nturns * 16ull, ncover };
+    uint64_t all = 0;
+    DROP(g->mesh);
+    g->corners = g->edges = g->turns = 0;
+    // Las listas vacías también necesitan una dirección válida.
+    for (int i = 0; i < PARTS; i++) { g->at[i] = all; all += (size[i] + 15) / 16 * 16 + 16; }
+    if (ncorners > UINT_MAX || nlines / 2 + nturns > UINT_MAX || all > (uint64_t)UINT_MAX) { snprintf(why, sizeof why, "la pieza no cabe en la tarjeta gráfica"); return 0; }
+    D3D12_RESOURCE_DESC d = plain(all);
+    ID3D12Resource *mesh = make(g, D3D12_HEAP_TYPE_DEFAULT, &d, D3D12_RESOURCE_STATE_COMMON, NULL, "falta memoria de video para la pieza");
+    ID3D12Resource *ferry = mesh ? make(g, D3D12_HEAP_TYPE_UPLOAD, &d, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, "falta memoria para subir la pieza") : NULL;
+    D3D12_RANGE none = { 0, 0 };
+    uint8_t *to = NULL;
+    int ok = ferry && !bad(ID3D12Resource_Map(ferry, 0, &none, (void **)&to), "no se pudo abrir la memoria para subir la pieza");
+    if (ok) {
+        memset(to, 0, all);
+        for (int i = 0; i < PARTS; i++) if (size[i]) memcpy(to + g->at[i], from[i], size[i]);
+        ID3D12Resource_Unmap(ferry, 0, NULL);
+        ok = begin(g);
+    }
+    if (ok) {
+        // Un búfer pasa solo de COMMON a lo que haga falta y vuelve al terminar la lista.
+        ID3D12GraphicsCommandList_CopyBufferRegion(g->cmd, mesh, 0, ferry, 0, all);
+        ok = finish(g);
+    }
+    DROP(ferry);
+    if (!ok) { DROP(mesh); return 0; }
+    g->mesh = mesh;
+    g->mesh_bytes = all;
+    g->corners = (uint32_t)ncorners;
+    g->edges = (uint32_t)(nlines / 2);
+    g->turns = (uint32_t)nturns;
+    g->flat = flat;
+    return 1;
+}
+
 static int make_texture(Gpu *g, uint32_t w, uint32_t h, const float back[4]) {
     // Si la ventana todavía muestra la anterior, vive hasta que reciba la nueva.
     DROP(g->tex);
-    D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1 };
+    DROP(g->deep);
     // Sin tipo fijo: aquí se escriben los colores tal cual y la ventana los lee como sRGB.
     D3D12_RESOURCE_DESC d = {
         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = w, .Height = h, .DepthOrArraySize = 1, .MipLevels = 1,
@@ -135,9 +275,11 @@ static int make_texture(Gpu *g, uint32_t w, uint32_t h, const float back[4]) {
     };
     D3D12_CLEAR_VALUE clear = { .Format = DXGI_FORMAT_B8G8R8A8_UNORM };
     memcpy(clear.Color, back, sizeof clear.Color);
-    if (bad(ID3D12Device_CreateCommittedResource(g->device, &heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            &clear, &IID_ID3D12Resource, (void **)&g->tex), "no se pudo crear la textura")) return 0;
-    if (bad(ID3D12Resource_SetPrivateDataInterface(g->tex, &MARK_KEY, &mark), "no se pudo marcar la textura")) { DROP(g->tex); return 0; }
+    if (!(g->tex = make(g, D3D12_HEAP_TYPE_DEFAULT, &d, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear, "no se pudo crear la textura"))) return 0;
+    d.Format = DXGI_FORMAT_D32_FLOAT;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    D3D12_CLEAR_VALUE empty = { .Format = DXGI_FORMAT_D32_FLOAT, .DepthStencil = { 1, 0 } };
+    if (!(g->deep = make(g, D3D12_HEAP_TYPE_DEFAULT, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, &empty, "no se pudo crear la profundidad"))) { DROP(g->tex); return 0; }
     g->w = w;
     g->h = h;
     return 1;
@@ -152,46 +294,92 @@ static void turn(Gpu *g, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     ID3D12GraphicsCommandList_ResourceBarrier(g->cmd, 1, &b);
 }
 
-// Dibuja un fondo y dos rectángulos, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla.
+// Dibuja la pieza, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla. `sheet` es `Solid.sheet`.
 // La espera permite reutilizar la lista de órdenes y medir; la ventana no la necesita, porque usa la misma cola.
-uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h) {
-    static const float back[4] = { 24 / 255.0f, 64 / 255.0f, 160 / 255.0f, 1 };
-    static const float orange[4] = { 240 / 255.0f, 140 / 255.0f, 32 / 255.0f, 1 };
-    static const float green[4] = { 40 / 255.0f, 180 / 255.0f, 90 / 255.0f, 1 };
+uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const float *sheet, size_t len, uint32_t floor) {
     Gpu *g = of(handle);
     if (!g || !fg_same(handle, queue)) { snprintf(why, sizeof why, "la ventana cambió de dispositivo o la GPU dejó de responder"); return 0; }
     if (w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX) { snprintf(why, sizeof why, "tamaño imposible: %ux%u", w, h); return 0; }
+    if (!g->mesh || len != SHEET) { snprintf(why, sizeof why, "falta la pieza o sobran datos"); return 0; }
     LARGE_INTEGER rate, t0, t1;
     QueryPerformanceFrequency(&rate);
     QueryPerformanceCounter(&t0);
+    float back[4] = { sheet[BACK] / 255, sheet[BACK + 1] / 255, sheet[BACK + 2] / 255, 1 };
     if ((!g->tex || g->w != w || g->h != h) && !make_texture(g, w, h, back)) return 0;
-    if (bad(ID3D12CommandAllocator_Reset(g->alloc), "no se pudo reutilizar la memoria de órdenes")
-        || bad(ID3D12GraphicsCommandList_Reset(g->cmd, g->alloc, NULL), "no se pudo reutilizar la lista de órdenes")) return 0;
-    D3D12_CPU_DESCRIPTOR_HANDLE view;
+    uint32_t counts[4] = { g->edges, g->flat, 0, 0 };
+    memcpy(g->sheet_at, sheet, SHEET * 4);
+    memcpy(g->sheet_at + SHEET * 4, counts, sizeof counts);
+    if (!begin(g)) return 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE view, deep;
     ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g->views, &view);
+    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g->deeps, &deep);
     D3D12_RENDER_TARGET_VIEW_DESC vd = { .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D };
     ID3D12Device_CreateRenderTargetView(g->device, g->tex, &vd, view);
-    // Las mismas fracciones que comprueba `revisar_captura.py`.
-    LONG x = (LONG)w, y = (LONG)h;
-    D3D12_RECT left = { x / 8, y / 8, x / 2, y / 2 }, right = { x * 5 / 8, y / 4, x * 7 / 8, y * 3 / 4 };
+    ID3D12Device_CreateDepthStencilView(g->device, g->deep, NULL, deep);
+    D3D12_VIEWPORT port = { 0, 0, (float)w, (float)h, 0, 1 };
+    D3D12_RECT whole = { 0, 0, (LONG)w, (LONG)h };
     turn(g, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     ID3D12GraphicsCommandList_ClearRenderTargetView(g->cmd, view, back, 0, NULL);
-    // Una ventana mínima puede dejar un rectángulo sin área, y Direct3D no lo admite.
-    if (left.right > left.left && left.bottom > left.top) ID3D12GraphicsCommandList_ClearRenderTargetView(g->cmd, view, orange, 1, &left);
-    if (right.right > right.left && right.bottom > right.top) ID3D12GraphicsCommandList_ClearRenderTargetView(g->cmd, view, green, 1, &right);
+    ID3D12GraphicsCommandList_ClearDepthStencilView(g->cmd, deep, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(g->cmd, 1, &view, FALSE, &deep);
+    ID3D12GraphicsCommandList_RSSetViewports(g->cmd, 1, &port);
+    ID3D12GraphicsCommandList_RSSetScissorRects(g->cmd, 1, &whole);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(g->cmd, g->root);
+    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(g->cmd, 0, ID3D12Resource_GetGPUVirtualAddress(g->sheet));
+    D3D12_GPU_VIRTUAL_ADDRESS base = ID3D12Resource_GetGPUVirtualAddress(g->mesh);
+    for (UINT i = 0; i < PARTS; i++) ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(g->cmd, 1 + i, base + g->at[i]);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (g->corners) {
+        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->faces);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, g->corners, 1, 0, 0);
+    }
+    if (floor) {
+        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->floor);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3, 1, 0, 0);
+    }
+    if (g->edges + g->turns) {
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->lines);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 4, g->edges + g->turns, 0, 0);
+    }
     turn(g, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (bad(ID3D12GraphicsCommandList_Close(g->cmd), "Direct3D no aceptó el dibujo")) return 0;
-    ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
-    ID3D12CommandQueue_ExecuteCommandLists(g->queue, 1, lists);
-    g->sent++;
-    if (bad(ID3D12CommandQueue_Signal(g->queue, g->fence, g->sent), "la cola no respondió")) return 0;
-    // Si el dispositivo se pierde, la valla salta a su valor máximo y la espera termina.
-    if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(g->fence, g->sent, g->done))) WaitForSingleObject(g->done, INFINITE);
-    else while (ID3D12Fence_GetCompletedValue(g->fence) < g->sent) SwitchToThread();
-    if (bad(ID3D12Device_GetDeviceRemovedReason(g->device), "la GPU dejó de responder")) return 0;
+    if (!finish(g)) return 0;
     QueryPerformanceCounter(&t1);
     g->micros = (uint64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / rate.QuadPart);
     return (uint64_t)(uintptr_t)g->tex;
+}
+
+// Copia la última imagen a `out` (azul, verde, rojo y opacidad) para compararla en las pruebas. Devuelve los bytes escritos.
+uint64_t fg_read(uint64_t handle, uint8_t *out, size_t cap) {
+    Gpu *g = of(handle);
+    if (!g || !g->tex || cap < (uint64_t)g->w * g->h * 4) return 0;
+    uint32_t pitch = (g->w * 4 + 255) / 256 * 256;
+    D3D12_RESOURCE_DESC d = plain((uint64_t)pitch * g->h);
+    ID3D12Resource *back = make(g, D3D12_HEAP_TYPE_READBACK, &d, D3D12_RESOURCE_STATE_COPY_DEST, NULL, "falta memoria para leer la imagen");
+    uint8_t *px = NULL;
+    uint64_t n = 0;
+    if (back && begin(g)) {
+        D3D12_TEXTURE_COPY_LOCATION from = { .pResource = g->tex, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        D3D12_TEXTURE_COPY_LOCATION to = { .pResource = back, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        to.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){ DXGI_FORMAT_B8G8R8A8_TYPELESS, g->w, g->h, 1, pitch };
+        turn(g, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &to, 0, 0, 0, &from, NULL);
+        turn(g, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (finish(g) && !bad(ID3D12Resource_Map(back, 0, NULL, (void **)&px), "no se pudo leer la imagen")) {
+            for (uint32_t y = 0; y < g->h; y++) memcpy(out + (size_t)y * g->w * 4, px + (size_t)y * pitch, (size_t)g->w * 4);
+            ID3D12Resource_Unmap(back, 0, NULL);
+            n = (uint64_t)g->w * g->h * 4;
+        }
+    }
+    DROP(back);
+    return n;
+}
+
+// Memoria de video de la pieza, la imagen y la profundidad, en bytes.
+uint64_t fg_bytes(uint64_t h) {
+    Gpu *g = of(h);
+    if (!g) return 0;
+    return (g->mesh ? g->mesh_bytes : 0) + (g->tex ? (uint64_t)g->w * g->h * 8 : 0);
 }
 
 uint64_t fg_micros(uint64_t h) { Gpu *g = of(h); return g ? g->micros : 0; }

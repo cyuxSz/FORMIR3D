@@ -1,7 +1,7 @@
 /// Dibuja una malla en memoria, sin tarjeta gráfica. No conoce la ventana.
 namespace visor.dibujo
 
-@derive(Copy)
+@repr(C) @derive(Copy)
 pub struct F3 { pub x: f32, pub y: f32, pub z: f32 }
 
 priv fn f3(x: f32, y: f32, z: f32) -> F3 { F3 { x, y, z } }
@@ -9,12 +9,12 @@ priv fn narrow(p: motor.V3) -> F3 { f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32())
 pub fn F3.dot(a: F3, b: F3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
 
 /// Una esquina: su punto y su dirección de luz.
-@derive(Copy)
-priv struct Corner { p: u32, n: u32 }
+@repr(C) @derive(Copy)
+pub struct Corner { pub p: u32, pub n: u32 }
 
 /// Una arista suave entre dos caras: solo se marca cuando una mira a la cámara y la otra no.
-@derive(Copy)
-priv struct Turn { p: u32, q: u32, f: u32, g: u32 }
+@repr(C) @derive(Copy)
+pub struct Turn { pub p: u32, pub q: u32, pub f: u32, pub g: u32 }
 
 /// Sombra de la pieza sobre el suelo, vista desde arriba: cuadros de `cell` milímetros con 255 donde no llega el sol.
 priv struct Shade { x: f32 = 0.0, y: f32 = 0.0, cell: f32 = 1.0, cover: Vec<u8> = [] }
@@ -306,6 +306,18 @@ priv struct Spot { x: i64, y: i64, q: f32, ok: bool }
 @derive(Copy)
 priv struct Eye { a: Axes, to: F3, dist: f32, near: f32, lens: f32, w: f32, h: f32 }
 
+priv fn Eye.of(s: Solid, cam: Orbit, w: f32, h: f32) -> Eye {
+    let a = cam.axes()
+    // El plano cercano se queda a medio camino de la pieza: así la profundidad conserva detalle.
+    let far = f3(cam.to.x + a.out.x * cam.dist - s.center.x, cam.to.y + a.out.y * cam.dist - s.center.y, cam.to.z + a.out.z * cam.dist - s.center.z)
+    let free = (std.f32.sqrt(far.dot(far)) - s.radius) * 0.5
+    let near = if free > s.radius * 0.02 { free } else { s.radius * 0.02 }
+    Eye { a, to: cam.to, dist: cam.dist, near, lens: h * LENS, w, h }
+}
+
+/// Dónde está la cámara.
+priv fn Eye.from(e: Eye) -> F3 { f3(e.to.x + e.a.out.x * e.dist, e.to.y + e.a.out.y * e.dist, e.to.z + e.a.out.z * e.dist) }
+
 /// Un punto visto desde la cámara: a la derecha, hacia arriba y hacia adelante.
 priv fn Eye.see(e: Eye, p: F3) -> F3 {
     let d = f3(p.x - e.to.x, p.y - e.to.y, p.z - e.to.z)
@@ -421,13 +433,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     o.w = w
     o.h = h
     if o.bytes.len() != w * h * 4 { o.bytes = std.Vec.filled<u8>(w * h * 4, 0u8) }
-    let a = cam.axes()
-    let lens = h.to_f32() * LENS
-    // El plano cercano se queda a medio camino de la pieza: así la profundidad conserva detalle.
-    let far = f3(cam.to.x + a.out.x * cam.dist - s.center.x, cam.to.y + a.out.y * cam.dist - s.center.y, cam.to.z + a.out.z * cam.dist - s.center.z)
-    let free = (std.f32.sqrt(far.dot(far)) - s.radius) * 0.5
-    let near = if free > s.radius * 0.02 { free } else { s.radius * 0.02 }
-    let eye = Eye { a, to: cam.to, dist: cam.dist, near, lens, w: w.to_f32(), h: h.to_f32() }
+    let eye = Eye.of(s, cam, w.to_f32(), h.to_f32())
     o.spots.clear()
     for p in s.pts { o.spots.push(eye.spot(eye.see(p))) }
     o.light.clear()
@@ -475,7 +481,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
         t += 2
     }
     // El contorno de las superficies curvas cambia con la cámara.
-    let from = f3(cam.to.x + a.out.x * cam.dist, cam.to.y + a.out.y * cam.dist, cam.to.z + a.out.z * cam.dist)
+    let from = eye.from()
     for e in s.turns {
         let p = s.pts[e.p.to_u64()]
         let ray = f3(from.x - p.x, from.y - p.y, from.z - p.z)
@@ -761,6 +767,32 @@ priv fn Ground.paint(g: Ground, shade: Shade, look: visor.tema.Look, w: u64, top
         }
     }
 }
+
+/// Lo que miden los datos de `Solid.sheet`.
+pub const SHEET: u64 = 84
+
+/// Cámara, luces y colores de un cuadro para la tarjeta gráfica, en el orden de `Sheet` en visor/gpu/vista.hlsl.
+pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: visor.tema.Look, scale: f32) -> [f32; 84] {
+    let e = Eye.of(s, cam, w.to_f32(), h.to_f32())
+    let from = e.from()
+    let g = Ground.of(s, e, from, look, scale)
+    let out: [f32; 84] = [0.0f32; 84]
+    let at: u64 = 0
+    let has: f32 = if s.shade.cover.len() == 0 { 0.0 } else { 1.0 }
+    for row in [
+        [e.a.right.x, e.a.right.y, e.a.right.z, e.lens], [e.a.up.x, e.a.up.y, e.a.up.z, e.near], [e.a.out.x, e.a.out.y, e.a.out.z, e.dist],
+        [e.to.x, e.to.y, e.to.z, g.high], [from.x, from.y, from.z, look.line_alpha], [e.w, e.h, 0.6 * scale, g.thick],
+        [g.mid.x, g.mid.y, g.mid.z, g.step], [g.near, g.far, look.shade, SIDE.to_f32()], [s.shade.x, s.shade.y, s.shade.cell, has],
+        [visor.tema.SUN_X, visor.tema.SUN_Y, visor.tema.SUN_Z, 0.0f32], four(look.sun), four(look.fill), four(look.sky), four(look.ground),
+        parts(look.body), parts(look.back), parts(look.line), parts(look.grid), parts(look.strong), parts(look.axis_x), parts(look.axis_y),
+    ] {
+        for v in row { out[at] = v; at += 1 }
+    }
+    out
+}
+priv fn four(v: [f32; 3]) -> [f32; 4] { [v[0], v[1], v[2], 0.0f32] }
+/// Rojo, verde y azul de un color, de 0 a 255.
+priv fn parts(c: u32) -> [f32; 4] { [((c >> 16u32) & 255u32).to_f32(), ((c >> 8u32) & 255u32).to_f32(), (c & 255u32).to_f32(), 0.0f32] }
 
 /// Fuerza de la rejilla según la parte de un cuadro que ocupa un píxel.
 @inline
