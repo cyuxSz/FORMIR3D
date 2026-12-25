@@ -49,10 +49,10 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 La tira **Corte**, sobre la vista, parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
 último botón quita el otro lado. La sección se ve rayada. Lo cortado no se puede elegir, y cortar no cambia lo que se guarda.
 
-Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`) y un corte (`x`, `y` o `z`):
+Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un corte (`x`, `y` o `z`) y hasta 2,000 copias:
 
 ```sh
-./salida/formir3d --pieza 9 --vista arriba --corte x
+./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6
 ```
 
 ## Cómo funciona
@@ -73,6 +73,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   la distancia, el ángulo o la separación entre ejes. Cerca de una esquina se toma la esquina. Esc suelta lo elegido.
 - El corte se resuelve por píxel, sin tocar la malla: si lo primero que se ve tras el plano es una cara por dentro, el plano
   pasa ahí por el material y se pinta la tapa. Moverlo no vuelve a subir la pieza a la tarjeta.
+- Una pieza repetida se guarda una sola vez: cada copia solo lleva su lugar y su giro, y la tarjeta las dibuja todas en un
+  envío. Elegir y medir también distinguen de qué copia es cada cara.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
