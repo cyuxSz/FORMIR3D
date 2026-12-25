@@ -17,6 +17,8 @@ const ROW: f32 = 28.0
 /// Quince grados.
 const NUDGE: f32 = 0.2617994
 
+/// La opacidad más baja: con menos la pieza se pierde de vista.
+const FAINT: f32 = 0.1
 /// Tope de `--copias`.
 const MOST: u64 = 2000
 
@@ -45,6 +47,8 @@ pub enum Msg {
     /// Mueve el corte, de 0 a 1 a lo largo de la pieza.
     CutAt { part: f32 }
     CutFlip
+    /// Opacidad de la copia elegida o, sin nada elegido, de todas.
+    Fade { alpha: f32 }
     Fit
     Save
     Left
@@ -96,7 +100,7 @@ pub struct App {
     pub image: ui.ImageId = ui.ImageId { raw: 0u32 }
 }
 
-/// Lo que se pidió al abrir con `--pieza N`, `--vista frente|derecha|arriba`, `--corte x|y|z`, `--copias N`, `--procesador` y `--medir`.
+/// Lo que se pidió al abrir con `--pieza N`, `--vista frente|derecha|arriba`, `--corte x|y|z`, `--copias N`, `--opacidad 10 a 100`, `--procesador` y `--medir`.
 @derive(Copy)
 pub struct Start {
     pub piece: u64 = 17
@@ -104,6 +108,8 @@ pub struct Start {
     pub cut: Option<u64> = Option.None
     /// Cuántas veces se repite la pieza, en filas.
     pub copies: u64 = 1
+    /// Opacidad de todas las copias, en por ciento.
+    pub alpha: u64 = 100
     pub still: bool = false
     /// Dibuja la vista con el procesador aunque haya tarjeta gráfica.
     pub cpu: bool = false
@@ -123,8 +129,9 @@ pub fn start(args: Vec<str>) -> Start {
         let side = args[i] == "--vista"
         let cut = args[i] == "--corte"
         let copies = args[i] == "--copias"
+        let alpha = args[i] == "--opacidad"
         i += 1
-        if !(piece || side || cut || copies) || i >= args.len() { continue }
+        if !(piece || side || cut || copies || alpha) || i >= args.len() { continue }
         // Lo que sigue es su valor, aunque parezca otra opción.
         if piece { for n in 1..NAMES.len + 1 { if args[i] == "$n" { out.piece = n } } }
         if side {
@@ -132,6 +139,7 @@ pub fn start(args: Vec<str>) -> Start {
             if args[i] == "derecha" { out.side = .Some(.Right) }
             if args[i] == "arriba" { out.side = .Some(.Top) }
         }
+        if alpha { for n in 10..101u64 { if args[i] == "$n" { out.alpha = n } } }
         if copies { for n in 1..MOST + 1 { if args[i] == "$n" { out.copies = n } } }
         if cut { for k in 0..3u64 { if args[i] == ["x", "y", "z"][k] { out.cut = .Some(k) } } }
         i += 1
@@ -188,6 +196,9 @@ priv fn App.slice(mut s: App) {
     s.shine()
 }
 priv fn gone(c: visor.dibujo.Cut, h: Option<visor.elegir.Hit>) -> bool { if h is .Some(k) { c.over(visor.dibujo.narrow(k.at)) > 0.0 } else { false } }
+
+/// La opacidad que muestra el deslizador: la de la copia elegida o la de la primera.
+pub fn App.alpha(s: App) -> f32 { s.solid.places[if s.first is .Some(h) { h.copy.to_u64() } else { 0 }].alpha }
 
 /// Dónde va el corte, en milímetros sobre su eje.
 pub fn App.cut_at(s: App) -> f32 {
@@ -246,6 +257,13 @@ pub fn update(mut s: App, msg: Msg) {
         }
         .CutAt { part } => { s.part = std.f32.clamp(part, 0.0, 1.0); s.slice() }
         .CutFlip => { s.flip = !s.flip; s.slice() }
+        .Fade { alpha } => {
+            let next = std.f32.clamp(alpha, FAINT, 1.0)
+            for k in 0..s.solid.places.len() {
+                if s.first is .Some(h) { if h.copy.to_u64() != k { continue } }
+                if s.solid.places[k].alpha != next { s.solid.places[k].alpha = next; s.dirty = true }
+            }
+        }
         .Fit => { s.fit = true; s.dirty = true }
         .Save => { s.save = true }
         // La vista cambia de tamaño y `main` la vuelve a dibujar.
@@ -400,8 +418,11 @@ priv fn slider(mut v: ui.View<Msg>, still: bool, key: str, label: str, part: f32
     }
 }
 
-/// Lo que cambia cómo se ve la pieza sin cambiarla: una tira sobre la vista.
-priv fn strip(s: App, mut v: ui.View<Msg>) {
+/// Una tira no deja pasar el ratón a la pieza que tiene detrás.
+priv fn shield(move e: ui.InputEvent) -> ui.Reply<Msg> { match e.kind { .Down { .. } | .Up { .. } | .Wheel { .. } => .Take, .Move => .Send(.Leave), _ => .Pass } }
+
+/// Lo que cambia cómo se ve la pieza sin cambiarla: dos tiras sobre la vista.
+priv fn strips(s: App, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.PAPER)), radius: 6.0 })
     let small = v.style(letter(13.0, visor.tema.TITLE, visor.tema.INK))
     let value = v.style(letter(13.0, visor.tema.STRONG, visor.tema.INK))
@@ -424,15 +445,20 @@ priv fn strip(s: App, mut v: ui.View<Msg>) {
             }
         }
     }
-    // La tira no deja pasar el ratón a la pieza que tiene detrás.
-    v.on_input { move e => match e.kind { .Down { .. } | .Up { .. } | .Wheel { .. } => .Take, .Move => .Send(.Leave), _ => .Pass } }
+    v.on_input { move e => shield(move e) }
+    v.row("opacidad", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 6.0, pad: ui.Insets { left: PAD, right: 6.0 }, style: card }) { mut v =>
+        v.text_box("nombre", "Opacidad", .Fixed(68.0), .Fixed(18.0), small)
+        slider(mut v, s.still, "cuanta", if s.first.is_none() { "Opacidad" } else { "Opacidad de la pieza elegida" }, (s.alpha() - FAINT) / (1.0 - FAINT), 120.0) { part => .Fade { alpha: FAINT + part * (1.0 - FAINT) } }
+        v.text_box("valor", "${(s.alpha() * 100.0 + 0.5).to_u64()} %", .Fixed(48.0), .Fixed(18.0), value)
+    }
+    v.on_input { move e => shield(move e) }
 }
 
 priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     let clip = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.Look {}.back)), radius: 6.0, clip_children: true })
     v.stack("vista", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: clip }) { mut v =>
         scene(s, mut v, z)
-        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => strip(s, mut v) }
+        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => strips(s, mut v) }
     }
 }
 

@@ -46,13 +46,17 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
 | `Ctrl+S` | Guarda en STL, 3MF o GLB |
 
+La tira **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
+más cercana, aunque sea transparente.
+
 La tira **Corte**, sobre la vista, parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
 último botón quita el otro lado. La sección se ve rayada. Lo cortado no se puede elegir, y cortar no cambia lo que se guarda.
 
-Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un corte (`x`, `y` o `z`) y hasta 2,000 copias:
+Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un corte (`x`, `y` o `z`), hasta
+2,000 copias y una opacidad (10 a 100):
 
 ```sh
-./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6
+./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6 --opacidad 50
 ```
 
 ## Cómo funciona
@@ -75,6 +79,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   pasa ahí por el material y se pinta la tapa. Moverlo no vuelve a subir la pieza a la tarjeta.
 - Una pieza repetida se guarda una sola vez: cada copia solo lleva su lugar y su giro, y la tarjeta las dibuja todas en un
   envío. Elegir y medir también distinguen de qué copia es cada cara.
+- Lo transparente se junta por píxel, se ordena de cerca a lejos y se mezcla sobre lo opaco: el orden de las piezas no cambia la
+  imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo

@@ -1,7 +1,7 @@
 // La vista 3D en la tarjeta gráfica. Las cuentas son las de visor/dibujo.blood, para que las dos imágenes salgan iguales.
 // Tras cambiar este archivo: sh visor/gpu/generar.sh
 
-#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7)"
+#define RAIZ "CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), RootConstants(num32BitConstants=1, b1), UAV(u0), UAV(u1)"
 
 // El mismo orden que `Solid.sheet` en visor/dibujo.blood; `counts` lo llena gpu.c.
 cbuffer Sheet : register(b0) {
@@ -21,7 +21,7 @@ cbuffer Sheet : register(b0) {
     float4 marked_on;               // En qué copia está cada una.
     float4 cut;                     // Plano de corte: hacia dónde quita y desde dónde.
     float4 cap; float4 hatch;       // Color de la tapa y de sus rayas; `a` dice cada cuánto van y cuánto miden.
-    uint4 counts;                   // Aristas marcadas, dónde empiezan las normales de las caras y aristas de los dos tipos.
+    uint4 counts;                   // Aristas marcadas, dónde empiezan las normales de las caras y aristas de los dos tipos y pedazos que caben.
 };
 ByteAddressBuffer pts : register(t0);
 ByteAddressBuffer normals : register(t1);
@@ -32,14 +32,33 @@ ByteAddressBuffer cover : register(t5);
 ByteAddressBuffer skin : register(t6);
 
 ByteAddressBuffer places : register(t7);
+cbuffer Pass : register(b1) { uint glass; }; // 1 mientras se dibujan las copias transparentes.
+
+// Lo transparente se junta por píxel y sin orden: cada pedazo es el anterior de su píxel, profundidad, color y opacidad.
+// `heads` lleva la cuenta de pedazos y luego, por píxel, el último más uno. Lo ordena y lo mezcla `capas_ps`.
+RWByteAddressBuffer heads : register(u0);
+RWByteAddressBuffer shards : register(u1);
+#define LAYERS 32         // Las más cercanas, como en visor/dibujo.blood.
+#define FRONT 0xff000000u
+#define STROKE 0xfe000000u
+void add(float2 at, float z, uint color, float alpha) {
+    uint n, last;
+    heads.InterlockedAdd(0, 1, n);
+    if (n >= counts.w) return; // gpu.c lo nota, pide más memoria y repite el cuadro.
+    heads.InterlockedExchange(4 + ((uint)at.y * (uint)size.x + (uint)at.x) * 4, n + 1, last);
+    shards.Store4(n * 16, uint4(last, asuint(z), color, asuint(alpha)));
+}
+uint pack(float3 c) { uint3 v = (uint3)c; return v.r << 16 | v.g << 8 | v.b; }
+float3 unpack(uint c) { return float3(c >> 16 & 255u, c >> 8 & 255u, c & 255u); }
 
 // Dónde va la copia `k`: tres renglones con un giro y lo que se mueve.
-struct Seat { float4 x, y, z; };
+struct Seat { float4 x, y, z; float alpha; };
 Seat seat_at(uint k) {
     Seat s;
-    s.x = asfloat(places.Load4(k * 48));
-    s.y = asfloat(places.Load4(k * 48 + 16));
-    s.z = asfloat(places.Load4(k * 48 + 32));
+    s.x = asfloat(places.Load4(k * 64));
+    s.y = asfloat(places.Load4(k * 64 + 16));
+    s.z = asfloat(places.Load4(k * 64 + 32));
+    s.alpha = asfloat(places.Load(k * 64 + 48));
     return s;
 }
 float3 point_at(Seat s, uint i) {
@@ -69,7 +88,7 @@ float3 lit(float3 n) {
     return clamp(body.rgb * (ground.rgb + (sky.rgb - ground.rgb) * u + sun.rgb * s + fill.rgb * f) + 14.0 * s, 0.0, 255.0);
 }
 
-struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float split : SPLIT; float keep : SV_ClipDistance0; };
+struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float split : SPLIT; nointerpolation float alpha : ALPHA; float keep : SV_ClipDistance0; };
 
 [RootSignature(RAIZ)]
 Face cara_vs(uint id : SV_VertexID, uint copy : SV_InstanceID) {
@@ -77,6 +96,9 @@ Face cara_vs(uint id : SV_VertexID, uint copy : SV_InstanceID) {
     uint2 c = corners.Load2(id * 8);
     float3 p = point_at(s, c.x), v = see(p);
     Face o;
+    // Las copias que no tocan en esta pasada quedan fuera de la imagen.
+    if ((s.alpha < 1.0) != (glass != 0)) { o = (Face)0; o.pos = float4(2.0, 2.0, 0.0, 1.0); return o; }
+    o.alpha = s.alpha;
     // La tarjeta recorta lo que da negativo.
     o.keep = cut.w - dot(p, cut.xyz);
     // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
@@ -98,8 +120,12 @@ Face cara_vs(uint id : SV_VertexID, uint copy : SV_InstanceID) {
 }
 [RootSignature(RAIZ)]
 float4 cara_ps(Face i) : SV_Target { return float4(floor(clamp(i.split > 0.0 ? i.real : i.color, 0.0, 255.0)) / 255.0, 1.0); }
+[RootSignature(RAIZ)] [earlydepthstencil]
+void vidrio_ps(Face i, bool front : SV_IsFrontFace) {
+    add(i.pos.xy, i.pos.z, front ? FRONT | pack(clamp(i.split > 0.0 ? i.real : i.color, 0.0, 255.0)) : 0u, i.alpha);
+}
 
-struct Stroke { float4 pos : SV_Position; noperspective float off : OFF; };
+struct Stroke { float4 pos : SV_Position; noperspective float off : OFF; nointerpolation float alpha : ALPHA; };
 
 // Deja de la arista lo que queda tras el corte.
 bool trim(inout float3 a, inout float3 b) {
@@ -116,9 +142,12 @@ Stroke linea_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {
     Stroke o;
     o.pos = float4(2.0, 2.0, 0.0, 1.0);
     o.off = 0.0;
+    o.alpha = 1.0;
     float3 a, b;
     Seat s = seat_at(n / counts.z);
     n %= counts.z;
+    o.alpha = s.alpha;
+    if ((s.alpha < 1.0) != (glass != 0)) return o;
     if (n < counts.x) {
         uint2 e = lines.Load2(n * 8);
         a = point_at(s, e.x);
@@ -161,6 +190,12 @@ float4 linea_ps(Stroke i) : SV_Target {
     if (part <= 0.0) discard;
     return float4(ink.rgb / 255.0, floor(part * line_alpha * 256.0) / 256.0);
 }
+// En una copia transparente las aristas se notan más que las caras.
+[RootSignature(RAIZ)] [earlydepthstencil]
+void hilo_ps(Stroke i) {
+    float part = min(pen + 0.5 - abs(i.off), 1.0);
+    if (part > 0.0) add(i.pos.xy, i.pos.z, STROKE | pack(ink.rgb), floor(part * line_alpha * 256.0) / 256.0 * (i.alpha + 1.0) * 0.5);
+}
 
 [RootSignature(RAIZ)]
 float4 suelo_vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 1.0, 1.0); }
@@ -187,6 +222,39 @@ uint3 over(uint3 under, float3 top, float a) {
     return (under * (256u - k) + (uint3)top * k) >> 8u;
 }
 
+float3 lid(float2 at) { return ((uint)at.x + (uint)at.y) % (uint)cap.a < (uint)hatch.a ? hatch.rgb : cap.rgb; }
+
+// Lo transparente de un píxel, de cerca a lejos, sobre lo opaco. Es `Veil.paint`.
+[RootSignature(RAIZ)]
+float4 capas_ps(float4 pos : SV_Position) : SV_Target {
+    uint at = 4 + ((uint)pos.y * (uint)size.x + (uint)pos.x) * 4, i = heads.Load(at), n = 0, k;
+    if (i == 0) discard;
+    heads.Store(at, 0); // Queda listo para el cuadro siguiente.
+    float z[LAYERS]; uint color[LAYERS]; float alpha[LAYERS];
+    while (i != 0) {
+        uint4 s = shards.Load4((i - 1) * 16);
+        float d = asfloat(s.y);
+        i = s.x;
+        if (n == LAYERS) { if (d > z[n - 1] || (d == z[n - 1] && s.z >= color[n - 1])) continue; } else n++;
+        for (k = n - 1; k > 0 && (z[k - 1] > d || (z[k - 1] == d && color[k - 1] > s.z)); k--) { z[k] = z[k - 1]; color[k] = color[k - 1]; alpha[k] = alpha[k - 1]; }
+        z[k] = d; color[k] = s.z; alpha[k] = asfloat(s.w);
+    }
+    float3 sum = 0.0;
+    float rest = 1.0;
+    // Si la primera cara se ve por dentro, el corte pasa por el material de esa copia: ahí va su tapa.
+    for (k = 0; k < n; k++) {
+        if (color[k] >> 24 == STROKE >> 24) continue;
+        if (color[k] >> 24 == 0) { sum = lid(pos.xy) * alpha[k]; rest = 1.0 - alpha[k]; }
+        break;
+    }
+    for (k = 0; k < n; k++) {
+        if (color[k] >> 24 == 0) continue;
+        sum += unpack(color[k]) * (alpha[k] * rest);
+        rest *= 1.0 - alpha[k];
+    }
+    return float4(sum / 255.0, 1.0 - rest);
+}
+
 // La tapa del corte, donde lo primero que se ve es una cara por dentro (lo dice el esténcil). Es `Slice.paint`.
 struct Lid { float4 color : SV_Target; float depth : SV_Depth; };
 [RootSignature(RAIZ)]
@@ -194,7 +262,7 @@ Lid tapa_ps(float4 pos : SV_Position) {
     float3 ray = right * ((pos.x - size.x * 0.5) / lens) + up * ((size.y * 0.5 - pos.y) / lens) - out_;
     Lid o;
     o.depth = saturate(1.0 - near_z * dot(cut.xyz, ray) / (cut.w - dot(cut.xyz, from)));
-    o.color = float4(((uint)pos.x + (uint)pos.y) % (uint)cap.a < (uint)hatch.a ? hatch.rgb / 255.0 : cap.rgb / 255.0, 1.0);
+    o.color = float4(lid(pos.xy) / 255.0, 1.0);
     return o;
 }
 

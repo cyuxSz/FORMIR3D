@@ -49,10 +49,15 @@ void fg_close(uint64_t h) { (void)h; }
 #define SIDE_MAX 16384u
 #define PARTS 7 // Puntos, normales, esquinas, aristas, aristas suaves, sombra y cara de cada triángulo.
 #define BACK 60  // Dónde empieza el color de fondo en `sheet`.
-#define SEAT 12  // Números por copia en `Solid.seats`.
+#define SEAT 16  // Números por copia en `Solid.seats`.
 #define SHEET 116 // Números de `Solid.sheet`; detrás van cuatro enteros.
 #define FLOOR 1u // Lo que pide `fg_draw`: el suelo y la tapa del corte.
 #define CAP 2u
+#define GLASS 4u
+#define PASS (2 + PARTS) // Lugares en la firma de los shaders, después de los datos, las listas y las copias.
+#define HEADS (3 + PARTS)
+#define SHARDS (4 + PARTS)
+#define SHARDS_MAX (32u << 20) // 512 MB.
 #define DROP(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
 typedef struct {
@@ -66,12 +71,15 @@ typedef struct {
     uint64_t sent;
     ID3D12RootSignature *root;
     ID3D12PipelineState *faces, *both, *cap, *lines, *floor;
+    ID3D12PipelineState *glass, *glass_both, *threads, *blend; // Lo transparente: caras, caras con un corte de frente, aristas y mezcla.
     ID3D12DescriptorHeap *deeps;
     ID3D12Resource *sheet;     // Datos del cuadro. Se reescriben sin más porque cada dibujo espera a la GPU.
     uint8_t *sheet_at;
     ID3D12Resource *seats;     // Dónde va cada copia. También se reescribe en cada dibujo; crece cuando hace falta.
     uint8_t *seats_at;
     uint64_t seats_cap;
+    ID3D12Resource *heads, *shards, *tally; // Solo mientras haya algo transparente: último pedazo por píxel, pedazos y cuántos fueron.
+    uint32_t shards_cap, heads_w, heads_h;
     ID3D12Resource *mesh;      // Toda la pieza en un solo bloque; `at` dice dónde empieza cada lista.
     uint64_t at[PARTS], mesh_bytes;
     uint32_t corners, edges, turns, flat;
@@ -109,15 +117,27 @@ static int bad(HRESULT hr, const char *what) {
 
 static Gpu *of(uint64_t h) { return (Gpu *)(uintptr_t)h; }
 
+static void drop_glass(Gpu *g) {
+    DROP(g->heads);
+    DROP(g->shards);
+    DROP(g->tally);
+    g->shards_cap = 0;
+}
+
 void fg_close(uint64_t h) {
     Gpu *g = of(h);
     if (!g) return;
     // `fg_draw` ya esperó a su lista de órdenes; la ventana conserva su propia referencia a la textura.
+    drop_glass(g);
     DROP(g->tex);
     DROP(g->deep);
     DROP(g->mesh);
     DROP(g->sheet);
     DROP(g->seats);
+    DROP(g->blend);
+    DROP(g->threads);
+    DROP(g->glass_both);
+    DROP(g->glass);
     DROP(g->floor);
     DROP(g->lines);
     DROP(g->cap);
@@ -206,7 +226,25 @@ static int make_pipes(Gpu *g) {
     d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
     d.VS = (D3D12_SHADER_BYTECODE){ suelo_vs, sizeof suelo_vs };
     d.PS = (D3D12_SHADER_BYTECODE){ suelo_ps, sizeof suelo_ps };
-    return !bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->floor), "no se pudo preparar el suelo");
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->floor), "no se pudo preparar el suelo")) return 0;
+    // La mezcla cubre toda la imagen y no mira la profundidad; las otras tres solo anotan pedazos por delante de lo opaco.
+    d.PS = (D3D12_SHADER_BYTECODE){ capas_ps, sizeof capas_ps };
+    d.DepthStencilState.DepthEnable = FALSE;
+    d.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    d.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->blend), "no se pudo preparar la mezcla")) return 0;
+    d.BlendState.RenderTarget[0] = (D3D12_RENDER_TARGET_BLEND_DESC){ 0 };
+    d.DepthStencilState.DepthEnable = TRUE;
+    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    d.VS = (D3D12_SHADER_BYTECODE){ linea_vs, sizeof linea_vs };
+    d.PS = (D3D12_SHADER_BYTECODE){ hilo_ps, sizeof hilo_ps };
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->threads), "no se pudieron preparar las aristas transparentes")) return 0;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.VS = (D3D12_SHADER_BYTECODE){ cara_vs, sizeof cara_vs };
+    d.PS = (D3D12_SHADER_BYTECODE){ vidrio_ps, sizeof vidrio_ps };
+    if (bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->glass_both), "no se pudieron preparar las caras transparentes")) return 0;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    return !bad(ID3D12Device_CreateGraphicsPipelineState(g->device, &d, &IID_ID3D12PipelineState, (void **)&g->glass), "no se pudieron preparar las caras transparentes");
 }
 
 uint64_t fg_open(uint64_t queue) {
@@ -217,7 +255,7 @@ uint64_t fg_open(uint64_t queue) {
     ID3D12CommandQueue_AddRef(g->queue);
     D3D12_DESCRIPTOR_HEAP_DESC views = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1 };
     D3D12_DESCRIPTOR_HEAP_DESC deeps = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1 };
-    D3D12_RESOURCE_DESC sheet = plain((SHEET + 4) * 4);
+    D3D12_RESOURCE_DESC sheet = plain((SHEET + 8) * 4); // Los cuatro últimos quedan en cero, para poner en cero la cuenta de pedazos.
     D3D12_RANGE none = { 0, 0 };
     if (bad(ID3D12CommandQueue_GetDevice(g->queue, &IID_ID3D12Device, (void **)&g->device), "la cola no da su dispositivo")
         || bad(ID3D12Device_CreateCommandAllocator(g->device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&g->alloc), "no se pudo crear la memoria de órdenes")
@@ -229,6 +267,7 @@ uint64_t fg_open(uint64_t queue) {
         || !make_pipes(g)
         || !(g->sheet = make(g, D3D12_HEAP_TYPE_UPLOAD, &sheet, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, "falta memoria para los datos del cuadro"))
         || bad(ID3D12Resource_Map(g->sheet, 0, &none, (void **)&g->sheet_at), "no se pudieron abrir los datos del cuadro")
+        || !memset(g->sheet_at, 0, (SHEET + 8) * 4)
         || bad(ID3D12Device_CreateFence(g->device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&g->fence), "no se pudo crear la valla")) {
         fg_close((uint64_t)(uintptr_t)g);
         return 0;
@@ -330,6 +369,53 @@ static int make_texture(Gpu *g, uint32_t w, uint32_t h, const float back[4]) {
     return 1;
 }
 
+// Memoria para `count` pedazos transparentes y para el último de cada píxel. Nueva, llega en ceros.
+static int make_glass(Gpu *g, uint32_t w, uint32_t h, uint64_t count) {
+    if (count > SHARDS_MAX) count = SHARDS_MAX;
+    if (g->heads && g->heads_w == w && g->heads_h == h && g->shards_cap >= count) return 1;
+    drop_glass(g);
+    D3D12_RESOURCE_DESC heads = plain(4 + (uint64_t)w * h * 4), shards = plain(count * 16), tally = plain(4);
+    heads.Flags = shards.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!(g->heads = make(g, D3D12_HEAP_TYPE_DEFAULT, &heads, D3D12_RESOURCE_STATE_COMMON, NULL, "falta memoria de video para la transparencia"))
+        || !(g->shards = make(g, D3D12_HEAP_TYPE_DEFAULT, &shards, D3D12_RESOURCE_STATE_COMMON, NULL, "falta memoria de video para la transparencia"))
+        || !(g->tally = make(g, D3D12_HEAP_TYPE_READBACK, &tally, D3D12_RESOURCE_STATE_COPY_DEST, NULL, "falta memoria para la transparencia"))) { drop_glass(g); return 0; }
+    g->shards_cap = (uint32_t)count;
+    g->heads_w = w;
+    g->heads_h = h;
+    return 1;
+}
+
+static void turn_buffer(Gpu *g, ID3D12Resource *r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER b = { .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
+    b.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){ r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to };
+    ID3D12GraphicsCommandList_ResourceBarrier(g->cmd, 1, &b);
+}
+
+// Junta lo transparente en una pasada, lo mezcla en otra y deja en `tally` cuántos pedazos hubo.
+static void draw_glass(Gpu *g, UINT copies, UINT strokes, int cut) {
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(g->cmd, PASS, 1, 0);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(g->cmd, HEADS, ID3D12Resource_GetGPUVirtualAddress(g->heads));
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(g->cmd, SHARDS, ID3D12Resource_GetGPUVirtualAddress(g->shards));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_SetPipelineState(g->cmd, cut ? g->glass_both : g->glass);
+    ID3D12GraphicsCommandList_DrawInstanced(g->cmd, g->corners, copies, 0, 0);
+    if (strokes) {
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->threads);
+        ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 4, strokes, 0, 0);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+    // La mezcla empieza cuando ya están todos los pedazos.
+    D3D12_RESOURCE_BARRIER wait = { .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV };
+    ID3D12GraphicsCommandList_ResourceBarrier(g->cmd, 1, &wait);
+    ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->blend);
+    ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3, 1, 0, 0);
+    turn_buffer(g, g->heads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(g->cmd, g->tally, 0, g->heads, 0, 4);
+    turn_buffer(g, g->heads, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_CopyBufferRegion(g->cmd, g->heads, 0, g->sheet, (SHEET + 4) * 4, 4);
+}
+
 static void turn(Gpu *g, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     D3D12_RESOURCE_BARRIER b = { .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
     b.Transition.pResource = g->tex;
@@ -363,8 +449,13 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
         g->seats_cap = nseats * 4;
     }
     memcpy(g->seats_at, seats, nseats * 4);
-    uint32_t counts[4] = { g->edges, g->flat, strokes ? (uint32_t)strokes : 1, 0 };
+    uint32_t counts[4] = { g->edges, g->flat, strokes ? (uint32_t)strokes : 1, g->shards_cap };
+    int glass = (parts & GLASS) && g->corners;
+    if (!glass) drop_glass(g);
+    else if (!make_glass(g, w, h, (uint64_t)w * h * 2)) return 0;
     memcpy(g->sheet_at, sheet, SHEET * 4);
+again:
+    counts[3] = g->shards_cap;
     memcpy(g->sheet_at + SHEET * 4, counts, sizeof counts);
     if (!begin(g)) return 0;
     D3D12_CPU_DESCRIPTOR_HANDLE view, deep;
@@ -387,6 +478,7 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
     for (UINT i = 0; i < PARTS; i++) ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(g->cmd, 1 + i, base + g->at[i]);
     ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(g->cmd, 1 + PARTS, ID3D12Resource_GetGPUVirtualAddress(g->seats));
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(g->cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(g->cmd, PASS, 0, 0);
     ID3D12GraphicsCommandList_OMSetStencilRef(g->cmd, 1);
     if (g->corners) {
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, parts & CAP ? g->both : g->faces);
@@ -405,8 +497,21 @@ uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const 
         ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->lines);
         ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 4, (UINT)(strokes * copies), 0, 0);
     }
+    if (glass) draw_glass(g, (UINT)copies, (UINT)(strokes * copies), (parts & CAP) != 0);
     turn(g, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (!finish(g)) return 0;
+    if (glass) {
+        uint32_t *tally = NULL, count;
+        if (bad(ID3D12Resource_Map(g->tally, 0, NULL, (void **)&tally), "no se pudo leer la cuenta de la transparencia")) return 0;
+        count = *tally;
+        ID3D12Resource_Unmap(g->tally, 0, NULL);
+        // No cupieron todos: se repite con lugar de sobra. Pasado el tope dibuja el procesador, que no pierde ninguno.
+        if (count > g->shards_cap) {
+            if (count > SHARDS_MAX) { snprintf(why, sizeof why, "hay demasiadas capas transparentes para la tarjeta gráfica"); return 0; }
+            if (!make_glass(g, w, h, count + count / 4)) return 0;
+            goto again;
+        }
+    }
     QueryPerformanceCounter(&t1);
     g->micros = (uint64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / rate.QuadPart);
     return (uint64_t)(uintptr_t)g->tex;
@@ -438,11 +543,12 @@ uint64_t fg_read(uint64_t handle, uint8_t *out, size_t cap) {
     return n;
 }
 
-// Memoria de video de la pieza, la imagen y la profundidad, en bytes.
+// Memoria de video de la pieza, la imagen, la profundidad y lo transparente, en bytes.
 uint64_t fg_bytes(uint64_t h) {
     Gpu *g = of(h);
     if (!g) return 0;
-    return (g->mesh ? g->mesh_bytes : 0) + (g->tex ? (uint64_t)g->w * g->h * 8 : 0);
+    return (g->mesh ? g->mesh_bytes : 0) + (g->tex ? (uint64_t)g->w * g->h * 8 : 0)
+        + (g->heads ? 4 + (uint64_t)g->heads_w * g->heads_h * 4 + (uint64_t)g->shards_cap * 16 : 0);
 }
 
 uint64_t fg_micros(uint64_t h) { Gpu *g = of(h); return g ? g->micros : 0; }
