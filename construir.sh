@@ -12,6 +12,7 @@ BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
 for p in motor visor; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+cp -r "$AQUI/visor/gpu" "$BLOOD_DIR/apps/visor/"
 cd "$BLOOD_DIR"
 case "$1" in
   revisar) "$BLOOD" check --all-errors apps/motor/ apps/visor/ ;;

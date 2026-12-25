@@ -61,6 +61,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 - `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
 - `visor/` dibuja la malla con el procesador y manda la imagen a la ventana solo cuando algo cambia. Los
   colores, letras y luces están en `visor/tema.blood`; las piezas y los archivos exportados no dependen de ellos.
+- `visor/gpu/` es una prueba para Windows: con `./salida/formir3d --prueba-gpu`, la vista muestra un fondo y dos rectángulos
+  dibujados con Direct3D 12, sin copiar la imagen por la RAM. Si no se puede, explica el motivo y usa el procesador.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
