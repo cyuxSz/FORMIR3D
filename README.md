@@ -3,7 +3,7 @@
 # FORMIR3D
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
-[Blood](https://github.com/anomalyco/blood) 0.0.22 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
+[Blood](https://github.com/anomalyco/blood) 0.0.23 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
 ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 
 ## Qué hace hoy
@@ -83,8 +83,8 @@ Python, con el comando `python` disponible.
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
 ```
 
-La primera vez, `preparar.sh` descarga Blood 0.0.22 a `blood/`, comprueba que sea exactamente la versión esperada y le
-aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.22 ya preparado, indica su carpeta en `BLOOD_DIR`.
+La primera vez, `preparar.sh` descarga Blood 0.0.23 a `blood/`, comprueba que sea exactamente la versión esperada y le
+aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.23 ya preparado, indica su carpeta en `BLOOD_DIR`.
 
 Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 [descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa
