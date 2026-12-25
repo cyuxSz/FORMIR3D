@@ -83,7 +83,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
 - `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
   anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana todavía no
-  lo usa. El formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
+  lo usa. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
+  formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 

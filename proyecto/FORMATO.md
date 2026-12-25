@@ -25,6 +25,10 @@ ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z ap
 | `formato` | Siempre `1`. Obligatorio |
 | `piezas` | Lista de piezas. Obligatorio |
 | `siguiente` | Próximo id libre. Lo lleva la app; a mano se omite |
+| `modulos` | Datos de partes de la app que no todos usan, como la electrónica: `[{ "nombre": "electrónica", "datos": { … } }]`. Puede omitirse |
+
+Los `datos` de un módulo son JSON de cualquier forma. Quien no usa ese módulo no los interpreta: los conserva tal cual, letra
+por letra, al guardar.
 
 ## Pieza
 
