@@ -57,6 +57,33 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   Un proyecto puede venir de otra persona, así que la imagen no puede estar fuera de su carpeta ni ser un enlace a otra.
 - El relieve es un mapa de normales como los de glTF, con lo alto en verde. Los hechos para DirectX lo traen al revés.
 
+## Figuras
+
+Una figura son bolas, cajas y barras que se funden unas con otras como si fueran de barro: un personaje, una planta, una piedra. Va en
+`figuras`, en los datos de `pantalla`, y **nunca se imprime**: no pasa por el motor y el STL y el 3MF salen igual con ella o sin ella.
+El ejemplo es `ejemplos/pato.formir`.
+
+```json
+"figuras": [{ "nombre": "Pato", "z": 4, "suave": 10, "partes": [
+  { "nombre": "cuerpo", "tipo": "bola", "medidas": { "ancho": 56, "fondo": 40, "alto": 34 }, "z": 15 },
+  { "nombre": "cola", "tipo": "barra", "medidas": { "diametro": 16, "punta": 4 }, "puntos": [[-18, 0, 20], [-32, 0, 31]] },
+  { "nombre": "panza", "tipo": "caja", "modo": "quitar", "medidas": { "ancho": 90, "fondo": 90, "alto": 20 }, "z": -20, "suave": 0 }
+] }]
+```
+
+| Parte | Medidas | Dónde va |
+|---|---|---|
+| `bola` | `diametro`, o `ancho`, `fondo` y `alto` si va estirada | `x`, `y`, `z` es su centro |
+| `caja` | `ancho`, `fondo`, `alto` y, si se quiere, `radio` para redondearla | se apoya en `z`, como en las piezas |
+| `barra` | `diametro` y, si se quiere, `punta`: el diámetro al final | por sus `puntos`, con las puntas redondas |
+
+- `suave` es de qué tamaño es la zona donde se funden, en milímetros. Con 0 se juntan con un quiebre. Cada parte puede llevar el suyo.
+- Las partes se aplican en orden. `quitar` también se funde: deja la orilla del hueco redondeada.
+- `detalle` es cada cuántos milímetros se mira la forma; sin él, una parte de 80 de su lado mayor. Un filo se ve redondeado a ese tamaño y
+  algo más delgado que eso puede no salir.
+- El color, el acabado y la textura se piden igual que en una pieza: `Pato` o `Pato/pico`. El cambio de color sigue la forma.
+- Con `--choque`, cada parte que une lleva su caja o sus cilindros. Lo que se quita se ignora.
+
 ## Cómo leen los juegos los cuerpos de choque
 
 glTF 2.0 no trae física. Se usan `OMI_physics_shape` y `OMI_physics_body`, de Open Metaverse, porque Godot las lee sin instalar nada.
