@@ -19,6 +19,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
+- **Juegos y video:** un `.glb` con color por pieza, superficies lisas y los triángulos que pidas, o la vuelta completa en imágenes.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
 
 ## La ventana
@@ -90,6 +91,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   lo usa. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
   formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
+- `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Para qué es y qué
+  sigue está en [pantalla/PLAN.md](pantalla/PLAN.md).
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -103,6 +106,9 @@ Python, con el comando `python` disponible.
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
+./construir.sh pantalla   # crea ./salida/formir-pantalla, para juegos y video
+./salida/formir-pantalla ejemplos/etiqueta.formir etiqueta.glb --triangulos 2000
+./salida/formir-pantalla ejemplos/etiqueta.formir --giro vuelta --cuadros 120 --tamano 1280x720   # al final da la orden de ffmpeg
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
