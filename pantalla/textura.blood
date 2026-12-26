@@ -36,6 +36,9 @@ pub struct Rollo {
     codos: Vec<Codo> = []
     /// Lo recorrido hasta donde empieza cada parte: recta, codo, recta...
     hecho: Vec<f64> = []
+    /// Cuántos puntos se dieron y cuál de ellos empieza cada recta: con eso numera el motor sus superficies.
+    puntos: u64 = 0
+    inicio: Vec<u64> = []
 }
 
 /// Un proyecto puede venir de otra persona: estos topes evitan que uno mal hecho llene la memoria o el archivo.
@@ -78,6 +81,12 @@ pub fn Escena.cargar(mut e: Escena, carpeta: str) needs { std.sys.Fs } fails { F
         let ruta = e.fotos[k].ruta.clone()
         let bytes: Vec<u8> = []
         try {
+            // Una carpeta enlazada llevaría a leer fuera del proyecto. `stat` no sigue el enlace: dice que lo es.
+            for i in 0..ruta.len() {
+                if ruta.byte(i) != 47u8 { continue }
+                let dir = ruta[0..i].clone()
+                if !(std.sys.Fs.stat("$carpeta$dir")?.kind is .Dir) { fail Falla { por: "$ruta: «$dir» debe ser una carpeta del proyecto, no un enlace" } }
+            }
             let s = std.sys.Fs.stat("$carpeta$ruta")?
             if !(s.kind is .File) { fail Falla { por: "$ruta: no es un archivo" } }
             suma += s.len
@@ -135,13 +144,14 @@ pub fn Rollo.recto(paso: u64, ancho: f64, alto: f64, curva: f64, puntos: Vec<mot
 pub fn Rollo.de(paso: u64, radio: f64, curva: f64, puntos: Vec<motor.V3>, parado: f64 = 0.7) -> Rollo {
     // Un punto en medio de una recta no es una esquina: el motor tampoco lo cuenta.
     let ps: Vec<motor.V3> = [puntos[0]]
+    let inicio: Vec<u64> = [0]
     for i in 1..puntos.len() - 1 {
         let a = puntos[i].sub(ps[ps.len() - 1]).unit()
         let b = puntos[i + 1].sub(puntos[i]).unit()
-        if a.cross(b).len() / (1.0 + a.dot(b)) > 0.000000001 { ps.push(puntos[i]) }
+        if a.cross(b).len() / (1.0 + a.dot(b)) > 0.000000001 { ps.push(puntos[i]); inicio.push(i) }
     }
     ps.push(puntos[puntos.len() - 1])
-    let out = Rollo { paso, radio }
+    let out = Rollo { paso, radio, puntos: puntos.len(), inicio }
     let desde = ps[0]
     let va = ps[1].sub(ps[0]).unit()
     // La unión queda atrás si empieza parado, y abajo si empieza acostado.
@@ -156,7 +166,7 @@ pub fn Rollo.de(paso: u64, radio: f64, curva: f64, puntos: Vec<motor.V3>, parado
         let medio = va.cross(sigue).len() / (1.0 + va.dot(sigue))
         // El motor deja en esquina los giros muy chicos. Ahí la imagen dobla en un radio de la barra a cada lado, si cabe.
         let cabe = 0.45 * std.f64.min(ps[i].sub(ps[i - 1]).len(), ps[i + 1].sub(ps[i]).len()) / medio
-        let c = Codo { desde: motor.v3(0.0, 0.0, 0.0), va, lado: sigue.sub(va.mul(va.dot(sigue))).unit(), curva: if medio < 0.05 { std.f64.min(radio / medio, cabe) } else { curva }, angulo: 2.0 * std.f64.atan(medio) }
+        let c = Codo { desde: motor.v3(0.0, 0.0, 0.0), va, lado: sigue.sub(va.mul(va.dot(sigue))).unit(), curva: if 2.0 * std.f64.atan(medio) <= ESQUINA { std.f64.min(radio / medio, cabe) } else { curva }, angulo: 2.0 * std.f64.atan(medio) }
         c.desde = ps[i].sub(va.mul(c.curva * medio))
         let largo = c.desde.sub(desde).dot(va)
         out.rectas.push(Recta { desde, va, largo, centro })
@@ -191,6 +201,16 @@ priv fn Rollo.en(r: Rollo, k: u64, p: motor.V3) -> (Sitio, f64) {
     let t = std.f64.atan2(v.dot(c.va), -v.dot(c.lado))
     let centro = girar_en(r.rectas[k / 2].centro, eje, t)
     (Sitio { hecho: r.hecho[k] + c.curva * t, sale: v.add(girar_en(c.lado, eje, t).mul(c.curva)), derecha: girar_en(c.va, eje, t).cross(centro), centro }, if t < 0.0 { t * c.curva } else { std.f64.max(t - c.angulo, 0.0) * c.curva })
+}
+
+/// La parte del eje, recta o codo, de donde salió la superficie `part` del motor: `2 + i` es la recta que sale del punto `i` y, después
+/// de todas, va la curva de cada punto. Las que quedan a media recta no cuentan.
+priv fn Rollo.parte(r: Rollo, part: u64) -> u64 {
+    for k in 0..r.inicio.len() {
+        if part == 2 + r.inicio[k] { return 2 * k }
+        if k > 0 && part == r.puntos + r.inicio[k] { return 2 * k - 1 }
+    }
+    0
 }
 
 /// El sitio de un punto. `parte` es la del eje de donde salió su cara; si el punto ya cae en la de junto, se mide en esa: así dos
@@ -249,8 +269,8 @@ fn Cosa.apoyo(a: Cosa, f: u64, p: [motor.V3; 3]) -> [(f64, f64); 3] {
     if marca.kind == .Round {
         for r in a.rollos {
             if r.paso != marca.op.to_u64() { continue }
-            // Un cilindro es una sola recta. En una barra las superficies 0 y 1 son sus puntas y desde la 2 van las partes del eje.
-            let parte = if r.codos.len() > 0 && marca.part > 2u32 { marca.part.to_u64() - 2 } else { 0 }
+            // Un cilindro es una sola recta.
+            let parte = if r.codos.len() > 0 { r.parte(marca.part.to_u64()) } else { 0 }
             let vuelta = 6.283185307179586
             let s0 = r.lugar(parte, p[0])
             let primero = s0.angulo()

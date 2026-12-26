@@ -54,7 +54,7 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
 - El color multiplica a la imagen, y solo cuenta el que se pide con el mismo nombre que ella; sin él, se ve tal cual. Un paso con
   `{}` no lleva la textura de su pieza.
 - Las imágenes son PNG o JPEG, están en la carpeta del proyecto y tienen topes: 4096 puntos por lado, 16 MB cada una y 64 MB juntas.
-  Un proyecto puede venir de otra persona, así que la imagen no puede estar fuera de su carpeta ni ser un enlace a otra.
+  Un proyecto puede venir de otra persona, así que la imagen no puede estar fuera de su carpeta ni llegar por un enlace.
 - El relieve es un mapa de normales como los de glTF, con lo alto en verde. Los hechos para DirectX lo traen al revés.
 
 ## Figuras
@@ -90,7 +90,7 @@ glTF 2.0 no trae física. Se usan `OMI_physics_shape` y `OMI_physics_body`, de O
 La propuesta de Khronos, `KHR_physics_rigid_bodies`, sigue en borrador. Quien no las conoce abre el archivo igual y ve nodos vacíos
 llamados «Placa choque 1»; en Unity hay que ponerles su `BoxCollider` a mano o con un script.
 
-- Los cortes con caja y el vaciado de una caja se respetan. Los agujeros redondos, los acabados y el texto se ignoran, y la orden avisa
+- Los cortes con caja y el vaciado de una caja se respetan. En un cilindro, solo si la caja lo atraviesa de lado a lado. Los agujeros redondos, los acabados y el texto se ignoran, y la orden avisa
   si así se tapa un hueco grande.
 - Las versiones de lejos van en archivos aparte: la extensión que las junta en uno, `MSFT_lod`, casi nadie la lee. No llevan choques.
 
