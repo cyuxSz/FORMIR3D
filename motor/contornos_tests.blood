@@ -1,0 +1,158 @@
+/// Bisel y redondeo de bordes completos, contra volúmenes calculados aparte.
+namespace motor_tests
+
+const STEP: f64 = 0.09817477042468103
+
+priv fn curve(op: u32) -> motor.Pick { motor.Pick { op: .Some(op), kind: .Some(.Round) } }
+priv fn mouth(face: motor.Pick, op: u32) -> motor.EdgePick { motor.EdgePick { a: face, b: curve(op) } }
+priv fn rod(r: f64, h: f64, x: f64, y: f64, z: f64, op: u32) -> motor.Mesh {
+    let m = motor.cylinder(r, h, 64)
+    m.move_by(motor.v3(x, y, z + h / 2.0))
+    m.named(op)
+    m
+}
+
+/// Perímetro de un círculo de 64 lados.
+priv fn around(r: f64) -> f64 { 128.0 * r * std.f64.sin(STEP / 2.0) }
+/// Suma de tan(giro / 2) de sus 64 esquinas.
+priv fn bends() -> f64 { 64.0 * std.f64.tan(STEP / 2.0) }
+
+/// Lo que ocupa la sección al dar la vuelta. Corrido `s` hacia la cara, un borde abarca `long * s + turn * s²`; `turn` es negativo si
+/// se encoge. Con `round`, la sección es un cuarto de vuelta en 16 tramos.
+priv fn swept(long: f64, turn: f64, size: f64, round: bool) -> f64 {
+    let sum: f64 = 0.0
+    let n: u64 = if round { 16 } else { 1 }
+    for i in 0..n {
+        let a = 1.5707963267948966 * i.to_f64() / n.to_f64()
+        let b = 1.5707963267948966 * (i + 1).to_f64() / n.to_f64()
+        let s0 = size * (1.0 - std.f64.sin(a))
+        let s1 = size * (1.0 - std.f64.sin(b))
+        let h = size * (std.f64.cos(a) - std.f64.cos(b))
+        sum += h * (long * (s0 + s1) / 2.0 + turn * (s0 * s0 + s0 * s1 + s1 * s1) / 3.0)
+    }
+    sum
+}
+
+/// Cuántas caras completas hizo una operación.
+priv fn made(m: motor.Mesh, op: u32) -> u64 fails { motor.CutError } {
+    let n: u64 = 0
+    for p in motor.Topo.of(m)?.patches { if p.tag.op == op { n += 1 } }
+    n
+}
+
+priv fn outline_error(m: motor.Mesh, face: motor.Pick, d: f64) -> Option<motor.CutError> {
+    try { let _ = motor.bevel(m, [], d, 90u32, [face])?; Option.None } catch { e => Option.Some(e) }
+}
+
+test "el borde de un cilindro se bisela y se redondea en una sola cara" {
+    let c = rod(5.0, 8.0, 3.0, -2.0, 0.0, 1u32)
+    let b = motor.bevel(c, [mouth(up(1u32), 1u32)], 1.0, 2u32)?
+    assert b.open_edges().len() == 0 && near(c.volume() - b.volume(), swept(around(5.0), -bends(), 1.0, false))
+    assert made(b, 2u32)? == 1
+    let f = motor.fillet(c, [mouth(up(1u32), 1u32), mouth(motor.facing(1u32, 0.0, 0.0, -1.0), 1u32)], 2.0, 64, 2u32)?
+    assert f.open_edges().len() == 0 && near(c.volume() - f.volume(), 2.0 * swept(around(5.0), -bends(), 2.0, true))
+    assert made(f, 2u32)? == 2
+    // Girado da lo mismo.
+    c.aim(motor.v3(1.0, 2.0, 3.0), motor.v3(7.0, -4.0, 11.0))
+    let g = motor.fillet(c, [motor.EdgePick { a: motor.Pick { part: .Some(1u32) }, b: curve(1u32) }], 2.0, 64, 2u32)?
+    assert g.open_edges().len() == 0 && near(c.volume() - g.volume(), swept(around(5.0), -bends(), 2.0, true))
+}
+
+test "las bocas de varios agujeros se biselan juntas aunque la cara ya esté partida" {
+    let m = block(40.0, 40.0, 6.0, 3.0, 1u32)
+    let mouths: Vec<motor.EdgePick> = []
+    let op: u32 = 2u32
+    for x in [-11.0f64, 9.0] { for y in [-10.0f64, 12.0] {
+        m = motor.combine(m, rod(3.0, 8.0, x, y, -1.0, op), .Cut)?
+        mouths.push(mouth(up(1u32), op))
+        mouths.push(mouth(motor.facing(1u32, 0.0, 0.0, -1.0), op))
+        op += 1u32
+    } }
+    let b = motor.bevel(m, mouths, 0.8, 9u32)?
+    assert b.open_edges().len() == 0 && near(m.volume() - b.volume(), 8.0 * swept(around(3.0), bends(), 0.8, false))
+    assert made(b, 9u32)? == 8
+    let f = motor.fillet(m, mouths, 1.5, 64, 9u32)?
+    assert f.open_edges().len() == 0 && near(m.volume() - f.volume(), 8.0 * swept(around(3.0), bends(), 1.5, true))
+}
+
+test "el pie de una torre y el fondo de un agujero ciego se refuerzan" {
+    let m = motor.combine(block(40.0, 40.0, 5.0, 2.5, 1u32), rod(6.0, 15.0, 2.0, 1.0, 3.0, 2u32), .Join)?
+    let f = motor.fillet(m, [mouth(up(1u32), 2u32)], 3.0, 64, 3u32)?
+    assert f.open_edges().len() == 0 && near(f.volume() - m.volume(), swept(around(6.0), bends(), 3.0, true))
+    let cup = motor.combine(block(20.0, 20.0, 10.0, 5.0, 1u32), rod(5.0, 9.0, 0.0, 0.0, 3.0, 2u32), .Cut)?
+    let g = motor.fillet(cup, [mouth(up(2u32), 2u32)], 2.0, 64, 3u32)?
+    assert g.open_edges().len() == 0 && near(g.volume() - cup.volume(), swept(around(5.0), -bends(), 2.0, true))
+}
+
+test "el contorno de una cara se trabaja completo, con rectas, curvas y esquinas" {
+    // La placa con esquinas redondas y el bisel que se le da a la base antes de imprimir.
+    let m = motor.fillet(block(60.0, 40.0, 5.0, 2.5, 1u32), motor.uprights(1u32), 4.0, 64, 2u32)?
+    m = motor.combine(m, rod(3.0, 7.0, 10.0, 0.0, -1.0, 3u32), .Cut)?
+    let long = 168.0 + 512.0 * std.f64.sin(STEP / 2.0)
+    let turn = 60.0 * std.f64.tan(STEP / 2.0) + 8.0 * std.f64.tan(STEP / 4.0)
+    let low = motor.facing(1u32, 0.0, 0.0, -1.0)
+    let b = motor.bevel(m, [], 0.4, 4u32, [low])?
+    assert b.open_edges().len() == 0 && near(m.volume() - b.volume(), swept(long, -turn, 0.4, false))
+    let f = motor.fillet(m, [], 2.0, 64, 4u32, [low])?
+    assert f.open_edges().len() == 0 && near(m.volume() - f.volume(), swept(long, -turn, 2.0, true))
+    assert made(f, 4u32)? == 1
+    // El contorno y la boca del agujero en la misma operación.
+    let both = motor.bevel(m, [mouth(low, 3u32)], 0.4, 4u32, [low])?
+    assert both.open_edges().len() == 0 && near(m.volume() - both.volume(), swept(long, -turn, 0.4, false) + swept(around(3.0), bends(), 0.4, false))
+
+    // Con esquinas vivas da lo mismo que arista por arista.
+    let box = block(20.0, 30.0, 10.0, 0.0, 1u32)
+    let sides: Vec<motor.EdgePick> = []
+    for s in [motor.v3(1.0, 0.0, 0.0), motor.v3(-1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, -1.0, 0.0)] { sides.push(motor.EdgePick { a: up(1u32), b: motor.facing(1u32, s.x, s.y, s.z) }) }
+    let whole = motor.bevel(box, [], 1.5, 2u32, [up(1u32)])?
+    assert whole.open_edges().len() == 0 && near(6000.0 - whole.volume(), 108.0) && near(whole.volume(), motor.bevel(box, sides, 1.5, 2u32)?.volume())
+    assert made(whole, 2u32)? == 4
+    let soft = motor.fillet(box, [], 3.0, 64, 2u32, [up(1u32)])?
+    assert soft.open_edges().len() == 0 && near(soft.volume(), motor.fillet(box, sides, 3.0, 64, 2u32)?.volume())
+    assert made(soft, 2u32)? == 4
+
+    // Con una esquina hacia dentro.
+    let l = motor.Contour {}
+    l.line(0.0, 0.0); l.line(30.0, 0.0); l.line(30.0, 10.0); l.line(15.0, 10.0); l.line(15.0, 20.0); l.line(0.0, 20.0)
+    let e = motor.extrude_profile(l, [], 6.0, 64)?
+    e.named(1u32)
+    let cut = motor.bevel(e, [], 1.0, 2u32, [up(1u32)])?
+    assert cut.open_edges().len() == 0 && near(e.volume() - cut.volume(), 50.0 - 4.0 / 3.0)
+}
+
+test "un contorno con una mordida curva se bisela y la curva sola pide el contorno" {
+    let m = motor.combine(block(20.0, 20.0, 4.0, 2.0, 1u32), rod(4.0, 10.0, 0.0, -10.0, -3.0, 2u32), .Cut)?
+    assert bevel_error(m, mouth(up(1u32), 2u32), 1.0, 3u32) == .Some(.OpenRim)
+    let b = motor.bevel(m, [], 1.0, 3u32, [up(1u32)])?
+    let turn = 4.0 + 2.0 * std.f64.tan(0.7853981633974483 - STEP / 4.0) - 31.0 * std.f64.tan(STEP / 2.0)
+    assert b.open_edges().len() == 0 && near(m.volume() - b.volume(), swept(72.0 + around(4.0) / 2.0, -turn, 1.0, false))
+}
+
+test "un borde completo que no queda limpio falla con su motivo" {
+    let c = rod(5.0, 1.5, 0.0, 0.0, 0.0, 1u32)
+    let top = mouth(up(1u32), 1u32)
+    // Más hondo que la pieza, hasta el centro y pasado el centro.
+    assert bevel_error(c, top, 2.0, 2u32) == .Some(.NotClean)
+    for d in [5.0f64, 7.0] { assert bevel_error(rod(5.0, 20.0, 0.0, 0.0, 0.0, 1u32), top, d, 2u32) == .Some(.NotClean) }
+    for d in [0.0f64, -1.0, std.f64.sqrt(-1.0)] { assert bevel_error(c, top, d, 2u32) == .Some(.BadSize) }
+    assert bevel_error(c, top, 0.5, 1u32) == .Some(.RepeatedOp)
+    // La boca de un agujero a 1 mm del borde, y dos a 1 mm entre sí.
+    let near_side = motor.combine(block(20.0, 20.0, 6.0, 3.0, 1u32), rod(3.0, 8.0, 6.0, 0.0, -1.0, 2u32), .Cut)?
+    assert bevel_error(near_side, mouth(up(1u32), 2u32), 0.9, 3u32) == .None && bevel_error(near_side, mouth(up(1u32), 2u32), 1.5, 3u32) == .Some(.NotClean)
+    let pair = motor.combine(near_side, rod(3.0, 8.0, -1.0, 0.0, -1.0, 4u32), .Cut)?
+    assert bevel_error(pair, mouth(up(1u32), 4u32), 0.9, 5u32) == .None && bevel_error(pair, mouth(up(1u32), 4u32), 1.5, 5u32) == .Some(.NotClean)
+    // El refuerzo de una torre a 2 mm del borde se saldría.
+    let post = motor.combine(block(20.0, 20.0, 4.0, 2.0, 1u32), rod(3.0, 12.0, 5.0, 0.0, 2.0, 2u32), .Join)?
+    assert fillet_error(post, mouth(up(1u32), 2u32), 3.0) == .Some(.NotClean) && fillet_error(post, mouth(up(1u32), 2u32), 1.5) == .None
+    // Paredes inclinadas o que suben y bajan.
+    let sink = motor.drill(block(20.0, 20.0, 6.0, 3.0, 1u32), up(1u32), motor.v3(0.0, 0.0, 6.0), motor.Hole3 { size: .M3, head: .Countersunk, depth: 6.0 }, 2u32)?
+    assert bevel_error(sink, mouth(up(1u32), 2u32), 0.5, 3u32) == .Some(.NotSquare)
+    let ball = motor.round_box(40.0, 30.0, 20.0, 5.0, 8)
+    ball.named(1u32)
+    assert outline_error(ball, up(1u32), 1.0) == .Some(.NotSquare)
+    let back = block(40.0, 4.0, 18.0, 11.0, 2u32)
+    back.move_by(motor.v3(0.0, 13.0, 0.0))
+    assert outline_error(motor.combine(block(40.0, 30.0, 4.0, 2.0, 1u32), back, .Join)?, up(1u32), 1.0) == .Some(.MixedRim)
+    assert outline_error(rod(5.0, 8.0, 0.0, 0.0, 0.0, 1u32), curve(1u32), 1.0) == .Some(.NotFlat)
+    assert outline_error(c, up(7u32), 1.0) == .Some(.RefMissing)
+}

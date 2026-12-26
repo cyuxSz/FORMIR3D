@@ -11,7 +11,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
 - **Cortes:** unir, restar e intersectar piezas.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
-- **Bordes:** bisel y redondeo de aristas rectas.
+- **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero, del pie de una torre o de todo el contorno de una cara.
 - **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
 - **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
@@ -115,7 +115,8 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 
 ## Límites
 
-- El bisel y el redondeo no siguen curvas.
+- El bisel y el redondeo siguen una curva solo si es un borde completo de una cara plana con paredes a escuadra: no un tramo
+  suelto, ni la boca de un avellanado.
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.
 

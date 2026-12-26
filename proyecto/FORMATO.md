@@ -65,8 +65,8 @@ Trabajan la pieza que ya hay en ese momento. No llevan `modo` ni posición.
 
 | Tipo | Medida | Qué elige |
 |---|---|---|
-| `redondeo` | `radio` | `aristas`: las que redondea |
-| `bisel` | `largo`, desde la arista sobre cada cara | `aristas`: las que corta |
+| `redondeo` | `radio` | `aristas`, `caras` o las dos |
+| `bisel` | `largo`, desde la arista sobre cada cara | `aristas`, `caras` o las dos |
 | `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado |
 
 Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son `arriba`, `abajo`, `izquierda` (−X), `derecha`,
@@ -76,8 +76,19 @@ Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son
 { "tipo": "redondeo", "medidas": { "radio": 4 }, "aristas": [["base.frente", "base.derecha"]] }
 ```
 
+En una arista, la pared de un cilindro se llama `curva`: `["base.arriba", "agujero.curva"]` es la boca de un agujero y
+`["base.arriba", "torre.curva"]`, el pie de una torre. Donde la pared baja se quita material; donde sube, se agrega.
+
+Con `caras`, un bisel o un redondeo trabaja todo el contorno de esa cara, con sus rectas, curvas y esquinas, pero no sus agujeros.
+Este bisel evita que la primera capa salga más ancha al imprimir:
+
+```json
+{ "tipo": "bisel", "medidas": { "largo": 0.4 }, "caras": ["base.abajo"], "aristas": [["base.abajo", "agujero.curva"]] }
+```
+
 - Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
-- Solo se trabajan aristas rectas entre caras planas. Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca
+- Se trabajan aristas rectas entre caras planas, y bordes curvos si dan toda la vuelta a una cara plana y sus paredes van a
+  escuadra. Hazlo después de redondear las esquinas: el contorno las sigue. Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca
   elige otra.
 - Se vacía una pieza sin entrantes. Hazlo antes de agregar torres o agujeros.
 
