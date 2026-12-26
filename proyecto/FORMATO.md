@@ -48,7 +48,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 |---|---|
 | `tipo` | Uno de la tabla de abajo. Obligatorio |
 | `medidas` | Todas las de su tipo y ninguna más, en cualquier orden. Se omite si no lleva. Mayores que 0 y hasta 1,000,000 |
-| `modo` | `unir` (si se omite), `quitar` o `cruzar`, que deja solo lo común |
+| `modo` | `unir` (si se omite; un agujero siempre quita), `quitar` o `cruzar`, que deja solo lo común |
 | `x`, `y`, `z` | El centro de su base. 0 si se omite; pueden ser negativos |
 | `nombre` | Para encontrarlo y cambiarle medidas. Conviene que no se repita |
 | `id` | Como en la pieza |
@@ -59,6 +59,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
 | `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
+| `agujero` | `hondo`. Lleva `tornillo` (`M2`, `M2.5`, `M3`, `M4`), `boca` (`simple` si se omite, `avellanada`, `cilindrica`, `tuerca` o `inserto`) y `hacia`, el lado al que mira la boca (`arriba` si se omite). `x`, `y`, `z` es el centro de la boca |
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
 | `barra rectangular` | `ancho`, `alto` y `curva`. También lleva `puntos` |
 | `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
