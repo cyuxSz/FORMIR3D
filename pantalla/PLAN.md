@@ -17,8 +17,14 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
 - **Sus datos** van en `modulos` del proyecto, como los de electrónica: quien no la usa los conserva sin abrirlos.
 
   ```json
-  "modulos": [{ "nombre": "pantalla", "datos": { "colores": { "Placa": "#ffcb2e", "Placa/agujero": "#1b1b1d" } } }]
+  "modulos": [{ "nombre": "pantalla", "datos": {
+    "colores": { "Placa": "#ffcb2e", "Placa/agujero": "#1b1b1d" },
+    "acabados": { "Placa": { "metal": 1, "aspereza": 0.3 }, "Tapa": { "transparencia": 0.65 } }
+  } }]
   ```
+
+  Un acabado lleva `metal`, `aspereza`, `transparencia` y `luz`, de 0 a 1; lo que no dice queda como plástico mate. El de un paso
+  reemplaza completo al de su pieza.
 
 ## Las primeras cinco partes
 
@@ -28,8 +34,10 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
    pieza sin abrir nada más.
 3. **Versiones de lejos y cuerpos de choque** (hecha). `--lejos 2` guarda dos archivos más, cada uno con dos quintos de los triángulos
    del anterior. `--choque` agrega cajas y cilindros para la física del juego; salen de los pasos: un cilindro ya se sabe cilindro.
-4. **Materiales y texturas.** Metal, aspereza, brillo y transparencia por color; después, coordenadas para una textura, que en una
-   caja o un cilindro son directas.
+4. **Materiales** (hecha). Metal, aspereza, transparencia y luz propia por pieza o por paso, solo con lo que glTF 2.0 ya trae, para que
+   se vean igual en todos lados. La transparencia es sencilla: se ve a través, sin doblar la luz como un vidrio de verdad. Las
+   imágenes del giro llevan solo los colores.
+   Después, coordenadas para una textura, que en una caja o un cilindro son directas.
 5. **Movimiento.** Bisagras, ruedas y tapas que giran o corren, guardadas como animación en el `.glb` y en los cuadros. Va después de
    F5, que dice cómo se unen las piezas.
 

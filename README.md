@@ -20,7 +20,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
-- **Juegos y video:** un `.glb` con color por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
+- **Juegos y video:** un `.glb` con color y material por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
   o la vuelta completa en imágenes.
 
 ## La ventana
