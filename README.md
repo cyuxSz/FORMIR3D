@@ -24,7 +24,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se
 - **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
 - **Juegos y video:** un `.glb` con color, material y textura por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
-  o la vuelta completa en imágenes.
+  o la vuelta completa en imágenes. También figuras que se funden como barro, que solo se ven y no se imprimen.
 
 ## La ventana
 
