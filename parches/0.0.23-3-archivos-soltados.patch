@@ -1,0 +1,436 @@
+diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+index 786058f..823167b 100644
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -12,6 +12,11 @@ pub const QUIT_APP: u32 = 1u32
+ /// `mods` bit 0 and `a` are `1` when visible windows exist, `0` otherwise.
+ pub const EV_REOPEN: u32 = 19u32
+ 
++/// Files dropped on the window (`UI_EV_FILE_DROP` in `ui_host_abi.h`; Windows only today).
++/// `mods` is the file count and `(a, b)` the drop point in 1/16 pt. Read the paths with
++/// `Window.dropped_files` once per event.
++pub const EV_FILE_DROP: u32 = 20u32
++
+ /// Generic haptic patterns (`UI_HAPTIC_*` in `ui_host_abi.h`).
+ pub const HAPTIC_ALIGNMENT: u32 = 0u32
+ pub const HAPTIC_LEVEL_CHANGE: u32 = 1u32
+@@ -521,10 +526,11 @@ pub extern service MacUnsafeHost {
+     fn set_external_texture(host: u64, slot: u64, kind: u64, object: u64, flags: u64) -> u64 = "blood_mac_set_external_texture"
+ }
+ 
+-/// Raw native access: the window's `HWND` (0 on hosts without one). Separate from `WindowHost`
++/// Raw native access: the window's `HWND` and its dropped-file queue (0 on hosts without them). Separate from `WindowHost`
+ /// for the same reason as `MacUnsafeHost`: an `HWND` lets the caller do anything to the window.
+ pub extern service NativeWindowHost {
+     fn native_window(host: u64) -> u64 = "blood_ui_native_window"
++    fn dropped_files(host: u64, mut out: [u8]) -> u64 = "blood_ui_dropped_files"
+ }
+ 
+ /// Queries the linked platform host's capability bitmask without opening a window.
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index e7be0ca..0a7f44c 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -2744,3 +2744,7 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
+ 
+ // ui.NativeWindowHost: only the Windows host has these so far. 0 means "none".
+ uint64_t blood_ui_native_window(uint64_t host) { (void)host; return 0uLL; }
++uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap) {
++    (void)host; (void)out; (void)out_cap;
++    return 0uLL;
++}
+diff --git a/pkg/ui/mac/shell_mac.m b/pkg/ui/mac/shell_mac.m
+index f0445b7..0b05bdd 100644
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -6586,3 +6586,7 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mon
+ 
+ // ui.NativeWindowHost: only the Windows host has these so far. 0 means "none".
+ uint64_t blood_ui_native_window(uint64_t host) { (void)host; return 0uLL; }
++uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap) {
++    (void)host; (void)out; (void)out_cap;
++    return 0uLL;
++}
+diff --git a/pkg/ui/package.blood b/pkg/ui/package.blood
+index ce00934..f88799b 100644
+--- a/pkg/ui/package.blood
++++ b/pkg/ui/package.blood
+@@ -50,7 +50,7 @@ Package {
+             c_sources: ["linux/wayland_stubs.c", "win/d3d12_win.c", "win/text_win.c", "win/shell_win.c", "win/uia_win.c"]
+             include_dirs: ["win", "mac"]
+             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+-            libs: ["d3d12", "dxgi", "dwrite", "dcomp", "dwmapi", "imm32", "ole32", "oleaut32", "dxguid", "user32", "gdi32"]
++            libs: ["d3d12", "dxgi", "dwrite", "dcomp", "dwmapi", "imm32", "ole32", "oleaut32", "dxguid", "user32", "gdi32", "shell32"]
+         }
+     } }
+     batches: [
+diff --git a/pkg/ui/ui_host_abi.h b/pkg/ui/ui_host_abi.h
+index 98b3d20..b3b3648 100644
+--- a/pkg/ui/ui_host_abi.h
++++ b/pkg/ui/ui_host_abi.h
+@@ -67,6 +67,9 @@
+ // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
+ // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
+ #define UI_EV_REOPEN      19u
++// Files dropped on the window (Windows): mods = file count, a/b = drop point in 1/16 pt. The
++// paths wait in a FIFO read by blood_ui_dropped_files. Matches ui.EV_FILE_DROP.
++#define UI_EV_FILE_DROP   20u
+ // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
+ // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
+ // commit came from OS key auto-repeat; the two flags are never combined.
+diff --git a/pkg/ui/win/shell_win.c b/pkg/ui/win/shell_win.c
+index 7934dae..6042994 100644
+--- a/pkg/ui/win/shell_win.c
++++ b/pkg/ui/win/shell_win.c
+@@ -25,6 +25,7 @@
+ #endif
+ #include <windows.h>
+ #include <objbase.h>
++#include <shellapi.h>
+ #include <dwmapi.h>
+ #include <imm.h>
+ #include <math.h>
+@@ -68,6 +69,7 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
+ 
+ #define INBOX_CAP         256u
+ #define MAX_HOTKEYS       16u
++#define MAX_DROPS         8u
+ #define BENCH_MAX         4096u
+ #define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
+ #define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
+@@ -414,6 +416,10 @@ typedef struct WinShell {
+     uint32_t          ime_preedit_len;
+     UiImeCommitQueue  ime_commits;
+ 
++    // Dropped files: one heap UTF-8 batch per UI_EV_FILE_DROP, newline-separated, oldest first.
++    char             *drops[MAX_DROPS];
++    uint32_t          drop_n;
++
+     // Reusable scratch buffers for lowering IconRun entries into TextRuns.
+     TextRun          *icon_runs;
+     size_t            icon_runs_cap;
+@@ -1197,6 +1203,59 @@ static void push_button(WinShell *s, uint32_t kind, uint32_t button_bits, LPARAM
+     });
+ }
+ 
++// Joins the dropped paths into one UTF-8 batch and queues UI_EV_FILE_DROP (mods = file count,
++// a/b = drop point). NTFS names cannot contain a newline, so it is a safe separator.
++static void accept_dropped_files(WinShell *s, HDROP drop) {
++    POINT pt = { 0 };
++    (void)DragQueryPoint(drop, &pt);
++    UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
++    char *all = NULL;
++    size_t len = 0u;
++    uint32_t taken = 0u;
++    bool ok = true;
++    for (UINT i = 0u; i < count && ok; i++) {
++        UINT wn = DragQueryFileW(drop, i, NULL, 0u);
++        wchar_t *w = wn != 0u ? malloc(((size_t)wn + 1u) * sizeof(*w)) : NULL;
++        ok = w != NULL && DragQueryFileW(drop, i, w, wn + 1u) != 0u;
++        int un = ok ? WideCharToMultiByte(CP_UTF8, 0u, w, (int)wn, NULL, 0, NULL, NULL) : 0;
++        char *grown = un > 0 ? realloc(all, len + (size_t)un + 2u) : NULL;
++        ok = grown != NULL;
++        if (ok) {
++            all = grown;
++            if (len != 0u) all[len++] = '\n';
++            (void)WideCharToMultiByte(CP_UTF8, 0u, w, (int)wn, all + len, un, NULL, NULL);
++            len += (size_t)un;
++            all[len] = '\0';
++            taken++;
++        }
++        free(w);
++    }
++    DragFinish(drop);
++    if (!ok || !all) { free(all); return; }
++    AcquireSRWLockExclusive(&s->mu);
++    // A full queue means nobody is reading: forget the oldest so later drops still arrive.
++    if (s->drop_n == MAX_DROPS) {
++        free(s->drops[0]);
++        s->drop_n--;
++        memmove(&s->drops[0], &s->drops[1], s->drop_n * sizeof(s->drops[0]));
++    }
++    s->drops[s->drop_n++] = all;
++    ReleaseSRWLockExclusive(&s->mu);
++    double es = (double)effective_scale(s);
++    bool queued = push_event_shell(s, (HostEvent){
++        .kind = UI_EV_FILE_DROP,
++        .mods = taken,
++        .a = clamp_fp16((double)pt.x / es),
++        .b = clamp_fp16((double)pt.y / es),
++        .t_ns = mono_ns(),
++    });
++    if (queued) return;
++    // Without its event the batch would be handed to the next drop.
++    AcquireSRWLockExclusive(&s->mu);
++    free(s->drops[--s->drop_n]);
++    ReleaseSRWLockExclusive(&s->mu);
++}
++
+ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+     UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
+     if (msg == WM_NCCREATE) {
+@@ -1459,6 +1518,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
+             return 0;
+         }
+ 
++        case WM_DROPFILES:
++            accept_dropped_files(s, (HDROP)wp);
++            return 0;
++
+         case WM_MOUSEWHEEL: {
+             uint32_t mods = win_current_mods();
+             uint64_t ts = mono_ns();
+@@ -1976,6 +2039,7 @@ static bool init_windowed_surface(WinShell *s) {
+         }
+ 
+         apply_dwm_attributes(s);
++        if (!s->ignores_mouse) DragAcceptFiles(hwnd, TRUE);
+ 
+         if (use_dcomp) {
+             BloodDCompTarget *target = NULL;
+@@ -2105,6 +2169,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
+         s->com_init = false;
+     }
+ 
++    for (uint32_t i = 0u; i < s->drop_n; i++) free(s->drops[i]);
+     free(s->icon_runs);
+     free(s->icon_text);
+     free(s->icon_clips);
+@@ -3864,6 +3929,26 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
+     return n;
+ }
+ 
++// Pops the oldest dropped batch as newline-separated UTF-8 paths and returns its full byte length.
++// A buffer that is too small copies nothing and keeps the batch, so the caller can retry.
++uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap) {
++    BORROW_SHELL(s, host);
++    if (!s) return 0uLL;
++    uint64_t n = 0uLL;
++    AcquireSRWLockExclusive(&s->mu);
++    if (s->drop_n != 0u) {
++        n = (uint64_t)strlen(s->drops[0]);
++        if (out && out_cap >= n) {
++            memcpy(out, s->drops[0], (size_t)n);
++            free(s->drops[0]);
++            s->drop_n--;
++            memmove(&s->drops[0], &s->drops[1], s->drop_n * sizeof(s->drops[0]));
++        }
++    }
++    ReleaseSRWLockExclusive(&s->mu);
++    return n;
++}
++
+ // The live HWND as an integer, 0 when headless or closed.
+ uint64_t blood_ui_native_window(uint64_t host) {
+     return (uint64_t)(uintptr_t)ui_win_hwnd_for_host(host);
+diff --git a/pkg/ui/win/smoke_shell_win.c b/pkg/ui/win/smoke_shell_win.c
+index df21607..ba0c20f 100644
+--- a/pkg/ui/win/smoke_shell_win.c
++++ b/pkg/ui/win/smoke_shell_win.c
+@@ -24,6 +24,8 @@
+ #include <dwmapi.h>
+ #include <objbase.h>
+ #include <oleauto.h>
++#include <shellapi.h>
++#include <shlobj.h>
+ #define __UIA_OtherConstants_MODULE_DEFINED__
+ #include <uiautomationcore.h>
+ #include <math.h>
+@@ -807,6 +809,81 @@ static bool test_native_window(void) {
+     return ok;
+ }
+ 
++// 2d. Dropped files: order, text, a full queue and a full inbox.
++static HGLOBAL make_hdrop(const wchar_t *list, size_t list_len, POINT pt) {
++    HGLOBAL mem = GlobalAlloc(GHND, sizeof(DROPFILES) + list_len * sizeof(wchar_t));
++    DROPFILES *df = mem ? (DROPFILES *)GlobalLock(mem) : NULL;
++    if (!df) return NULL;
++    df->pFiles = (DWORD)sizeof(DROPFILES);
++    df->pt = pt;
++    df->fWide = TRUE;
++    memcpy((uint8_t *)df + sizeof(DROPFILES), list, list_len * sizeof(wchar_t));
++    (void)GlobalUnlock(mem);
++    return mem;
++}
++
++static bool test_file_drop(void) {
++    static const uint8_t title[] = "Blood File Drop";
++    uint64_t h = blood_ui_open(320uLL, 200uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
++    if (h == 0uLL) return false;
++    HWND hw = (HWND)ui_win_hwnd_for_host(h);
++    HostEvent evs[32];
++    while (blood_ui_poll(h, 0uLL, evs, 32uLL) != 0uLL) { }
++    double es = (double)GetDpiForWindow(hw) / 96.0;
++    static const wchar_t two[] = L"C:\\Juego\\h\u00e9roe \u5251.aseprite\0C:\\b.png\0";
++    static const char want[] = "C:\\Juego\\h\xc3\xa9roe \xe5\x89\x91.aseprite\nC:\\b.png";
++    static const wchar_t one[] = L"D:\\c.txt\0";
++    POINT pt = { (LONG)lround(50.0 * es), (LONG)lround(60.0 * es) };
++    HGLOBAL d1 = make_hdrop(two, sizeof(two) / sizeof(two[0]), pt);
++    HGLOBAL d2 = make_hdrop(one, sizeof(one) / sizeof(one[0]), pt);
++    bool drop_ok = d1 && d2;
++    if (d1) (void)SendMessageW(hw, WM_DROPFILES, (WPARAM)d1, 0);
++    if (d2) (void)SendMessageW(hw, WM_DROPFILES, (WPARAM)d2, 0);
++    uint32_t drops = 0u;
++    uint64_t n = blood_ui_poll(h, 0uLL, evs, 32uLL);
++    for (uint64_t e = 0uLL; e < n; e++) {
++        if (evs[e].kind != UI_EV_FILE_DROP) continue;
++        drop_ok &= evs[e].mods == (drops == 0u ? 2u : 1u) && abs(evs[e].a - 50 * 16) <= 16 && abs(evs[e].b - 60 * 16) <= 16;
++        drops++;
++    }
++    uint8_t buf[256];
++    uint8_t tiny[4];
++    drop_ok &= drops == 2u;
++    drop_ok &= blood_ui_dropped_files(h, tiny, sizeof(tiny)) == sizeof(want) - 1u;
++    drop_ok &= blood_ui_dropped_files(h, buf, sizeof(buf)) == sizeof(want) - 1u && memcmp(buf, want, sizeof(want) - 1u) == 0;
++    drop_ok &= blood_ui_dropped_files(h, buf, sizeof(buf)) == 8uLL && memcmp(buf, "D:\\c.txt", 8u) == 0;
++    drop_ok &= blood_ui_dropped_files(h, buf, sizeof(buf)) == 0uLL;
++
++    // Nine unread drops: the oldest is forgotten and the newest survives.
++    for (int i = 0; i < 9; i++) {
++        wchar_t name[] = L"E:\\0\0";
++        name[3] = (wchar_t)(L'0' + i);
++        HGLOBAL d = make_hdrop(name, sizeof(name) / sizeof(name[0]), pt);
++        drop_ok &= d != NULL;
++        if (d) (void)SendMessageW(hw, WM_DROPFILES, (WPARAM)d, 0);
++    }
++    drop_ok &= blood_ui_dropped_files(h, buf, sizeof(buf)) == 4uLL && memcmp(buf, "E:\\1", 4u) == 0;
++    while (blood_ui_dropped_files(h, buf, sizeof(buf)) != 0uLL) { }
++    while (blood_ui_poll(h, 0uLL, evs, 32uLL) != 0uLL) { }
++    LPARAM at = MAKELPARAM((WORD)lround(40.0 * es), (WORD)lround(24.0 * es));
++    // A drop whose event does not fit in a full inbox leaves no batch behind.
++    for (int i = 0; i < 600; i++) (void)SendMessageW(hw, WM_LBUTTONDOWN, MK_LBUTTON, at);
++    HGLOBAL lost = make_hdrop(one, sizeof(one) / sizeof(one[0]), pt);
++    drop_ok &= lost != NULL;
++    if (lost) (void)SendMessageW(hw, WM_DROPFILES, (WPARAM)lost, 0);
++    uint32_t lost_events = 0u;
++    while ((n = blood_ui_poll(h, 0uLL, evs, 32uLL)) != 0uLL) {
++        for (uint64_t e = 0uLL; e < n; e++) lost_events += evs[e].kind == UI_EV_FILE_DROP;
++    }
++    uint64_t left = blood_ui_dropped_files(h, buf, sizeof(buf));
++    printf("smoke_shell_win[full_inbox]: events=%u batch_bytes=%llu\n", lost_events, (unsigned long long)left);
++    drop_ok &= (lost_events == 0u) == (left == 0uLL);
++    (void)blood_ui_close(h);
++    drop_ok &= blood_ui_dropped_files(h, buf, sizeof(buf)) == 0uLL;
++    printf("smoke_shell_win[file_drop]: %s\n", drop_ok ? "ok" : "FAILED");
++    return drop_ok;
++}
++
+ // 3. C23 UI Automation provider COM verification
+ // -----------------------------------------------------------------------------
+ static bool test_uia_provider_com(void) {
+@@ -2072,6 +2149,7 @@ int main(void) {
+     ok &= test_pointer_leave_and_wheel();
+     ok &= test_mouse_buttons();
+     ok &= test_native_window();
++    ok &= test_file_drop();
+     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
+     return ok ? 0 : 1;
+ }
+diff --git a/pkg/ui/win/ui_win.h b/pkg/ui/win/ui_win.h
+index 52ebd21..e09dbee 100644
+--- a/pkg/ui/win/ui_win.h
++++ b/pkg/ui/win/ui_win.h
+@@ -267,8 +267,9 @@ uint64_t ui_win_debug_error_count(uint64_t host);
+ void    *ui_win_a11y_root_for_host(uint64_t host);
+ // Returns the live Win32 HWND (opaque void*) for internal shell tests, or NULL when headless.
+ void    *ui_win_hwnd_for_host(uint64_t host);
+-// ui.NativeWindowHost service entry point (pkg/ui/host/abi.blood).
++// ui.NativeWindowHost service entry points (pkg/ui/host/abi.blood).
+ uint64_t blood_ui_native_window(uint64_t host);
++uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap);
+ 
+ // -----------------------------------------------------------------------------
+ // C23 UI Automation provider (uia_win.c)
+diff --git a/pkg/ui/win_shell_tests.blood b/pkg/ui/win_shell_tests.blood
+index 1dbdc81..eeaaf93 100644
+--- a/pkg/ui/win_shell_tests.blood
++++ b/pkg/ui/win_shell_tests.blood
+@@ -238,7 +238,7 @@ test "the headless Windows D3D12 + DirectWrite renderer passes odd-width 257x193
+             "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+             "-DUI_WIN_TEST",
+             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/smoke_win.c",
+-            "-ld3d12", "-ldxgi", "-ldwrite", "-lole32", "-ldxguid", "-luser32", "-lgdi32",
++            "-ld3d12", "-ldxgi", "-ldwrite", "-lole32", "-ldxguid", "-luser32", "-lgdi32", "-lshell32",
+             "-o", exe.clone(),
+         ]
+         let built = run_cmd(argv)?
+@@ -368,7 +368,7 @@ test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live off
+             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+             "pkg/ui/win/uia_win.c", "pkg/ui/win/smoke_shell_win.c",
+             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
++            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-lshell32",
+             "-o", exe.clone(),
+         ]
+         let built = run_cmd(argv)?
+@@ -703,7 +703,7 @@ int main(void) {
+             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+             "pkg/ui/win/uia_win.c", cpath,
+             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
++            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-lshell32",
+             "-o", exe.clone(),
+         ]
+         let built = run_cmd(argv)?
+@@ -1462,7 +1462,7 @@ int main(void) {
+             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+             "pkg/ui/win/uia_win.c", cpath,
+             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
++            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-lshell32",
+             "-o", exe.clone(),
+         ]
+         let built = run_cmd(argv)?
+@@ -1595,7 +1595,7 @@ int main(void) {
+             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+             "pkg/ui/win/uia_win.c", cpath,
+             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
++            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-lshell32",
+             "-o", exe.clone(),
+         ]
+         let built = run_cmd(argv)?
+diff --git a/pkg/ui/window/shell.blood b/pkg/ui/window/shell.blood
+index f45ada1..1063401 100644
+--- a/pkg/ui/window/shell.blood
++++ b/pkg/ui/window/shell.blood
+@@ -1072,6 +1072,27 @@ pub fn Window.native_window(sh: ui.Window) -> u64 needs { ui.NativeWindowHost }
+     if h == 0u64 { 0u64 } else { ui.NativeWindowHost.native_window(h) }
+ }
+ 
++/// Takes the paths of the oldest unread `EV_FILE_DROP`; empty when none is waiting.
++pub fn Window.dropped_files(sh: ui.Window) -> Vec<str> needs { ui.NativeWindowHost } {
++    ui.host_dropped_files(sh.core.host_handle())
++}
++
++/// `Window.dropped_files` for a caller that holds only the host handle.
++pub fn host_dropped_files(host: u64) -> Vec<str> needs { ui.NativeWindowHost } {
++    let paths: Vec<str> = []
++    if host == 0u64 { return paths }
++    provide { Arena } {
++        let probe: [u8] = std.slice.new<u8>(0, 0)
++        let need = ui.NativeWindowHost.dropped_files(host, mut probe)
++        if need == 0u64 { return paths }
++        let out: [u8] = std.slice.new<u8>(need, 0)
++        let n = ui.NativeWindowHost.dropped_files(host, mut out)
++        if n == 0u64 || n > out.len { return paths }
++        for line in std.text.split(std.text.from_utf8_lossy(out[0..n]), "\n") { paths.push(line.clone()) }
++    }
++    paths
++}
++
+ /// Unbinds external slot `slot` (`CAP_EXTERNAL_TEX`).
+ @budget(max_heap_allocs: 0)
+ pub fn Window.clear_external(mut sh: ui.Window, slot: ui.ExternalSlot) needs { ui.WindowHost } {
+diff --git a/pkg/ui/window_host_tests.blood b/pkg/ui/window_host_tests.blood
+index 7431cf2..877531d 100644
+--- a/pkg/ui/window_host_tests.blood
++++ b/pkg/ui/window_host_tests.blood
+@@ -293,6 +293,7 @@ priv fn host_abi_probe_c() -> str {
+     s.push("_Static_assert(UI_EV_HOTKEY == ${ui.engine.EV_HOTKEY}u && UI_EV_BLUR == ${ui.engine.EV_BLUR}u && UI_EV_FOCUS == ${ui.engine.EV_FOCUS}u, \"UI_EV_11_13\");\n")
+     s.push("_Static_assert(UI_EV_MODS == ${ui.engine.EV_MODS}u && UI_EV_PREEDIT == ${ui.engine.EV_PREEDIT}u && UI_EV_COMMIT == ${ui.engine.EV_COMMIT}u && UI_EV_A11Y_ACTION == ${ui.engine.EV_A11Y_ACTION}u && UI_EV_KEY_UP == ${ui.engine.EV_KEY_UP}u, \"UI_EV_14_18\");\n")
+     s.push("_Static_assert(UI_EV_REOPEN == ${ui.EV_REOPEN}u && UI_EV_REOPEN == 19u, \"UI_EV_REOPEN\");\n")
++    s.push("_Static_assert(UI_EV_FILE_DROP == ${ui.EV_FILE_DROP}u && UI_EV_FILE_DROP == 20u, \"UI_EV_FILE_DROP\");\n")
+     s.push("_Static_assert(UI_COMMIT_COMPOSED == ${ui.engine.COMMIT_COMPOSED}u, \"UI_COMMIT_COMPOSED\");\n")
+     s.push("_Static_assert(UI_QUIT_APP == ${ui.QUIT_APP}u && UI_QUIT_APP == 1u, \"UI_QUIT_APP\");\n")
+     s.push("_Static_assert(UI_KEY_TAB == ${ui.engine.HOST_KEY_TAB} && UI_KEY_ENTER == ${ui.engine.HOST_KEY_ENTER} && UI_KEY_ESCAPE == ${ui.engine.HOST_KEY_ESCAPE} && UI_KEY_SPACE == ${ui.engine.HOST_KEY_SPACE} && UI_KEY_BACKSPACE == ${ui.engine.HOST_KEY_BACKSPACE}, \"UI_KEY_ASCII\");\n")

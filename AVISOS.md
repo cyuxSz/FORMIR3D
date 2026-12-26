@@ -30,3 +30,39 @@ SOFTWARE.
 `simulacion/terceros/include/` contiene las cabeceras de **MuJoCo 4.2.0**, con licencia Apache 2.0
 (`simulacion/terceros/LICENSE`). Las licencias de sus dependencias están en `simulacion/terceros/LICENSES_THIRD_PARTY.md`.
 La biblioteca compilada no se incluye.
+
+## Blood
+
+Los archivos de `parches/` modifican código de **Blood** (https://github.com/anomalyco/blood), con licencia MIT:
+
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## Letras
+
+`visor/recursos/letras/` contiene dos familias con licencia **SIL Open Font License 1.1**. `construir.sh ventana` las copia,
+con sus licencias, a `salida/letras/`:
+
+- **Chakra Petch**, Copyright 2018 The Chakra Petch Project Authors (https://github.com/m4rc1e/Chakra-Petch.git).
+  Licencia en `visor/recursos/letras/ChakraPetch-OFL.txt`.
+- **Barlow**, Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow).
+  Licencia en `visor/recursos/letras/Barlow-OFL.txt`.

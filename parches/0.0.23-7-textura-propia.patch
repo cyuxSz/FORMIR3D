@@ -1,0 +1,169 @@
+diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+index 823167b..a21f660 100644
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -526,11 +526,13 @@ pub extern service MacUnsafeHost {
+     fn set_external_texture(host: u64, slot: u64, kind: u64, object: u64, flags: u64) -> u64 = "blood_mac_set_external_texture"
+ }
+ 
+-/// Raw native access: the window's `HWND` and its dropped-file queue (0 on hosts without them). Separate from `WindowHost`
+-/// for the same reason as `MacUnsafeHost`: an `HWND` lets the caller do anything to the window.
++/// Raw native access: the window's `HWND`, its dropped-file queue and its Direct3D 12 queue (0 on hosts without them).
++/// Separate from `WindowHost` for the same reason as `MacUnsafeHost`: an `HWND` lets the caller do anything to the window.
+ pub extern service NativeWindowHost {
+     fn native_window(host: u64) -> u64 = "blood_ui_native_window"
+     fn dropped_files(host: u64, mut out: [u8]) -> u64 = "blood_ui_dropped_files"
++    fn gpu_queue(host: u64) -> u64 = "blood_ui_gpu_queue"
++    fn bind_external_texture(host: u64, slot: u64, texture: u64) -> u64 = "blood_ui_bind_external_texture"
+ }
+ 
+ /// Queries the linked platform host's capability bitmask without opening a window.
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 0a7f44c..d1b23af 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -2744,6 +2744,11 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
+ 
+ // ui.NativeWindowHost: only the Windows host has these so far. 0 means "none".
+ uint64_t blood_ui_native_window(uint64_t host) { (void)host; return 0uLL; }
++uint64_t blood_ui_gpu_queue(uint64_t host) { (void)host; return 0uLL; }
++uint64_t blood_ui_bind_external_texture(uint64_t host, uint64_t slot, uint64_t texture) {
++    (void)host; (void)slot; (void)texture;
++    return 0uLL;
++}
+ uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap) {
+     (void)host; (void)out; (void)out_cap;
+     return 0uLL;
+diff --git a/pkg/ui/mac/shell_mac.m b/pkg/ui/mac/shell_mac.m
+index 0b05bdd..d7281db 100644
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -6586,6 +6586,11 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mon
+ 
+ // ui.NativeWindowHost: only the Windows host has these so far. 0 means "none".
+ uint64_t blood_ui_native_window(uint64_t host) { (void)host; return 0uLL; }
++uint64_t blood_ui_gpu_queue(uint64_t host) { (void)host; return 0uLL; }
++uint64_t blood_ui_bind_external_texture(uint64_t host, uint64_t slot, uint64_t texture) {
++    (void)host; (void)slot; (void)texture;
++    return 0uLL;
++}
+ uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap) {
+     (void)host; (void)out; (void)out_cap;
+     return 0uLL;
+diff --git a/pkg/ui/win/d3d12_win.c b/pkg/ui/win/d3d12_win.c
+index ff33a8d..1fa1cd0 100644
+--- a/pkg/ui/win/d3d12_win.c
++++ b/pkg/ui/win/d3d12_win.c
+@@ -1879,6 +1879,41 @@ bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
+     return true;
+ }
+ 
++// The window's direct queue, borrowed: AddRef it before the window presents, recovers or closes. Its
++// device comes from ID3D12CommandQueue::GetDevice. After a device loss the window has another queue.
++void *ui_gpu_queue(UiGpu *g) {
++    return g && !g->device_lost && g->shared ? (void *)g->shared->queue : NULL;
++}
++
++// Shows the caller's ID3D12Resource in `slot` without copying it. The contract:
++// - Kind: a 2D texture of this window's device, 1 mip, 1 sample, B8G8R8A8 TYPELESS or UNORM_SRGB, straight alpha.
++// - Owner: the caller keeps its reference and the slot takes its own. The slot drops it, always after the
++//   GPU is done with it, when the slot is replaced or cleared, the device is lost or the window closes.
++// - State: PIXEL_SHADER_RESOURCE whenever the window presents. The window never transitions it.
++// - Drawing again: submit to `ui_gpu_queue`, from the window's thread. That queue runs in order, so earlier
++//   frames have already read the texture and later ones see the new content; no CPU wait is needed.
++// - Releasing: the caller may release at any time, once its own command lists that use the texture finish.
++bool ui_gpu_bind_external_texture(UiGpu *g, uint32_t slot, void *texture) {
++    if (!texture || slot == 0u || slot > UI_MAX_EXTERNAL || !ui_gpu_queue(g)) return false;
++    ID3D12Resource *tex = (ID3D12Resource *)texture;
++    ID3D12Device *dev = NULL;
++    bool same = SUCCEEDED(ID3D12Resource_GetDevice(tex, &IID_ID3D12Device, (void **)&dev)) && dev == g->shared->device;
++    COM_RELEASE(dev);
++    if (!same) return false;
++    D3D12_RESOURCE_DESC d;
++    ID3D12Resource_GetDesc(tex, &d);
++    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.MipLevels != 1u || d.DepthOrArraySize != 1u || d.SampleDesc.Count != 1u
++        || d.Width > MAX_IMAGE_DIM || d.Height > MAX_IMAGE_DIM
++        || (d.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) return false;
++    // Frames in flight still read the old texture and its descriptor.
++    wait_gpu_idle(g);
++    ID3D12Resource_AddRef(tex);
++    COM_RELEASE(g->externals[slot - 1u].tex);
++    g->externals[slot - 1u] = (TexSlot){ .tex = tex, .w = (uint32_t)d.Width, .h = d.Height, .premul = false };
++    write_tex_srv(g->shared->device, tex, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_EXTERNALS + (slot - 1u)));
++    return true;
++}
++
+ // -----------------------------------------------------------------------------
+ // Odd-width BGRA Readback (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256) & PNG
+ // -----------------------------------------------------------------------------
+diff --git a/pkg/ui/win/shell_win.c b/pkg/ui/win/shell_win.c
+index 6042994..cea8713 100644
+--- a/pkg/ui/win/shell_win.c
++++ b/pkg/ui/win/shell_win.c
+@@ -3954,6 +3954,17 @@ uint64_t blood_ui_native_window(uint64_t host) {
+     return (uint64_t)(uintptr_t)ui_win_hwnd_for_host(host);
+ }
+ 
++// The window's ID3D12CommandQueue and a texture of the app in an external slot (contract: d3d12_win.c).
++uint64_t blood_ui_gpu_queue(uint64_t host) {
++    BORROW_SHELL(s, host);
++    return s ? (uint64_t)(uintptr_t)ui_gpu_queue(s->gpu) : 0uLL;
++}
++uint64_t blood_ui_bind_external_texture(uint64_t host, uint64_t slot, uint64_t texture) {
++    BORROW_SHELL(s, host);
++    if (!s || slot == 0uLL || slot > UI_MAX_EXTERNAL) return 0uLL;
++    return ui_gpu_bind_external_texture(s->gpu, (uint32_t)slot, (void *)(uintptr_t)texture) ? 1uLL : 0uLL;
++}
++
+ // 44. blood_ui_watch_fd (unsupported on Windows; returns 0 cleanly)
+ uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+     (void)host; (void)fd; (void)event_kind;
+diff --git a/pkg/ui/win/ui_win.h b/pkg/ui/win/ui_win.h
+index e09dbee..51dacbc 100644
+--- a/pkg/ui/win/ui_win.h
++++ b/pkg/ui/win/ui_win.h
+@@ -176,6 +176,9 @@ bool     ui_gpu_upload_external_pixels(
+     uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
+ );
+ bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
++// Borrowed ID3D12CommandQueue* and zero-copy ID3D12Resource* slot; the contract is in d3d12_win.c.
++void    *ui_gpu_queue(UiGpu *g);
++bool     ui_gpu_bind_external_texture(UiGpu *g, uint32_t slot, void *texture);
+ UiText  *ui_gpu_text(UiGpu *g);
+ // Pixel size query & offscreen readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
+ // (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows
+@@ -270,6 +273,8 @@ void    *ui_win_hwnd_for_host(uint64_t host);
+ // ui.NativeWindowHost service entry points (pkg/ui/host/abi.blood).
+ uint64_t blood_ui_native_window(uint64_t host);
+ uint64_t blood_ui_dropped_files(uint64_t host, uint8_t *out, uint64_t out_cap);
++uint64_t blood_ui_gpu_queue(uint64_t host);
++uint64_t blood_ui_bind_external_texture(uint64_t host, uint64_t slot, uint64_t texture);
+ 
+ // -----------------------------------------------------------------------------
+ // C23 UI Automation provider (uia_win.c)
+diff --git a/pkg/ui/window/shell.blood b/pkg/ui/window/shell.blood
+index 1063401..23c0396 100644
+--- a/pkg/ui/window/shell.blood
++++ b/pkg/ui/window/shell.blood
+@@ -1072,6 +1072,21 @@ pub fn Window.native_window(sh: ui.Window) -> u64 needs { ui.NativeWindowHost }
+     if h == 0u64 { 0u64 } else { ui.NativeWindowHost.native_window(h) }
+ }
+ 
++/// This window's `ID3D12CommandQueue` as an integer, `0` outside Windows. Borrowed: take a reference before the next
++/// frame. Another value later means that the device was lost, and with it every texture made from the old one.
++pub fn Window.gpu_queue(sh: ui.Window) -> u64 needs { ui.NativeWindowHost } {
++    let h = sh.core.host_handle()
++    if h == 0u64 { 0u64 } else { ui.NativeWindowHost.gpu_queue(h) }
++}
++
++/// Shows an `ID3D12Resource` made with this window's device in `slot`, without copying it. The slot takes its own
++/// reference; `ui_gpu_bind_external_texture` in `win/d3d12_win.c` says in which state to hand it over and when to reuse it.
++pub fn Window.bind_texture(mut sh: ui.Window, slot: ui.ExternalSlot, texture: u64) -> bool needs { ui.WindowHost, ui.NativeWindowHost } {
++    if sh.core.host_handle() == 0u64 || texture == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) { return false }
++    ui.NativeWindowHost.bind_external_texture(sh.core.host_handle(), slot.raw.to_u64(), texture) == 1u64
++        && sh.replace_slot(slot, true)
++}
++
+ /// Takes the paths of the oldest unread `EV_FILE_DROP`; empty when none is waiting.
+ pub fn Window.dropped_files(sh: ui.Window) -> Vec<str> needs { ui.NativeWindowHost } {
+     ui.host_dropped_files(sh.core.host_handle())

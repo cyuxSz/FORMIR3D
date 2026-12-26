@@ -1,18 +1,70 @@
+<img src="visor/recursos/icono.svg" alt="Logo de FORMIR3D: una hormiga inclinada" width="96">
+
 # FORMIR3D
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
-[Blood](https://github.com/anomalyco/blood) 0.0.20 y se encuentra en desarrollo. Por ahora se usa desde la terminal;
-todavía no tiene ventana.
+[Blood](https://github.com/anomalyco/blood) 0.0.23 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
+ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 
 ## Qué hace hoy
 
 - **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
+- **Barras:** redondas o rectangulares, por los puntos que digas y con esquinas en curva: asas, ganchos, conductos y canaletas.
+- **Torneados:** perillas, tapones y rodillos desde un perfil de radios y alturas.
 - **Cortes:** unir, restar e intersectar piezas.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
-- **Bordes:** bisel y redondeo de aristas rectas.
+- **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
+  suelto o de todo el contorno de una cara.
+- **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
+- **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
+- **Bloques para imprimir:** caja con tapa y broche, torre de tornillo, hueco de USB y rejilla. Se agregan como pasos normales.
+- **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
-- **Archivos:** STL y 3MF en milímetros.
+- **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
+- **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+
+## La ventana
+
+```
+┌───────────────────────────────────────────────┐
+│ FORMIR3D   pieza abierta              paneles │
+├──────────┬───────────────────────┬────────────┤
+│ Piezas   │ Vista 3D              │ Propiedades│
+│          │                       │  Medidas   │
+│          │                       │  Vista     │
+│          │ ejes             nota │  Exportar  │
+└──────────┴───────────────────────┴────────────┘
+```
+
+| Ratón, dentro de la vista | Qué hace |
+|---|---|
+| Izquierdo o central | Gira |
+| Derecho, Mayús + izquierdo o Mayús + central | Mueve |
+| Rueda o Ctrl + central | Acerca y aleja |
+| Doble clic | Encuadra la pieza |
+
+| Tecla | Qué hace |
+|---|---|
+| `1` `3` `7` | Frente, derecha y arriba; con `Ctrl`, la vista opuesta |
+| `2` `4` `6` `8` | Gira 15° |
+| `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
+| `C` | Pone o quita el corte |
+| `T` `N` | Oculta o muestra Piezas y Propiedades |
+| `Ctrl+S` | Guarda en STL, 3MF o GLB |
+
+La tira **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
+más cercana, aunque sea transparente.
+
+La tira **Corte**, sobre la vista, parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
+último botón quita el otro lado. La sección se ve rayada. Lo cortado no se puede elegir, y cortar no cambia lo que se guarda.
+
+Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un corte (`x`, `y` o `z`), hasta
+2,000 copias y una opacidad (10 a 100):
+
+```sh
+./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6 --opacidad 50
+```
 
 ## Cómo funciona
 
@@ -22,19 +74,46 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 ```
 
 - `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
+- `visor/` muestra la malla y la dibuja solo cuando algo cambia. Los colores, letras y luces están en
+  `visor/tema.blood`; las piezas y los archivos exportados no dependen de ellos.
+- `visor/gpu/` dibuja la vista en Windows con Direct3D 12, sin copiar la imagen por la RAM. Los shaders van ya compilados;
+  si cambias `vista.hlsl`, corre `sh visor/gpu/generar.sh`.
+- `visor/dibujo.blood` dibuja la misma vista con el procesador. Se usa en Linux, cuando la tarjeta gráfica falla o con
+  `--procesador`. Con `--medir`, la app escribe quién dibujó cada imagen y cuánto tardó.
+- `visor/elegir.blood` encuentra la cara bajo el ratón y mide con la malla exacta: un clic da su área o su diámetro; otro,
+  la distancia, el ángulo o la separación entre ejes. Cerca de una esquina se toma la esquina. Esc suelta lo elegido.
+- El corte se resuelve por píxel, sin tocar la malla: si lo primero que se ve tras el plano es una cara por dentro, el plano
+  pasa ahí por el material y se pinta la tapa. Moverlo no vuelve a subir la pieza a la tarjeta.
+- Una pieza repetida se guarda una sola vez: cada copia solo lleva su lugar y su giro, y la tarjeta las dibuja todas en un
+  envío. Elegir y medir también distinguen de qué copia es cada cara.
+- Lo transparente se junta por píxel, se ordena de cerca a lejos y se mezcla sobre lo opaco: el orden de las piezas no cambia la
+  imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
+- `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
+  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana todavía no
+  lo usa. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
+  formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
+- `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
 
-Necesitas Blood 0.0.20 compilado o descargado junto a su código fuente, y LLVM en Windows.
+Necesitas Git, `curl` y Clang (LLVM). En Windows usa Git Bash y ten también las herramientas de C++ de Visual Studio y
+Python, con el comando `python` disponible.
 
 ```sh
-export BLOOD_DIR=/ruta/a/blood
 ./construir.sh revisar    # revisa el código
 ./construir.sh probar     # pruebas del motor
-./construir.sh compilar   # crea ./salida/motor
+./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
+./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
+./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
+./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
+./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
+./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
 ```
+
+La primera vez, `preparar.sh` descarga Blood 0.0.23 a `blood/`, comprueba que sea exactamente la versión esperada y le
+aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.23 ya preparado, indica su carpeta en `BLOOD_DIR`.
 
 Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 [descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa
@@ -42,7 +121,9 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 
 ## Límites
 
-- El bisel y el redondeo no siguen curvas.
+- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Todas las paredes de ese borde
+  deben tener la misma inclinación.
+- Las holguras de los bloques y el hueco de USB son supuestos: haz una prueba impresa antes.
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.
 

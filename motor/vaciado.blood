@@ -1,0 +1,144 @@
+/// Vaciado: deja una pared pareja y, si se pide, abre algunas caras. Solo para piezas sin entrantes (convexas): el hueco es
+/// lo que queda dentro de todos sus planos corridos hacia dentro.
+namespace motor
+
+@derive(Copy) priv struct Wall { n: V3, w: f64, part: u64, kind: Kind }
+@derive(Copy) priv struct Split { lo: u32, hi: u32, at: u32 }
+
+/// Cuerpo convexo que se va recortando. Las caras comparten puntos por número, así que siempre queda cerrado.
+priv struct Block { pts: Vec<V3>, faces: Vec<Vec<u32>>, from: Vec<Wall> }
+
+priv fn Block.around(lo: V3, hi: V3) -> Block {
+    let b = Block { pts: [], faces: [], from: [] }
+    for i in 0..8u64 { b.pts.push(v3(if (i & 1) == 0 { lo.x } else { hi.x }, if (i & 2) == 0 { lo.y } else { hi.y }, if (i & 4) == 0 { lo.z } else { hi.z })) }
+    for r in [[0u32, 2, 3, 1], [4u32, 5, 7, 6], [0u32, 1, 5, 4], [2u32, 6, 7, 3], [0u32, 4, 6, 2], [1u32, 3, 7, 5]] {
+        b.faces.push([r[0], r[1], r[2], r[3]])
+        b.from.push(Wall { n: v3(0.0, 0.0, 0.0), w: 0.0, part: 0, kind: .Flat })
+    }
+    b
+}
+
+/// Quita lo que está fuera del plano. Falso si no queda nada.
+priv fn Block.clip(mut b: Block, k: Wall, tol: f64) -> bool {
+    // 1 fuera, 0 sobre el plano, -1 dentro.
+    let side: Vec<i32> = []
+    let gone = false
+    for p in b.pts {
+        let d = k.n.dot(p) - k.w
+        side.push(if d > tol { 1i32 } else if d < -tol { -1i32 } else { 0i32 })
+    }
+    let kept = false
+    for r in b.faces { for v in r { if side[v.to_u64()] > 0i32 { gone = true }; if side[v.to_u64()] < 0i32 { kept = true } } }
+    if !kept { return false }
+    if !gone { return true }
+    let cuts: Vec<Split> = []
+    let faces: Vec<Vec<u32>> = []
+    let from: Vec<Wall> = []
+    // Tramos que quedan sobre el plano; los que no tienen vecino son el borde de la cara nueva.
+    let rim: Vec<(u32, u32)> = []
+    for f in 0..b.faces.len() {
+        let r = b.faces[f].clone()
+        let out: Vec<u32> = []
+        let deep = false
+        for i in 0..r.len() {
+            let u = r[i]
+            let v = r[(i + 1) % r.len()]
+            let su = side[u.to_u64()]
+            let sv = side[v.to_u64()]
+            if su <= 0i32 { out.push(u) }
+            if su < 0i32 { deep = true }
+            if su * sv >= 0i32 { continue }
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) }
+            let at = b.pts.len().to_u32()
+            for c in cuts { if c.lo == lo && c.hi == hi { at = c.at } }
+            if at.to_u64() == b.pts.len() {
+                let p = b.pts[lo.to_u64()]
+                let q = b.pts[hi.to_u64()]
+                let x = k.n.dot(p) - k.w
+                b.pts.push(p.add(q.sub(p).mul(x / (x - (k.n.dot(q) - k.w)))))
+                side.push(0i32)
+                cuts.push(Split { lo, hi, at })
+            }
+            out.push(at)
+        }
+        // Una cara sin nada dentro se quedó en un tramo o en un punto.
+        if !deep || out.len() < 3 { continue }
+        for i in 0..out.len() {
+            let u = out[i]
+            let v = out[(i + 1) % out.len()]
+            if side[u.to_u64()] == 0i32 && side[v.to_u64()] == 0i32 { rim.push((u, v)) }
+        }
+        faces.push(out)
+        from.push(b.from[f])
+    }
+    let lid: Vec<u32> = []
+    let edge_of: Vec<(u32, u32)> = []
+    for (u, v) in rim {
+        let twin = false
+        for (x, y) in rim { if x == v && y == u { twin = true } }
+        if !twin { edge_of.push((v, u)) }
+    }
+    if edge_of.len() < 3 { return false }
+    let (first, cur) = edge_of[0]
+    lid.push(first)
+    while cur != first && lid.len() <= edge_of.len() {
+        lid.push(cur)
+        let next = first
+        for (x, y) in edge_of { if x == cur { next = y } }
+        cur = next
+    }
+    faces.push(lid)
+    from.push(k)
+    b.faces = move faces
+    b.from = move from
+    true
+}
+
+/// Quita el interior y deja una pared de `wall`. Las caras `open` quedan abiertas; sin ninguna, el hueco queda encerrado.
+pub fn hollow(m: Mesh, wall: f64, open: Vec<Pick>, op: u32) -> Mesh fails { CutError } {
+    if !(wall > 0.0) || !std.f64.is_finite(wall) { fail CutError.BadSize }
+    let used: Vec<u32> = []
+    ops_of(m, mut used)
+    if used.contains(op) { fail CutError.RepeatedOp }
+    let t = Topo.of(m)?
+    let mouths: Vec<u64> = []
+    for k in open {
+        let f = t.face(k)?
+        if t.patches[f].tag.kind != .Flat { fail CutError.NotFlat }
+        mouths.push(f)
+    }
+    let walls: Vec<Wall> = []
+    // Primero las abiertas: salen un poco para que el corte pase completo.
+    for way in [true, false] {
+        for f in 0..m.faces() {
+            let part = t.of[f].to_u64()
+            if mouths.contains(part) != way { continue }
+            let n = m.normal(f)
+            let w = n.dot(m.at(m.from(f)))
+            for p in m.pts { if n.dot(p) > w + t.tol { fail CutError.NotConvex } }
+            let moved = if way { w + wall } else { w - wall }
+            let again = false
+            for o in walls { if o.n.dot(n) > 0.99999999 && (std.f64.abs(o.w - moved) <= t.tol || std.f64.abs(o.w - w - wall) <= t.tol) { again = true } }
+            if !again { walls.push(Wall { n, w: moved, part, kind: t.patches[part].tag.kind }) }
+        }
+    }
+    let (lo, hi) = m.bounds()
+    let far = hi.sub(lo).len() + 2.0 * wall
+    let b = Block.around(lo.sub(v3(far, far, far)), hi.add(v3(far, far, far)))
+    for k in walls { if !b.clip(k, t.tol) { fail CutError.NoRoom } }
+    let s = Soup {}
+    for f in 0..b.faces.len() {
+        let ps: Vec<V3> = []
+        for v in b.faces[f] { ps.push(b.pts[v.to_u64()]) }
+        s.face(ps, false)
+        s.surface(b.from[f].part, b.from[f].kind)
+    }
+    let tool = s.weld(0.0)
+    if tool.open_edges().len() > 0 { fail CutError.NotClean }
+    tool.named(op)
+    let r = combine(m, tool, .Cut)?
+    // Lo que se quitó debe ser justo lo que el hueco tenía dentro de la pieza.
+    let before = m.volume()
+    if std.f64.abs(before - r.volume() - combine(m, tool, .Common)?.volume()) > 0.000001 * before { fail CutError.NotClean }
+    r
+}

@@ -1,0 +1,187 @@
+namespace versiones_tests
+
+const T: versiones.Topes = versiones.Topes {}
+
+priv fn texto(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+/// Contenido que no se comprime, para llenar el espacio de verdad.
+priv fn ruido(n: u64, semilla: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = semilla
+    for _ in 0..n { x = std.hash.mix64(x + 1); out.push((x & 255).to_u8()) }
+    out
+}
+
+priv fn falla(carpeta: str, id: u64) -> Option<versiones.Falla> needs { std.sys.Fs } {
+    try { let _ = versiones.leer(carpeta, id)?; .None } catch { std.sys.IoError { .. } => .None, f => .Some(f) }
+}
+
+test "se guardan, se listan de la más nueva a la más vieja y se leen iguales" {
+    provide { std.sys.MemFs } {
+        assert versiones.listar("d/h")?.versiones.len() == 0
+        let a = versiones.guardar("d/h", b"uno", "Mi \"versión\"\nbuena", "1 tarjeta nueva", 10, T)?
+        let b = versiones.guardar("d/h", b"", "", "", 5, T)?
+        let l = versiones.listar("d/h")?
+        assert l.versiones == [b.clone(), a.clone()] && l.danadas == 0
+        assert a.nombre == "Mi \"versión\" buena" && a.resumen == "1 tarjeta nueva" && a.fecha == 10 && a.bytes == 3
+        assert texto(versiones.leer("d/h", a.id)?) == "uno" && versiones.leer("d/h", b.id)?.len() == 0
+        assert falla("d/h", 99) == .Some(.NoEsta)
+    }
+}
+
+test "guardar lo mismo no repite la versión, pero sí le pone nombre" {
+    provide { std.sys.MemFs } {
+        let a = versiones.guardar("h", b"igual", "", "", 1, T)?
+        assert versiones.guardar("h", b"igual", "", "otro", 2, T)? == a
+        let c = versiones.guardar("h", b"igual", "Final", "", 3, T)?
+        assert c.id == a.id && c.nombre == "Final" && c.fecha == 1
+        // Con otro nombre es otra versión: no se pierde el que ya tenía.
+        assert versiones.guardar("h", b"igual", "Entrega", "", 4, T)?.id != a.id
+        assert versiones.listar("h")?.versiones.len() == 2
+    }
+}
+
+test "poner y quitar el nombre conserva el contenido" {
+    provide { std.sys.MemFs } {
+        let a = versiones.guardar("h", b"hola", "", "r", 1, T)?
+        assert versiones.nombrar("h", a.id, "Buena")?.nombre == "Buena"
+        assert versiones.listar("h")?.versiones[0].nombre == "Buena" && texto(versiones.leer("h", a.id)?) == "hola"
+        assert versiones.nombrar("h", a.id, "")?.nombre == "" && versiones.listar("h")?.versiones[0].resumen == "r"
+        let falta = try { let _ = versiones.nombrar("h", 7, "x")?; false } catch { std.sys.IoError { .. } => false, f => f == .NoEsta }
+        assert falta
+    }
+}
+
+test "la limpieza borra las más viejas sin nombre y nunca una con nombre" {
+    provide { std.sys.MemFs } {
+        let topes = versiones.Topes { sueltas: 3 }
+        let fija = versiones.guardar("h", b"fija", "Primera", "", 0, topes)?
+        for n in 1..9u64 { let _ = versiones.guardar("h", std.bytes.of_str("v$n").view_of(), "", "", n.to_i64(), topes)? }
+        let l = versiones.listar("h")?
+        assert l.versiones.len() == 4 && l.versiones[3] == fija
+        assert texto(versiones.leer("h", l.versiones[0].id)?) == "v8" && texto(versiones.leer("h", l.versiones[2].id)?) == "v6"
+    }
+}
+
+test "el tope de espacio se respeta y lleno de versiones con nombre avisa sin borrar" {
+    provide { std.sys.MemFs } {
+        let topes = versiones.Topes { bytes: 10000 }
+        for n in 0..12u64 {
+            let _ = versiones.guardar("h", ruido(2000, n * 7919).view_of(), if n == 1 { "Fija" } else { "" }, "", 0, topes)?
+            assert versiones.listar("h")?.disco <= 10000
+        }
+        let l = versiones.listar("h")?
+        assert l.versiones.len() == 4 && l.versiones[3].nombre == "Fija"
+        for n in 20..23u64 { let _ = versiones.guardar("h", ruido(2000, n * 7919).view_of(), "F$n", "", 0, topes)? }
+        let antes = versiones.listar("h")?.versiones
+        let lleno = try { let _ = versiones.guardar("h", ruido(4000, 5).view_of(), "Otra", "", 0, topes)?; false } catch { std.sys.IoError { .. } => false, f => f == .Lleno }
+        assert lleno && versiones.listar("h")?.versiones == antes
+    }
+}
+
+test "un archivo dañado no estorba a los demás, no se borra ni se pisa" {
+    provide { std.sys.MemFs } {
+        let topes = versiones.Topes { sueltas: 2 }
+        let a = versiones.guardar("h", b"primera version", "", "", 1, topes)?
+        let b = versiones.guardar("h", b"segunda version", "", "", 2, topes)?
+        let sano = std.sys.Fs.read("h/${b.id}.version")?
+        // Cualquier byte cambiado o cualquier corte se nota al leer, y nada truena.
+        for i in 0..sano.len() {
+            let roto = sano.clone()
+            roto[i] = roto[i] ^ 1u8
+            std.sys.Fs.write("h/${b.id}.version", roto)?
+            assert falla("h", b.id) == .Some(.Danada)
+            let _ = versiones.listar("h")?
+            std.sys.Fs.write("h/${b.id}.version", sano.view_of()[0..i].to_vec())?
+            assert falla("h", b.id) == .Some(.Danada)
+        }
+        std.sys.Fs.write("h/${b.id}.version", std.bytes.of_str("basura"))?
+        std.sys.Fs.write("h/ajeno.txt", std.bytes.of_str("x"))?
+        let l = versiones.listar("h")?
+        assert l.versiones == [a] && l.danadas == 1
+        for n in 0..5u64 { assert versiones.guardar("h", std.bytes.of_str("n$n").view_of(), "", "", 3, topes)?.id > b.id }
+        assert texto(std.sys.Fs.read("h/${b.id}.version")?) == "basura" && versiones.listar("h")?.danadas == 1
+    }
+}
+
+/// Un disco que falla al terminar de escribir: el archivo nuevo nunca llega a su nombre.
+priv layer SinRenombrar: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, from.display_safe()) }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, path.display_safe()) }
+    ..
+}
+
+test "un corte a medio guardar deja las versiones como estaban y sus restos se limpian" {
+    provide { std.sys.MemFs } {
+        let a = versiones.guardar("h", b"antes", "", "", 1, T)?
+        provide { SinRenombrar } {
+            let ok = try { let _ = versiones.guardar("h", b"nueva", "", "", 2, T)?; true } catch { std.sys.IoError { .. } => false, _ => true }
+            let puesto = try { let _ = versiones.nombrar("h", a.id, "Nombre")?; true } catch { std.sys.IoError { .. } => false, _ => true }
+            assert !ok && !puesto
+        }
+        assert versiones.listar("h")?.versiones == [a.clone()] && texto(versiones.leer("h", a.id)?) == "antes"
+        assert std.sys.Fs.list("h")?.len() > 2
+        let _ = versiones.guardar("h", b"nueva", "", "", 2, T)?
+        // Quedan las dos versiones y el archivo del turno.
+        assert std.sys.Fs.list("h")?.len() == 3
+    }
+}
+
+test "dos ventanas no guardan a la vez" {
+    provide { std.sys.MemFs } {
+        let a = versiones.guardar("h", b"a", "", "", 1, T)?
+        let .Some(t) = std.sys.Fs.try_lock_path("h/turno")? else { assert false; return }
+        let ocupado = try { let _ = versiones.guardar("h", b"b", "", "", 2, T)?; false } catch { std.sys.IoError { .. } => false, f => f == .Ocupado }
+        t.release()
+        assert ocupado && versiones.listar("h")?.versiones == [a]
+        let _ = versiones.guardar("h", b"b", "", "", 2, T)?
+    }
+}
+
+test "los textos largos se cortan sin partir una letra" {
+    provide { std.sys.MemFs } {
+        let largo = ""
+        for _ in 0..400u64 { largo = "${largo}ñ\"" }
+        let v = versiones.guardar("h", b"x", "a$largo", largo, 1, T)?
+        assert v.nombre.len <= versiones.NOMBRE_MAX && v.resumen.len <= versiones.RESUMEN_MAX && std.text.starts_with("a$largo", v.nombre)
+        assert versiones.listar("h")?.versiones == [v]
+    }
+}
+
+test "en un disco de verdad se guarda, se nombra, se limpia y se lee" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let raiz = std.text.replace(std.sys.Env.var("TEMP") ?? "/tmp", "\\", "/")
+        let d = "$raiz/versiones-prueba-ñ"
+        try { std.sys.Fs.remove_tree(d)? } catch { _ => {} }
+        let topes = versiones.Topes { sueltas: 2 }
+        let a = versiones.guardar("$d/a/b", b"uno", "", "", 1, topes)?
+        let _ = versiones.nombrar("$d/a/b", a.id, "Fija")?
+        for n in 0..4u64 { let _ = versiones.guardar("$d/a/b", ruido(9000, n).view_of(), "", "", 2, topes)? }
+        let l = versiones.listar("$d/a/b")?
+        assert l.versiones.len() == 3 && l.versiones[2].nombre == "Fija" && l.danadas == 0
+        assert versiones.leer("$d/a/b", l.versiones[0].id)? == ruido(9000, 3) && texto(versiones.leer("$d/a/b", a.id)?) == "uno"
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+priv fn dia(texto: str) -> std.time.DateTime fails { std.Malformed } { std.time.utc(std.time.parse_rfc3339(texto)?) }
+
+test "la fecha se lee como la diría una persona" {
+    let ahora = dia("2026-01-01T09:30:00Z")?
+    assert versiones.cuando(dia("2026-01-01T09:05:59Z")?, ahora) == "hoy 9:05"
+    assert versiones.cuando(dia("2025-12-31T23:59:00Z")?, ahora) == "ayer 23:59"
+    assert versiones.cuando(dia("2025-12-03T18:30:00Z")?, ahora) == "3 dic 2025"
+    assert versiones.cuando(dia("2026-01-03T18:30:00Z")?, ahora) == "3 ene 18:30"
+}
+
+test "un archivo con un número enorme no estorba a las versiones nuevas" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d/h")?
+        for n in ["999999999999", "999999999"] { std.sys.Fs.write("d/h/$n.version", std.bytes.of_str("x"))? }
+        let a = versiones.guardar("d/h", b"uno", "", "", 1, T)?
+        let b = versiones.guardar("d/h", b"dos", "", "", 2, T)?
+        assert a.id != b.id && versiones.listar("d/h")?.versiones.len() == 2
+        assert texto(versiones.leer("d/h", a.id)?) == "uno" && texto(versiones.leer("d/h", b.id)?) == "dos"
+    }
+}

@@ -1,0 +1,615 @@
+/// El archivo del proyecto, sus versiones, sus variantes y lo que cambia entre ellas.
+namespace proyecto_tests
+
+const O: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// Una placa con un agujero y una caja redondeada. Ids: placa 1, pasos 2 y 3; caja 4, paso 5.
+priv fn placa() -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.Proyecto.nuevo()
+    let a = p.pieza("Placa")
+    let _ = p.paso(a, "caja", .Unir, [60.0, 40.0, 5.0], O)?
+    let _ = p.paso(a, "cilindro", .Quitar, [6.0, 7.0], motor.v3(20.0, 0.0, -1.0))?
+    let b = p.pieza("Caja ñ \"dos\"")
+    let _ = p.paso(b, "caja redondeada", .Unir, [30.0, 20.0, 10.0, 2.0], O)?
+    p
+}
+priv fn mala(texto: str) -> Option<proyecto.Falla> { try { let _ = proyecto.de_texto(texto)?; .None } catch { f => .Some(f) } }
+priv fn textos(cs: Vec<proyecto.cambios.Cambio>) -> Vec<str> { let out: Vec<str> = []; for c in cs { out.push(c.texto()) }; out }
+
+test "un proyecto se guarda en texto, se abre igual y construye sus mallas" {
+    let p = placa()?
+    assert proyecto.de_texto(p.a_texto())? == p
+    let m = p.piezas[0].malla()?
+    // 60 × 40 × 5 menos un círculo de 64 lados y radio 3.
+    let hole = 32.0 * 9.0 * std.f64.sin(6.283185307179586 / 64.0) * 5.0
+    assert std.f64.abs(m.volume() - (12000.0 - hole)) < 0.000001
+    let (lo, hi) = m.bounds()
+    assert lo.z == 0.0 && hi.z == 5.0
+    // Cada cara dice qué paso la hizo.
+    for t in m.tags { assert t.op == 2u32 || t.op == 3u32 }
+    assert p.piezas[1].malla()?.volume() > 5000.0
+}
+
+test "un archivo que no sirve se rechaza y dice dónde" {
+    let p = placa()?
+    for bad in ["", "hola", "{}", "[]", "{\"formato\":0,\"piezas\":[]}"] { assert mala(bad) is .Some(.NoEsProyecto { .. }) }
+    let t = p.a_texto()
+    for i in 0..t.len { if (t.byte(i) & 192u8) != 128u8 { assert !mala(t[0..i].clone()).is_none() } }
+    p.formato = 99
+    assert mala(p.a_texto()) == .Some(.MuyNuevo)
+    assert mala("{\"formato\":2,\"piezas\":[],\"algo nuevo\":[1]}") == .Some(.MuyNuevo)
+    p.formato = proyecto.FORMATO
+    p.piezas[1].id = 2
+    assert por(p.a_texto()) == "el id 2 se repite"
+    p.piezas[1].id = 4
+    p.piezas[0].pasos[0].medidas[1].valor = -3.0
+    assert por(p.a_texto()) == "Placa, paso 1: «fondo» vale -3 y debe ser mayor que 0 y hasta 1000000 mm"
+    p.piezas[0].pasos[0].medidas[1].valor = 40.0
+    p.piezas[0].pasos[1].nombre = "agujero"
+    p.piezas[0].pasos[1].tipo = "esfera"
+    assert por(p.a_texto()) == "Placa, paso 2 (agujero): no hay un tipo «esfera»; hay caja, caja redondeada, cilindro, redondeo, bisel, vaciado, texto, barra, torneado, barra rectangular, agujero"
+    let q = placa()?
+    assert try { q.medir(1, 2, "ancho", 0.0)?; false } catch { f => f is .PasoMalo { .. } }
+    assert try { q.medir(1, 2, "radio", 1.0)?; false } catch { f => f is .NoEsta { .. } }
+    assert q == placa()?
+}
+
+const A_MANO: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Placa\", \"pasos\": [\n  { \"nombre\": \"base\", \"tipo\": \"caja\", \"medidas\": { \"alto\": 5, \"ancho\": 60, \"fondo\": 40 } },\n  { \"nombre\": \"agujero\", \"tipo\": \"cilindro\", \"modo\": \"quitar\", \"medidas\": { \"diametro\": 6, \"alto\": 7 }, \"x\": 20, \"z\": -1 }\n] }] }"
+
+priv fn por(texto: str) -> str { if mala(texto) is .Some(f) { f.texto() } else { "" } }
+priv fn cambiado(de: str, a: str) -> str { por(std.text.replace(A_MANO, de, a)) }
+
+test "un proyecto escrito a mano no necesita ids ni un orden, y los errores dicen paso y medida" {
+    let p = proyecto.de_texto(A_MANO)?
+    assert p.piezas[0].id == 1 && p.piezas[0].pasos[0].id == 2 && p.piezas[0].pasos[1].id == 3 && p.siguiente == 4
+    assert p.piezas[0].malla()?.volume() == placa()?.piezas[0].malla()?.volume()
+    // Escrito y vuelto a leer es lo mismo, y da siempre el mismo texto.
+    assert proyecto.de_texto(p.a_texto())? == p && proyecto.de_texto(p.a_texto())?.a_texto() == p.a_texto()
+    assert cambiado("\"diametro\": 6, ", "") == "Placa, paso 2 (agujero): falta la medida «diametro» de cilindro"
+    assert cambiado("\"diametro\": 6", "\"diametro\": 6, \"largo\": 2") == "Placa, paso 2 (agujero): «largo» no es una medida de cilindro; lleva diametro, alto"
+    assert cambiado("quitar", "restar") == "Placa, paso 2 (agujero): no hay un modo «restar»; hay unir, quitar, cruzar"
+    assert std.text.starts_with(cambiado("\"ancho\": 60", "\"ancho\": \"60\""), "renglón 2, ")
+    assert std.text.contains(cambiado("\"x\": 20", "\"xx\": 20"), "«xx»")
+}
+
+test "una medida se cambia con un texto" {
+    let p = proyecto.de_texto(A_MANO)?
+    p.ajustar("agujero.diametro=8")?
+    p.ajustar("2.ancho=80.5")?
+    p.ajustar("Placa/agujero.x=-10")?
+    assert p.piezas[0].pasos[1].medidas[0].valor == 8.0 && p.piezas[0].pasos[0].medidas[0].valor == 80.5 && p.piezas[0].pasos[1].x == -10.0
+    let was = p.a_texto()
+    for (orden, dice) in [("agujero.radio=3", "Placa, paso 2 (agujero): «radio» no es una medida de cilindro; lleva diametro, alto, x, y, z"),
+        ("agujero.diametro=0", "Placa, paso 2 (agujero): «diametro» vale 0 y debe ser mayor que 0 y hasta 1000000 mm"),
+        ("tapa.alto=3", "no hay un paso «tapa»"), ("Caja/agujero.x=3", "no hay un paso «agujero» en una pieza «Caja»")] {
+        assert try { p.ajustar(orden)?; "" } catch { f => f.texto() } == dice
+    }
+    for bad in ["", "=", "agujero", "agujero.diametro", "agujero=3", "agujero.diametro=", "agujero.diametro=ocho", "agujero.diametro=NaN"] {
+        assert try { p.ajustar(bad)?; false } catch { f => f is .NoEsta { .. } }
+    }
+    let _ = p.pieza("Otra")
+    let _ = p.paso(4, "caja", .Unir, [1.0, 1.0, 1.0], O)?
+    p.piezas[1].pasos[0].nombre = "agujero"
+    assert try { p.ajustar("agujero.alto=9")?; false } catch { f => std.text.starts_with(f.texto(), "hay 2 pasos") }
+    p.ajustar("Otra/agujero.alto=9")?
+    p.piezas.truncate(1)
+    p.siguiente = 4
+    assert p.a_texto() == was
+}
+
+test "lo que no da una pieza dice en qué paso" {
+    let p = proyecto.de_texto(A_MANO)?
+    p.piezas[0].pasos[1] = proyecto.Paso { id: 3, nombre: "todo", tipo: "caja", modo: "quitar", medidas: [proyecto.Medida { nombre: "ancho", valor: 90.0 }, proyecto.Medida { nombre: "fondo", valor: 90.0 }, proyecto.Medida { nombre: "alto", valor: 90.0 }], z: -9.0 }
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Placa, paso 2 (todo): después de este paso no queda pieza"
+    p.piezas[0].pasos[0].modo = "quitar"
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Placa, paso 1 (base): el primer paso debe ser unir"
+    assert try { let _ = proyecto.Proyecto.nuevo().malla()?; false } catch { f => f is .NoSale { .. } }
+}
+
+test "comparar dice qué piezas, pasos y medidas cambiaron" {
+    let a = placa()?
+    let b = placa()?
+    assert proyecto.cambios.entre(a, b).len() == 0 && proyecto.cambios.resumen([]) == "sin cambios"
+    b.medir(1, 3, "diametro", 8.25)?
+    b.piezas[0].pasos[1].x = 15.0
+    b.piezas[0].nombre = "Base"
+    let _ = b.paso(1, "cilindro", .Unir, [4.0, 9.0], O)?
+    b.piezas.truncate(1)
+    let c = b.pieza("Tapa")
+    b.piezas[1].x = 5.0
+    let cs = proyecto.cambios.entre(a, b)
+    assert textos(cs) == ["Caja ñ \"dos\": pieza quitada", "Base: antes se llamaba Placa", "Base: diametro de cilindro 6 mm → 8.25 mm",
+        "Base: cilindro, posición X 20 mm → 15 mm", "Base: paso nuevo, cilindro", "Tapa: pieza nueva"]
+    assert c == 7 && proyecto.cambios.resumen(cs) == "3 cambios de pieza, 1 cambio de paso, 2 medidas"
+    // Al revés, lo nuevo es lo quitado.
+    let back = proyecto.cambios.entre(b, a)
+    assert back.len() == cs.len() && textos(back).contains("Placa: paso quitado, cilindro")
+    // El mismo contenido en otro orden: no es un paso nuevo ni quitado.
+    let d = placa()?
+    let first = d.piezas[0].pasos[0].clone()
+    d.piezas[0].pasos[0] = d.piezas[0].pasos[1].clone()
+    d.piezas[0].pasos[1] = first
+    assert textos(proyecto.cambios.entre(a, d)) == ["Placa: los pasos cambiaron de orden"]
+}
+
+test "volver a una versión no pierde la actual" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        let one = proyecto.historia.guardar("a.formir", p, "Primera", 1)?
+        p.medir(1, 2, "ancho", 80.0)?
+        let two = proyecto.historia.guardar("a.formir", p, "", 2)?
+        assert one.resumen == "primera versión" && two.resumen == "1 medida"
+        assert textos(proyecto.historia.comparar("a.formir", one.id, two.id)?) == ["Placa: ancho de caja 60 mm → 80 mm"]
+        // Alguien cambió el archivo por fuera, sin guardar versión.
+        p.medir(1, 2, "ancho", 90.0)?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert proyecto.historia.volver("a.formir", one.id, 3)? == placa()? && proyecto.historia.abrir("a.formir")? == placa()?
+        let l = proyecto.historia.listar("a.formir")?
+        assert l.versiones.len() == 3 && proyecto.historia.version("a.formir", l.versiones[0].id)? == p
+        assert proyecto.historia.version("a.formir", two.id)?.piezas[0].pasos[0].medidas[0].valor == 80.0
+        // Pedir una que no existe no toca nada.
+        assert try { let _ = proyecto.historia.volver("a.formir", 99, 4)?; false } catch { versiones.Falla.NoEsta => true, _ => false }
+        assert proyecto.historia.abrir("a.formir")? == placa()? && proyecto.historia.listar("a.formir")?.versiones.len() == 3
+    }
+}
+
+/// Un disco que falla cada vez que un archivo iba a tomar su nombre.
+priv layer SinRenombrar: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, from.display_safe()) }
+    ..
+}
+
+test "un corte a medio guardar deja el proyecto y sus versiones como estaban" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        let one = proyecto.historia.guardar("a.formir", p, "", 1)?
+        p.medir(1, 2, "alto", 6.0)?
+        let two = proyecto.historia.guardar("a.formir", p, "", 2)?
+        provide { SinRenombrar } {
+            let q = placa()?
+            assert try { let _ = proyecto.historia.guardar("a.formir", q, "", 3)?; false } catch { _ => true }
+            assert try { let _ = proyecto.historia.volver("a.formir", one.id, 3)?; false } catch { _ => true }
+            assert try { let _ = proyecto.historia.variante("a.formir", q, "Rota", 3)?; false } catch { _ => true }
+        }
+        assert proyecto.historia.abrir("a.formir")? == p && proyecto.historia.listar("a.formir")?.versiones == [two, one.clone()]
+        assert proyecto.historia.variantes("a.formir")?.len() == 0
+        // Después todo sigue sirviendo.
+        assert proyecto.historia.volver("a.formir", one.id, 4)? == placa()?
+        assert proyecto.historia.variante("a.formir", p, "Buena", 5)?.nombre == "Buena" && proyecto.historia.variantes("a.formir")?.len() == 1
+    }
+}
+
+test "dos variantes avanzan sin mezclarse y se vuelve a la principal" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        let _ = proyecto.historia.guardar("d/a.formir", p, "", 1)?
+        let one = proyecto.historia.variante("d/a.formir", p, "Con ñ", 2)?
+        // Desde una variante también sale otra, al lado y no adentro.
+        let two = proyecto.historia.variante(one.ruta, p, "", 3)?
+        assert one.numero == 1 && two.numero == 2 && two.nombre == "Variante 2" && proyecto.historia.principal(two.ruta) == "d/a.formir"
+        let (first, second) = (one.ruta.clone(), two.ruta.clone())
+        for (k, wide) in [(1u64, 70.0f64), (2, 75.0), (0, 65.0), (1, 71.0)] {
+            let ruta = if k == 1 { first.clone() } else if k == 2 { second.clone() } else { proyecto.historia.principal(first) }
+            let q = proyecto.historia.abrir(ruta)?
+            q.medir(1, 2, "ancho", wide)?
+            let _ = proyecto.historia.guardar(ruta, q, "", 4)?
+        }
+        for (k, wide, many) in [(1u64, 71.0f64, 3u64), (2, 75.0, 2), (0, 65.0, 2)] {
+            let ruta = if k == 1 { first.clone() } else if k == 2 { second.clone() } else { proyecto.historia.principal(second) }
+            assert proyecto.historia.abrir(ruta)?.piezas[0].pasos[0].medidas[0].valor == wide && proyecto.historia.listar(ruta)?.versiones.len() == many
+        }
+        assert proyecto.historia.variantes(second)? == [one.clone(), two.clone()]
+        // La principal contra una variante.
+        assert textos(proyecto.cambios.entre(proyecto.historia.abrir("d/a.formir")?, proyecto.historia.abrir(second)?)) == ["Placa: ancho de caja 65 mm → 75 mm"]
+    }
+}
+
+test "en un disco de verdad se guarda, se vuelve y se abre una variante" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let raiz = "${std.text.replace(std.sys.Env.var("TEMP") ?? "/tmp", "\\", "/")}/formir-prueba-ñ"
+        try { std.sys.Fs.remove_tree(raiz)? } catch { _ => {} }
+        std.sys.Fs.make_dir_all(raiz)?
+        let p = placa()?
+        let ruta = "$raiz/a.formir"
+        let one = proyecto.historia.guardar(ruta, p, "", 1)?
+        p.medir(1, 2, "ancho", 80.0)?
+        let _ = proyecto.historia.guardar(ruta, p, "", 2)?
+        let v = proyecto.historia.variante(ruta, p, "Otra", 3)?
+        assert proyecto.historia.volver(ruta, one.id, 4)? == placa()? && proyecto.historia.abrir(v.ruta)? == p
+        assert proyecto.historia.variantes(ruta)? == [v]
+        std.sys.Fs.remove_tree(raiz)?
+    }
+}
+
+/// Un módulo cualquiera, que `proyecto` no conoce.
+@derive(std.Json, Eq, Show)
+priv struct Tarjeta { ancho: f64, pistas: Vec<u64>, nota: str }
+
+test "los datos de un módulo que no se carga se conservan tal cual al cambiar, guardar y volver" {
+    provide { std.sys.MemFs } {
+        // Espacios, decimales y un campo que ni el propio módulo conoce: nada se reescribe.
+        let datos = "{ \"ancho\": 50.10, \"pistas\": [3,1, 2],\"nota\":\"señal ñ\", \"futuro\": {\"a\":1e3} }"
+        let p = placa()?
+        p.poner("electrónica", datos)?
+        p.poner("otro", "[1,2]")?
+        let v = proyecto.historia.guardar("d/a.formir", p, "", 1)?
+        // Quien solo modela abre, cambia una medida y guarda.
+        let q = proyecto.historia.abrir("d/a.formir")?
+        q.medir(1, 2, "ancho", 80.0)?
+        let w = proyecto.historia.guardar("d/a.formir", q, "", 2)?
+        let r = proyecto.historia.abrir("d/a.formir")?
+        assert r.modulo("electrónica") == .Some(datos.clone()) && r.modulo("otro") == .Some("[1,2]") && r.modulo("nada").is_none()
+        assert r.piezas[0].malla()?.volume() == q.piezas[0].malla()?.volume()
+        // Solo quien los pide los interpreta.
+        if r.modulo("electrónica") is .Some(t) { assert std.json.decode<Tarjeta>(t)? == Tarjeta { ancho: 50.1, pistas: [3, 1, 2], nota: "señal ñ" } }
+        for c in proyecto.historia.comparar("d/a.formir", v.id, w.id)? { assert c.clase != .Modulo }
+        r.poner("electrónica", "{}")?
+        r.modulos.truncate(1)
+        let cs = proyecto.cambios.entre(q, r)
+        assert cs.len() == 2 && cs[0].texto() == "otro: sus datos se quitaron" && cs[1].texto() == "electrónica: sus datos cambiaron" && proyecto.cambios.resumen(cs) == "2 módulos"
+        assert proyecto.historia.volver("d/a.formir", v.id, 3)?.modulo("electrónica") == .Some(datos)
+    }
+}
+
+test "un módulo no estropea el proyecto" {
+    let p = placa()?
+    let was = p.a_texto()
+    assert !std.text.contains(was, "electrónica")
+    for bad in ["", "{", "{} {}", "hola"] { assert try { p.poner("electrónica", bad)?; false } catch { f => f is .NoEsProyecto { .. } } }
+    assert try { p.poner("", "{}")?; false } catch { f => f is .NoEsProyecto { .. } }
+    assert p.a_texto() == was
+    // Datos que su propio módulo no aceptaría no impiden abrir la pieza.
+    p.poner("electrónica", "\"cualquier cosa\"")?
+    assert proyecto.de_texto(p.a_texto())? == p
+    p.modulos.push(p.modulos[0].clone())
+    assert por(p.a_texto()) == "el módulo «electrónica» se repite"
+}
+
+const CAJA: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Caja\", \"pasos\": [\n  { \"nombre\": \"cuerpo\", \"tipo\": \"caja\", \"medidas\": { \"ancho\": 60, \"fondo\": 40, \"alto\": 30 } },\n  { \"nombre\": \"esquinas\", \"tipo\": \"redondeo\", \"medidas\": { \"radio\": 4 }, \"aristas\": [[\"cuerpo.frente\", \"cuerpo.izquierda\"], [\"cuerpo.frente\", \"cuerpo.derecha\"], [\"cuerpo.atras\", \"cuerpo.izquierda\"], [\"cuerpo.atras\", \"cuerpo.derecha\"]] },\n  { \"nombre\": \"hueco\", \"tipo\": \"vaciado\", \"medidas\": { \"pared\": 2 }, \"caras\": [\"cuerpo.arriba\"] }\n] }] }"
+
+test "redondear, biselar y vaciar eligen caras por su nombre y sobreviven a cambiar medidas y nombres" {
+    let p = proyecto.de_texto(CAJA)?
+    let body = motor.box(60.0, 40.0, 30.0, motor.v3(0.0, 0.0, 15.0))
+    body.named(1u32)
+    let want = motor.hollow(motor.fillet(body, motor.uprights(1u32), 4.0, 64, 2u32)?, 2.0, [motor.facing(1u32, 0.0, 0.0, 1.0)], 3u32)?
+    let m = p.piezas[0].malla()?
+    assert m.open_edges().len() == 0 && std.f64.abs(m.volume() - want.volume()) < 0.000001
+    // Escrito con ids: otro nombre no rompe la elección.
+    p.piezas[0].pasos[0].nombre = "otro"
+    let q = proyecto.de_texto(p.a_texto())?
+    assert q == p && q.piezas[0].malla()?.volume() == m.volume()
+    p.ajustar("otro.ancho=90")?
+    p.ajustar("hueco.pared=3")?
+    let (lo, hi) = p.piezas[0].malla()?.bounds()
+    assert std.f64.abs(hi.x - lo.x - 90.0) < 0.000001
+    // Si se borra el paso elegido el proyecto se abre igual y dice cuál falla.
+    p.piezas[0].pasos[1].aristas[0].a.paso = 99
+    let r = proyecto.de_texto(p.a_texto())?
+    assert try { let _ = r.malla()?; "" } catch { f => f.texto() } == "Caja, paso 2 (esquinas): la cara o arista elegida ya no existe"
+    let cs = proyecto.cambios.entre(q, r)
+    let said = false
+    for c in cs { if c.texto() == "Caja: otras caras en redondeo" { said = true } }
+    assert said
+}
+
+test "un acabado mal escrito dice qué le falta" {
+    for (de, a, dice) in [("cuerpo.arriba", "cuerpo.techo", "Caja, paso 3 (hueco): «techo» no es un lado; hay arriba, abajo, izquierda, derecha, frente, atras, curva y, en barras y torneados, tramo1, tramo2…"),
+        ("cuerpo.arriba", "tapa.arriba", "Caja, paso 3 (hueco): antes de este no hay un paso «tapa»"),
+        ("cuerpo.arriba", "arriba", "Caja, paso 3 (hueco): «arriba» no es una cara; escribe paso.lado, por ejemplo base.arriba"),
+        ("\"pared\": 2 }", "\"pared\": 2 }, \"z\": 3", "Caja, paso 3 (hueco): vaciado no lleva posición"),
+        ("\"caras\"", "\"modo\": \"quitar\", \"caras\"", "Caja, paso 3 (hueco): vaciado no lleva modo"),
+        ("\"tipo\": \"vaciado\"", "\"tipo\": \"bisel\"", "Caja, paso 3 (hueco): falta la medida «largo» de bisel")] {
+        let t = std.text.replace(CAJA, de, a)
+        let got = por(t)
+        assert got == dice || (std.text.contains(dice, "falta la medida") && std.text.contains(got, "no es una medida de bisel"))
+    }
+    let p = proyecto.de_texto(CAJA)?
+    assert try { let _ = p.acabado(1, "redondeo", 2.0, [], [])?; false } catch { f => f is .PasoMalo { .. } }
+    assert try { let _ = p.acabado(1, "caja", 2.0, [], [])?; false } catch { f => f is .PasoMalo { .. } }
+    p.ajustar("hueco.pared=25")?
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Caja, paso 3 (hueco): con esa pared no queda hueco dentro"
+}
+
+const BASE: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Base\", \"pasos\": [\n  { \"nombre\": \"placa\", \"tipo\": \"caja\", \"medidas\": { \"ancho\": 60, \"fondo\": 40, \"alto\": 5 } },\n  { \"nombre\": \"agujero\", \"tipo\": \"cilindro\", \"modo\": \"quitar\", \"medidas\": { \"diametro\": 6, \"alto\": 7 }, \"z\": -1 },\n  { \"nombre\": \"pie\", \"tipo\": \"bisel\", \"medidas\": { \"largo\": 0.5 }, \"aristas\": [[\"placa.abajo\", \"agujero.curva\"]], \"caras\": [\"placa.abajo\"] }\n] }] }"
+
+test "un bisel sigue la boca de un agujero y el contorno de una cara" {
+    let p = proyecto.de_texto(BASE)?
+    let plate = motor.box(60.0, 40.0, 5.0, motor.v3(0.0, 0.0, 2.5))
+    plate.named(1u32)
+    let hole = motor.cylinder(3.0, 7.0, 64)
+    hole.move_by(motor.v3(0.0, 0.0, 2.5))
+    hole.named(2u32)
+    let low = motor.facing(1u32, 0.0, 0.0, -1.0)
+    let want = motor.bevel(motor.combine(plate, hole, .Cut)?, [motor.EdgePick { a: low, b: motor.Pick { op: .Some(2u32), kind: .Some(.Round) } }], 0.5, 3u32, [low])?
+    let m = p.piezas[0].malla()?
+    assert m.open_edges().len() == 0 && std.f64.abs(m.volume() - want.volume()) < 0.000001
+    // Se guarda con ids y sigue al agujero cuando cambia.
+    let t = p.a_texto()
+    assert std.text.contains(t, "#3.curva") && proyecto.de_texto(t)? == p
+    p.ajustar("agujero.diametro=12")?
+    p.ajustar("agujero.x=8")?
+    assert p.malla()?.open_edges().len() == 0
+    // El filo que deja el bisel también se puede suavizar.
+    let round = p.acabado(1, "redondeo", 0.5, [proyecto.Arista { a: proyecto.Cara { paso: 2, lado: .Abajo }, b: proyecto.Cara { paso: 4, lado: .Curva } }], [])?
+    let soft = p.malla()?
+    assert soft.open_edges().len() == 0 && proyecto.de_texto(p.a_texto())? == p
+    let _ = p.piezas[0].pasos.pop()?
+    assert round == 5 && soft.volume() < p.malla()?.volume()
+    p.ajustar("agujero.x=23.8")?
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Base, paso 3 (pie): la medida no cabe limpia en las caras vecinas"
+    for (de, a, dice) in [("[\"placa.abajo\"]", "[\"agujero.curva\"]", "Base, paso 3 (pie): en «caras» van caras planas; «curva» solo sirve en una arista"),
+        ("\"aristas\": [[\"placa.abajo\", \"agujero.curva\"]], \"caras\": [\"placa.abajo\"]", "\"aristas\": []", "Base, paso 3 (pie): falta decir qué aristas, o qué caras para trabajar todo su borde")] {
+        assert por(std.text.replace(BASE, de, a)) == dice
+    }
+}
+
+test "un proyecto lleva texto y lo conserva" {
+    provide { std.sys.SystemFs } {
+        let letra = motor.Letter.read(std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?)?
+        let p = placa()?
+        assert !p.lleva_texto()
+        let was = p.piezas[0].malla()?.volume()
+        let id = p.escribir(1, "Señal", .Unir, 8.0, 1.5, motor.v3(0.0, 10.0, 4.5))?
+        let q = proyecto.de_texto(p.a_texto())?
+        assert q == p && q.lleva_texto()
+        assert q.piezas[0].malla(letra)?.volume() > was + 60.0
+        assert try { let _ = q.malla()?; "" } catch { f => f.texto() } == "Placa, paso 3: no se pudo leer la letra para el texto"
+        q.piezas[0].pasos[2].texto = "Año"
+        let cs = proyecto.cambios.entre(p, q)
+        assert cs.len() == 1 && cs[0].paso == id && cs[0].texto() == "Placa: texto «Señal» → «Año»"
+        assert try { let _ = p.escribir(1, "", .Unir, 8.0, 1.5, O)?; false } catch { f => f is .PasoMalo { .. } }
+        p.piezas[0].pasos[0].texto = "no"
+        assert por(p.a_texto()) == "Placa, paso 1: caja no lleva texto"
+    }
+}
+
+/// Una caja abierta de 40 × 30 × 20 y una tapa, con su unión.
+priv fn juego() -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.Proyecto.nuevo()
+    let caja = p.pieza("Caja")
+    let base = p.paso(caja, "caja", .Unir, [40.0, 30.0, 20.0], O)?
+    let _ = p.acabado(caja, "vaciado", 2.0, [], [proyecto.Cara { paso: base, lado: .Arriba }])?
+    let tapa = p.pieza("Tapa")
+    let _ = p.paso(tapa, "caja", .Unir, [40.0, 30.0, 2.0], O)?
+    p.piezas[0].uniones.push(proyecto.Union { nombre: "boca", hacia: .Arriba, z: 20.0 })
+    p.piezas[1].uniones.push(proyecto.Union { nombre: "fondo", hacia: .Abajo })
+    p.piezas[1].x = 3.0
+    p.piezas[1].z = 18.5
+    p
+}
+
+test "las piezas encajan por sus uniones y se dice dónde chocan y cuánto" {
+    let p = juego()?
+    let (caja, tapa) = (p.piezas[0].id, p.piezas[1].id)
+    assert proyecto.de_texto(p.a_texto())? == p
+    let rs = p.revisar(5.0)?
+    assert rs.len() == 1 && rs[0].ajuste is .Clash { .. }
+    assert std.text.starts_with(p.decir(rs[0]), "Caja y Tapa chocan: ")
+    // La unión cercana, dentro del radio y no más allá.
+    let .Some(e) = p.cerca(tapa, 4.0) else { assert false; return }
+    assert e.otra == caja && std.f64.abs(e.falta.x + 3.0) < 0.000001 && std.f64.abs(e.falta.z - 1.5) < 0.000001
+    assert p.cerca(tapa, 3.0).is_none()
+    p.encajar(tapa, "fondo", caja, "boca", 0.0)?
+    assert p.piezas[1].x == 0.0 && p.piezas[1].z == 20.0 && p.revisar(5.0)?[0].ajuste is .Touch { .. }
+    p.encajar(tapa, "fondo", caja, "boca", 0.25)?
+    let r = p.revisar(5.0)?
+    assert std.text.starts_with(p.decir(r[0]), "Caja y Tapa tienen 0.25 mm de holgura en (")
+    assert p.revisar(0.1)?.len() == 0
+    // Lo que no se puede unir dice por qué y no mueve nada.
+    let was = p.a_texto()
+    for (u, otra, w) in [("nada", caja, "boca"), ("fondo", caja, "nada"), ("fondo", tapa, "fondo"), ("fondo", 99, "boca")] { assert try { p.encajar(tapa, u, otra, w, 0.0)?; false } catch { _ => true } }
+    p.piezas[0].uniones[0].hacia = .Derecha
+    assert try { p.encajar(tapa, "fondo", caja, "boca", 0.0)?; "" } catch { f => f.texto() } == "«fondo» y «boca» no miran en sentidos contrarios"
+    p.piezas[0].uniones[0].hacia = .Arriba
+    assert p.a_texto() == was
+    assert std.text.contains(por(std.text.replace(was, "\"abajo\"", "\"debajo\"")), "«debajo» no es un lado")
+}
+
+/// Cuánto choca la tapa con la caja si se corre.
+priv fn choque(p: proyecto.Proyecto, x: f64, z: f64) -> motor.Fitting fails { proyecto.Falla } {
+    let q = proyecto.de_texto(p.a_texto())?
+    q.piezas[1].x += x
+    q.piezas[1].z += z
+    let r = q.revisar(5.0)?
+    if r.len() == 0 { .Far } else { r[0].ajuste }
+}
+
+test "la caja y su tapa cierran sin chocar, con su holgura, y el broche detiene" {
+    let c = proyecto.Caja { ancho: 60.0, fondo: 40.0, alto: 25.0 }
+    let lisa = proyecto.Proyecto.nuevo()
+    let _ = lisa.caja_con_tapa(proyecto.Caja { ancho: 60.0, fondo: 40.0, alto: 25.0, broche: false })?
+    assert choque(lisa, 0.0, 0.0)? is .Touch { .. }
+    // Las esquinas son de 64 lados: el hueco mide 4·cos − 2 del centro a su pared y el borde de la tapa 1.8·cos. Entre los dos queda
+    // 2.2·cos(π/64) − 2 = 0.19735, un poco menos que los 0.2 de los lados rectos.
+    if choque(lisa, 0.0, 1.0)? is .Gap { size, .. } { assert std.f64.abs(size - 0.19735) < 0.00001 } else { assert false }
+    assert choque(lisa, 0.3, 1.0)? is .Clash { .. }
+    let p = proyecto.Proyecto.nuevo()
+    let (caja, tapa) = p.caja_con_tapa(c)?
+    assert proyecto.de_texto(p.a_texto())? == p && p.piezas[0].id == caja && p.piezas[1].id == tapa
+    // Cerrada solo se apoya; al subirla un poco más que su holgura la ceja topa.
+    assert choque(p, 0.0, 0.0)? is .Touch { .. } && choque(p, 0.0, 0.1)? is .Gap { .. } && choque(p, 0.0, 0.8)? is .Clash { .. }
+    for m in [p.piezas[0].malla()?, p.piezas[1].malla()?] { assert m.open_edges().len() == 0 }
+    let was = p.a_texto()
+    for bad in [proyecto.Caja { ancho: 10.0, fondo: 40.0, alto: 25.0 }, proyecto.Caja { ancho: 60.0, fondo: 40.0, alto: 7.0 }, proyecto.Caja { ancho: 60.0, fondo: 40.0, alto: 25.0, radio: 25.0 }] {
+        assert try { let _ = p.caja_con_tapa(bad)?; false } catch { _ => true }
+    }
+    assert p.a_texto() == was
+}
+
+test "torres, USB y rejilla se agregan a una caja y sus pasos se pueden cambiar" {
+    let p = proyecto.Proyecto.nuevo()
+    let (caja, _) = p.caja_con_tapa(proyecto.Caja { ancho: 60.0, fondo: 40.0, alto: 25.0 })?
+    let v0 = p.piezas[0].malla()?.volume()
+    for (boca, x, y) in [("inserto", -18.0f64, -8.0f64), ("tuerca", -18.0, 8.0), ("simple", 18.0, -8.0), ("cilindrica", 18.0, 8.0)] {
+        let _ = p.torre(caja, "M3", boca, 10.0, motor.v3(x, y, 2.0))?
+    }
+    let v1 = p.piezas[0].malla()?.volume()
+    assert v1 > v0
+    let _ = p.hueco_usb(caja, .Derecha, 2.0, motor.v3(30.0, 0.0, 8.0))?
+    let v2 = p.piezas[0].malla()?.volume()
+    assert std.f64.abs(v1 - v2 - 9.34 * 3.66 * 2.0) < 0.0001
+    assert p.rejilla(caja, 14.0, 12.0, 2.0, 2.0, O)? == 4
+    let m = p.piezas[0].malla()?
+    assert m.open_edges().len() == 0 && std.f64.abs(v2 - m.volume() - 4.0 * 2.0 * 12.0 * 2.0) < 0.0001
+    p.piezas[0].pasos.truncate(p.piezas[0].pasos.len() - 1)
+    assert std.f64.abs(v2 - p.piezas[0].malla()?.volume() - 144.0) < 0.0001
+    assert try { let _ = p.hueco_usb(caja, .Arriba, 2.0, O)?; false } catch { f => f is .PasoMalo { .. } }
+    assert try { let _ = p.torre(caja, "M9", "simple", 10.0, O)?; false } catch { f => f is .PasoMalo { .. } }
+}
+
+test "un agujero escrito a mano se hace desde cualquier lado y avisa si está mal" {
+    let t = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Cubo\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":20,\"fondo\":20,\"alto\":20}},{\"tipo\":\"agujero\",\"tornillo\":\"M3\",\"boca\":\"avellanada\",\"hacia\":\"derecha\",\"medidas\":{\"hondo\":8},\"x\":10,\"z\":10}]}]}"
+    let p = proyecto.de_texto(t)?
+    let want = p.piezas[0].malla()?.volume()
+    assert want < 8000.0 && proyecto.de_texto(p.a_texto())? == p
+    for (hacia, x, y, z) in [("arriba", 0.0f64, 0.0f64, 20.0f64), ("abajo", 0.0, 0.0, 0.0), ("izquierda", -10.0, 0.0, 10.0), ("frente", 0.0, -10.0, 10.0), ("atras", 0.0, 10.0, 10.0)] {
+        let q = proyecto.de_texto(std.text.replace(t, "\"derecha\"", "\"$hacia\""))?
+        q.piezas[0].pasos[1].x = x
+        q.piezas[0].pasos[1].y = y
+        q.piezas[0].pasos[1].z = z
+        assert std.f64.abs(q.piezas[0].malla()?.volume() - want) < 0.000001
+    }
+    assert std.text.contains(por(std.text.replace(t, "M3", "M7")), "no hay un tornillo «M7»") && std.text.contains(por(std.text.replace(t, "avellanada", "rara")), "no hay una boca «rara»")
+    assert std.text.contains(por(std.text.replace(t, "\"tornillo\"", "\"modo\":\"unir\",\"tornillo\"")), "un agujero siempre quita")
+}
+
+const CABLE: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Bloque\", \"pasos\": [\n  { \"nombre\": \"cuerpo\", \"tipo\": \"caja\", \"medidas\": { \"ancho\": 30, \"fondo\": 30, \"alto\": 24 } },\n  { \"nombre\": \"cable\", \"tipo\": \"barra\", \"modo\": \"quitar\", \"medidas\": { \"diametro\": 6, \"curva\": 8 }, \"puntos\": [[0, -16, 8], [0, 0, 8], [0, 0, 25]] }\n] }] }"
+
+test "una barra que se quita deja un conducto con su curva" {
+    let p = proyecto.de_texto(CABLE)?
+    let m = p.malla()?
+    let block = motor.box(30.0, 30.0, 24.0, motor.v3(0.0, 0.0, 12.0))
+    let bar = motor.sweep([motor.v3(0.0, -16.0, 8.0), motor.v3(0.0, 0.0, 8.0), motor.v3(0.0, 0.0, 25.0)], 3.0, 8.0, 64)?
+    assert m.open_edges().len() == 0
+    assert std.f64.abs(m.volume() + motor.combine(block, bar, .Common)?.volume() - 21600.0) < 0.000001
+    // Se guarda, se vuelve a leer y se cambia como cualquier paso.
+    let t = p.a_texto()
+    assert std.text.contains(t, "puntos") && proyecto.de_texto(t)? == p && !std.text.contains(placa()?.a_texto(), "puntos")
+    let q = p.clone()
+    q.ajustar("cable.diametro=4")?
+    q.piezas[0].pasos[1].puntos[2].z = 30.0
+    assert q.malla()?.volume() > m.volume()
+    assert textos(proyecto.cambios.entre(p, q)) == ["Bloque: otro recorrido en barra", "Bloque: diametro de barra 6 mm → 4 mm"]
+    let id = p.tender(1, .Unir, 4.0, 5.0, [motor.v3(0.0, 0.0, 0.0), motor.v3(20.0, 0.0, 0.0)], motor.v3(10.0, 0.0, 12.0))?
+    let (_, hi) = p.malla()?.bounds()
+    assert id == 4 && std.f64.abs(hi.x - 30.0) < 0.000001
+}
+
+test "una barra que no se puede hacer dice por qué" {
+    for (de, a, dice) in [("[0, 0, 8], ", "[0, 8], ", "Bloque, paso 2 (cable): un punto son tres números, por ejemplo [0, 0, 20]"),
+        (", \"puntos\": [[0, -16, 8], [0, 0, 8], [0, 0, 25]]", "", "Bloque, paso 2 (cable): falta decir por qué puntos pasa; al menos dos"),
+        ("\"alto\": 24 }", "\"alto\": 24 }, \"puntos\": [[0, 0, 0]]", "Bloque, paso 1 (cuerpo): caja no lleva puntos"),
+        ("\"puntos\"", "\"caras\": [\"cuerpo.arriba\"], \"puntos\"", "Bloque, paso 2 (cable): barra no lleva caras")] {
+        assert por(std.text.replace(CABLE, de, a)) == dice
+    }
+    let p = proyecto.de_texto(CABLE)?
+    p.ajustar("cable.curva=3")?
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Bloque, paso 2 (cable): la curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado"
+    p.ajustar("cable.curva=20")?
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Bloque, paso 2 (cable): las curvas no caben entre los puntos; sepáralos más o usa una curva menor"
+}
+
+const ASA: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Asa\", \"pasos\": [\n  { \"nombre\": \"placa\", \"tipo\": \"caja\", \"medidas\": { \"ancho\": 90, \"fondo\": 24, \"alto\": 5 } },\n  { \"nombre\": \"asa\", \"tipo\": \"barra\", \"medidas\": { \"diametro\": 10, \"curva\": 12 }, \"puntos\": [[-28, 0, 2], [-28, 0, 32], [28, 0, 32], [28, 0, 2]] },\n  { \"nombre\": \"pies\", \"tipo\": \"redondeo\", \"medidas\": { \"radio\": 3 }, \"aristas\": [[\"placa.arriba\", \"asa.tramo1\"], [\"placa.arriba\", \"asa.tramo3\"]] }\n] }] }"
+
+test "cada pata de un asa tiene su nombre y su pie se redondea" {
+    let p = proyecto.de_texto(ASA)?
+    let m = p.malla()?
+    assert m.open_edges().len() == 0
+    // Cada pie agrega lo mismo que el de una torre igual.
+    let plate = motor.box(90.0, 24.0, 5.0, motor.v3(0.0, 0.0, 2.5))
+    plate.named(1u32)
+    let tower = motor.cylinder(5.0, 20.0, 64)
+    tower.move_by(motor.v3(-28.0, 0.0, 12.0))
+    tower.named(2u32)
+    let bare = motor.combine(plate, tower, .Join)?
+    let foot = motor.fillet(bare, [motor.EdgePick { a: motor.facing(1u32, 0.0, 0.0, 1.0), b: motor.Pick { op: .Some(2u32), kind: .Some(.Round) } }], 3.0, 64, 3u32)?.volume() - bare.volume()
+    let q = p.clone()
+    let _ = q.piezas[0].pasos.pop()?
+    assert foot > 10.0 && std.f64.abs(m.volume() - q.malla()?.volume() - 2.0 * foot) < 0.0001
+    // Se guarda con el id del paso y sigue a la pata cuando se mueve.
+    let t = p.a_texto()
+    assert std.text.contains(t, "#3.tramo1") && proyecto.de_texto(t)? == p
+    p.piezas[0].pasos[1].puntos[0].x = -25.0
+    p.piezas[0].pasos[1].puntos[1].x = -25.0
+    assert p.malla()?.open_edges().len() == 0
+}
+
+test "los nombres de antes siguen valiendo y un tramo que no existe lo dice" {
+    // `curva` sirve con una sola pata; con dos no elige por su cuenta.
+    let una = std.text.replace(std.text.replace(ASA, ", [28, 0, 2]]", "]"), "[[\"placa.arriba\", \"asa.tramo1\"], [\"placa.arriba\", \"asa.tramo3\"]]", "[[\"placa.arriba\", \"asa.curva\"]]")
+    let p = proyecto.de_texto(una)?
+    assert p.malla()?.open_edges().len() == 0 && std.text.contains(p.a_texto(), "#3.curva")
+    for (de, a, dice) in [("[\"placa.arriba\", \"asa.tramo1\"], [\"placa.arriba\", \"asa.tramo3\"]", "[\"placa.arriba\", \"asa.curva\"]", "Asa, paso 3 (pies): la referencia corresponde a varias caras o aristas; indica cuál"),
+        ("asa.tramo3", "asa.tramo4", "Asa, paso 3 (pies): ese paso tiene 3 tramos y se pidió el 4"),
+        ("asa.tramo3", "asa.tramo2", "Asa, paso 3 (pies): la cara o arista elegida ya no existe"),
+        ("asa.tramo3", "placa.tramo1", "Asa, paso 3 (pies): caja no tiene tramos; solo una barra redonda o un torneado")] {
+        assert try { let _ = proyecto.de_texto(std.text.replace(ASA, de, a))?.malla()?; "" } catch { f => f.texto() } == dice
+    }
+    for bad in ["asa.tramo", "asa.tramo0", "asa.tramo-1", "asa.tramo1.5", "asa.tramos"] { assert !mala(std.text.replace(ASA, "asa.tramo3", bad)).is_none() }
+}
+
+const TAPON: str = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Tapón\", \"pasos\": [\n  { \"nombre\": \"cuerpo\", \"tipo\": \"torneado\", \"perfil\": [[10, 0], [10, 3], [6, 3], [6, 12]] },\n  { \"nombre\": \"refuerzo\", \"tipo\": \"redondeo\", \"medidas\": { \"radio\": 1 }, \"aristas\": [[\"cuerpo.tramo2\", \"cuerpo.tramo3\"]] }\n] }] }"
+
+test "un torneado se escribe con su perfil y sus tramos se pueden trabajar" {
+    let p = proyecto.de_texto(TAPON)?
+    let m = p.malla()?
+    let raw = motor.turned([motor.P2 { x: 10.0, y: 0.0 }, motor.P2 { x: 10.0, y: 3.0 }, motor.P2 { x: 6.0, y: 3.0 }, motor.P2 { x: 6.0, y: 12.0 }], 64)?
+    assert m.open_edges().len() == 0 && m.volume() > raw.volume() + 5.0
+    assert proyecto.de_texto(p.a_texto())? == p && !std.text.contains(placa()?.a_texto(), "perfil")
+    let q = p.clone()
+    q.piezas[0].pasos[0].perfil[3].alto = 15.0
+    assert textos(proyecto.cambios.entre(p, q)) == ["Tapón: otro perfil en torneado"] && q.malla()?.volume() > m.volume()
+    q.ajustar("cuerpo.z=2")?
+    let (lo, hi) = q.malla()?.bounds()
+    assert lo.z == 2.0 && std.f64.abs(hi.z - 17.0) < 0.000001
+    let id = q.tornear(1, .Quitar, [proyecto.Anillo { radio: 2.0, alto: -1.0 }, proyecto.Anillo { radio: 2.0, alto: 30.0 }], O)?
+    assert id == 4 && q.malla()?.volume() < m.volume() + 400.0
+    for (de, a, dice) in [("[10, 3], ", "[10], ", "Tapón, paso 1 (cuerpo): un punto del perfil son dos números, radio y altura, por ejemplo [10, 0]"),
+        ("[10, 3], ", "[-10, 3], ", "Tapón, paso 1 (cuerpo): un radio del perfil vale -10 y debe estar entre 0 y 1000000 mm"),
+        (", \"perfil\": [[10, 0], [10, 3], [6, 3], [6, 12]]", "", "Tapón, paso 1 (cuerpo): falta decir el perfil; al menos dos puntos"),
+        ("\"perfil\"", "\"medidas\": { \"alto\": 3 }, \"perfil\"", "Tapón, paso 1 (cuerpo): «alto» no es una medida de torneado; no lleva medidas")] {
+        assert por(std.text.replace(TAPON, de, a)) == dice
+    }
+    assert try { p.ajustar("cuerpo.radio=3")?; "" } catch { f => f.texto() } == "Tapón, paso 1 (cuerpo): «radio» no es una medida de torneado; lleva x, y, z"
+}
+
+test "una canaleta se escribe con dos barras rectangulares" {
+    let q = "\"puntos\": [[-30, 0, 5], [10, 0, 5], [10, 40, 5]]"
+    let larga = "\"puntos\": [[-31, 0, 7], [10, 0, 7], [10, 41, 7]]"
+    let t = "{ \"formato\": 1, \"piezas\": [{ \"nombre\": \"Canaleta\", \"pasos\": [{ \"nombre\": \"fuera\", \"tipo\": \"barra rectangular\", \"medidas\": { \"ancho\": 14, \"alto\": 10, \"curva\": 12 }, $q }, { \"nombre\": \"canal\", \"tipo\": \"barra rectangular\", \"modo\": \"quitar\", \"medidas\": { \"ancho\": 10, \"alto\": 10, \"curva\": 12 }, $larga }] }] }"
+    let p = proyecto.de_texto(t)?
+    let (lo, hi) = p.malla()?.bounds()
+    assert proyecto.de_texto(p.a_texto())? == p && std.f64.abs(lo.z) < 0.000001 && std.f64.abs(hi.z - 10.0) < 0.000001
+    // El piso sigue siendo una cara con nombre, así que se puede biselar.
+    let _ = p.acabado(1, "bisel", 0.4, [], [proyecto.Cara { paso: 2, lado: .Abajo }])?
+    assert p.malla()?.open_edges().len() == 0
+    p.ajustar("canal.curva=5")?
+    assert try { let _ = p.malla()?; "" } catch { f => f.texto() } == "Canaleta, paso 2 (canal): la curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado"
+}
+
+/// Un disco que no deja leer los nombres de las variantes, como cuando otro programa los tiene abiertos.
+priv layer NombreOcupado: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if std.text.ends_with(path, "nombre.txt") { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "una variante cuyo nombre no se puede leer sigue en la lista con un aviso" {
+    provide { std.sys.MemFs } {
+        let p = placa()?
+        proyecto.historia.guardar("a.formir", p, "", 1)?
+        let v = proyecto.historia.variante("a.formir", p, "Ancha", 2)?
+        assert v.aviso == "" && proyecto.historia.variantes("a.formir")? == [v.clone()]
+        provide { NombreOcupado } {
+            let l = proyecto.historia.variantes("a.formir")?
+            assert l.len() == 1 && l[0].nombre == "Variante 1" && l[0].ruta == v.ruta && l[0].aviso.len > 0
+        }
+        // Sin nombre es una que se quedó a medio crear: esa no aparece.
+        std.sys.Fs.make_dir_all("a.formir.historial/variantes/2")?
+        assert proyecto.historia.variantes("a.formir")? == [v]
+    }
+}

@@ -1,0 +1,138 @@
+/// glTF 2.0 binario. Posiciones, normales e índices en bloques de palabras de 32 bits.
+namespace motor
+
+priv const GLB_LIMIT: u64 = 4294967295
+
+@derive(Copy, Eq, Hash)
+priv struct VertexKey {
+    x: u32, y: u32, z: u32
+    nx: u32, ny: u32, nz: u32
+}
+
+priv struct GlbData {
+    vertices: Vec<VertexKey> = []
+    indices: Vec<u32> = []
+    lo: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    hi: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Girar -90° en X lleva Z a Y sin invertir el orden de los triángulos.
+/// Redondeamos antes de medir para que los límites sean los del bloque binario.
+priv fn glb_point(p: V3) -> V3 {
+    v3((p.x / 1000.0).to_f32().to_f64(), (p.z / 1000.0).to_f32().to_f64(), (-p.y / 1000.0).to_f32().to_f64())
+}
+
+priv fn bits(x: f64) -> u32 { std.f32.to_bits(x.to_f32() + 0.0) }
+
+priv fn glb_geometry(m: Mesh) -> GlbData fails { CutError } {
+    if m.faces() == 0 { fail CutError.NotClosed }
+    for f in 0..m.faces() {
+        if m.to(f) < m.from(f) + 3 || m.to(f) > m.idx.len() { fail CutError.BadSize }
+    }
+    // Los finales de cara son u32. En u64 caben las sumas y productos antes de comprobar el límite GLB.
+    let count = 3 * (m.to(m.faces() - 1) - 2 * m.faces())
+    if count * 4 > GLB_LIMIT { fail CutError.BadSize }
+    if m.open_edges().len() > 0 { fail CutError.NotClosed }
+    for p in m.pts {
+        if !std.f64.is_finite(p.x + p.y + p.z) { fail CutError.BadSize }
+    }
+    for id in m.idx { if id.to_u64() >= m.pts.len() { fail CutError.BadSize } }
+    let tris: Vec<u32> = []
+    m.triangles(mut tris)
+    let g = GlbData {}
+    let ids = std.Map.new<VertexKey, u32>()
+    for f in 0..m.faces() {
+        let n = m.normal(f)
+        if !std.f64.is_finite(n.len()) || n.len() < 0.999999 { fail CutError.BadSize }
+        // triangles emite k-2 triángulos consecutivos por cara de k lados.
+        let start = g.indices.len()
+        let end = start + (m.to(f) - m.from(f) - 2) * 3
+        for i in start..end {
+            let p = glb_point(m.pts[tris[i].to_u64()])
+            if !std.f64.is_finite(p.x + p.y + p.z) { fail CutError.BadSize }
+            let key = VertexKey { x: bits(p.x), y: bits(p.y), z: bits(p.z), nx: bits(n.x), ny: bits(n.z), nz: bits(-n.y) }
+            if ids.lookup(key) is .Some(id) {
+                g.indices.push(id)
+            } else {
+                let k = g.vertices.len()
+                if (k + 1) * 24 + count * 4 > GLB_LIMIT { fail CutError.BadSize }
+                g.lo = if k == 0 { p } else { g.lo.low(p) }
+                g.hi = if k == 0 { p } else { g.hi.high(p) }
+                ids.insert(key, k.to_u32())
+                g.vertices.push(key)
+                g.indices.push(k.to_u32())
+            }
+        }
+    }
+    g
+}
+
+/// Las marcas describen superficies, no materiales. Cada grupo abarca triángulos consecutivos.
+priv fn glb_parts(m: Mesh) -> str {
+    if m.tags.len() == 0 { return "" }
+    let text = ",\"extras\":{\"surfaces\":["
+    let f: u64 = 0
+    while f < m.faces() && f < m.tags.len() {
+        let tag = m.tags[f]
+        let start = f
+        let count: u64 = 0
+        while f < m.faces() && f < m.tags.len() && m.tags[f] == tag {
+            count += m.to(f) - m.from(f) - 2
+            f += 1
+        }
+        if start > 0 { text.push(",") }
+        let kind = if tag.kind == .Flat { "Flat" } else { "Round" }
+        text.push("{\"op\":${tag.op},\"part\":${tag.part},\"kind\":\"$kind\",\"triangles\":$count}")
+    }
+    text.push("]}")
+    text
+}
+
+priv fn glb_bounds(p: V3) -> str {
+    let xyz: Vec<f32> = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+    std.json.encode(xyz)
+}
+
+priv fn glb_json(m: Mesh, g: GlbData, size: u64) -> str {
+    let v = g.vertices.len()
+    let n = g.indices.len()
+    let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"#
+    json.push(r#""meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2,"material":0}]"#)
+    json.push(glb_parts(m))
+    json.push(r#"}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.7,0.7,0.7,1],"metallicFactor":0,"roughnessFactor":0.65}}],"#)
+    json.push("\"buffers\":[{\"byteLength\":$size}],\"bufferViews\":[")
+    json.push("{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${v * 12},\"target\":34962},")
+    json.push("{\"buffer\":0,\"byteOffset\":${v * 12},\"byteLength\":${v * 12},\"target\":34962},")
+    json.push("{\"buffer\":0,\"byteOffset\":${v * 24},\"byteLength\":${n * 4},\"target\":34963}],")
+    json.push("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$v,\"type\":\"VEC3\",\"min\":${glb_bounds(g.lo)},\"max\":${glb_bounds(g.hi)}},")
+    json.push("{\"bufferView\":1,\"componentType\":5126,\"count\":$v,\"type\":\"VEC3\"},")
+    json.push("{\"bufferView\":2,\"componentType\":5125,\"count\":$n,\"type\":\"SCALAR\"}]}")
+    json
+}
+
+pub fn Mesh.to_glb(m: Mesh) -> Vec<u8> fails { CutError } {
+    let g = glb_geometry(m)?
+    m.near_enough()?
+    // Con float32 y uint32 el BIN siempre es múltiplo de cuatro, sin relleno.
+    let size = g.vertices.len() * 24 + g.indices.len() * 4
+    let json = glb_json(m, g, size)
+    let bytes = std.bytes.of_str(json)
+    if bytes.len() > GLB_LIMIT { fail CutError.BadSize }
+    let padded = (bytes.len() + 3) / 4 * 4
+    let total = 28 + padded + size
+    if total > GLB_LIMIT { fail CutError.BadSize }
+    let out = std.Vec.with_capacity<u8>(total)
+    out.push_u32_le(0x46546c67u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(padded.to_u32())
+    out.push_u32_le(0x4e4f534au32)
+    for b in bytes { out.push(b) }
+    for _ in bytes.len()..padded { out.push(32u8) }
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(0x004e4942u32)
+    for p in g.vertices { out.push_u32_le(p.x); out.push_u32_le(p.y); out.push_u32_le(p.z) }
+    for p in g.vertices { out.push_u32_le(p.nx); out.push_u32_le(p.ny); out.push_u32_le(p.nz) }
+    for i in g.indices { out.push_u32_le(i) }
+    out
+}

@@ -1,0 +1,411 @@
+/// Bisel y redondeo de bordes con curvas: el contorno de una cara plana, la boca de un agujero o un arco que termina en esquinas.
+/// La sección recorre el borde con un inglete en cada punto, así que en una curva sale de una pieza. Todas las paredes deben tener
+/// la misma inclinación respecto a la cara.
+namespace motor
+
+/// Un tramo del borde de una cara, en sentido antihorario visto desde ella. `wall` es la cara de la malla del otro lado.
+@derive(Copy) priv struct Lap { a: u32, b: u32, wall: u32, edge: u64 }
+
+/// Los bordes cerrados de la cara `x`: el de afuera y los de sus huecos.
+priv fn Topo.laps(t: Topo, x: u64) -> Vec<Vec<Lap>> fails { CutError } {
+    let all: Vec<Lap> = []
+    for w in t.wires {
+        if t.of[w.f.to_u64()].to_u64() == x { all.push(Lap { a: w.a, b: w.b, wall: w.g, edge: w.edge }) }
+        if t.of[w.g.to_u64()].to_u64() == x { all.push(Lap { a: w.b, b: w.a, wall: w.f, edge: w.edge }) }
+    }
+    all.sort_unstable_by({ p, q => p.a.cmp(q.a) })
+    let from: Vec<u64> = []
+    for l in all { from.push(l.a.to_u64()) }
+    // Donde el borde se toca a sí mismo no se sabe por dónde seguir.
+    for i in 1..from.len() { if from[i] == from[i - 1] { fail CutError.NotClean } }
+    let used = std.Vec.filled<bool>(all.len(), false)
+    let out: Vec<Vec<Lap>> = []
+    for i in 0..all.len() {
+        if used[i] { continue }
+        let ring: Vec<Lap> = []
+        let cur = i
+        while !used[cur] {
+            used[cur] = true
+            ring.push(all[cur])
+            let b = all[cur].b.to_u64()
+            cur = lower(from, b)
+            if cur == all.len() || from[cur] != b { fail CutError.NotClean }
+        }
+        out.push(move ring)
+    }
+    out
+}
+
+/// Un borde sin puntos de más. De `p[i]` sale un tramo hacia `d[i]`; `u[i]` va hacia dentro de la cara.
+priv struct Rim {
+    n: V3
+    /// La pared, a la que se llega desde el borde: `c` hacia dentro de la cara y `rise` a lo largo de `n`, por milímetro.
+    c: f64
+    rise: f64
+    p: Vec<V3> = []
+    d: Vec<V3> = []
+    u: Vec<V3> = []
+    kind: Vec<Kind> = []
+    wall: Vec<u32> = []
+    /// Tramos sin esquina entre ellos: son una sola superficie.
+    run: Vec<u64> = []
+    /// Si el borde no da la vuelta, los planos de las caras donde empieza y termina.
+    ends: Vec<V3> = []
+    /// El borde corrido hacia dentro de la cara y, si la pared se abre, hacia fuera.
+    inner: Vec<Stage> = []
+    outer: Vec<Stage> = []
+}
+
+/// El borde corrido `s`: dónde va cada punto, cuánto avanza por milímetro desde ahí y cuánto al subir por `n`.
+priv struct Stage { s: f64, p: Vec<V3>, miter: Vec<V3>, lift: Vec<V3> }
+
+/// Si las paredes suben de la cara, como al pie de una torre: ahí se agrega material.
+@inline priv fn Rim.up(r: Rim) -> bool { r.rise > 0.0 }
+
+priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>, open: bool) -> Rim fails { CutError } {
+    let n = t.patches[x].dir
+    let total = laps.len()
+    let rises: u64 = 0
+    let c: f64 = 0.0
+    let big: f64 = -1.0
+    for l in laps {
+        let f = l.wall.to_u64()
+        let w = t.m.normal(f)
+        if n.cross(t.m.pts[l.b.to_u64()].sub(t.m.pts[l.a.to_u64()])).dot(w) > 0.0 { rises += 1 }
+        // La inclinación se toma del pedazo de pared más grande, que es el más exacto.
+        let o = t.m.at(t.m.from(f))
+        let area: f64 = 0.0
+        for i in t.m.from(f) + 1..t.m.to(f) - 1 { area += t.m.at(i).sub(o).cross(t.m.at(i + 1).sub(o)).len() }
+        if area > big { big = area; c = -w.dot(n) }
+    }
+    if rises != 0 && rises != total { fail CutError.MixedRim }
+    for l in laps { if std.f64.abs(t.m.normal(l.wall.to_u64()).dot(n) + c) > 0.000001 { fail CutError.Uneven } }
+    if std.f64.abs(c) > 0.9999 { fail CutError.NoCorner }
+    if std.f64.abs(c) < 0.000001 { c = 0.0 }
+    let rise = std.f64.sqrt(1.0 - c * c)
+    let r = Rim { n, c, rise: if rises > 0 { rise } else { -rise } }
+    // El punto más lejano del centro es una esquina segura para empezar.
+    let first: u64 = 0
+    if !open {
+        let mid = v3(0.0, 0.0, 0.0)
+        for l in laps { mid = mid.add(t.m.pts[l.a.to_u64()].mul(1.0 / total.to_f64())) }
+        let far: f64 = -1.0
+        for i in 0..total {
+            let o = t.m.pts[laps[i].a.to_u64()].sub(mid)
+            if o.dot(o) > far { far = o.dot(o); first = i }
+        }
+    }
+    // Un corte anterior deja puntos en medio de un tramo recto; con ellos el inglete saldría chueco.
+    let tol = t.tol * 0.1
+    for k in 0..total {
+        let l = laps[(first + k) % total]
+        let p = t.m.pts[l.a.to_u64()]
+        if k > 0 {
+            let old = r.p[r.p.len() - 1]
+            let e = t.m.pts[l.b.to_u64()].sub(old).unit()
+            let o = p.sub(old)
+            if o.len() <= tol || o.sub(e.mul(o.dot(e))).len() <= tol { continue }
+        }
+        r.p.push(p)
+        r.kind.push(t.patches[t.of[l.wall.to_u64()].to_u64()].tag.kind)
+        r.wall.push(t.of[l.wall.to_u64()])
+    }
+    let k = r.p.len()
+    if open { r.p.push(t.m.pts[laps[total - 1].b.to_u64()]) } else if k < 3 { fail CutError.NotClean }
+    for i in 0..k {
+        let e = r.p[(i + 1) % r.p.len()].sub(r.p[i])
+        let d = e.sub(n.mul(e.dot(n))).unit()
+        r.d.push(d)
+        r.u.push(n.cross(d))
+    }
+    let turns: u64 = 0
+    let corner = open
+    for i in 0..k {
+        let j = (i + k - 1) % k
+        // Una curva se agrupa aunque sus tramos giren un poco; dos paredes planas solo si siguen en el mismo plano.
+        let same = if r.kind[i] == .Flat && r.kind[j] == .Flat { 0.999999999999 } else { 0.99 }
+        let sharp = r.wall[i] != r.wall[j] && r.u[i].dot(r.u[j]) < same
+        if sharp { if i == 0 { corner = true } else { turns += 1 } }
+        r.run.push(turns)
+    }
+    if !corner { for i in 0..k { if r.run[i] == turns { r.run[i] = 0 } } }
+    r
+}
+
+/// Corre el borde hasta `size`, hacia dentro de la cara o hacia fuera. Un tramo corto junto a una esquina se acaba antes: desde ahí
+/// se encuentran sus vecinos.
+priv fn Rim.shift(r: Rim, size: f64, inward: bool, tol: f64) -> Vec<Stage> fails { CutError } {
+    let out: Vec<Stage> = []
+    let k = r.d.len()
+    let q = r.p.len()
+    let open = q > k
+    let way: f64 = if inward { 1.0 } else { -1.0 }
+    let live = std.Vec.filled<bool>(k, true)
+    let left = k
+    let p = r.p.clone()
+    let s: f64 = 0.0
+    loop {
+        // El inglete de cada punto va entre los tramos que quedan a sus lados; en un extremo, sobre el plano donde termina.
+        let miter: Vec<V3> = []
+        let lift: Vec<V3> = []
+        for i in 0..q {
+            // `k` quiere decir que de ese lado ya no hay tramos.
+            let a = k
+            let b = k
+            for m in 0..k {
+                if b == k && (!open || i + m < k) && live[(i + m) % k] { b = (i + m) % k }
+                if a == k && (!open || i > m) && live[(i + k - 1 - m) % k] { a = (i + k - 1 - m) % k }
+                if a < k && b < k { break }
+            }
+            if a < k && b < k {
+                let c = r.u[a].dot(r.u[b])
+                if c < -0.999 { fail CutError.NotClean }
+                miter.push(r.u[a].add(r.u[b]).mul(way / (1.0 + c)))
+                lift.push(r.n)
+                continue
+            }
+            let e = if a < k { a } else { b }
+            let end = r.ends[if a < k { 1 } else { 0 }]
+            let along = end.dot(r.d[e])
+            if std.f64.abs(along) < 0.02 { fail CutError.NotClean }
+            miter.push(r.u[e].sub(r.d[e].mul(end.dot(r.u[e]) / along)).mul(way))
+            lift.push(r.n.sub(r.d[e].mul(end.dot(r.n) / along)))
+        }
+        out.push(Stage { s, p: p.clone(), miter: miter.clone(), lift })
+        if s >= size { return out }
+        let step = size - s
+        for i in 0..k {
+            if !live[i] { continue }
+            let j = (i + 1) % q
+            let less = miter[i].sub(miter[j]).dot(r.d[i])
+            if less > 0.0 { step = least(step, p[j].sub(p[i]).dot(r.d[i]) / less) }
+        }
+        s = if step >= size - s { size } else { s + step }
+        for i in 0..q { p[i] = p[i].add(miter[i].mul(step)) }
+        let last = k
+        let ended = false
+        for i in 0..k {
+            if !live[i] { continue }
+            if p[(i + 1) % q].sub(p[i]).dot(r.d[i]) > tol { last = i; continue }
+            live[i] = false
+            left -= 1
+            ended = true
+            // Contra una cara inclinada, un tramo del extremo se acabaría a distinta altura.
+            if open { for e in r.ends { if std.f64.abs(e.dot(r.n)) > 0.000001 { fail CutError.NotClean } } }
+        }
+        if left < (if open { 1 } else { 3 }) { fail CutError.NotClean }
+        if !ended { return out }
+        // Los puntos de un tramo que se acabó quedan justo en el mismo lugar.
+        for m in 0..k {
+            let i = if open { m } else { (last + 1 + m) % k }
+            if !live[i] { p[(i + 1) % q] = p[i] }
+        }
+    }
+}
+
+/// El punto `s` de la sección en la esquina `i`: `x` hacia dentro de la cara, `y` a lo largo de su normal.
+priv fn Rim.at(r: Rim, i: u64, s: P2) -> V3 {
+    let out = s.x < 0.0 && r.outer.len() > 0
+    let far = std.f64.abs(s.x)
+    let list: view Vec<Stage> = if out { r.outer } else { r.inner }
+    let k = list.len() - 1
+    while k > 0 && list[k].s > far { k -= 1 }
+    let g = list[k]
+    g.p[i].add(g.miter[i].mul(far - g.s)).add(g.lift[i].mul(s.y))
+}
+
+/// De qué lado de la sección es un tramo.
+@derive(Copy, Eq) priv enum Side3 { Face, Finish, Wall }
+
+/// La sección en puntos, desde la arista: sigue por la cara, el acabado y la pared. `side[i]` es del tramo que sale de `pts[i]`.
+priv struct Shape { pts: Vec<P2> = [], side: Vec<Side3> = [] }
+
+/// Agrega el tramo de `a` a `b`, partido donde cambian los tramos del borde: así cada cara de la herramienta es plana.
+priv fn Shape.go(mut o: Shape, r: Rim, a: P2, b: P2, side: Side3) {
+    let cuts: Vec<f64> = []
+    for g in r.inner { cuts.push(g.s) }
+    for g in r.outer { cuts.push(-g.s) }
+    cuts.sort_unstable_by({ x, y => order_key(x).cmp(order_key(y)) })
+    if a.x > b.x { cuts.reverse() }
+    o.pts.push(a)
+    o.side.push(side)
+    let old = a.x
+    for x in cuts {
+        // El 0 está en las dos listas.
+        if x == 0.0 && old == 0.0 { continue }
+        if !((x > a.x && x < b.x) || (x < a.x && x > b.x)) { continue }
+        o.pts.push(P2 { x, y: a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x) })
+        o.side.push(side)
+        old = x
+    }
+}
+
+/// La sección llevada por todo el borde.
+priv fn Rim.sweep(r: Rim, o: Shape, round: bool, tag: Tag, tol: f64) -> Mesh fails { CutError } {
+    let s = Soup {}
+    let k = r.d.len()
+    let q = r.p.len()
+    let n = o.pts.len()
+    for i in 0..k {
+        let j = (i + 1) % q
+        for c in 0..n {
+            let a = o.pts[c]
+            let b = o.pts[(c + 1) % n]
+            s.face([r.at(i, a), r.at(j, a), r.at(j, b), r.at(i, b)], r.up())
+            let part = r.run[i] * 3 + match o.side[c] { .Finish => 0, .Face => 1, .Wall => 2 }
+            s.mark(Tag { op: tag.op, part: tag.part + part.to_u32(), kind: if o.side[c] == .Face { .Flat } else if o.side[c] == .Finish && round { .Round } else { r.kind[i] } })
+        }
+    }
+    if q > k {
+        // Las tapas. Del lado de la pared no son rectas: siguen cada tramo de la curva.
+        for i in [0u64, k] {
+            let ring: Vec<V3> = []
+            for p in o.pts { let v = r.at(i, p); if ring.len() == 0 || ring[ring.len() - 1] != v { ring.push(v) } }
+            if (i == 0) == r.up() { ring.reverse() }
+            let end = r.ends[if i == 0 { 0 } else { 1 }]
+            let out = if i == 0 { r.d[0].mul(-1.0) } else { r.d[k - 1] }
+            if !fill_loops([ring.clone()], if end.dot(out) > 0.0 { end } else { end.mul(-1.0) }, false, mut s) { fail CutError.NotClean }
+            s.mark(Tag { op: tag.op, part: tag.part + 1u32 })
+        }
+    }
+    let m = s.weld(0.0)
+    if q > k { m = m.stitch(tol) }
+    if m.open_edges().len() > 0 { fail CutError.NotClean }
+    m
+}
+
+/// Trabaja un borde de la cara `x`, completo o de punta a punta entre los planos `ends`. Con `segs` 0 es un bisel; si no, un redondeo.
+priv fn finish_laps(t: Topo, x: u64, laps: Vec<Lap>, arc: Option<Edge>, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
+    let r = Rim.of(t, x, laps, !arc.is_none())?
+    let k = r.d.len()
+    if arc is .Some(e) {
+        for i in 0..2u64 {
+            let out = if i == 0 { r.d[0].mul(-1.0) } else { r.d[k - 1] }
+            let planes = end_planes(t, e, r.p[if i == 0 { 0 } else { k }], out)?
+            if planes.len() != 1 { fail CutError.EndNotFlat }
+            // Casi de frente a la curva no hay esquina: el borde sigue en otra arista.
+            if std.f64.abs(planes[0].n.dot(out)) < 0.2 { fail CutError.OpenRim }
+            r.ends.push(planes[0].n)
+        }
+    }
+    let open = std.f64.acos(r.c)
+    let reach = if segs == 0 { size } else { size / std.f64.tan(open / 2.0) }
+    r.inner = r.shift(reach, true, t.tol * 0.01)?
+    if r.c < 0.0 { r.outer = r.shift(-r.c * reach, false, t.tol * 0.01)? }
+    let shape = Shape {}
+    let edge_at = P2 { x: 0.0, y: 0.0 }
+    let old = P2 { x: reach, y: 0.0 }
+    let foot = P2 { x: r.c * reach, y: r.rise * reach }
+    shape.go(r, edge_at, old, .Face)
+    let turn_by = 3.141592653589793 - open
+    let steps = most(1.0, std.f64.ceil(turn_by * segs.to_f64() / 6.283185307179586 - 0.000001)).to_u64()
+    let sign: f64 = if r.up() { 1.0 } else { -1.0 }
+    for i in 1..steps + 1 {
+        let a = turn_by * i.to_f64() / steps.to_f64()
+        let next = if i == steps { foot } else { P2 { x: reach - size * std.f64.sin(a), y: sign * size * (1.0 - std.f64.cos(a)) } }
+        shape.go(r, old, next, .Finish)
+        old = next
+    }
+    shape.go(r, foot, edge_at, .Wall)
+    let tool = r.sweep(shape, segs > 0, tag, t.tol * 0.01)?
+    let volume = tool.volume()
+    if !(volume > 0.0) || !covers(t.m, tool, r.n, r.n.dot(r.p[0]), t.tol) { fail CutError.NotClean }
+    for i in 0..k {
+        let w = r.u[i].mul(r.c).add(r.n.mul(r.rise)).cross(r.d[i])
+        if !covers(t.m, tool, w, w.dot(r.p[i]), t.tol) { fail CutError.NotClean }
+    }
+    // Lo mismo que en una arista recta: la herramienta entera dentro de la pieza, o entera fuera si agrega.
+    let out = attempt_closed(t.m, tool, if r.up() { .Join } else { .Cut })?
+    let before = t.m.volume()
+    let moved = if r.up() { out.volume() - before } else { before - out.volume() }
+    if std.f64.abs(moved - volume) > 0.000001 * volume + 0.00000000001 * before { fail CutError.NotClean }
+    out
+}
+
+/// El borde de la cara plana que pasa por la arista `e`, empezando en ella si no la da completa.
+priv fn Topo.around(t: Topo, e: u64) -> (u64, Vec<Lap>, bool) fails { CutError } {
+    let k = t.edges[e]
+    let x = if t.patches[k.a].tag.kind == .Flat { k.a } else { k.b }
+    for ring in t.laps(x)? {
+        let n = ring.len()
+        let mine: u64 = 0
+        let first: u64 = 0
+        for i in 0..n { if ring[i].edge == e { mine += 1; if ring[(i + n - 1) % n].edge != e { first = i } } }
+        if mine == 0 { continue }
+        let out: Vec<Lap> = []
+        for i in 0..n { out.push(ring[(first + i) % n]) }
+        return (x, out, mine == n)
+    }
+    fail CutError.RefMissing
+}
+
+/// Una arista curva: la boca de un agujero o un arco que termina en dos esquinas.
+priv fn finish_round(t: Topo, e: u64, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
+    let (x, ring, whole) = t.around(e)?
+    if whole { return finish_laps(t, x, ring, .None, size, segs, tag)? }
+    let arc: Vec<Lap> = []
+    for l in ring { if l.edge == e { arc.push(l) } }
+    finish_laps(t, x, arc, .Some(t.edges[e]), size, segs, tag)?
+}
+
+/// Si entre las aristas elegidas está todo un borde con curvas, como el de una ranura, lo trabaja de una vez y las marca en `done`.
+priv fn finish_picked(m: Mesh, edges: Vec<EdgePick>, mut done: Vec<bool>, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
+    let t = Topo.of(m)?
+    let at: Vec<u64> = []
+    for i in 0..edges.len() { at.push(if done[i] { t.edges.len() } else { try { t.edge(edges[i])? } catch { _ => t.edges.len() } }) }
+    for e in at {
+        if e == t.edges.len() { continue }
+        let k = t.edges[e]
+        if k.straight || (t.patches[k.a].tag.kind == .Flat) == (t.patches[k.b].tag.kind == .Flat) { continue }
+        let (x, ring, whole) = t.around(e)?
+        if whole { continue }
+        let all = true
+        for l in ring { if !at.contains(l.edge) { all = false; break } }
+        if !all { continue }
+        let out = finish_laps(t, x, ring, .None, size, segs, tag)?
+        for i in 0..at.len() { for l in ring { if l.edge == at[i] { done[i] = true; break } } }
+        return out
+    }
+    m.clone_flat()
+}
+
+/// Marca en `done` las aristas que ya están en el borde de alguna cara de `around`, y devuelve esas caras sin repetir.
+priv fn once(m: Mesh, edges: Vec<EdgePick>, around: Vec<Pick>, mut done: Vec<bool>) -> Vec<Pick> fails { CutError } {
+    let out: Vec<Pick> = []
+    if around.len() == 0 { return out }
+    let t = Topo.of(m)?
+    let seen: Vec<u64> = []
+    for k in around {
+        let x = t.face(k)?
+        if seen.contains(x) { continue }
+        seen.push(x)
+        out.push(k)
+        let ring = t.outline(x)?
+        for i in 0..edges.len() {
+            // Si no se encuentra, lo dice quien la trabaja.
+            let e = try { t.edge(edges[i])? } catch { _ => continue }
+            for l in ring { if l.edge == e { done[i] = true; break } }
+        }
+    }
+    out
+}
+
+/// El borde de afuera de una cara plana, con todas sus esquinas y curvas.
+priv fn finish_outline(m: Mesh, face: Pick, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
+    let t = Topo.of(m)?
+    let x = t.face(face)?
+    finish_laps(t, x, t.outline(x)?, .None, size, segs, tag)?
+}
+
+priv fn Topo.outline(t: Topo, x: u64) -> Vec<Lap> fails { CutError } {
+    if t.patches[x].tag.kind != .Flat { fail CutError.NotFlat }
+    let n = t.patches[x].dir
+    for ring in t.laps(x)? {
+        let o = t.m.pts[ring[0].a.to_u64()]
+        let sum: f64 = 0.0
+        for l in ring { sum += n.dot(t.m.pts[l.a.to_u64()].sub(o).cross(t.m.pts[l.b.to_u64()].sub(o))) }
+        // Los huecos giran al revés.
+        if sum > 0.0 { return ring.clone() }
+    }
+    fail CutError.RefMissing
+}
