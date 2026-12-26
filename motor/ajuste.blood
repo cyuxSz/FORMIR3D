@@ -1,0 +1,106 @@
+/// Cómo quedan dos piezas entre sí: si chocan, dónde y cuánto; si no, qué tan separadas están y en qué punto.
+namespace motor
+
+@derive(Copy, Eq, Show)
+pub enum Fitting {
+    /// Se meten una en otra: cuánto volumen y la caja donde pasa.
+    Clash { volume: f64, lo: V3, hi: V3 }
+    /// Se tocan sin meterse.
+    Touch { at: V3 }
+    /// La menor distancia y el punto de cada una donde ocurre.
+    Gap { size: f64, a: V3, b: V3 }
+    /// Están más lejos que el límite.
+    Far
+}
+
+@derive(Copy) priv struct Slab { a: V3, b: V3, c: V3, lo: V3, hi: V3 }
+
+priv fn slabs(m: Mesh) -> Vec<Slab> {
+    let t: Vec<u32> = []
+    m.triangles(mut t)
+    let out: Vec<Slab> = std.Vec.with_capacity<Slab>(t.len() / 3)
+    for i in 0..t.len() / 3 {
+        let (a, b, c) = (m.pts[t[i * 3].to_u64()], m.pts[t[i * 3 + 1].to_u64()], m.pts[t[i * 3 + 2].to_u64()])
+        out.push(Slab { a, b, c, lo: a.low(b).low(c), hi: a.high(b).high(c) })
+    }
+    out
+}
+
+/// Distancia al cuadrado entre dos cajas; nunca es mayor que la de lo que hay dentro.
+@inline priv fn apart(alo: V3, ahi: V3, blo: V3, bhi: V3) -> f64 {
+    let x = most(0.0, most(alo.x - bhi.x, blo.x - ahi.x))
+    let y = most(0.0, most(alo.y - bhi.y, blo.y - ahi.y))
+    let z = most(0.0, most(alo.z - bhi.z, blo.z - ahi.z))
+    x * x + y * y + z * z
+}
+
+/// El punto del triángulo más cercano a `p`.
+priv fn on_slab(p: V3, t: Slab) -> V3 {
+    let n = t.b.sub(t.a).cross(t.c.sub(t.a))
+    let q = p.sub(n.mul(n.dot(p.sub(t.a)) / n.dot(n)))
+    let within = true
+    for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { if v.sub(u).cross(q.sub(u)).dot(n) < 0.0 { within = false } }
+    if within { return q }
+    let best = on_line(p, t.a, t.b)
+    for r in [on_line(p, t.b, t.c), on_line(p, t.c, t.a)] { if p.sub(r).len() < p.sub(best).len() { best = r } }
+    best
+}
+priv fn on_line(p: V3, a: V3, b: V3) -> V3 {
+    let d = b.sub(a)
+    a.add(d.mul(std.f64.clamp(p.sub(a).dot(d) / d.dot(d), 0.0, 1.0)))
+}
+
+/// Los puntos más cercanos entre dos tramos.
+priv fn line_line(a: V3, b: V3, c: V3, d: V3) -> (V3, V3) {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let w = a.sub(c)
+    let (uu, uv, vv, uw, vw) = (u.dot(u), u.dot(v), v.dot(v), u.dot(w), v.dot(w))
+    let det = uu * vv - uv * uv
+    let s = if det > 0.000000000001 * uu * vv { std.f64.clamp((uv * vw - vv * uw) / det, 0.0, 1.0) } else { 0.0 }
+    // El punto del segundo para ese `s`, y luego el mejor del primero para ese punto.
+    let q = on_line(a.add(u.mul(s)), c, d)
+    let p = on_line(q, a, b)
+    (p, on_line(p, c, d))
+}
+
+/// Compara dos piezas ya puestas en su lugar. Más lejos que `limit` no se busca el punto exacto.
+pub fn fitting(a: Mesh, b: Mesh, limit: f64) -> Fitting fails { CutError } {
+    a.whole()?
+    b.whole()?
+    let (alo, ahi) = a.bounds()
+    let (blo, bhi) = b.bounds()
+    if apart(alo, ahi, blo, bhi) > limit * limit { return .Far }
+    let size = most(ahi.sub(alo).len(), bhi.sub(blo).len())
+    if apart(alo, ahi, blo, bhi) == 0.0 {
+        let (x, y) = (a.clone_flat(), b.clone_flat())
+        x.named(0u32)
+        y.named(0u32)
+        let both = combine(x, y, .Common)?
+        let volume = if both.faces() == 0 { 0.0 } else { both.volume() }
+        // Menos que esto es redondeo entre caras pegadas.
+        if volume > 0.000000001 * size * size * size { let (lo, hi) = both.bounds(); return Fitting.Clash { volume, lo, hi } }
+    }
+    let (p, q) = (slabs(a), slabs(b))
+    let best = limit * limit
+    let hit = false
+    let at = (alo, blo)
+    for s in p {
+        if apart(s.lo, s.hi, blo, bhi) > best { continue }
+        for t in q {
+            if apart(s.lo, s.hi, t.lo, t.hi) > best { continue }
+            let tries: Vec<(V3, V3)> = []
+            for v in [s.a, s.b, s.c] { tries.push((v, on_slab(v, t))) }
+            for v in [t.a, t.b, t.c] { tries.push((on_slab(v, s), v)) }
+            for (u, v) in [(s.a, s.b), (s.b, s.c), (s.c, s.a)] { for (w, x) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { tries.push(line_line(u, v, w, x)) } }
+            for (u, v) in tries {
+                let d = u.sub(v)
+                if d.dot(d) < best || (!hit && d.dot(d) <= best) { best = d.dot(d); hit = true; at = (u, v) }
+            }
+        }
+    }
+    if !hit { return .Far }
+    let (u, v) = at
+    let d = std.f64.sqrt(best)
+    if d <= size * 0.0000001 { Fitting.Touch { at: u } } else { Fitting.Gap { size: d, a: u, b: v } }
+}

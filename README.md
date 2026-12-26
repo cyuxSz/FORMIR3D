@@ -13,6 +13,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas.
 - **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
+- **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
 - **Texto:** en relieve o grabado, con ñ y acentos.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
