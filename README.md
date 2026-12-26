@@ -53,6 +53,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se
 | `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
 | `C` | Pone o quita el corte |
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
+| `Ctrl+N` | Crea un proyecto con una caja; pide dónde guardarlo |
 | `Ctrl+O` | Abre un proyecto |
 | `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
 | `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
