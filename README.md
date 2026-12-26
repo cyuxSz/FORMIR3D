@@ -20,7 +20,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
-- **Juegos y video:** un `.glb` con color y material por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
+- **Juegos y video:** un `.glb` con color, material y textura por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
   o la vuelta completa en imágenes.
 
 ## La ventana
@@ -110,6 +110,7 @@ Python, con el comando `python` disponible.
 ./construir.sh pantalla   # crea ./salida/formir-pantalla, para juegos y video
 ./salida/formir-pantalla ejemplos/etiqueta.formir etiqueta.glb --triangulos 2000
 ./salida/formir-pantalla ejemplos/soporte.formir soporte.glb --lejos 2 --choque   # además, soporte-lejos1.glb y soporte-lejos2.glb
+./salida/formir-pantalla ejemplos/torre.formir torre.glb   # con textura de ladrillo
 ./salida/formir-pantalla ejemplos/etiqueta.formir --giro vuelta --cuadros 120 --tamano 1280x720   # al final da la orden de ffmpeg
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
