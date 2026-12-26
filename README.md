@@ -21,7 +21,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
-- **Archivos:** STL y 3MF en milímetros.
+- **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
 
 ## La ventana
