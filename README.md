@@ -12,6 +12,8 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Cortes:** unir, restar e intersectar piezas.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas.
+- **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
+- **Texto:** en relieve o grabado, con ñ y acentos.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
@@ -114,6 +116,7 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 ## Límites
 
 - El bisel y el redondeo no siguen curvas.
+- El texto no ajusta el espacio entre pares de letras, y algunas con rabillo (Ą, Į) no se pueden usar.
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.
 
