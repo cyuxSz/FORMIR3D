@@ -27,20 +27,18 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   Un acabado lleva `metal`, `aspereza`, `transparencia` y `luz`, de 0 a 1; lo que no dice queda como plástico mate. El de un paso
   reemplaza completo al de su pieza.
 
-## Las primeras cinco partes
+## Qué hace
 
-1. **`.glb` para juegos** (hecha). Un nodo por pieza, color por pieza o por paso, normales suaves y meta de triángulos. Va primero
-   porque alimenta a todo lo demás: Unity (con su paquete glTFast), Godot, Blender, Bitey, Systole y Retina leen este formato.
-2. **La vuelta en imágenes** (hecha). Un cuadro por archivo, siempre igual, y la orden de ffmpeg para el video. Sirve para enseñar una
+1. **`.glb` para juegos**. Un nodo por pieza, color por pieza o por paso, normales suaves y meta de triángulos. Lo
+   leen Unity (con su paquete glTFast), Godot y Blender, entre otros.
+2. **La vuelta en imágenes**. Un cuadro por archivo, siempre igual, y la orden de ffmpeg para el video. Sirve para enseñar una
    pieza sin abrir nada más.
-3. **Versiones de lejos y cuerpos de choque** (hecha). `--lejos 2` guarda dos archivos más, cada uno con dos quintos de los triángulos
+3. **Versiones de lejos y cuerpos de choque**. `--lejos 2` guarda dos archivos más, cada uno con dos quintos de los triángulos
    del anterior. `--choque` agrega cajas y cilindros para la física del juego; salen de los pasos: un cilindro ya se sabe cilindro.
-4. **Materiales** (hecha). Metal, aspereza, transparencia y luz propia por pieza o por paso, solo con lo que glTF 2.0 ya trae, para que
+4. **Materiales**. Metal, aspereza, transparencia y luz propia por pieza o por paso, solo con lo que glTF 2.0 ya trae, para que
    se vean igual en todos lados. La transparencia es sencilla: se ve a través, sin doblar la luz como un vidrio de verdad. Las
    imágenes del giro llevan solo los colores.
-   **Texturas** (hecha). Una imagen de color y otra de relieve, por pieza o por paso, dentro del `.glb`.
-5. **Movimiento.** Bisagras, ruedas y tapas que giran o corren, guardadas como animación en el `.glb` y en los cuadros. Va después de
-   F5, que dice cómo se unen las piezas.
+   **Texturas**. Una imagen de color y otra de relieve, por pieza o por paso, dentro del `.glb`.
 
 ## Cómo se apoya una textura
 
@@ -69,29 +67,6 @@ llamados «Placa choque 1»; en Unity hay que ponerles su `BoxCollider` a mano o
   si así se tapa un hueco grande.
 - Las versiones de lejos van en archivos aparte: la extensión que las junta en uno, `MSFT_lod`, casi nadie la lee. No llevan choques.
 
-Más adelante, formas orgánicas (uniones suaves y subdivisión) como piezas solo de `pantalla`, que nunca se ofrecen para imprimir.
+## De otros
 
-## Qué se escribe y qué se usa de otros
-
-| Necesidad | Quien mejor lo resuelve hoy | Aquí | Por qué |
-|---|---|---|---|
-| Llevar piezas a un juego | FORMIR3D | **Se escribe** | Solo FORMIR3D sabe qué paso hizo cada cara |
-| Menos triángulos, niveles de lejos | Bitey, `simplify` (MIT) | **Se escribe** | El suyo adivina los filos por las normales; aquí se conocen, y la pieza queda cerrada |
-| Cuerpos de choque | Systole, Box2D y su `bbox3d` (MIT) | Se exportan | La física la corre el motor del juego. Para piezas reales ya está MuJoCo |
-| Uniones suaves (SDF) | bloodshot (MIT); Bob, `smooth_add` (MIT) | Después | Sirve para figuras, no para piezas; pierde caras y nombres |
-| Subdivisión | bloodshot, Bob (MIT) | Después | Igual: solo en piezas de `pantalla` |
-| Materiales y texturas | Bob y bloodshot (MIT) | Se escribe lo básico | glTF ya define metal y aspereza; pintar texturas es de otra herramienta |
-| Esqueletos y personajes | Bob, `rig` (MIT); Blender | Se deja fuera | Una bisagra es un giro; un personaje necesita otro editor |
-| Imagen realista | Retina (MIT, pide NVIDIA con trazado de rayos); Bob (MIT, procesador) | Se usa al lado | Los dos leen el `.glb`. Escribir otro trazador no ayuda a diseñar |
-| Video 2D, letras y montaje | bloodshot (MIT; en Windows es experimental) | Se deja fuera | Es un programa de edición completo; de aquí salen sus cuadros |
-| Correr el juego | Bitey o Systole (MIT), Unity, Godot | Se deja fuera | Ya cargan `.glb`, tienen ventana, sonido y controles |
-| Suite tipo Blender | blender-blood (sin licencia, solo macOS) | Se deja fuera | Sin licencia no se copia nada |
-| Mundos hechos con código | blood-world (sin licencia) | Se deja fuera | Es un juego, no una biblioteca. Idea general: una pieza repetida, con pocos triángulos |
-
-**Conclusión:** FORMIR3D no necesita otro motor de juegos ni otro trazador. Le conviene hacer bien el puente, y lo que solo ella sabe.
-
-**LYRK**, el lienzo de diseño de juegos, se puede encontrar aquí en dos puntos: mostrar un `.glb` en una tarjeta, y que su paquete de
-Unity lo copie al proyecto. Bastaría el archivo: ninguna de las dos necesita conocer a la otra.
-
-El código de `pantalla/` es propio. De los demás se leyeron las ideas; si algún día se porta algo, va a `AVISOS.md` con su licencia,
-archivo y commit.
+El código de `pantalla/` es propio. Lo que se tome de otro proyecto va en `AVISOS.md` con su licencia, archivo y commit.
