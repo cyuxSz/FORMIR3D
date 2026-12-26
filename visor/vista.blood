@@ -26,7 +26,7 @@ const MOST: u64 = 2000
 @derive(Copy, Eq, Show)
 pub enum Hand { Turn, Slide, Zoom }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Msg {
     /// `w` y `h` son lo que mide la vista en puntos. `pick`: si se suelta sin arrastrar, elige lo que haya ahí.
     Down { x: f32, y: f32, w: f32, h: f32, hand: Hand, twice: bool, pick: bool }
@@ -50,11 +50,31 @@ pub enum Msg {
     /// Opacidad de la copia elegida o, sin nada elegido, de todas.
     Fade { alpha: f32 }
     Fit
+    /// Guarda la pieza para imprimir o para otro programa.
     Save
+    /// Pide otro proyecto. Si hay cambios sin guardar, antes pregunta.
+    Open
+    /// Guarda el proyecto en su archivo.
+    Keep
+    /// Elige una pieza del proyecto, o uno de sus pasos.
+    Part { n: u64 }
+    Step { n: u64 }
+    /// Lo que se escribió en un campo del paso elegido.
+    Write { n: u64, text: str }
+    Undo
+    Redo
+    Quit
+    /// Respuesta a qué hacer con los cambios: guardarlos o no. `Stay` se queda como estaba.
+    Answer { keep: bool }
+    Stay
     Left
     Right
     Tick
 }
+
+/// Lo que `main` debe hacer, o lo que espera una respuesta.
+@derive(Copy, Eq, Show)
+pub enum Next { None, Open, Quit }
 
 @derive(Copy, Eq)
 pub enum Drag { None, On { hand: Hand, x: f32, y: f32 } }
@@ -94,15 +114,24 @@ pub struct App {
     /// Algo cambió fuera de `on`; el siguiente pulso vuelve a pintar la ventana.
     pub stale: bool = false
     pub save: bool = false
+    /// El proyecto abierto. Sin ninguno se ven las piezas de muestra.
+    pub doc: visor.edicion.Abierto = visor.edicion.Abierto {}
+    /// El proyecto cambió y `main` todavía no lo construye.
+    pub build: bool = false
+    /// Hay que guardar el proyecto.
+    pub keep: bool = false
+    pub next: Next = Next.None
+    /// Qué se iba a hacer cuando se encontraron cambios sin guardar.
+    pub ask: Next = Next.None
     /// Captura sin ventana: Blood manda teclas de prueba, así que no hay controles que las reciban.
     pub still: bool = false
     /// La imagen de la vista donde Blood no recibe texturas externas (Linux). En 0 se usa la externa.
     pub image: ui.ImageId = ui.ImageId { raw: 0u32 }
 }
 
-/// Lo que se pidió al abrir con `--pieza N`, `--vista frente|derecha|arriba`, `--corte x|y|z`, `--copias N`, `--opacidad 10 a 100`, `--procesador` y `--medir`.
-@derive(Copy)
+/// Lo que se pidió al abrir con `--pieza N`, `--vista frente|derecha|arriba`, `--corte x|y|z`, `--copias N`, `--opacidad 10 a 100`, `--procesador`, `--medir` y `--proyecto archivo`.
 pub struct Start {
+    pub open: str = ""
     pub piece: u64 = 17
     pub side: Option<visor.dibujo.Side> = Option.None
     pub cut: Option<u64> = Option.None
@@ -130,8 +159,9 @@ pub fn start(args: Vec<str>) -> Start {
         let cut = args[i] == "--corte"
         let copies = args[i] == "--copias"
         let alpha = args[i] == "--opacidad"
+        let open = args[i] == "--proyecto"
         i += 1
-        if !(piece || side || cut || copies || alpha) || i >= args.len() { continue }
+        if !(piece || side || cut || copies || alpha || open) || i >= args.len() { continue }
         // Lo que sigue es su valor, aunque parezca otra opción.
         if piece { for n in 1..NAMES.len + 1 { if args[i] == "$n" { out.piece = n } } }
         if side {
@@ -139,6 +169,7 @@ pub fn start(args: Vec<str>) -> Start {
             if args[i] == "derecha" { out.side = .Some(.Right) }
             if args[i] == "arriba" { out.side = .Some(.Top) }
         }
+        if open { out.open = args[i].clone() }
         if alpha { for n in 10..101u64 { if args[i] == "$n" { out.alpha = n } } }
         if copies { for n in 1..MOST + 1 { if args[i] == "$n" { out.copies = n } } }
         if cut { for k in 0..3u64 { if args[i] == ["x", "y", "z"][k] { out.cut = .Some(k) } } }
@@ -266,12 +297,37 @@ pub fn update(mut s: App, msg: Msg) {
         }
         .Fit => { s.fit = true; s.dirty = true }
         .Save => { s.save = true }
+        .Open => s.leave(.Open)
+        .Quit => s.leave(.Quit)
+        .Keep => { if s.doc.hay() { s.keep = true } }
+        .Part { n } => s.doc.elegir(n, .None)
+        .Step { n } => { let k = s.doc.pieza; s.doc.elegir(k, .Some(n)) }
+        .Write { n, text } => {
+            let fields = s.doc.campos()
+            if n >= fields.len() { return }
+            let old = s.doc.p.clone()
+            let why = s.doc.escribir(fields[n], text)
+            s.note = if why.len > 0 { "No cambia: $why" } else { "" }
+            if s.doc.p != old { s.build = true }
+        }
+        .Undo => { if s.doc.deshacer() { s.build = true } }
+        .Redo => { if s.doc.rehacer() { s.build = true } }
+        .Answer { keep } => {
+            if s.ask is .None { return }
+            s.next = s.ask
+            s.ask = .None
+            s.keep = keep
+        }
+        .Stay => { s.ask = .None }
         // La vista cambia de tamaño y `main` la vuelve a dibujar.
         .Left => { s.left = !s.left; s.dirty = true }
         .Right => { s.right = !s.right; s.dirty = true }
         .Tick => { s.stale = false }
     }
 }
+
+/// Antes de dejar un proyecto con cambios se pregunta qué hacer con ellos.
+priv fn App.leave(mut s: App, to: Next) { if s.doc.cambiado { s.ask = to } else { s.next = to } }
 
 /// Izquierdo gira, derecho mueve y el central gira, mueve con Mayús o acerca con Ctrl.
 priv fn hand(button: ui.Button, mods: ui.Mods) -> Hand {
@@ -299,10 +355,16 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
     let turns: [(u32, f32, f32); 4] = [(50u32, 0.0, -1.0), (52u32, -1.0, 0.0), (54u32, 1.0, 0.0), (56u32, 0.0, 1.0)]
     for (ch, yaw, pitch) in turns { v.key(.Char { ch }, ui.Mods {}, .Nudge { yaw, pitch }) }
     v.key(.Home, ui.Mods {}, .Fit)
-    v.key(.Escape, ui.Mods {}, .Clear)
+    if s.ask is .None { v.key(.Escape, ui.Mods {}, .Clear) } else { v.key(.Escape, ui.Mods {}, .Stay) }
     v.key(.Char { ch: 46u32 }, ui.Mods {}, .Fit)
     v.key(.Char { ch: 48u32 }, ctrl, .Fit)
-    v.key(.Char { ch: 115u32 }, ctrl, .Save)
+    v.key(.Char { ch: 111u32 }, ctrl, .Open)
+    if s.doc.hay() {
+        v.key(.Char { ch: 115u32 }, ctrl, .Keep)
+        v.key(.Char { ch: 101u32 }, ctrl, .Save)
+        v.key(.Char { ch: 122u32 }, ctrl, .Undo)
+        v.key(.Char { ch: 121u32 }, ctrl, .Redo)
+    } else { v.key(.Char { ch: 115u32 }, ctrl, .Save) }
     v.key(.Char { ch: 99u32 }, ui.Mods {}, .Cut { axis: s.axis })
     v.key(.Char { ch: 67u32 }, ui.Mods {}, .Cut { axis: s.axis })
     // La segunda es la misma letra con Bloq Mayús.
@@ -315,7 +377,7 @@ priv fn keys(s: App, mut v: ui.View<Msg>) {
 priv fn letter(size: f32, face: u8, ink: u32) -> ui.Style { ui.Style { font: ui.Font.sized(size, face), color: .Some(visor.tema.ink(ink)), text_trim: .Cap } }
 
 /// Un botón con su fondo. En una captura queda igual a la vista, pero no recibe teclas.
-priv fn press(mut v: ui.View<Msg>, still: bool, label: str, w: f32, h: f32, back: u32, over: u32, text: ui.Style, msg: Msg) {
+priv fn press(mut v: ui.View<Msg>, still: bool, label: str, w: f32, h: f32, back: u32, over: u32, text: ui.Style, move msg: Msg) {
     let look = ui.Style { bg: .Some(visor.tema.ink(back)), hover_bg: .Some(visor.tema.ink(over)), pressed_bg: .Some(visor.tema.ink(over)), radius: 5.0, ..text }
     if still {
         let box = v.style(ui.Style { bg: look.bg, radius: 5.0 })
@@ -328,7 +390,7 @@ priv fn press(mut v: ui.View<Msg>, still: bool, label: str, w: f32, h: f32, back
 }
 
 /// Un botón con icono, nombre y atajo.
-priv fn tool(mut v: ui.View<Msg>, still: bool, key: str, icon: visor.iconos.Icon, label: str, hint: str, w: f32, main: bool, msg: Msg) {
+priv fn tool(mut v: ui.View<Msg>, still: bool, key: str, icon: visor.iconos.Icon, label: str, hint: str, w: f32, main: bool, move msg: Msg) {
     let h: f32 = if main { 36.0 } else { 30.0 }
     let (back, over, accent, soft) = if main { (visor.tema.YELLOW, visor.tema.YELLOW_DEEP, visor.tema.YELLOW, visor.tema.INK) } else { (visor.tema.PAPER, visor.tema.SOFT, visor.tema.YELLOW, visor.tema.MUTED) }
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
@@ -344,7 +406,7 @@ priv fn tool(mut v: ui.View<Msg>, still: bool, key: str, icon: visor.iconos.Icon
 }
 
 /// Interruptor de un panel lateral, en la barra oscura.
-priv fn switch(mut v: ui.View<Msg>, still: bool, key: str, icon: visor.iconos.Icon, on: bool, about: str, msg: Msg) {
+priv fn switch(mut v: ui.View<Msg>, still: bool, key: str, icon: visor.iconos.Icon, on: bool, about: str, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed(32.0), h: .Fixed(28.0) }) { mut v =>
         press(mut v, still, "", 32.0, 28.0, visor.tema.INK, visor.tema.FRAME_SOFT, ui.Style {}, msg)
         v.describe(if on { ui.CHECKED } else { 0u8 }, about)
@@ -391,16 +453,77 @@ priv fn step_text(step: f32) -> str { if step >= 1.0 { "${(step + 0.5).to_u64()}
 priv fn list(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
     v.col("piezas", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 6.0 } }) { mut v =>
         v.row("cabeza", ui.Box { w: .Fill, h: .Fixed(36.0), pad: .xy(PAD - 6.0, 0.0), align: .Center }) { mut v => heading(mut v, "titulo", "Piezas", 15.0, 24.0) }
-        v.scroll("lista", ui.Box { w: .Fill, h: .Fixed(std.f32.max(z.h - 46.0, 0.0)), gap: 1.0 }) { mut v =>
-            for n in 1..NAMES.len + 1 {
+        // Abajo van los botones del proyecto.
+        let foot: f32 = if s.doc.hay() { 72.0 } else { 36.0 }
+        v.scroll("lista", ui.Box { w: .Fill, h: .Fixed(std.f32.max(z.h - 46.0 - foot, 0.0)), gap: 1.0 }) { mut v =>
+            if s.doc.hay() { parts(s, mut v, z.w - 12.0) } else { for n in 1..NAMES.len + 1 {
                 let mine = n == s.piece
                 let text = ui.Style { pad: .xy(PAD - 4.0, 0.0), ..letter(14.0, if mine { visor.tema.STRONG } else { visor.tema.TEXT }, visor.tema.INK) }
                 v.stack("p$n", ui.Box { w: .Fill, h: .Fixed(ROW) }) { mut v =>
                     press(mut v, s.still, NAMES[n - 1], z.w - 12.0, ROW, if mine { visor.tema.YELLOW } else { visor.tema.PAPER }, if mine { visor.tema.YELLOW } else { visor.tema.SOFT }, text, .Piece { n })
                 }
+            } }
+        }
+        v.spacer("aire", .Fill, .Fixed(4.0))
+        tool(mut v, s.still, "abrir", .Open, "Abrir proyecto…", "Ctrl+O", z.w - 12.0, false, .Open)
+        if s.doc.hay() { tool(mut v, s.still, "conservar", .Save, "Guardar", "Ctrl+S", z.w - 12.0, true, .Keep) }
+    }
+}
+
+/// Las piezas del proyecto; la elegida muestra sus pasos debajo.
+priv fn parts(s: App, mut v: ui.View<Msg>, w: f32) {
+    for n in 0..s.doc.p.piezas.len() {
+        let a = s.doc.p.piezas[n]
+        let open = n == s.doc.pieza
+        entry(mut v, s.still, "a${a.id}", a.nombre, 0.0, w, open && s.doc.paso.is_none(), .Part { n })
+        if !open { continue }
+        for k in 0..a.pasos.len() { entry(mut v, s.still, "s${a.id}-${a.pasos[k].id}", visor.edicion.titulo(a.pasos[k]), 14.0, w, s.doc.paso == .Some(k), .Step { n: k }) }
+    }
+}
+
+priv fn entry(mut v: ui.View<Msg>, still: bool, key: str, label: str, inset: f32, w: f32, mine: bool, move msg: Msg) {
+    let text = ui.Style { pad: ui.Insets { left: PAD - 4.0 + inset, right: 4.0 }, ..letter(14.0, if mine { visor.tema.STRONG } else { visor.tema.TEXT }, visor.tema.INK) }
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(ROW) }) { mut v =>
+        press(mut v, still, label, w, ROW, if mine { visor.tema.YELLOW } else { visor.tema.PAPER }, if mine { visor.tema.YELLOW } else { visor.tema.SOFT }, text, msg.clone())
+    }
+}
+
+/// Las medidas de lo elegido, para escribirlas.
+priv fn fields(s: App, mut v: ui.View<Msg>, w: f32) {
+    let d = s.doc
+    if d.pieza >= d.p.piezas.len() { return }
+    let a = d.p.piezas[d.pieza]
+    let (name, id) = if d.paso is .Some(k) { (visor.edicion.titulo(a.pasos[k]), a.pasos[k].id) } else { ("Lugar de ${a.nombre}", 0) }
+    heading(mut v, "t5", name, 13.0, 34.0)
+    let soft = v.style(letter(14.0, visor.tema.TEXT, visor.tema.MUTED))
+    let box = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.SOFT)), radius: 5.0, pad: .xy(8.0, 0.0), ..letter(14.0, visor.tema.STRONG, visor.tema.INK) })
+    let names = d.campos()
+    for n in 0..names.len() {
+        // El paso va en la clave: el campo de otro paso no hereda el cursor de este.
+        v.row("c${a.id}-$id-${names[n]}", ui.Box { w: .Fixed(w), h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text_box("nombre", names[n], .Fixed(w - 126.0), .Fixed(18.0), soft)
+            if s.still { v.text_box("valor", d.ver(names[n]), .Fixed(90.0), .Fixed(26.0), box) } else {
+                v.field("valor", "${names[n]} de $name, en milímetros", d.ver(names[n]), ui.FieldSpec { w: .Fixed(90.0), h: .Fixed(26.0), style: box }, { move text => .Write { n, text: move text } })
+            }
+            v.text_box("mm", "mm", .Fixed(24.0), .Fixed(18.0), soft)
+        }
+    }
+}
+
+/// Qué hacer con los cambios antes de abrir otro proyecto o cerrar.
+priv fn question(s: App, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.PAPER)), radius: 6.0 })
+    let small = v.style(letter(13.0, visor.tema.TITLE, visor.tema.INK))
+    v.row("pregunta", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 6.0, pad: ui.Insets { left: PAD, right: 6.0 }, style: card }) { mut v =>
+        v.text_box("texto", "Hay cambios sin guardar", .Hug, .Fixed(18.0), small)
+        for (key, label, w, main, msg) in [("si", "Guardar", 72.0f32, true, Msg.Answer { keep: true }), ("no", "Descartar", 84.0, false, Msg.Answer { keep: false }), ("quedarse", "Cancelar", 80.0, false, Msg.Stay)] {
+            v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+                let text = ui.Style { pad: .xy(10.0, 0.0), ..letter(13.0, visor.tema.STRONG, visor.tema.INK) }
+                press(mut v, s.still, label, w, 26.0, if main { visor.tema.YELLOW } else { visor.tema.SOFT }, if main { visor.tema.YELLOW_DEEP } else { visor.tema.RULE }, text, msg.clone())
             }
         }
     }
+    v.on_input { move e => shield(move e) }
 }
 
 /// Un deslizador de 0 a 1. Con el teclado avanza de uno en uno por ciento.
@@ -458,7 +581,7 @@ priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     let clip = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.Look {}.back)), radius: 6.0, clip_children: true })
     v.stack("vista", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: clip }) { mut v =>
         scene(s, mut v, z)
-        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => strips(s, mut v) }
+        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => if !(s.ask is .None) { question(s, mut v) }; strips(s, mut v) }
     }
 }
 
@@ -485,31 +608,58 @@ priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     v.on_input { move e => listen(busy, z.w, z.h, move e) }
 }
 
+/// Lo que mide la pieza, y lo elegido con el ratón.
+priv fn sizes(s: App, mut v: ui.View<Msg>, line: ui.StyleId) {
+    heading(mut v, "t1", "Medidas", 13.0, 34.0)
+    measure(mut v, "x", "Ancho X", mm(s.solid.half.x), .Some(visor.tema.RED))
+    measure(mut v, "y", "Fondo Y", mm(s.solid.half.y), .Some(visor.tema.GREEN))
+    measure(mut v, "z", "Alto Z", mm(s.solid.half.z), .Some(visor.tema.BLUE))
+    measure(mut v, "v", "Volumen", "${std.text.fmt_f64_fixed(s.volume / 1000.0, 2)} cm³", .None)
+    measure(mut v, "n", "Triángulos", grouped(s.solid.triangles() * s.solid.places.len()), .None)
+    v.spacer("a1", .Fill, .Fixed(10.0))
+    v.rect("r1", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+    heading(mut v, "t4", "Medir", 13.0, 34.0)
+    let (one, two) = s.picker.lines(s.solid, s.first, s.second)
+    measure(mut v, "m1", one.name, one.value, .None)
+    measure(mut v, "m2", two.name, two.value, .None)
+    v.spacer("a3", .Fill, .Fixed(10.0))
+    v.rect("r3", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+}
+
+/// Las vistas fijas.
+priv fn looks(s: App, mut v: ui.View<Msg>, w: f32) {
+    heading(mut v, "t2", "Vista", 13.0, 34.0)
+    tool(mut v, s.still, "frente", .Front, "Frente", "1", w, false, .Face { side: .Front })
+    tool(mut v, s.still, "derecha", .Right, "Derecha", "3", w, false, .Face { side: .Right })
+    tool(mut v, s.still, "arriba", .Top, "Arriba", "7", w, false, .Face { side: .Top })
+    tool(mut v, s.still, "completa", .Whole, "Ver completa", "Inicio", w, false, .Fit)
+}
+
 priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
     let w = z.w - PAD * 2.0
     let line = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.RULE)) })
+    if s.doc.hay() {
+        // Los campos ocupan más: lo de arriba se desliza y el botón de exportar no se mueve.
+        v.col("propiedades", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: ui.Insets { left: PAD, right: PAD, top: 4.0, bottom: PAD } }) { mut v =>
+            heading(mut v, "titulo", "Propiedades", 15.0, 36.0)
+            v.rect("r0", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+            v.scroll("todo", ui.Box { w: .Fill, h: .Fixed(std.f32.max(z.h - 101.0, 0.0)) }) { mut v =>
+                fields(s, mut v, w)
+                v.spacer("a4", .Fill, .Fixed(10.0))
+                v.rect("r4", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+                sizes(s, mut v, line)
+                looks(s, mut v, w)
+            }
+            v.spacer("a5", .Fill, .Fixed(12.0))
+            tool(mut v, s.still, "guardar", .Save, "STL, 3MF o GLB…", "Ctrl+E", w, false, .Save)
+        }
+        return
+    }
     v.col("propiedades", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: ui.Insets { left: PAD, right: PAD, top: 4.0, bottom: PAD } }) { mut v =>
         heading(mut v, "titulo", "Propiedades", 15.0, 36.0)
         v.rect("r0", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
-        heading(mut v, "t1", "Medidas", 13.0, 34.0)
-        measure(mut v, "x", "Ancho X", mm(s.solid.half.x), .Some(visor.tema.RED))
-        measure(mut v, "y", "Fondo Y", mm(s.solid.half.y), .Some(visor.tema.GREEN))
-        measure(mut v, "z", "Alto Z", mm(s.solid.half.z), .Some(visor.tema.BLUE))
-        measure(mut v, "v", "Volumen", "${std.text.fmt_f64_fixed(s.volume / 1000.0, 2)} cm³", .None)
-        measure(mut v, "n", "Triángulos", grouped(s.solid.triangles() * s.solid.places.len()), .None)
-        v.spacer("a1", .Fill, .Fixed(10.0))
-        v.rect("r1", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
-        heading(mut v, "t4", "Medir", 13.0, 34.0)
-        let (one, two) = s.picker.lines(s.solid, s.first, s.second)
-        measure(mut v, "m1", one.name, one.value, .None)
-        measure(mut v, "m2", two.name, two.value, .None)
-        v.spacer("a3", .Fill, .Fixed(10.0))
-        v.rect("r3", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
-        heading(mut v, "t2", "Vista", 13.0, 34.0)
-        tool(mut v, s.still, "frente", .Front, "Frente", "1", w, false, .Face { side: .Front })
-        tool(mut v, s.still, "derecha", .Right, "Derecha", "3", w, false, .Face { side: .Right })
-        tool(mut v, s.still, "arriba", .Top, "Arriba", "7", w, false, .Face { side: .Top })
-        tool(mut v, s.still, "completa", .Whole, "Ver completa", "Inicio", w, false, .Fit)
+        sizes(s, mut v, line)
+        looks(s, mut v, w)
         v.spacer("a2", .Fill, .Fixed(10.0))
         v.rect("r2", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
         heading(mut v, "t3", "Exportar", 13.0, 34.0)
@@ -533,7 +683,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
                 visor.iconos.logo(mut v, 28.0)
                 v.text_box("marca", "FORMIR3D", .Hug, .Fixed(24.0), brand)
             }
-            v.text_box("nombre", NAMES[s.piece - 1], .Hug, .Fixed(24.0), name)
+            v.text_box("nombre", if s.doc.hay() { "${s.doc.nombre()}${if s.doc.cambiado { " (sin guardar)" } else { "" }}" } else { NAMES[s.piece - 1].clone() }, .Hug, .Fixed(24.0), name)
             v.space()
             v.row("paneles", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 2.0 }) { mut v =>
                 switch(mut v, s.still, "izq", .LeftPanel, s.left, "Mostrar u ocultar Piezas (T)", .Left)
