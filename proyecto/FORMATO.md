@@ -146,3 +146,25 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 `--medida` cambia una medida o una posición solo en esa salida; el archivo no se toca. El paso se nombra por su nombre o su `id`; si
 dos piezas tienen un paso que se llama igual, escribe antes la pieza: `Tapa/borde.alto=4`. Si algo no sirve, dice en qué paso y
 medida, termina con código 1 y no guarda ningún archivo.
+
+### Comprobar cuánto mide
+
+`--espera` compara lo construido con lo que debe medir. Sirve para una revisión automática o para otro programa:
+
+```sh
+./salida/formir ejemplos/caja.formir --espera Tapa.ancho=60 --espera Tapa.cuerpos=1 --espera piezas=2
+./salida/formir ejemplos/placa.formir placa.stl --espera ancho=60 --espera "volumen=11.8:0.2"
+```
+
+| Medida | Qué es |
+|---|---|
+| `ancho`, `fondo`, `alto` | Lo que ocupa en X, Y y Z, en mm |
+| `volumen` | En cm³ |
+| `cuerpos` | Pedazos separados. Si una pieza debe salir en uno y da 2, algo quedó flotando |
+| `piezas` | Cuántas hay; va sin nombre de pieza |
+
+- Con `Tapa.ancho` se mide esa pieza; con `ancho`, todas juntas en su lugar, o la de `--pieza`.
+- Después del valor puede ir la tolerancia: `80:0.5`. Si se omite es 0.01, y `:0` pide el valor justo.
+- También comprueba que la malla quede cerrada.
+- Si algo no cumple, dice todo lo que falla con lo esperado y lo medido, termina con código 1 y no guarda ningún archivo. Una orden mal escrita
+  termina con código 2.
