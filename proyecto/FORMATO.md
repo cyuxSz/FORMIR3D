@@ -87,9 +87,12 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 ```
 
 - Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
-- Se trabajan aristas rectas entre caras planas, y bordes curvos si dan toda la vuelta a una cara plana y sus paredes van a
-  escuadra. Hazlo después de redondear las esquinas: el contorno las sigue. Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca
-  elige otra.
+- Se trabajan aristas rectas entre caras planas y bordes curvos de una cara plana. Haz los bordes después de redondear las esquinas:
+  el contorno las sigue.
+- Un arco se trabaja solo si termina en esquinas contra caras planas. Si sigue sin esquina en otra arista, como en una ranura, o
+  termina en otra curva, elige todas las aristas de ese borde o, si es el de afuera, su cara en `caras`.
+- El filo que deja un bisel en la boca de un agujero se nombra con el paso del bisel: `["base.arriba", "bisel.curva"]`.
+- Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca elige otra.
 - Se vacía una pieza sin entrantes. Hazlo antes de agregar torres o agujeros.
 
 ## Consejos
