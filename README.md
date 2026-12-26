@@ -10,6 +10,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 
 - **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
 - **Barras:** una barra redonda por los puntos que digas, con esquinas en curva: asas, ganchos y conductos para cables.
+- **Torneados:** perillas, tapones y rodillos desde un perfil de radios y alturas.
 - **Cortes:** unir, restar e intersectar piezas.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
