@@ -35,6 +35,7 @@ uint32_t fg_same(uint64_t h, uint64_t queue) { (void)h; (void)queue; return 0; }
 uint32_t fg_live(void) { return 0; }
 uint32_t fg_ready(uint64_t queue) { (void)queue; snprintf(why, sizeof why, "solo hay Direct3D 12 en Windows"); return 0; }
 uint32_t fg_break(uint64_t h) { (void)h; return 0; }
+void fg_limit(uint64_t h, uint32_t most) { (void)h; (void)most; }
 void fg_close(uint64_t h) { (void)h; }
 
 #else
@@ -79,7 +80,7 @@ typedef struct {
     uint8_t *seats_at;
     uint64_t seats_cap;
     ID3D12Resource *heads, *shards, *tally; // Solo mientras haya algo transparente: último pedazo por píxel, pedazos y cuántos fueron.
-    uint32_t shards_cap, heads_w, heads_h;
+    uint32_t shards_cap, shards_max, heads_w, heads_h;
     ID3D12Resource *mesh;      // Toda la pieza en un solo bloque; `at` dice dónde empieza cada lista.
     uint64_t at[PARTS], mesh_bytes;
     uint32_t corners, edges, turns, flat;
@@ -251,6 +252,7 @@ uint64_t fg_open(uint64_t queue) {
     if (!queue) { snprintf(why, sizeof why, "la ventana no da su cola de Direct3D 12"); return 0; }
     Gpu *g = calloc(1, sizeof *g);
     if (!g) { snprintf(why, sizeof why, "falta memoria"); return 0; }
+    g->shards_max = SHARDS_MAX;
     g->queue = (ID3D12CommandQueue *)(uintptr_t)queue;
     ID3D12CommandQueue_AddRef(g->queue);
     D3D12_DESCRIPTOR_HEAP_DESC views = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1 };
@@ -290,6 +292,9 @@ uint32_t fg_ready(uint64_t queue) {
     DROP(d);
     return !bad(gone, "se perdió la tarjeta gráfica");
 }
+
+// Cambia el tope de pedazos transparentes. Solo para las pruebas.
+void fg_limit(uint64_t h, uint32_t most) { Gpu *g = of(h); if (g) g->shards_max = most; }
 
 // Quita el dispositivo como si fallara la tarjeta. Solo para las pruebas.
 uint32_t fg_break(uint64_t h) {
@@ -425,7 +430,7 @@ static void turn(Gpu *g, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     ID3D12GraphicsCommandList_ResourceBarrier(g->cmd, 1, &b);
 }
 
-// Dibuja la pieza en todos sus lugares con un solo envío por tipo de trazo, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla. `sheet` es `Solid.sheet`.
+// Dibuja la pieza en todos sus lugares con un solo envío por tipo de trazo, espera a la GPU y devuelve la textura (ID3D12Resource), prestada; 0 si algo falla y 1 si hay demasiadas capas transparentes. `sheet` es `Solid.sheet`.
 // La espera permite reutilizar la lista de órdenes y medir; la ventana no la necesita, porque usa la misma cola.
 uint64_t fg_draw(uint64_t handle, uint64_t queue, uint32_t w, uint32_t h, const float *sheet, size_t len, const float *seats, size_t nseats, uint32_t parts) {
     Gpu *g = of(handle);
@@ -505,9 +510,10 @@ again:
         if (bad(ID3D12Resource_Map(g->tally, 0, NULL, (void **)&tally), "no se pudo leer la cuenta de la transparencia")) return 0;
         count = *tally;
         ID3D12Resource_Unmap(g->tally, 0, NULL);
-        // No cupieron todos: se repite con lugar de sobra. Pasado el tope dibuja el procesador, que no pierde ninguno.
+        // Pasado el tope, este cuadro lo dibuja el procesador, que no pierde ninguno. La tarjeta sigue sirviendo para los demás.
+        if (count > g->shards_max) { snprintf(why, sizeof why, "hay demasiadas capas transparentes para la tarjeta gráfica"); return 1; }
+        // No cupieron todos: se repite con lugar de sobra.
         if (count > g->shards_cap) {
-            if (count > SHARDS_MAX) { snprintf(why, sizeof why, "hay demasiadas capas transparentes para la tarjeta gráfica"); return 0; }
             if (!make_glass(g, w, h, count + count / 4)) return 0;
             goto again;
         }
