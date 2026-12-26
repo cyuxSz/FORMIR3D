@@ -20,8 +20,8 @@ priv fn cifra(c: u32) -> str {
     out
 }
 
-/// El material de una tinta, solo con lo que glTF 2.0 ya trae. El nombre dice el acabado: dos materiales distintos no se confunden.
-priv fn material_de(t: Tinta) -> str {
+/// El material de una tinta, solo con lo que glTF 2.0 ya trae. `imagen` y `relieve` son los números de sus texturas en el archivo. El nombre dice el acabado: dos materiales distintos no se confunden.
+priv fn material_de(t: Tinta, archivo: str, imagen: Option<u64>, relieve: Option<u64>) -> str {
     let a = t.acabado
     let luz: Vec<f64> = [lineal(t.color >> 16u32), lineal(t.color >> 8u32), lineal(t.color)]
     let nombre = cifra(t.color)
@@ -30,11 +30,14 @@ priv fn material_de(t: Tinta) -> str {
     let extra = if a.transparencia > 0.0 { ",\"alphaMode\":\"BLEND\"" } else { "" }
     if a.luz > 0.0 { let suya: Vec<f64> = [luz[0] * a.luz, luz[1] * a.luz, luz[2] * a.luz]; extra.push(",\"emissiveFactor\":${std.json.encode(suya)}") }
     luz.push(1.0 - a.transparencia)
-    "{\"name\":\"$nombre\",\"pbrMetallicRoughness\":{\"baseColorFactor\":${std.json.encode(luz)},\"metallicFactor\":${std.json.encode(a.metal)},\"roughnessFactor\":${std.json.encode(a.aspereza)}}$extra}"
+    if archivo.len() > 0 { nombre.push(" $archivo") }
+    if relieve is .Some(k) { extra.push(",\"normalTexture\":{\"index\":$k}") }
+    let foto = if imagen is .Some(k) { ",\"baseColorTexture\":{\"index\":$k}" } else { "" }
+    "{\"name\":${std.json.encode<str>(nombre)},\"pbrMetallicRoughness\":{\"baseColorFactor\":${std.json.encode(luz)},\"metallicFactor\":${std.json.encode(a.metal)},\"roughnessFactor\":${std.json.encode(a.aspereza)}$foto}$extra}"
 }
 
 /// El archivo en partes: los números van en `bin` y cada bloque se anota al escribirse.
-priv struct Obra { bin: Vec<u8> = [], vistas: Vec<str> = [], accesos: Vec<str> = [] }
+priv struct Obra { bin: Vec<u8> = [], vistas: Vec<str> = [], accesos: Vec<str> = [], imagenes: Vec<str> = [], rutas: Vec<str> = [] }
 
 /// Anota lo escrito desde `desde`. `que` completa el acceso: su tipo y, si son posiciones, sus límites. Devuelve su número.
 priv fn Obra.cerrar(mut o: Obra, desde: u64, destino: u64, cuenta: u64, que: str) -> u64 {
@@ -44,6 +47,26 @@ priv fn Obra.cerrar(mut o: Obra, desde: u64, destino: u64, cuenta: u64, que: str
     o.accesos.push("{\"bufferView\":${o.vistas.len() - 1},\"count\":$cuenta,$que}")
     o.accesos.len() - 1
 }
+
+/// Mete la imagen de `ruta` en el archivo, si no estaba, y devuelve su número.
+priv fn Obra.foto(mut o: Obra, e: Escena, ruta: str) -> Option<u64> fails { Falla } {
+    if ruta.len() == 0 { return .None }
+    for k in 0..o.rutas.len() { if o.rutas[k] == ruta { return .Some(k) } }
+    for f in e.fotos {
+        if f.ruta != ruta || f.bytes.len() == 0 { continue }
+        let k = o.imagenes.len()
+        o.vistas.push("{\"buffer\":0,\"byteOffset\":${o.bin.len()},\"byteLength\":${f.bytes.len()}}")
+        o.bin.append_copy(f.bytes)
+        while o.bin.len() % 4 != 0 { o.bin.push(0u8) }
+        o.imagenes.push("{\"name\":${std.json.encode<str>(ruta)},\"mimeType\":\"${f.tipo}\",\"bufferView\":${o.vistas.len() - 1}}")
+        o.rutas.push(ruta.clone())
+        return .Some(k)
+    }
+    fail Falla { por: "$ruta: falta cargar esa imagen" }
+}
+
+/// Dos números en uno, para comparar sitios de la imagen de un golpe.
+priv fn sitio(u: f64, v: f64) -> u64 { (std.f32.to_bits(u.to_f32() + 0.0).to_u64() << 32u64) | std.f32.to_bits(v.to_f32() + 0.0).to_u64() }
 
 priv fn trio(v: [f32; 3]) -> str { let xyz: Vec<f32> = [v[0], v[1], v[2]]; std.json.encode(xyz) }
 
@@ -84,15 +107,34 @@ pub fn Escena.glb(e: Escena, m: Ligera, chocar: bool = false) -> Vec<u8> fails {
         let puntos: Vec<u32> = []
         let normales: Vec<u32> = []
         let ids = std.Map.new<u64, u32>()
+        // Dónde cae cada vértice en la imagen. El mismo punto con la misma luz puede caer en dos sitios: `otro` lleva al siguiente.
+        let sitios: Vec<u64> = []
+        let otro: Vec<u32> = []
+        let con_foto = false
         let indices: Vec<Vec<u32>> = []
         for _ in e.tintas { indices.push([]) }
         for t in 0..m.triangulos() {
             if m.piezas[t].to_u64() != i { continue }
-            for k in t * 3..t * 3 + 3 {
+            let aqui: [u64; 3] = [0, 0, 0]
+            if e.tintas[m.tintas[t].to_u64()].textura is .Some(x) {
+                let (ancho, alto) = e.paso_de(x)
+                let p: [motor.V3; 3] = [m.puntos[m.esquinas[t * 3].to_u64()], m.puntos[m.esquinas[t * 3 + 1].to_u64()], m.puntos[m.esquinas[t * 3 + 2].to_u64()]]
+                let q = e.cosas[i].apoyo(m.caras[t].to_u64(), p)
+                // En glTF la imagen empieza arriba a la izquierda.
+                for h in 0..3u64 { let (u, v) = q[h]; aqui[h] = sitio(u / ancho, -v / alto) }
+                con_foto = true
+            }
+            for h in 0..3u64 {
+                let k = t * 3 + h
                 let clave = (m.esquinas[k].to_u64() << 32u64) | m.luces[k].to_u64()
-                let id = puntos.len().to_u32()
-                if ids.lookup(clave) is .Some(ya) { id = ya } else {
+                let primero = if ids.lookup(clave) is .Some(ya) { ya } else { NADIE }
+                let id = primero
+                while id != NADIE && sitios[id.to_u64()] != aqui[h] { id = otro[id.to_u64()] }
+                if id == NADIE {
+                    id = puntos.len().to_u32()
                     ids.insert(clave, id)
+                    otro.push(primero)
+                    sitios.push(aqui[h])
                     puntos.push(m.esquinas[k])
                     normales.push(m.luces[k])
                 }
@@ -120,6 +162,12 @@ pub fn Escena.glb(e: Escena, m: Ligera, chocar: bool = false) -> Vec<u8> fails {
             for x in [v.x, v.z, -v.y] { o.bin.push_u32_le(std.f32.to_bits(x.to_f32() + 0.0)) }
         }
         let normal = o.cerrar(desde, 34962, normales.len(), "\"componentType\":5126,\"type\":\"VEC3\"")
+        let foto = ""
+        if con_foto {
+            desde = o.bin.len()
+            for x in sitios { o.bin.push_u32_le((x >> 32u64).to_u32()); o.bin.push_u32_le((x & 4294967295).to_u32()) }
+            foto = ",\"TEXCOORD_0\":${o.cerrar(desde, 34962, sitios.len(), "\"componentType\":5126,\"type\":\"VEC2\"")}"
+        }
         // Con 65,535 vértices o menos bastan dos bytes por índice: el último número está reservado.
         let corto = puntos.len() <= 65535
         let partes: Vec<str> = []
@@ -127,12 +175,15 @@ pub fn Escena.glb(e: Escena, m: Ligera, chocar: bool = false) -> Vec<u8> fails {
             if indices[c].len() == 0 { continue }
             if material[c] == NADIE {
                 material[c] = materiales.len().to_u32()
-                materiales.push(material_de(e.tintas[c]))
+                let x = if e.tintas[c].textura is .Some(k) { e.texturas[k.to_u64()].clone() } else { Textura {} }
+                let imagen = o.foto(e, x.imagen)?
+                let relieve = o.foto(e, x.relieve)?
+                materiales.push(material_de(e.tintas[c], if x.imagen.len() > 0 { x.imagen } else { x.relieve }, imagen, relieve))
             }
             desde = o.bin.len()
             for id in indices[c] { if corto { o.bin.push_u16_le(id.to_u16()) } else { o.bin.push_u32_le(id) } }
             let orden = o.cerrar(desde, 34963, indices[c].len(), "\"componentType\":${if corto { 5123u64 } else { 5125u64 }},\"type\":\"SCALAR\"")
-            partes.push("{\"attributes\":{\"POSITION\":$posicion,\"NORMAL\":$normal},\"indices\":$orden,\"material\":${material[c]}}")
+            partes.push("{\"attributes\":{\"POSITION\":$posicion,\"NORMAL\":$normal${if e.tintas[c].textura.is_some() { foto.clone() } else { "" }}},\"indices\":$orden,\"material\":${material[c]}}")
         }
         let nombre = std.json.encode<str>(e.cosas[i].nombre)
         mallas.push("{\"name\":$nombre,\"primitives\":[${std.text.join(partes, ",")}]}")
@@ -152,7 +203,14 @@ pub fn Escena.glb(e: Escena, m: Ligera, chocar: bool = false) -> Vec<u8> fails {
     }
     if nodos.len() == 0 { fail Falla { por: "no hay nada que guardar" } }
     let extra = if formas.len() > 0 { "\"extensionsUsed\":[\"OMI_physics_shape\",\"OMI_physics_body\"],\"extensions\":{\"OMI_physics_shape\":{\"shapes\":[${std.text.join(formas, ",")}]}}," } else { "" }
-    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"FORMIR3D\"},$extra\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(raices, ",")}]}],\"nodes\":[${std.text.join(nodos, ",")}],\"meshes\":[${std.text.join(mallas, ",")}],\"materials\":[${std.text.join(materiales, ",")}],\"buffers\":[{\"byteLength\":${o.bin.len()}}],\"bufferViews\":[${std.text.join(o.vistas, ",")}],\"accessors\":[${std.text.join(o.accesos, ",")}]}"
+    let fotos = ""
+    if o.imagenes.len() > 0 {
+        let usos: Vec<str> = []
+        for k in 0..o.imagenes.len() { usos.push("{\"sampler\":0,\"source\":$k}") }
+        // Se repiten en los dos sentidos, y de lejos se promedian para que no parpadeen.
+        fotos = "\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],\"textures\":[${std.text.join(usos, ",")}],\"images\":[${std.text.join(o.imagenes, ",")}],"
+    }
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"FORMIR3D\"},$extra\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(raices, ",")}]}],\"nodes\":[${std.text.join(nodos, ",")}],\"meshes\":[${std.text.join(mallas, ",")}],\"materials\":[${std.text.join(materiales, ",")}],$fotos\"buffers\":[{\"byteLength\":${o.bin.len()}}],\"bufferViews\":[${std.text.join(o.vistas, ",")}],\"accessors\":[${std.text.join(o.accesos, ",")}]}"
     let texto = std.bytes.of_str(json)
     let relleno = (texto.len() + 3) / 4 * 4
     let total = 28 + relleno + o.bin.len()
