@@ -133,23 +133,10 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 - Dos cuerpos que se unen deben compartir volumen, no solo tocarse.
 - Un campo mal escrito se rechaza y se dice cuál fue, para que un error de dedo no pase en silencio.
 
-## Construirlo sin ventana
+## Comprobar cuánto mide
 
-```sh
-./construir.sh orden                                   # crea ./salida/formir
-./salida/formir ejemplos/placa.formir                  # revisa y dice cuánto mide
-./salida/formir ejemplos/placa.formir placa.stl placa.png
-./salida/formir ejemplos/caja.formir tapa.3mf --pieza Tapa
-./salida/formir ejemplos/placa.formir ancha.glb --medida base.ancho=80 --medida "agujero derecho.diametro=8"
-```
-
-`--medida` cambia una medida o una posición solo en esa salida; el archivo no se toca. El paso se nombra por su nombre o su `id`; si
-dos piezas tienen un paso que se llama igual, escribe antes la pieza: `Tapa/borde.alto=4`. Si algo no sirve, dice en qué paso y
-medida, termina con código 1 y no guarda ningún archivo.
-
-### Comprobar cuánto mide
-
-`--espera` compara lo construido con lo que debe medir. Sirve para una revisión automática o para otro programa:
+`--espera` compara lo construido con lo que debe medir. Sirve para una revisión automática o para otro programa. Abajo
+dice cómo crear `formir`.
 
 ```sh
 ./salida/formir ejemplos/caja.formir --espera Tapa.ancho=60 --espera Tapa.cuerpos=1 --espera piezas=2
@@ -168,3 +155,17 @@ medida, termina con código 1 y no guarda ningún archivo.
 - También comprueba que la malla quede cerrada.
 - Si algo no cumple, dice todo lo que falla con lo esperado y lo medido, termina con código 1 y no guarda ningún archivo. Una orden mal escrita
   termina con código 2.
+
+## Construirlo sin ventana
+
+```sh
+./construir.sh orden                                   # crea ./salida/formir
+./salida/formir ejemplos/placa.formir                  # revisa y dice cuánto mide
+./salida/formir ejemplos/placa.formir placa.stl placa.png
+./salida/formir ejemplos/caja.formir tapa.3mf --pieza Tapa
+./salida/formir ejemplos/placa.formir ancha.glb --medida base.ancho=80 --medida "agujero derecho.diametro=8"
+```
+
+`--medida` cambia una medida o una posición solo en esa salida; el archivo no se toca. El paso se nombra por su nombre o su `id`; si
+dos piezas tienen un paso que se llama igual, escribe antes la pieza: `Tapa/borde.alto=4`. Si algo no sirve, dice en qué paso y
+medida, termina con código 1 y no guarda ningún archivo.
