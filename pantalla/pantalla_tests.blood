@@ -1,0 +1,322 @@
+/// El `.glb` se lee de vuelta y se revisa regla por regla contra la especificación de glTF 2.0.
+namespace pantalla_tests
+
+@derive(std.Json) priv struct Bloque { @std.Json(rename: "byteLength") largo: u64 }
+@derive(std.Json) priv struct Vista { buffer: u64, @std.Json(rename: "byteOffset") desde: u64, @std.Json(rename: "byteLength") largo: u64, target: u64 }
+@derive(std.Json) priv struct Acceso { @std.Json(rename: "bufferView") vista: u64, @std.Json(rename: "componentType") numero: u64, count: u64, @std.Json(rename: "type") forma: str, min: Vec<f32> = [], max: Vec<f32> = [] }
+@derive(std.Json) priv struct Atributos { @std.Json(rename: "POSITION") posicion: u64, @std.Json(rename: "NORMAL") normal: u64 }
+@derive(std.Json) priv struct Parte { attributes: Atributos, indices: u64, material: u64 }
+@derive(std.Json) priv struct Malla { name: str, primitives: Vec<Parte> }
+@derive(std.Json) priv struct Nodo { name: str, mesh: u64, translation: Vec<f32> }
+@derive(std.Json) priv struct Mundo { nodes: Vec<u64> }
+@derive(std.Json) priv struct Acabado { @std.Json(rename: "baseColorFactor") color: Vec<f64>, @std.Json(rename: "metallicFactor") metal: f64, @std.Json(rename: "roughnessFactor") aspero: f64 }
+@derive(std.Json) priv struct Material { name: str, @std.Json(rename: "pbrMetallicRoughness") acabado: Acabado }
+@derive(std.Json) priv struct Autor { version: str }
+@derive(std.Json) priv struct Gltf {
+    asset: Autor, scene: u64, scenes: Vec<Mundo>, nodes: Vec<Nodo>, meshes: Vec<Malla>, materials: Vec<Material>
+    buffers: Vec<Bloque>, @std.Json(rename: "bufferViews") vistas: Vec<Vista>, accessors: Vec<Acceso>
+}
+
+/// Un triángulo leído del archivo, en metros y en el lugar de su pieza.
+priv struct Tri { p: [motor.V3; 3], n: [motor.V3; 3], pieza: u64, material: u64 }
+priv struct Leido { doc: Gltf, tris: Vec<Tri> }
+
+priv fn u32_en(b: Vec<u8>, i: u64) -> u64 { std.bytes.load_u32_le(b.view_of(), i).to_u64() }
+priv fn v3_en(b: Vec<u8>, i: u64) -> motor.V3 {
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3u64 { v[k] = std.f32.from_bits(std.bytes.load_u32_le(b.view_of(), i + k * 4)).to_f64() }
+    motor.v3(v[0], v[1], v[2])
+}
+
+/// Lee el archivo y falla si algo no cumple con glTF 2.0.
+priv fn leer(b: Vec<u8>) -> Leido needs { std.r#test.Asserts } fails { std.json.Bad } {
+    // Encabezado y los dos bloques: JSON con espacios al final y BIN, los dos en múltiplos de cuatro.
+    assert b.len() % 4 == 0 && u32_en(b, 0) == 0x46546c67 && u32_en(b, 4) == 2 && u32_en(b, 8) == b.len()
+    let fin = 20 + u32_en(b, 12)
+    assert u32_en(b, 12) % 4 == 0 && u32_en(b, 16) == 0x4e4f534a && fin + 8 <= b.len()
+    assert b[20] == 123u8 && u32_en(b, fin + 4) == 0x004e4942
+    let datos = fin + 8
+    let largo = u32_en(b, fin)
+    assert largo % 4 == 0 && datos + largo == b.len()
+    let doc = std.json.decode_bytes<Gltf>(b.view_of()[20..fin])?
+    assert doc.asset.version == "2.0" && doc.scene == 0 && doc.scenes.len() == 1
+    assert doc.buffers.len() == 1 && doc.buffers[0].largo <= largo && largo - doc.buffers[0].largo <= 3
+    // Cada bloque cabe, no pisa al anterior y empieza alineado.
+    let libre: u64 = 0
+    for v in doc.vistas {
+        assert v.buffer == 0 && v.largo > 0 && v.desde >= libre && v.desde % 4 == 0 && v.desde + v.largo <= doc.buffers[0].largo
+        assert v.target == 34962 || v.target == 34963
+        libre = v.desde + v.largo
+    }
+    for a in doc.accessors {
+        assert a.vista < doc.vistas.len() && a.count > 0
+        let cada: u64 = if a.numero == 5126 { 12 } else if a.numero == 5125 { 4 } else { 2 }
+        assert (a.numero == 5126 && a.forma == "VEC3") || ((a.numero == 5125 || a.numero == 5123) && a.forma == "SCALAR")
+        assert doc.vistas[a.vista].largo == a.count * cada && (doc.vistas[a.vista].target == 34962) == (a.numero == 5126)
+    }
+    for m in doc.materials {
+        assert m.acabado.color.len() == 4 && m.acabado.metal >= 0.0 && m.acabado.metal <= 1.0 && m.acabado.aspero >= 0.0 && m.acabado.aspero <= 1.0
+        for c in m.acabado.color { assert c >= 0.0 && c <= 1.0 }
+    }
+    let usados = std.Vec.filled<bool>(doc.nodes.len(), false)
+    for n in doc.scenes[0].nodes { assert n < doc.nodes.len() && !usados[n]; usados[n] = true }
+    for u in usados { assert u }
+    let tris: Vec<Tri> = []
+    for i in 0..doc.nodes.len() {
+        assert doc.nodes[i].mesh < doc.meshes.len() && doc.nodes[i].translation.len() == 3
+        let t = doc.nodes[i].translation
+        let lugar = motor.v3(t[0].to_f64(), t[1].to_f64(), t[2].to_f64())
+        assert doc.meshes[doc.nodes[i].mesh].primitives.len() > 0
+        for parte in doc.meshes[doc.nodes[i].mesh].primitives {
+            assert parte.attributes.posicion < doc.accessors.len() && parte.attributes.normal < doc.accessors.len()
+            assert parte.indices < doc.accessors.len() && parte.material < doc.materials.len()
+            let p = doc.accessors[parte.attributes.posicion]
+            let n = doc.accessors[parte.attributes.normal]
+            let x = doc.accessors[parte.indices]
+            assert p.numero == 5126 && n.numero == 5126 && p.count == n.count && x.numero != 5126 && x.count % 3 == 0
+            let ap = datos + doc.vistas[p.vista].desde
+            let an = datos + doc.vistas[n.vista].desde
+            let ax = datos + doc.vistas[x.vista].desde
+            // Los límites son obligatorios y exactos.
+            let lo = v3_en(b, ap)
+            let hi = lo
+            for k in 0..p.count {
+                let q = v3_en(b, ap + k * 12)
+                assert std.f64.is_finite(q.x + q.y + q.z) && std.f64.abs(v3_en(b, an + k * 12).len() - 1.0) < 0.00001
+                lo = lo.low(q)
+                hi = hi.high(q)
+            }
+            assert p.min.len() == 3 && p.max.len() == 3
+            assert lo == motor.v3(p.min[0].to_f64(), p.min[1].to_f64(), p.min[2].to_f64())
+            assert hi == motor.v3(p.max[0].to_f64(), p.max[1].to_f64(), p.max[2].to_f64())
+            for k in 0..x.count / 3 {
+                let tri = Tri { p: [lo, lo, lo], n: [lo, lo, lo], pieza: i, material: parte.material }
+                let ids: [u64; 3] = [0, 0, 0]
+                for h in 0..3u64 {
+                    let id = if x.numero == 5123 { b[ax + (k * 3 + h) * 2].to_u64() + b[ax + (k * 3 + h) * 2 + 1].to_u64() * 256 } else { u32_en(b, ax + (k * 3 + h) * 4) }
+                    // El número más alto de cada tipo corta la tira: no puede ser un vértice.
+                    assert id < p.count && !(x.numero == 5123 && id == 65535)
+                    ids[h] = id
+                    tri.p[h] = v3_en(b, ap + id * 12).add(lugar)
+                    tri.n[h] = v3_en(b, an + id * 12)
+                }
+                assert ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[0]
+                tris.push(tri)
+            }
+        }
+    }
+    Leido { doc, tris }
+}
+
+/// Volumen en milímetros cúbicos de lo leído.
+priv fn volumen(l: Leido) -> f64 {
+    let v: f64 = 0.0
+    for t in l.tris { v += t.p[0].dot(t.p[1].cross(t.p[2])) }
+    v / 6.0 * 1.0e9
+}
+
+/// Cada lado de un triángulo tiene justo otro en sentido contrario.
+priv fn cerrada(m: pantalla.Ligera) -> bool {
+    let cuenta = std.Map.new<u64, i64>()
+    for t in 0..m.triangulos() {
+        for k in 0..3u64 {
+            let a = m.esquinas[t * 3 + k].to_u64()
+            let b = m.esquinas[t * 3 + (k + 1) % 3].to_u64()
+            if a == b { return false }
+            let clave = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+            let va = if cuenta.lookup(clave) is .Some(n) { n } else { 0i64 }
+            cuenta.insert(clave, va + (if a < b { 1i64 } else { -1i64 }))
+        }
+    }
+    for (_, n) in cuenta.entries() { if n != 0i64 { return false } }
+    true
+}
+
+priv fn sola(m: motor.Mesh) -> pantalla.Escena {
+    let tintas = std.Vec.filled<u32>(m.faces(), 0u32)
+    pantalla.Escena { cosas: [pantalla.Cosa { nombre: "Pieza", malla: m.clone_flat(), lugar: motor.v3(0.0, 0.0, 0.0), tintas }], colores: [0x2b6fd6u32] }
+}
+
+const PLACA: str = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Placa «ñ»\",\"pasos\":[{\"nombre\":\"base\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}},{\"nombre\":\"agujero\",\"tipo\":\"cilindro\",\"modo\":\"quitar\",\"medidas\":{\"diametro\":6,\"alto\":7},\"x\":20,\"z\":-1}]},{\"nombre\":\"Taco\",\"x\":100,\"y\":20,\"z\":3,\"pasos\":[{\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":10,\"alto\":4}}]}]}"
+const TINTES: str = "{\"colores\":{\"Placa «ñ»\":\"#FFffff\",\"Placa «ñ»/agujero\":\"#ff0000\"}}"
+
+test "sin meta, las 17 piezas salen válidas, cerradas y con la misma forma" {
+    for n in 1..motor.PIECES + motor.SAMPLES + 1 {
+        let m = if n > motor.PIECES { motor.sample(n - motor.PIECES)? } else { motor.piece(n)? }
+        let e = sola(m)
+        let todos: Vec<u32> = []
+        m.triangles(mut todos)
+        let g = e.ligera()?
+        assert cerrada(g) && g.triangulos() <= todos.len() / 3
+        let l = leer(e.glb(g)?)?
+        assert l.tris.len() == g.triangulos()
+        assert std.f64.abs(volumen(l) / m.volume() - 1.0) < 0.0001
+    }
+}
+
+test "con una meta quedan esos triángulos o menos, sin abrir la pieza ni voltear una cara" {
+    for n in 1..motor.PIECES + motor.SAMPLES + 1 {
+        let m = if n > motor.PIECES { motor.sample(n - motor.PIECES)? } else { motor.piece(n)? }
+        let e = sola(m)
+        let meta = e.ligera()?.triangulos() / 2
+        let g = e.ligera(.Some(meta))?
+        assert cerrada(g)
+        let l = leer(e.glb(g)?)?
+        for t in l.tris {
+            let cara = t.p[1].sub(t.p[0]).cross(t.p[2].sub(t.p[0]))
+            if cara.len() > 1.0e-13 { for k in 0..3u64 { assert cara.unit().dot(t.n[k]) > 0.2 } }
+        }
+        assert std.f64.abs(volumen(l) / m.volume() - 1.0) < 0.1
+    }
+}
+
+test "un cilindro se ve liso aunque le queden pocos lados, y sus tapas quedan planas" {
+    let e = sola(motor.cylinder(5.0, 10.0, 64))
+    let g = e.ligera(.Some(60))?
+    assert g.triangulos() == 60 && cerrada(g)
+    let l = leer(e.glb(g)?)?
+    for t in l.tris {
+        for k in 0..3u64 {
+            // En el archivo Y va hacia arriba.
+            let lado = motor.v3(t.p[k].x, 0.0, t.p[k].z).unit()
+            if std.f64.abs(t.n[0].y) > 0.5 { assert std.f64.abs(t.n[k].y) > 0.999999 } else { assert t.n[k].dot(lado) > 0.99999 }
+        }
+    }
+}
+
+test "una caja conserva sus esquinas vivas" {
+    let l = leer(sola(motor.box(10.0, 20.0, 30.0, motor.v3(0.0, 0.0, 0.0))).glb(sola(motor.box(10.0, 20.0, 30.0, motor.v3(0.0, 0.0, 0.0))).ligera(.Some(4))?)?)?
+    assert l.tris.len() == 12 && l.doc.accessors[0].count == 24
+}
+
+test "un redondeo sigue a la cara plana de la que nace" {
+    let m = motor.sample(5)?
+    let g = pantalla.Ligera.de(m, std.Vec.filled<u32>(m.faces(), 0u32), 0u32)
+    // Los lados son planos: en la orilla del redondeo la normal es exactamente la de la cara, o la de la curva.
+    let iguales: u64 = 0
+    for i in 0..g.normales.len() { let n = g.normales[i]; if n == motor.v3(1.0, 0.0, 0.0) { iguales += 1 } }
+    assert iguales > 1
+}
+
+test "cada pieza lleva su nombre, su lugar y sus colores" {
+    let p = proyecto.de_texto(PLACA)?
+    p.poner(pantalla.MODULO, TINTES)?
+    let e = pantalla.Escena.de(p)?
+    let l = leer(e.glb(e.ligera()?)?)?
+    assert l.doc.nodes.len() == 2 && l.doc.nodes[0].name == "Placa «ñ»" && l.doc.nodes[1].name == "Taco"
+    // De milímetros con Z arriba a metros con Y arriba.
+    let t = l.doc.nodes[1].translation
+    assert t[0] == 0.1f32 && t[1] == 0.003f32 && t[2] == -0.02f32
+    assert l.doc.materials.len() == 3 && l.doc.materials[0].name == "#ffffff" && l.doc.materials[1].name == "#ff0000"
+    assert l.doc.materials[0].acabado.color[1] == 1.0 && l.doc.materials[1].acabado.color[0] == 1.0 && l.doc.materials[1].acabado.color[2] == 0.0
+    // Solo la pared del agujero es roja.
+    let rojos: u64 = 0
+    for x in l.tris {
+        if x.material != 1 { continue }
+        rojos += 1
+        for q in x.p { assert std.f64.abs(motor.v3(q.x - 0.02, 0.0, q.z).len() - 0.003) < 0.000001 }
+    }
+    assert rojos == 128
+    // Un azul medio se pasa a luz lineal.
+    let azul = l.doc.materials[2].acabado.color
+    assert azul[3] == 1.0 && azul[0] < 0.7
+}
+
+test "un cambio de color sobre una curva no se corre al quitar triángulos" {
+    let m = motor.cylinder(5.0, 10.0, 64)
+    let e = sola(m)
+    e.colores.push(0xff0000u32)
+    // Media pared de cada color.
+    for f in 0..m.faces() { if m.tags[f].kind == .Round && m.normal(f).x > 0.0 { e.cosas[0].tintas[f] = 1u32 } }
+    let g = e.ligera(.Some(40))?
+    assert cerrada(g) && g.triangulos() <= 40
+    for t in 0..g.triangulos() {
+        if g.tintas[t] != 1u32 { continue }
+        for k in 0..3u64 { assert g.puntos[g.esquinas[t * 3 + k].to_u64()].x > -0.3 }
+    }
+}
+
+test "el proyecto y lo que se imprime no cambian" {
+    let p = proyecto.de_texto(PLACA)?
+    let antes = p.malla()?
+    let texto = p.a_texto()
+    let e = pantalla.Escena.de(p)?
+    let exacta = e.cosas[0].malla.to_stl()?
+    let uno = e.glb(e.ligera(.Some(40))?)?
+    let _ = pantalla.Estudio.de(e)
+    assert e.cosas[0].malla.to_stl()? == exacta && p.a_texto() == texto
+    assert p.malla()?.to_stl()? == antes.to_stl()? && p.malla()?.to_3mf()? == antes.to_3mf()?
+    // Los colores tampoco tocan la pieza: con ellos se imprimen los mismos bytes.
+    p.poner(pantalla.MODULO, TINTES)?
+    assert p.malla()?.to_stl()? == antes.to_stl()? && p.malla()?.to_3mf()? == antes.to_3mf()? && p.malla()?.to_glb()? == antes.to_glb()?
+    // Y lo mismo da siempre lo mismo.
+    assert uno == e.glb(e.ligera(.Some(40))?)?
+}
+
+test "un color mal escrito o de una pieza que no está se dice" {
+    for (datos, por) in [
+        ("{\"colores\":{\"Placa «ñ»\":\"rojo\"}}", "«rojo» no es un color; escribe seis cifras después de #, por ejemplo #ffcb2e"),
+        ("{\"colores\":{\"Tapa\":\"#ff0000\"}}", "«pantalla» da color a «Tapa», y no hay una pieza ni un paso que se llame así"),
+    ] {
+        let p = proyecto.de_texto(PLACA)?
+        p.poner(pantalla.MODULO, datos)?
+        assert try { let _ = pantalla.Escena.de(p)?; false } catch { f => f.por == por }
+    }
+    let p = proyecto.de_texto(PLACA)?
+    p.poner(pantalla.MODULO, "{\"color\":1}")?
+    assert try { let _ = pantalla.Escena.de(p)?; false } catch { f => f.por.starts_with("los datos de «pantalla» no se entienden") }
+}
+
+test "cada cuadro depende solo de su número" {
+    provide { std.tasks.PoolTasks } {
+        let p = proyecto.de_texto(PLACA)?
+        p.poner(pantalla.MODULO, TINTES)?
+        let s = pantalla.Estudio.de(pantalla.Escena.de(p)?)
+        let g = pantalla.Giro { ancho: 160, alto: 90, cuadros: 8 }
+        let tres = s.cuadro(g, 3)
+        let cero = s.cuadro(g, 0)
+        assert tres.len() == 160 * 90 * 4 && tres != cero && s.cuadro(g, 3) == tres
+        // Con el doble de cuadros, los pares son los mismos; y la vuelta termina donde empezó.
+        assert s.cuadro(pantalla.Giro { cuadros: 16, ..g }, 6) == tres && s.cuadro(g, 8) == cero
+        // Se ven los tres colores: blanco, rojo y el azul o amarillo de serie del taco.
+        let rojo = false
+        let blanco = false
+        let taco = false
+        for i in 0..160 * 90u64 {
+            let r = cero[i * 4]
+            let v = cero[i * 4 + 1]
+            let a = cero[i * 4 + 2]
+            if r > 60u8 && v < 40u8 && a < 40u8 { rojo = true }
+            if r > 200u8 && v > 200u8 && a > 200u8 { blanco = true }
+            if r > 150u8 && v > 100u8 && a < 90u8 { taco = true }
+        }
+        assert rojo && blanco && taco
+    }
+}
+
+priv fn va(args: Vec<str>) -> pantalla.Salida needs { std.sys.Fs, std.tasks.Tasks } { pantalla.correr(args, "letras") }
+
+test "la orden guarda el .glb o los cuadros y dice cómo hacer el video" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(PLACA))?
+        let s = va(["a.formir", "a.glb", "--triangulos", "100"])
+        assert s.codigo == 0u8 && s.texto.starts_with("Guardado a.glb: 2 piezas, ")
+        assert leer(std.sys.Fs.read("a.glb")?)?.tris.len() <= 100
+        assert va(["a.formir", "b.glb", "--triangulos", "4"]).texto.contains("Pediste 4, pero con menos de ")
+        let g = va(["a.formir", "--giro", "vuelta", "--cuadros", "3", "--tamano", "64x48"])
+        assert g.codigo == 0u8 && g.texto.contains("ffmpeg -framerate 30 -i \"vuelta/cuadro-%04d.png\" -frames:v 3 ")
+        assert std.sys.Fs.exists("vuelta/cuadro-0002.png")? && !std.sys.Fs.exists("vuelta/cuadro-0003.png")?
+        assert std.sys.Fs.read("a.formir")? == std.bytes.of_str(PLACA)
+    }
+}
+
+test "si la orden no se entiende lo dice y no deja nada" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(PLACA))?
+        assert va([]).codigo == 2u8 && va(["a.formir"]).codigo == 2u8 && va(["a.formir", "c.glb", "--giro", "d"]).codigo == 2u8
+        assert va(["a.formir", "c.stl"]).codigo == 2u8 && va(["a.formir", "c.glb", "--triangulos", "3"]).codigo == 2u8
+        assert va(["a.formir", "--giro", "d", "--tamano", "65x48"]).codigo == 2u8 && va(["a.formir", "--giro", "50%"]).codigo == 2u8
+        assert va(["nada.formir", "c.glb"]).texto == "nada.formir: ese archivo no existe"
+        assert !std.sys.Fs.exists("c.glb")? && !std.sys.Fs.exists("c.stl")? && !std.sys.Fs.exists("d")?
+    }
+}
