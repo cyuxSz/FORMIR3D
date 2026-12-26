@@ -48,6 +48,8 @@ pub struct Paso {
     pub aristas: Vec<Arista> = []
     /// Las que deja abiertas un vaciado, o a las que un redondeo o un bisel les trabaja todo el borde de afuera.
     pub caras: Vec<Cara> = []
+    /// Por dónde pasa el eje de una barra, contado desde (x, y, z).
+    pub puntos: Vec<motor.V3> = []
     pub x: f64 = 0.0
     pub y: f64 = 0.0
     pub z: f64 = 0.0
@@ -81,7 +83,7 @@ pub struct Proyecto {
 /// Lo mismo como se escribe en el archivo. Lo que no aparece aquí se rechaza: suele ser un error de dedo.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct PasoEscrito { id: u64 = 0, nombre: str = "", tipo: str, modo: str = "unir", medidas: std.Map<str, f64>, @std.Json(omit_empty: true, default: true) texto: str, @std.Json(omit_empty: true, default: true) aristas: Vec<Vec<str>>, @std.Json(omit_empty: true, default: true) caras: Vec<str>, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+priv struct PasoEscrito { id: u64 = 0, nombre: str = "", tipo: str, modo: str = "unir", medidas: std.Map<str, f64>, @std.Json(omit_empty: true, default: true) texto: str, @std.Json(omit_empty: true, default: true) aristas: Vec<Vec<str>>, @std.Json(omit_empty: true, default: true) caras: Vec<str>, @std.Json(omit_empty: true, default: true) puntos: Vec<Vec<f64>>, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct PiezaEscrita { id: u64 = 0, nombre: str, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, pasos: Vec<PasoEscrito> }
@@ -124,7 +126,8 @@ priv struct Tipo { nombre: str, medidas: [str; 4], cuantas: u64 }
 /// Los tres desde aquí son acabados: trabajan la pieza que ya hay en lugar de agregar un cuerpo.
 const ACABADO: u64 = 3
 const TEXTO: u64 = 6
-const TIPOS: [Tipo; 7] = [
+const BARRA: u64 = 7
+const TIPOS: [Tipo; 8] = [
     Tipo { nombre: "caja", medidas: ["ancho", "fondo", "alto", ""], cuantas: 3 },
     Tipo { nombre: "caja redondeada", medidas: ["ancho", "fondo", "alto", "radio"], cuantas: 4 },
     Tipo { nombre: "cilindro", medidas: ["diametro", "alto", "", ""], cuantas: 2 },
@@ -132,6 +135,7 @@ const TIPOS: [Tipo; 7] = [
     Tipo { nombre: "bisel", medidas: ["largo", "", "", ""], cuantas: 1 },
     Tipo { nombre: "vaciado", medidas: ["pared", "", "", ""], cuantas: 1 },
     Tipo { nombre: "texto", medidas: ["alto", "grueso", "", ""], cuantas: 2 },
+    Tipo { nombre: "barra", medidas: ["diametro", "curva", "", ""], cuantas: 2 },
 ]
 
 priv fn tipo(nombre: str) -> Option<u64> {
@@ -186,10 +190,13 @@ priv fn Paso.pega(s: Paso) -> str {
     if k == TEXTO && s.texto.len == 0 { return "falta decir qué texto" }
     if k == TEXTO && s.texto.len > 400 { return "el texto es demasiado largo" }
     if k != TEXTO && s.texto.len > 0 { return "${s.tipo} no lleva texto" }
+    if k == BARRA && s.puntos.len() < 2 { return "falta decir por qué puntos pasa; al menos dos" }
+    if k != BARRA && s.puntos.len() > 0 { return "${s.tipo} no lleva puntos" }
+    for q in s.puntos { for v in [q.x, q.y, q.z] { if !sirve(v) { return "un punto vale ${cifra(v)} y debe estar entre -1000000 y 1000000 mm" } } }
     let lleva = k == ACABADO || k == ACABADO + 1
     if lleva && s.aristas.len() == 0 && s.caras.len() == 0 { return "falta decir qué aristas, o qué caras para trabajar todo su borde" }
     if !lleva && s.aristas.len() > 0 { return "${s.tipo} no lleva aristas" }
-    if (k < ACABADO || k == TEXTO) && s.caras.len() > 0 { return "${s.tipo} no lleva caras" }
+    if (k < ACABADO || k >= TEXTO) && s.caras.len() > 0 { return "${s.tipo} no lleva caras" }
     for c in s.caras { if c.lado == .Curva { return "en «caras» van caras planas; «curva» solo sirve en una arista" } }
     if tipo(s.tipo) == .Some(1) {
         for i in 0..3u64 { if s.medidas[3].valor * 2.0 >= s.medidas[i].valor { return "el radio no cabe: el doble debe ser menor que ${TIPOS[k].medidas[i]}" } }
@@ -240,6 +247,20 @@ pub fn Proyecto.escribir(mut p: Proyecto, pieza: u64, texto: str, como: Modo, al
     let modo = match como { .Unir => MODOS[0], .Quitar => MODOS[1], .Cruzar => MODOS[2] }
     let medidas: Vec<Medida> = [Medida { nombre: TIPOS[TEXTO].medidas[0].clone(), valor: alto }, Medida { nombre: TIPOS[TEXTO].medidas[1].clone(), valor: grueso }]
     let s = Paso { id: p.siguiente, tipo: TIPOS[TEXTO].nombre.clone(), modo: modo.clone(), medidas, texto: texto.clone(), x: at.x, y: at.y, z: at.z }
+    let pega = s.pega()
+    if pega.len > 0 { fail Falla.PasoMalo { por: pega } }
+    p.siguiente += 1
+    let id = s.id
+    p.piezas[i].pasos.push(s)
+    id
+}
+
+/// Agrega una barra por `puntos`, contados desde `at`, con curvas de radio `curva` medido al eje. Devuelve su id.
+pub fn Proyecto.tender(mut p: Proyecto, pieza: u64, como: Modo, diametro: f64, curva: f64, puntos: Vec<motor.V3>, at: motor.V3) -> u64 fails { Falla } {
+    let .Some(i) = p.buscar(pieza) else { fail Falla.NoEsta { por: "no hay una pieza $pieza" } }
+    let modo = match como { .Unir => MODOS[0], .Quitar => MODOS[1], .Cruzar => MODOS[2] }
+    let medidas: Vec<Medida> = [Medida { nombre: TIPOS[BARRA].medidas[0].clone(), valor: diametro }, Medida { nombre: TIPOS[BARRA].medidas[1].clone(), valor: curva }]
+    let s = Paso { id: p.siguiente, tipo: TIPOS[BARRA].nombre.clone(), modo: modo.clone(), medidas, puntos: puntos.clone(), x: at.x, y: at.y, z: at.z }
     let pega = s.pega()
     if pega.len > 0 { fail Falla.PasoMalo { por: pega } }
     p.siguiente += 1
@@ -355,7 +376,9 @@ pub fn Proyecto.a_texto(p: Proyecto) -> str {
             for e in s.aristas { aristas.push([e.a.texto(), e.b.texto()]) }
             let caras: Vec<str> = []
             for c in s.caras { caras.push(c.texto()) }
-            pasos.push(PasoEscrito { id: s.id, nombre: s.nombre.clone(), tipo: s.tipo.clone(), modo: s.modo.clone(), medidas, texto: s.texto.clone(), aristas, caras, x: s.x, y: s.y, z: s.z })
+            let puntos: Vec<Vec<f64>> = []
+            for q in s.puntos { puntos.push([q.x, q.y, q.z]) }
+            pasos.push(PasoEscrito { id: s.id, nombre: s.nombre.clone(), tipo: s.tipo.clone(), modo: s.modo.clone(), medidas, texto: s.texto.clone(), aristas, caras, puntos, x: s.x, y: s.y, z: s.z })
         }
         e.piezas.push(PiezaEscrita { id: a.id, nombre: a.nombre.clone(), x: a.x, y: a.y, z: a.z, pasos })
     }
@@ -403,6 +426,7 @@ pub fn de_texto(texto: str) -> Proyecto fails { Falla } {
             }
             let aristas: Vec<Arista> = []
             let caras: Vec<Cara> = []
+            let puntos: Vec<motor.V3> = []
             let aqui = "${a.nombre}, paso ${pieza.pasos.len() + 1}${if s.nombre.len > 0 { " (${s.nombre})" } else { "" }}"
             try {
                 for e in s.aristas {
@@ -410,8 +434,12 @@ pub fn de_texto(texto: str) -> Proyecto fails { Falla } {
                     aristas.push(Arista { a: pieza.cara(e[0])?, b: pieza.cara(e[1])? })
                 }
                 for c in s.caras { caras.push(pieza.cara(c)?) }
+                for q in s.puntos {
+                    if q.len() != 3 { fail Falla.PasoMalo { por: "un punto son tres números, por ejemplo [0, 0, 20]" } }
+                    puntos.push(motor.v3(q[0], q[1], q[2]))
+                }
             } catch { f => fail Falla.PasoMalo { por: "$aqui: ${f.texto()}" } }
-            pieza.pasos.push(Paso { id: own, nombre: s.nombre.clone(), tipo: s.tipo.clone(), modo: s.modo.clone(), medidas, texto: s.texto.clone(), aristas, caras, x: s.x, y: s.y, z: s.z })
+            pieza.pasos.push(Paso { id: own, nombre: s.nombre.clone(), tipo: s.tipo.clone(), modo: s.modo.clone(), medidas, texto: s.texto.clone(), aristas, caras, puntos, x: s.x, y: s.y, z: s.z })
             let i = pieza.pasos.len() - 1
             let pega = pieza.pasos[i].pega()
             if pega.len > 0 { fail Falla.PasoMalo { por: "${pieza.llamar(i)}: $pega" } }
@@ -452,6 +480,8 @@ pub fn Pieza.malla(a: Pieza, letra: motor.Letter = motor.Letter {}) -> motor.Mes
         }
         let m = if s.tipo == TIPOS[TEXTO].nombre {
             try { letra.solid(s.texto, s.medidas[0].valor, s.medidas[1].valor)? } catch { e => fail Falla.NoSale { por: "${a.llamar(i)}: ${e.text()}" } }
+        } else if s.tipo == TIPOS[BARRA].nombre {
+            try { motor.sweep(s.puntos, s.medidas[0].valor / 2.0, s.medidas[1].valor, 64)? } catch { e => fail Falla.NoSale { por: "${a.llamar(i)}: ${e.text()}" } }
         } else { cuerpo(s) }
         m.named(s.id.to_u32())
         m.move_by(motor.v3(s.x, s.y, s.z))
