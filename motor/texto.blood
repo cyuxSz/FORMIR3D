@@ -8,7 +8,7 @@ pub enum LetterError {
     NoFont
     /// La fuente no tiene esa letra.
     Missing { c: str }
-    /// Los contornos de esa letra se cruzan entre sí o con la de al lado.
+    /// Los contornos de esa letra no se pueden juntar limpios o tocan la de al lado.
     Crossing { c: str }
     BadSize
     Empty
@@ -24,8 +24,8 @@ pub fn LetterError.text(e: LetterError) -> str {
     }
 }
 
-/// Una fuente ya leída. Vacía si no se cargó ninguna.
-pub struct Letter { b: Vec<u8> = [], glyf: u64 = 0, loca: u64 = 0, cmap: u64 = 0, hmtx: u64 = 0, wide: bool = false, spans: u64 = 0, cap: f64 = 0.0, pairs: Vec<Pairs> = [] }
+/// Una fuente ya leída. Vacía si no se cargó ninguna. `old` son las listas de pares del formato antiguo, si son las que valen.
+pub struct Letter { b: Vec<u8> = [], glyf: u64 = 0, loca: u64 = 0, cmap: u64 = 0, hmtx: u64 = 0, wide: bool = false, spans: u64 = 0, cap: f64 = 0.0, pairs: Vec<Pairs> = [], old: Vec<u64> = [] }
 
 /// Una tabla de ajustes entre pares y el grupo al que pertenece: de cada grupo solo cuenta la primera que sirva.
 @derive(Copy) priv struct Pairs { at: u64, group: u64 }
@@ -48,6 +48,7 @@ pub fn Letter.read(move bytes: Vec<u8>) -> Letter fails { LetterError } {
     let os2: u64 = 0
     let map: u64 = 0
     let gpos: u64 = 0
+    let kern: u64 = 0
     for i in 0..l.u16at(4) {
         let e = 12 + 16 * i
         let at = l.u32at(e + 8)
@@ -60,6 +61,7 @@ pub fn Letter.read(move bytes: Vec<u8>) -> Letter fails { LetterError } {
             1330851634 => { os2 = at }
             1668112752 => { map = at }
             1196445523 => { gpos = at }
+            1801810542 => { kern = at }
             _ => {}
         }
     }
@@ -74,25 +76,28 @@ pub fn Letter.read(move bytes: Vec<u8>) -> Letter fails { LetterError } {
     // El alto de las mayúsculas; sin él, lo normal es 0.7 del cuerpo.
     l.cap = if os2 != 0 && l.u16at(os2) >= 2 { l.i16at(os2 + 88) } else { l.u16at(head + 18).to_f64() * 0.7 }
     if l.cmap == 0 || l.spans == 0 || !(l.cap > 0.0) { fail LetterError.NoFont }
-    if gpos != 0 { l.find_pairs(gpos) }
+    // La tabla antigua solo cuenta si la nueva no trae ajustes entre pares: muchas fuentes traen las dos con lo mismo.
+    if !(gpos != 0 && l.find_pairs(gpos)) && kern != 0 { l.find_old(kern) }
     l
 }
 
-/// Apunta las tablas de ajuste entre pares del alfabeto latino, o las generales si no hay. Una fuente sin ellas queda sin ajuste.
-priv fn Letter.find_pairs(mut l: Letter, gpos: u64) {
+/// Apunta las tablas de ajuste entre pares del alfabeto latino, o las generales si no hay. Dice si la fuente trae alguna.
+priv fn Letter.find_pairs(mut l: Letter, gpos: u64) -> bool {
+    let any = false
     let scripts = gpos + l.u16at(gpos + 4)
     let script: u64 = 0
     for i in 0..l.u16at(scripts) {
         let tag = l.u32at(scripts + 2 + 6 * i)
         if tag == 1818326126 || (tag == 1145457748 && script == 0) { script = scripts + l.u16at(scripts + 6 + 6 * i) }
     }
-    if script == 0 || l.u16at(script) == 0 { return }
+    if script == 0 || l.u16at(script) == 0 { return false }
     let lang = script + l.u16at(script)
     let features = gpos + l.u16at(gpos + 6)
     let lookups = gpos + l.u16at(gpos + 8)
     for i in 0..l.u16at(lang + 4) {
         let f = features + 2 + 6 * l.u16at(lang + 6 + 2 * i)
         if l.u32at(f) != 1801810542 { continue }
+        any = true
         let kern = features + l.u16at(f + 4)
         for j in 0..l.u16at(kern + 2) {
             let look = lookups + l.u16at(lookups + 2 + 2 * l.u16at(kern + 4 + 2 * j))
@@ -103,10 +108,28 @@ priv fn Letter.find_pairs(mut l: Letter, gpos: u64) {
                 if kind == 9 { kind = l.u16at(at + 2); at += l.u32at(at + 4) }
                 if kind != 2 { continue }
                 // Una fuente dañada puede decir que trae miles.
-                if l.pairs.len() >= 256 { return }
+                if l.pairs.len() >= 256 { return true }
                 l.pairs.push(Pairs { at, group: j })
             }
         }
+    }
+    any
+}
+
+/// Apunta las listas de pares de la tabla `kern`, en su versión de Windows o de Apple. Solo las horizontales de formato 0.
+priv fn Letter.find_old(mut l: Letter, kern: u64) {
+    let apple = l.u16at(kern) != 0
+    if apple && l.u32at(kern) != 65536 { return }
+    let p = if apple { kern + 8 } else { kern + 4 }
+    let count = if apple { l.u32at(kern + 4) } else { l.u16at(kern + 2) }
+    for _ in 0..count {
+        // Una fuente dañada puede decir que trae miles, o que una mide nada.
+        let size = if apple { l.u32at(p) } else { l.u16at(p + 2) }
+        if size == 0 || p >= l.b.len() || l.old.len() >= 16 { return }
+        let kind = l.u16at(p + 4)
+        if apple && kind == 0 { l.old.push(p + 8) }
+        if !apple && (kind & 65287) == 1 { l.old.push(p + 6) }
+        p += size
     }
 }
 
@@ -144,6 +167,12 @@ priv fn marked(f: u64) -> u64 {
 /// Cuánto se acerca (negativo) o aleja `b` de `a`, en unidades de la fuente.
 priv fn Letter.between_pair(l: Letter, a: u64, b: u64) -> f64 {
     let out: f64 = 0.0
+    for at in l.old {
+        for i in 0..l.u16at(at) {
+            let e = at + 8 + 6 * i
+            if l.u16at(e) == a && l.u16at(e + 2) == b { out += l.i16at(e + 4); break }
+        }
+    }
     let done: Option<u64> = .None
     for t in l.pairs {
         if done == .Some(t.group) { continue }
@@ -322,7 +351,9 @@ pub fn Letter.solid(l: Letter, s: str, tall: f64, h: f64) -> Mesh fails { Letter
         before = g
         let rings: Vec<Vec<Dot>> = []
         if !l.trace(g, P2 { x: pen, y: 0.0 }, 4, mut rings) { fail LetterError.NoFont }
+        let from = loops.len()
         for r in rings { loops.push(smooth(r, l.cap * 0.002, c)) }
+        if !merge_loops(mut loops, from, l.cap * 0.000001) { fail LetterError.Crossing { c: letter_name(c) } }
         pen += l.u16at(l.hmtx + 4 * std.num.min<u64>(g, l.spans - 1)).to_f64()
     }
     if loops.len() == 0 { fail LetterError.Empty }
