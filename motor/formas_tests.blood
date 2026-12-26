@@ -215,10 +215,6 @@ test "los bordes que no quedan limpios fallan con su motivo" {
     assert bevel_error(m, line, 5.0, 2u32) == .Some(.NotClean)
     assert bevel_error(m, line, 0.0, 2u32) == .Some(.BadSize)
     assert fillet_error(m, line, 6.0) == .Some(.NotClean)
-    // Una arista curva.
-    let c = motor.cylinder(5.0, 8.0, 64)
-    c.named(1u32)
-    assert bevel_error(c, motor.EdgePick { a: up(1u32), b: motor.Pick { kind: .Some(.Round) } }, 1.0, 2u32) == .Some(.NotFlat)
     // Una arista que termina en la pared hundida de un corte redondo.
     let hollow = motor.cylinder(4.0, 10.0, 64)
     hollow.named(2u32)
@@ -355,7 +351,9 @@ test "el texto cierra, mide lo correcto y tiene eñes y acentos" {
             assert m.open_edges().len() == 0 && std.f64.abs(m.volume() - area * 2.0) < area * 2.0 * 0.003
         }
         let (lo, hi) = l.solid("H", 10.0, 2.0)?.bounds()
-        assert near(hi.y, 5.0) && near(lo.y, -5.0) && std.f64.abs(lo.x + hi.x) < 0.0000001 && lo.z == 0.0 && near(hi.z, 2.0)
+        // `near` divide entre el valor esperado: con 0 da NaN y con un negativo siempre pasa. Aquí va la diferencia en mm.
+        let mm = 0.0000001
+        assert std.f64.abs(hi.y - 5.0) < mm && std.f64.abs(lo.y + 5.0) < mm && std.f64.abs(lo.x + hi.x) < mm && std.f64.abs(lo.z) < mm && std.f64.abs(hi.z - 2.0) < mm
         // Todo lo que se escribe en español, y unido a una placa.
         for c: u32 in "abcdefghijklmnñopqrstuvwxyzABCDEFGHIJKLMNÑOPQRSTUVWXYZ0123456789.,;:!?()+-*/=%&#@'".chars() {
             assert l.solid(std.text.from_scalar(c), 8.0, 1.0)?.open_edges().len() == 0
@@ -372,18 +370,186 @@ test "el texto cierra, mide lo correcto y tiene eñes y acentos" {
 
 priv fn why(l: motor.Letter, s: str, tall: f64) -> str { try { let _ = l.solid(s, tall, 1.0)?; "" } catch { e => e.text() } }
 
+test "cada par de letras queda a la distancia que pide la fuente" {
+    provide { std.sys.SystemFs } {
+        let l = font()?
+        // Anchos calculados aparte con HarfBuzz, para mayúsculas de 10 mm. Sin ajuste, «AV» mediría 17.12 y «To», 15.04.
+        // Las curvas se parten en tramos rectos, así que se admiten 0.02 mm.
+        for (s, wide) in [("HH", 16.2f64), ("AV", 16.70857142857143), ("To", 13.91428571428571), ("L'", 7.94285714285714), ("Taller VA", 53.77142857142857)] {
+            let m = l.solid(s, 10.0, 2.0)?
+            let (lo, hi) = m.bounds()
+            assert m.open_edges().len() == 0 && std.f64.abs(hi.x - lo.x - wide) < 0.02 && std.f64.abs(lo.x + hi.x) < 0.0000001
+        }
+        // Con los ajustes dañados el texto sale o da su motivo; nunca se detiene.
+        let all = std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?
+        let gpos: u64 = 0
+        for i in 0..40u64 { if all[12 + 16 * i] == 71u8 && all[13 + 16 * i] == 80u8 { for k in 0..4u64 { gpos = gpos * 256 + all[20 + 16 * i + k].to_u64() }; break } }
+        assert gpos > 0
+        for i in 0..60u64 {
+            let bad = all.clone()
+            for k in 0..8u64 { bad[gpos + i * (k + 1)] = 255u8 }
+            try { let m = motor.Letter.read(bad)?.solid("AVTo", 5.0, 1.0)?; assert m.open_edges().len() == 0 } catch { _ => {} }
+        }
+    }
+}
+
+test "las letras con rabillo salen en un solo cuerpo" {
+    provide { std.sys.SystemFs } {
+        let l = font()?
+        // Áreas calculadas aparte: lo que encierran juntos los contornos de la fuente, para mayúsculas de 10 mm.
+        // El punto de «į» es chico y partirlo en tramos rectos le quita 0.4 %.
+        for (s, area) in [("Ą", 41.23538583f64), ("Į", 20.28812076), ("į", 19.0826992), ("Ţ", 28.41670754)] {
+            let m = l.solid(s, 10.0, 2.0)?
+            assert m.open_edges().len() == 0 && std.f64.abs(m.volume() - area * 2.0) < area * 2.0 * 0.005
+        }
+        for c: u32 in "ĄąĆćĘęŁłŃńÓóŚśŹźŻżĮįŲųÇçŞşŢţ".chars() { assert why(l, std.text.from_scalar(c), 8.0) == "" }
+        // «Ą» es la A más un rabillo corrido: se mueve por toda la letra y siempre tiene que salir cerrada. La suma de las
+        // áreas también se calculó aparte.
+        let all = std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?
+        let at: u64 = 23536
+        assert all[at] == 1u8 && all[at + 1] == 220u8 && all[at + 2] == 0u8 && all[at + 3] == 0u8
+        let total: f64 = 0.0
+        for i in 0..12u64 { for j in 0..11u64 {
+            let moved = all.clone()
+            put(mut moved, at, 65536 + 50 * i - 50)
+            put(mut moved, at + 2, 65536 + 65 * j - 10)
+            let n = motor.Letter.read(moved)?
+            let m = n.solid("Ą", 10.0, 1.0)?
+            assert m.open_edges().len() == 0
+            total += m.volume()
+        } }
+        assert std.f64.abs(total - 5261.98658125) < 0.01
+        // Con el rabillo tocando a la A en un solo punto no hay un cuerpo que imprimir, y lo dice.
+        let point = all.clone()
+        put(mut point, at, 69)
+        assert why(motor.Letter.read(point)?, "Ą", 10.0) == "no se pueden juntar los contornos de «Ą»"
+        // Con el dibujo dañado da su motivo o sale cerrada; nunca se detiene.
+        for i in 0..34u64 { for v in [0u8, 127u8, 255u8] {
+            let bad = all.clone()
+            bad[at - 20 + i] = v
+            try { let m = motor.Letter.read(bad)?.solid("Ą", 5.0, 1.0)?; assert m.open_edges().len() == 0 } catch { _ => {} }
+        } }
+    }
+}
+
+test "dos letras vecinas que se tocan salen en un solo cuerpo" {
+    provide { std.sys.SystemFs } {
+        let l = font()?
+        // Áreas calculadas aparte, para mayúsculas de 10 mm: lo que ocupan las letras juntas, contando una vez lo encimado.
+        for (s, area) in [("Ąj", 62.3781f64), ("ąj", 55.7166), (")(", 44.1992), ("Tï", 42.9357), ("ÎÎ", 42.187), ("ïïï", 51.2372), ("ĄjĄj", 124.7562)] {
+            let m = l.solid(s, 10.0, 2.0)?
+            assert m.open_edges().len() == 0 && std.f64.abs(m.volume() - area * 2.0) < 0.01
+        }
+        // Junto a letras que no se tocan, y con un espacio en medio, las demás quedan como estaban.
+        let alone = l.solid("H", 10.0, 2.0)?.volume()
+        for s in ["HĄj", "ĄjH", "Ąj H"] { assert std.f64.abs(l.solid(s, 10.0, 2.0)?.volume() - alone - 124.7562) < 0.01 }
+        // En relieve y grabado sobre una placa.
+        for s in ["Ąj", "ïï", "ĄjĄj"] {
+            let t = l.solid(s, 10.0, 2.0)?
+            t.named(2u32)
+            t.move_by(motor.v3(0.0, 0.0, 2.5))
+            let up_part = motor.combine(block(60.0, 24.0, 3.0, 1.5, 1u32), t, .Join)?
+            let down = motor.combine(block(60.0, 24.0, 3.0, 1.5, 1u32), t, .Cut)?
+            assert up_part.open_edges().len() == 0 && near(up_part.volume(), 4320.0 + t.volume() * 0.75)
+            assert down.open_edges().len() == 0 && near(down.volume(), 4320.0 - t.volume() * 0.25)
+        }
+    }
+}
+
+/// Una pieza de 1 mm con ese contorno y esos huecos, girada `turn` cuartos de vuelta y, si `flip`, en espejo.
+priv fn sheet(rings: Vec<Vec<(f64, f64)>>, turn: u64, flip: bool) -> motor.Mesh fails { motor.CutError } {
+    let outer = motor.Contour {}
+    let holes: Vec<motor.Contour> = []
+    for i in 0..rings.len() {
+        let c = motor.Contour {}
+        for (a, b) in rings[i] {
+            let x = if flip { 0.0 - a } else { a }
+            let y = b
+            for _ in 0..turn { let z = x; x = 0.0 - y; y = z }
+            c.line(x, y)
+        }
+        if i == 0 { outer = c } else { holes.push(c) }
+    }
+    motor.extrude_profile(outer, holes, 1.0, 8)?
+}
+
+test "una cara con huecos se rellena aunque una esquina quede en línea con otras" {
+    // En las dos primeras, el puente más corto hacia el hueco va por encima de su propio lado recto: antes no salían.
+    let arrow: Vec<Vec<(f64, f64)>> = [[(-2.0, 0.0), (-3.0, -20.0), (40.0, -20.0), (40.0, 20.0), (-3.0, 20.0)], [(0.0, 0.0), (10.0, 0.0), (5.0, -3.0)]]
+    let two: Vec<Vec<(f64, f64)>> = [[(-2.0, 0.0), (-20.0, -20.0), (40.0, -20.0), (42.0, 0.0), (40.0, 20.0), (-20.0, 20.0)], [(0.0, 0.0), (10.0, 0.0), (5.0, -3.0)], [(30.0, 0.0), (38.0, 0.0), (34.0, 4.0)]]
+    let row: Vec<Vec<(f64, f64)>> = [[(-2.0, 0.0), (-20.0, -30.0), (60.0, -30.0), (60.0, 30.0), (-20.0, 30.0)]]
+    for i in 0..4u64 { let x = 12.0 * i.to_f64(); row.push([(x, 0.0), (x + 8.0, 0.0), (x + 8.0, -6.0), (x, -6.0)]) }
+    for (rings, area) in [(arrow, 1685.0f64), (two, 2049.0), (row, 4068.0)] {
+        for turn in 0..4u64 { for flip in [false, true] {
+            let m = sheet(rings, turn, flip)?
+            assert m.open_edges().len() == 0 && near(m.volume(), area)
+        } }
+    }
+    // Un hueco que toca el contorno, de lado o con una esquina, no deja pared: da su motivo.
+    let wall: Vec<(f64, f64)> = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+    let side: Vec<(f64, f64)> = [(0.0, 5.0), (5.0, 5.0), (5.0, 10.0), (0.0, 10.0)]
+    let tip: Vec<(f64, f64)> = [(0.0, 5.0), (5.0, 3.0), (5.0, 7.0)]
+    for hole in [side, tip] {
+        assert try { let _ = sheet([wall.clone(), hole.clone()], 0, false)?; false } catch { e => e == .Crossing }
+    }
+}
+
+/// Escribe los dos bytes bajos de `v`.
+priv fn put(mut b: Vec<u8>, at: u64, v: u64) { b[at] = (v / 256 % 256).to_u8(); b[at + 1] = (v % 256).to_u8() }
+
+/// La fuente con la tabla número `entry` cambiada por una `kern` con esos números de dos bytes.
+priv fn with_kern(all: Vec<u8>, entry: u64, table: Vec<u64>) -> Vec<u8> {
+    let b = all.clone()
+    let e = 12 + 16 * entry
+    let start = b.len()
+    for (i, v) in [(0u64, 27493u64), (2, 29294), (8, start / 65536), (10, start % 65536)] { put(mut b, e + i, v) }
+    for v in table { b.push(0u8); b.push(0u8); put(mut b, b.len() - 2, v) }
+    b
+}
+
+priv fn width(l: motor.Letter, s: str) -> f64 fails { motor.LetterError } { let (lo, hi) = l.solid(s, 10.0, 1.0)?.bounds(); hi.x - lo.x }
+
+test "una fuente con los ajustes en el formato antiguo también acerca los pares" {
+    provide { std.sys.SystemFs } {
+        let all = std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?
+        assert all[12] == 68u8 && all[44] == 71u8 && all[45] == 80u8
+        // Dos pares: «AV» 100 unidades más junto y «To» 50 más lejos. Los dibujos son A 4, T 125, V 147 y o 271.
+        let list: Vec<u64> = [2, 12, 1, 0, 4, 147, 65436, 125, 271, 50]
+        // La versión de Windows, con una lista vertical antes que no cuenta, y la de Apple.
+        let windows: Vec<u64> = [0, 2, 0, 20, 0, 1, 6, 0, 0, 4, 147, 500, 0, 26, 1]
+        let apple: Vec<u64> = [1, 0, 0, 1, 0, 28, 0, 0]
+        for v in list { windows.push(v); apple.push(v) }
+        for t in [windows, apple] {
+            // GPOS es la tabla 2: al quitarla solo queda la antigua.
+            let l = motor.Letter.read(with_kern(all, 2, t))?
+            assert std.f64.abs(width(l, "AV")? - 15.69428571) < 0.02 && std.f64.abs(width(l, "To")? - 15.75714286) < 0.02 && std.f64.abs(width(l, "HH")? - 16.2) < 0.02
+            // Con las dos vale GPOS; la 0 es la firma, que no se usa.
+            let both = motor.Letter.read(with_kern(all, 0, t))?
+            assert std.f64.abs(width(both, "AV")? - 16.70857143) < 0.02 && std.f64.abs(width(both, "To")? - 13.91428571) < 0.02
+            // Dañada o cortada, el texto sale o da su motivo; nunca se detiene.
+            for i in 0..t.len() { for v in [0u64, 255, 32767, 65535] {
+                let bad = t.clone()
+                bad[i] = v
+                let cut = t.clone()
+                cut.truncate(i)
+                for x in [bad, cut] { try { let m = motor.Letter.read(with_kern(all, 2, x))?.solid("AVTo", 5.0, 1.0)?; assert m.open_edges().len() == 0 } catch { _ => {} } }
+            } }
+        }
+    }
+}
+
 test "el texto que no se puede hacer dice por qué" {
     provide { std.sys.SystemFs } {
         let l = font()?
         assert why(l, "a字", 5.0) == "la letra no tiene «字»" && why(l, "  ", 5.0) == "no hay nada escrito" && why(l, "", 5.0) == "no hay nada escrito"
-        assert why(l, "a", 0.0) == "una medida está fuera de sus límites" && why(l, "Ą", 5.0) == "los contornos de «Ą» se cruzan o tocan otra letra"
+        assert why(l, "a", 0.0) == "una medida está fuera de sus límites"
         assert try { let _ = motor.Letter {}.solid("a", 5.0, 1.0)?; false } catch { e => e == .NoFont }
         // Una fuente cortada en cualquier parte da un error o un texto cerrado, nunca se detiene.
         let all = std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?
         for i in 0..40u64 {
             let part = all.clone()
             part.truncate(all.len() * i / 40)
-            try { let m = motor.Letter.read(part)?.solid("ñ", 5.0, 1.0)?; assert m.open_edges().len() == 0 } catch { _ => {} }
+            try { let m = motor.Letter.read(part)?.solid("AVñ", 5.0, 1.0)?; assert m.open_edges().len() == 0 } catch { _ => {} }
         }
     }
 }

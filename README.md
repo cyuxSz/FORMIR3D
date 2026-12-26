@@ -9,12 +9,15 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 ## Qué hace hoy
 
 - **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
+- **Barras:** redondas o rectangulares, por los puntos que digas y con esquinas en curva: asas, ganchos, conductos y canaletas.
+- **Torneados:** perillas, tapones y rodillos desde un perfil de radios y alturas.
 - **Cortes:** unir, restar e intersectar piezas.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
-- **Bordes:** bisel y redondeo de aristas rectas.
+- **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
+  suelto o de todo el contorno de una cara.
 - **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
 - **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
-- **Texto:** en relieve o grabado, con ñ y acentos.
+- **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
@@ -102,6 +105,7 @@ Python, con el comando `python` disponible.
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
+./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
@@ -116,8 +120,8 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 
 ## Límites
 
-- El bisel y el redondeo no siguen curvas.
-- El texto no ajusta el espacio entre pares de letras, y algunas con rabillo (Ą, Į) no se pueden usar.
+- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Todas las paredes de ese borde
+  deben tener la misma inclinación.
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.
 
