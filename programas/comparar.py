@@ -112,12 +112,15 @@ def main():
         for archivo, hay in d["archivos"].items():
             debe = abrir(os.path.join(carpeta, archivo))
             vistos += 1
-            quejas, peor = [], 0.0
+            quejas, peor, sin_nombre = [], 0.0, False
             suyas = {p["nombre"]: p for p in hay["piezas"]}
             if len(suyas) != len(debe["piezas"]):
                 quejas.append("piezas %s y debían ser %s" % (sorted(suyas), sorted(p["nombre"] for p in debe["piezas"])))
             for p in debe["piezas"]:
                 q = suyas.get(p["nombre"])
+                # Una malla sola y sin nombre, como la del .glb exacto: cada programa le inventa uno.
+                if q is None and not p["nombre"] and len(debe["piezas"]) == len(hay["piezas"]) == 1:
+                    q, sin_nombre = hay["piezas"][0], True
                 if q is None:
                     quejas.append("no está «%s»; hay %s" % (p["nombre"], sorted(suyas)))
                     continue
@@ -134,6 +137,8 @@ def main():
                 suyos = {m["nombre"]: m for m in q["materiales"]}
                 for m in p["materiales"]:
                     n = suyos.get(m["nombre"])
+                    if n is None and not m["nombre"] and len(p["materiales"]) == len(q["materiales"]) == 1:
+                        n = q["materiales"][0]
                     if n is None:
                         quejas.append("%s: falta el material «%s»; hay %s" % (p["nombre"], m["nombre"], sorted(suyos)))
                         continue
@@ -157,7 +162,7 @@ def main():
                 if faltan:
                     quejas.append("faltan los nodos de choque %s" % sorted(faltan))
             print("%-28s %d piezas, %d materiales, %d choques, diferencia máxima %.6f mm: %s" % (
-                archivo, len(debe["piezas"]), sum(len(p["materiales"]) for p in debe["piezas"]), len(debe["choques"]), peor * 1000, "igual" if not quejas else "DISTINTO"))
+                archivo, len(debe["piezas"]), sum(len(p["materiales"]) for p in debe["piezas"]), len(debe["choques"]), peor * 1000, ("igual" if not quejas else "DISTINTO") + (", sin nombre en el archivo" if sin_nombre else "")))
             for x in quejas:
                 print("   - " + x)
             mal += quejas
