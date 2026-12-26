@@ -46,7 +46,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | Campo | Qué es |
 |---|---|
 | `tipo` | Uno de la tabla de abajo. Obligatorio |
-| `medidas` | Todas las de su tipo y ninguna más, en cualquier orden. Mayores que 0 y hasta 1,000,000 |
+| `medidas` | Todas las de su tipo y ninguna más, en cualquier orden. Se omite si no lleva. Mayores que 0 y hasta 1,000,000 |
 | `modo` | `unir` (si se omite), `quitar` o `cruzar`, que deja solo lo común |
 | `x`, `y`, `z` | El centro de su base. 0 si se omite; pueden ser negativos |
 | `nombre` | Para encontrarlo y cambiarle medidas. Conviene que no se repita |
@@ -58,6 +58,28 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
 | `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
+| `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
+| `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
+
+Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un gancho; con `quitar`, un conducto para un cable:
+
+```json
+{ "tipo": "barra", "modo": "quitar", "medidas": { "diametro": 6, "curva": 8 }, "puntos": [[0, -16, 8], [0, 0, 8], [0, 0, 25]] }
+```
+
+- Los puntos se cuentan desde `x`, `y`, `z` del paso; son de 2 a 100.
+- La curva debe ser mayor que la mitad del diámetro y caber entre los puntos. Si el recorrido se cruza consigo mismo, falla.
+- Los dos extremos son planos: mételos en la pieza, o sácalos un poco si es un conducto.
+
+Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
+macizo y se cierra solo hasta el eje:
+
+```json
+{ "nombre": "tapón", "tipo": "torneado", "perfil": [[10, 0], [10, 3], [6, 3], [6, 12]] }
+```
+
+- Las alturas se cuentan desde `z`. Un radio de 0 solo va al principio o al final, y termina en punta.
+- El contorno no puede cruzarse. Para un hueco en el centro, quita otro torneado o un cilindro.
 
 ## Acabados
 
@@ -78,6 +100,15 @@ Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son
 
 En una arista, la pared de un cilindro se llama `curva`: `["base.arriba", "agujero.curva"]` es la boca de un agujero y
 `["base.arriba", "torre.curva"]`, el pie de una torre. Donde la pared baja se quita material; donde sube, se agrega.
+
+En una barra y en un torneado cada tramo tiene nombre, en el orden en que se escribió: `asa.tramo1` va del primer punto al segundo. Así se
+distinguen las dos patas de un asa:
+
+```json
+{ "tipo": "redondeo", "medidas": { "radio": 3 }, "aristas": [["placa.arriba", "asa.tramo1"], ["placa.arriba", "asa.tramo3"]] }
+```
+
+En una barra el tramo es la parte recta, no la curva de la esquina. `curva` sigue valiendo si no hay duda de cuál es.
 
 Con `caras`, un bisel o un redondeo trabaja todo el contorno de esa cara, con sus rectas, curvas y esquinas, pero no sus agujeros.
 Este bisel evita que la primera capa salga más ancha al imprimir:
