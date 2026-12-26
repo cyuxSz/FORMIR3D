@@ -84,6 +84,7 @@ macizo y se cierra solo hasta el eje:
 
 Una `barra rectangular` lleva su `alto` hacia arriba y su `ancho` de lado; si empieza vertical, `ancho` va en X y `alto` en Y. Una canaleta son
 dos: una de fuera y otra más angosta que se quita, más arriba y más larga por las dos puntas. Está en `ejemplos/canaleta.formir`.
+Dobla a los lados o hacia arriba y abajo, pero no las dos cosas en la misma esquina: así su alto sigue derecho.
 
 ## Acabados
 
