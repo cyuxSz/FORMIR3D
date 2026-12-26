@@ -61,7 +61,8 @@ ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se
 | `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
 
 Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir.
-Debajo de la lista se agregan cajas, cajas redondeadas y cilindros que unen o quitan, y piezas nuevas. Un paso del que depende otro no
+Debajo de la lista se agregan cajas, cajas redondeadas y cilindros que unen o quitan, y piezas nuevas. Un agujero para tornillo, un texto,
+un redondeo, un bisel o un vaciado van en la cara elegida con un clic; sin cara, el agujero y el texto van arriba. Un paso del que depende otro no
 se borra hasta quitar ese otro. Si hay cambios sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
 
 La tira **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
@@ -76,6 +77,7 @@ Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un
 ```sh
 ./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6 --opacidad 50
 ./salida/formir3d --proyecto ejemplos/caja.formir
+./salida/formir3d --proyecto ejemplos/etiqueta.formir --paso 3
 ```
 
 ## Cómo funciona
