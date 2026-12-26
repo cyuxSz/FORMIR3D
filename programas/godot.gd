@@ -2,10 +2,13 @@
 extends SceneTree
 
 
-func _init() -> void:
+# No en `_init`: ahí el programa todavía no termina de arrancar.
+func _initialize() -> void:
+	await process_frame
 	var args := OS.get_cmdline_user_args()
 	var todo := {}
 	for i in range(1, args.size()):
+		print(args[i].get_file())
 		var doc := GLTFDocument.new()
 		var estado := GLTFState.new()
 		var error := doc.append_from_file(args[i], estado)
