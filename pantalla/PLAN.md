@@ -48,7 +48,11 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   una grande, en una pared plana y en una torre redonda. El alto sigue la proporción de la imagen.
 - En una cara plana la imagen queda derecha, con lo alto hacia Z. En un cilindro o un agujero se enrolla, y la unión queda atrás. Para
   que ahí no se note, usa un `mide` que quepa un número entero de veces en la vuelta.
-- Las demás curvas, como un redondeo o una barra, siguen a la cara plana a la que más se parecen: la imagen se estira hasta 1.4 veces.
+- En una barra sigue el recorrido: lo ancho da la vuelta y lo alto va a lo largo, sin cortarse en las curvas. Por fuera de una curva se
+  estira y por dentro se junta, como una manguera que se dobla. La unión queda atrás si la barra empieza parada, y abajo si empieza
+  acostada.
+- Las demás curvas, como un redondeo, siguen a la cara plana a la que más se parecen: la imagen se estira hasta 1.7 veces y puede
+  cortarse donde cambia de cara.
 - El color multiplica a la imagen, y solo cuenta el que se pide con el mismo nombre que ella; sin él, se ve tal cual. Un paso con
   `{}` no lleva la textura de su pieza.
 - Las imágenes son PNG o JPEG, están en la carpeta del proyecto y tienen topes: 4096 puntos por lado, 16 MB cada una y 64 MB juntas.
