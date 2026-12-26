@@ -1,5 +1,5 @@
-/// Una barra redonda que sigue un recorrido de puntos y dobla en arco en cada esquina. Unida es un asa o un gancho; quitada, un
-/// conducto para un cable.
+/// Una barra, redonda o rectangular, que sigue un recorrido de puntos y dobla en arco en cada esquina. Unida es un asa o un gancho;
+/// quitada, un conducto o una canaleta.
 ///
 /// Cada tramo es un prisma recto y dos tramos seguidos se encuentran en el plano que parte su ángulo a la mitad. Así todas las caras
 /// salen planas, el grosor no cambia en las curvas y el volumen es justo el de la sección por el largo del recorrido.
@@ -14,7 +14,7 @@ pub fn PathError.text(e: PathError) -> str {
         .BadSize => "una medida está fuera de sus límites"
         .BadPoints => "el recorrido necesita de 2 a $MOST_POINTS puntos, y dos seguidos no pueden ser el mismo"
         .BackTurn => "el recorrido regresa por donde vino"
-        .SmallBend => "la curva debe ser mayor que la mitad del diámetro"
+        .SmallBend => "la curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado"
         .NoSpace => "las curvas no caben entre los puntos; sepáralos más o usa una curva menor"
         .Touches => "el recorrido pasa por donde ya había pasado"
     }
@@ -23,8 +23,9 @@ pub fn PathError.text(e: PathError) -> str {
 pub const MOST_POINTS: u64 = 100
 
 /// El eje ya en tramos rectos. `piece[i]` es del tramo entre `at[i]` y `at[i + 1]`: pares las rectas e impares las curvas, en
-/// orden. `part[i]` es la superficie que hace.
-priv struct Route { at: Vec<V3> = [], piece: Vec<u64> = [], part: Vec<u64> = [] }
+/// orden. `part[i]` es la superficie que hace
+/// y `side[i]`, en una curva, hacia dónde empieza a doblar.
+priv struct Route { at: Vec<V3> = [], piece: Vec<u64> = [], part: Vec<u64> = [], side: Vec<V3> = [] }
 
 /// Dobla cada esquina con un arco de radio `bend`, tangente a sus dos rectas.
 priv fn route(points: Vec<V3>, r: f64, bend: f64, segs: u64, tol: f64) -> Route fails { PathError } {
@@ -56,13 +57,14 @@ priv fn route(points: Vec<V3>, r: f64, bend: f64, segs: u64, tol: f64) -> Route 
         let left = go.len() - taken - need
         if left < -tol { fail PathError.NoSpace }
         let start = ps[i].sub(a.mul(need))
-        if left > tol { out.at.push(start); out.piece.push(2 * i - 2); out.part.push(2 + from[i - 1]) }
+        if left > tol { out.at.push(start); out.piece.push(2 * i - 2); out.part.push(2 + from[i - 1]); out.side.push(a) }
         let side = b.sub(a.mul(a.dot(b))).unit()
         for s in 1..steps + 1 {
             let t = angle * s.to_f64() / steps.to_f64()
             out.at.push(start.add(a.mul(bend * std.f64.sin(t))).add(side.mul(bend * (1.0 - std.f64.cos(t)))))
             out.piece.push(2 * i - 1)
             out.part.push(points.len() + from[i])
+            out.side.push(side)
         }
         taken = need
     }
@@ -99,7 +101,28 @@ priv fn reach(a: Vec<V3>, b: Vec<V3>, axis: V3) -> (f64, f64) {
 /// Superficies: 0 donde empieza, 1 donde termina, `2 + i` la recta que sale de `points[i]` y, después de todas, cada curva. Una recta con
 /// puntos en medio lleva el número del primero.
 pub fn sweep(points: Vec<V3>, r: f64, bend: f64, segs: u64) -> Mesh fails { PathError } {
-    if !(r > 0.0 && r <= 1000000.0 && bend >= 0.0 && bend <= 1000000.0) || segs < 8 || segs > 256 { fail PathError.BadSize }
+    if !(r > 0.0 && r <= 1000000.0) || segs < 8 || segs > 256 { fail PathError.BadSize }
+    let ring: Vec<P2> = []
+    for k in 0..segs {
+        let t = 6.283185307179586 * k.to_f64() / segs.to_f64()
+        ring.push(P2 { x: r * std.f64.cos(t), y: r * std.f64.sin(t) })
+    }
+    along(points, ring, r, bend, segs, true)?
+}
+
+/// Lo mismo con sección rectangular: `h` hacia arriba y `w` a lo ancho. Si empieza vertical, `w` va en X y `h` en Y. Las curvas llevan
+/// `segs` tramos por vuelta.
+/// Superficies: 0 y 1 los extremos y desde 2 las demás. Un lado que sigue en el mismo plano es una sola cara aunque la barra doble.
+pub fn sweep_box(points: Vec<V3>, w: f64, h: f64, bend: f64, segs: u64) -> Mesh fails { PathError } {
+    if !(w > 0.0 && w <= 1000000.0 && h > 0.0 && h <= 1000000.0) || segs < 8 || segs > 256 { fail PathError.BadSize }
+    let x = w / 2.0
+    let y = h / 2.0
+    along(points, [P2 { x: -x, y: -y }, P2 { x, y: -y }, P2 { x, y }, P2 { x: -x, y }], std.f64.hypot(x, y), bend, segs, false)?
+}
+
+/// Lleva la sección `ring`, antihoraria y dentro de un círculo de radio `r`, por el recorrido.
+priv fn along(points: Vec<V3>, ring: Vec<P2>, r: f64, bend: f64, segs: u64, round: bool) -> Mesh fails { PathError } {
+    if !(bend >= 0.0 && bend <= 1000000.0) { fail PathError.BadSize }
     if points.len() < 2 || points.len() > MOST_POINTS { fail PathError.BadPoints }
     let lo = points[0]
     let hi = lo
@@ -110,7 +133,7 @@ pub fn sweep(points: Vec<V3>, r: f64, bend: f64, segs: u64) -> Mesh fails { Path
     }
     let tol = 0.000000001 * (hi.sub(lo).len() + r)
     for i in 1..points.len() { if points[i].sub(points[i - 1]).len() <= tol { fail PathError.BadPoints } }
-    let way = route(points, r, bend, segs, tol)?
+    let way = route(points, if round { r } else { 0.0 }, bend, segs, tol)?
     let n = way.piece.len()
     let dirs: Vec<V3> = []
     for i in 0..n { dirs.push(way.at[i + 1].sub(way.at[i]).unit()) }
@@ -121,15 +144,19 @@ pub fn sweep(points: Vec<V3>, r: f64, bend: f64, segs: u64) -> Mesh fails { Path
     let w = dirs[0]
     let x = if std.f64.abs(w.x) < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
     let u = x.sub(w.mul(w.dot(x))).unit()
+    if !round {
+        // El alto de la sección mira hacia arriba.
+        let up = if std.f64.abs(w.z) < 0.999 { v3(0.0, 0.0, 1.0) } else { v3(0.0, 1.0, 0.0) }
+        u = up.cross(w).unit()
+    }
     let v = w.cross(u)
     let rings: Vec<Vec<V3>> = []
     let first: Vec<V3> = []
-    for k in 0..segs {
-        let t = 6.283185307179586 * k.to_f64() / segs.to_f64()
-        first.push(way.at[0].add(u.mul(r * std.f64.cos(t))).add(v.mul(r * std.f64.sin(t))))
-    }
+    for q in ring { first.push(way.at[0].add(u.mul(q.x)).add(v.mul(q.y))) }
     rings.push(move first)
     for i in 0..n {
+        // Hacia dentro de la curva no puede haber más barra que radio.
+        if way.piece[i] % 2 == 1 { for p in rings[i] { if p.sub(way.at[i]).dot(way.side[i]) >= bend - tol { fail PathError.SmallBend } } }
         let next: Vec<V3> = []
         for p in rings[i] {
             let far = way.at[i + 1].sub(p).dot(cuts[i + 1]) / dirs[i].dot(cuts[i + 1])
@@ -139,14 +166,16 @@ pub fn sweep(points: Vec<V3>, r: f64, bend: f64, segs: u64) -> Mesh fails { Path
         }
         rings.push(move next)
     }
-    // Una recta, su curva y lo que sigue a cada lado nunca se tocan si la curva es mayor que el radio; lo demás se revisa.
+    // Una recta, su curva y lo que sigue a cada lado nunca se tocan si la curva es mayor que la media barra; lo demás se revisa.
     for i in 0..n {
         for j in i + 1..n {
             if way.piece[j] - way.piece[i] < 3 { continue }
             let near = gap3(way.at[i], way.at[i + 1], way.at[j], way.at[j + 1])
             if near.dot(near) > 6.0 * r * r { continue }
             let apart = false
-            for axis in [near.unit(), cuts[i], cuts[i + 1], cuts[j], cuts[j + 1]] {
+            let axes: Vec<V3> = [near.unit(), cuts[i], cuts[i + 1], cuts[j], cuts[j + 1]]
+            if !round { for m in [i, j] { for k in 0..2u64 { axes.push(rings[m][k + 1].sub(rings[m][k]).cross(dirs[m]).unit()) } } }
+            for axis in axes {
                 let (a, b) = reach(rings[i], rings[i + 1], axis)
                 let (c, d) = reach(rings[j], rings[j + 1], axis)
                 if a > d + tol || c > b + tol { apart = true; break }
@@ -159,9 +188,25 @@ pub fn sweep(points: Vec<V3>, r: f64, bend: f64, segs: u64) -> Mesh fails { Path
     s.surface(0, .Flat)
     s.face(rings[n], false)
     s.surface(1, .Flat)
+    let many = ring.len()
+    // De un rectángulo: hacia dónde mira cada lado mientras va recto, qué superficie es y cuál sigue libre.
+    let flat = std.Vec.filled<V3>(many, v3(0.0, 0.0, 0.0))
+    let part = std.Vec.filled<u64>(many, 0)
+    let free: u64 = 2
     for i in 0..n {
-        for k in 0..segs { let j = (k + 1) % segs; s.quad(rings[i][k], rings[i][j], rings[i + 1][j], rings[i + 1][k]) }
-        s.surface(way.part[i], .Round)
+        for k in 0..many {
+            let j = (k + 1) % many
+            s.quad(rings[i][k], rings[i][j], rings[i + 1][j], rings[i + 1][k])
+            if round { continue }
+            let out = rings[i][j].sub(rings[i][k]).cross(dirs[i]).unit()
+            let bent = way.piece[i] % 2 == 1 && std.f64.abs(out.dot(way.side[i])) > 0.0000001
+            if bent {
+                // Los tramos de una misma curva son una superficie.
+                if i == 0 || way.piece[i] != way.piece[i - 1] { part[k] = free; free += 1; flat[k] = v3(0.0, 0.0, 0.0) }
+            } else if flat[k].dot(out) < 0.999999999 { part[k] = free; free += 1; flat[k] = out }
+            s.surface(part[k], if bent { .Round } else { .Flat })
+        }
+        if round { s.surface(way.part[i], .Round) }
     }
     s.weld(0.0)
 }
