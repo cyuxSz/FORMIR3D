@@ -7,19 +7,33 @@ namespace pantalla_tests
 @derive(std.Json) priv struct Atributos { @std.Json(rename: "POSITION") posicion: u64, @std.Json(rename: "NORMAL") normal: u64 }
 @derive(std.Json) priv struct Parte { attributes: Atributos, indices: u64, material: u64 }
 @derive(std.Json) priv struct Malla { name: str, primitives: Vec<Parte> }
-@derive(std.Json) priv struct Nodo { name: str, mesh: u64, translation: Vec<f32> }
+@derive(std.Json) priv struct Caja { size: Vec<f32> }
+@derive(std.Json) priv struct Rollo { radius: f32, height: f32, @std.Json(rename: "radiusTop") arriba: f32, @std.Json(rename: "radiusBottom") abajo: f32 }
+@derive(std.Json) priv struct Forma { @std.Json(rename: "type") que: str, @std.Json(default: true) box: Option<Caja>, @std.Json(default: true) cylinder: Option<Rollo> }
+@derive(std.Json) priv struct Formas { shapes: Vec<Forma> }
+@derive(std.Json) priv struct Comun { @std.Json(rename: "OMI_physics_shape", default: true) formas: Option<Formas> }
+@derive(std.Json) priv struct Choque { shape: u64 }
+@derive(std.Json) priv struct Fisico { collider: Choque }
+@derive(std.Json) priv struct Extra { @std.Json(rename: "OMI_physics_body") cuerpo: Fisico }
+@derive(std.Json) priv struct Nodo {
+    name: str, translation: Vec<f32>, @std.Json(default: true) mesh: Option<u64>, @std.Json(default: true) children: Vec<u64>
+    @std.Json(default: true) rotation: Vec<f32>, @std.Json(default: true) extensions: Option<Extra>
+}
 @derive(std.Json) priv struct Mundo { nodes: Vec<u64> }
 @derive(std.Json) priv struct Acabado { @std.Json(rename: "baseColorFactor") color: Vec<f64>, @std.Json(rename: "metallicFactor") metal: f64, @std.Json(rename: "roughnessFactor") aspero: f64 }
 @derive(std.Json) priv struct Material { name: str, @std.Json(rename: "pbrMetallicRoughness") acabado: Acabado }
 @derive(std.Json) priv struct Autor { version: str }
 @derive(std.Json) priv struct Gltf {
     asset: Autor, scene: u64, scenes: Vec<Mundo>, nodes: Vec<Nodo>, meshes: Vec<Malla>, materials: Vec<Material>
+    @std.Json(rename: "extensionsUsed", default: true) usa: Vec<str>, @std.Json(default: true) extensions: Option<Comun>
     buffers: Vec<Bloque>, @std.Json(rename: "bufferViews") vistas: Vec<Vista>, accessors: Vec<Acceso>
 }
 
 /// Un triángulo leído del archivo, en metros y en el lugar de su pieza.
 priv struct Tri { p: [motor.V3; 3], n: [motor.V3; 3], pieza: u64, material: u64 }
-priv struct Leido { doc: Gltf, tris: Vec<Tri> }
+/// Un cuerpo de choque leído del archivo, en metros y ya en su lugar. `medio` lleva radio, medio alto y radio si es cilindro.
+priv struct Golpe { pieza: u64, centro: motor.V3, medio: motor.V3, eje: motor.V3, caja: bool }
+priv struct Leido { doc: Gltf, tris: Vec<Tri>, golpes: Vec<Golpe> }
 
 priv fn u32_en(b: Vec<u8>, i: u64) -> u64 { std.bytes.load_u32_le(b.view_of(), i).to_u64() }
 priv fn v3_en(b: Vec<u8>, i: u64) -> motor.V3 {
@@ -60,14 +74,46 @@ priv fn leer(b: Vec<u8>) -> Leido needs { std.r#test.Asserts } fails { std.json.
     }
     let usados = std.Vec.filled<bool>(doc.nodes.len(), false)
     for n in doc.scenes[0].nodes { assert n < doc.nodes.len() && !usados[n]; usados[n] = true }
-    for u in usados { assert u }
+    let formas: Vec<Forma> = []
+    if doc.extensions is .Some(x) { if x.formas is .Some(f) { formas = f.shapes.clone() } }
+    // Una extensión se declara si se usa, y solo si se usa.
+    let debe: Vec<str> = if formas.len() > 0 { ["OMI_physics_shape", "OMI_physics_body"] } else { [] }
+    assert doc.usa == debe
+    for f in formas {
+        if f.box is .Some(c) { assert f.que == "box" && c.size.len() == 3 && c.size[0] > 0.0f32 && c.size[1] > 0.0f32 && c.size[2] > 0.0f32 } else {
+            let .Some(r) = f.cylinder else { assert false; continue }
+            assert f.que == "cylinder" && r.radius > 0.0f32 && r.height > 0.0f32 && r.arriba == r.radius && r.abajo == r.radius
+        }
+    }
+    let golpes: Vec<Golpe> = []
     let tris: Vec<Tri> = []
     for i in 0..doc.nodes.len() {
-        assert doc.nodes[i].mesh < doc.meshes.len() && doc.nodes[i].translation.len() == 3
+        assert doc.nodes[i].translation.len() == 3
         let t = doc.nodes[i].translation
         let lugar = motor.v3(t[0].to_f64(), t[1].to_f64(), t[2].to_f64())
-        assert doc.meshes[doc.nodes[i].mesh].primitives.len() > 0
-        for parte in doc.meshes[doc.nodes[i].mesh].primitives {
+        for h in doc.nodes[i].children {
+            // Cada hijo tiene un solo padre y no está también en la escena.
+            assert h < doc.nodes.len() && h != i && !usados[h]
+            usados[h] = true
+            let hijo = doc.nodes[h].clone()
+            let .Some(x) = hijo.extensions else { assert false; continue }
+            assert hijo.mesh.is_none() && hijo.children.len() == 0 && hijo.translation.len() == 3 && x.cuerpo.collider.shape < formas.len()
+            let eje = motor.v3(0.0, 1.0, 0.0)
+            if hijo.rotation.len() > 0 {
+                assert hijo.rotation.len() == 4
+                let q = hijo.rotation
+                let u = motor.v3(q[0].to_f64(), q[1].to_f64(), q[2].to_f64())
+                let w = q[3].to_f64()
+                assert std.f64.abs(u.dot(u) + w * w - 1.0) < 0.000001
+                eje = u.mul(2.0 * u.dot(eje)).add(eje.mul(w * w - u.dot(u))).add(u.cross(eje).mul(2.0 * w))
+            }
+            let forma = formas[x.cuerpo.collider.shape].clone()
+            let medio = if forma.box is .Some(c) { assert hijo.rotation.len() == 0; motor.v3(c.size[0].to_f64(), c.size[1].to_f64(), c.size[2].to_f64()).mul(0.5) } else if forma.cylinder is .Some(r) { motor.v3(r.radius.to_f64(), r.height.to_f64() / 2.0, r.radius.to_f64()) } else { eje }
+            golpes.push(Golpe { pieza: i, centro: lugar.add(motor.v3(hijo.translation[0].to_f64(), hijo.translation[1].to_f64(), hijo.translation[2].to_f64())), medio, eje, caja: forma.box.is_some() })
+        }
+        let .Some(malla) = doc.nodes[i].mesh else { continue }
+        assert malla < doc.meshes.len() && doc.meshes[malla].primitives.len() > 0
+        for parte in doc.meshes[malla].primitives {
             assert parte.attributes.posicion < doc.accessors.len() && parte.attributes.normal < doc.accessors.len()
             assert parte.indices < doc.accessors.len() && parte.material < doc.materials.len()
             let p = doc.accessors[parte.attributes.posicion]
@@ -105,7 +151,8 @@ priv fn leer(b: Vec<u8>) -> Leido needs { std.r#test.Asserts } fails { std.json.
             }
         }
     }
-    Leido { doc, tris }
+    for u in usados { assert u }
+    Leido { doc, tris, golpes }
 }
 
 /// Volumen en milímetros cúbicos de lo leído.
@@ -318,5 +365,93 @@ test "si la orden no se entiende lo dice y no deja nada" {
         assert va(["a.formir", "--giro", "d", "--tamano", "65x48"]).codigo == 2u8 && va(["a.formir", "--giro", "50%"]).codigo == 2u8
         assert va(["nada.formir", "c.glb"]).texto == "nada.formir: ese archivo no existe"
         assert !std.sys.Fs.exists("c.glb")? && !std.sys.Fs.exists("c.stl")? && !std.sys.Fs.exists("d")?
+    }
+}
+
+/// Si el punto, en metros, toca alguno de los choques de su pieza. `holgura` también en metros.
+priv fn tocado(l: Leido, pieza: u64, p: motor.V3, holgura: f64) -> bool {
+    for g in l.golpes {
+        if g.pieza != pieza { continue }
+        let d = p.sub(g.centro)
+        if g.caja {
+            if std.f64.abs(d.x) <= g.medio.x + holgura && std.f64.abs(d.y) <= g.medio.y + holgura && std.f64.abs(d.z) <= g.medio.z + holgura { return true }
+        } else {
+            let h = d.dot(g.eje)
+            if std.f64.abs(h) <= g.medio.y + holgura && d.sub(g.eje.mul(h)).len() <= g.medio.x + holgura { return true }
+        }
+    }
+    false
+}
+
+priv fn con_choques(texto: str) -> (pantalla.Escena, Leido) needs { std.r#test.Asserts } fails { proyecto.Falla, pantalla.Falla, std.json.Bad } {
+    let e = pantalla.Escena.de(proyecto.de_texto(texto)?)?
+    let l = leer(e.glb(e.ligera()?, true)?)?
+    (e, l)
+}
+
+const CAJON: str = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Cajón\",\"pasos\":[{\"nombre\":\"c\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":40,\"fondo\":30,\"alto\":20}},{\"tipo\":\"vaciado\",\"medidas\":{\"pared\":2},\"caras\":[\"c.arriba\"]},{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":10,\"fondo\":50,\"alto\":9},\"z\":6},{\"tipo\":\"caja\",\"modo\":\"cruzar\",\"medidas\":{\"ancho\":36,\"fondo\":80,\"alto\":80},\"x\":4,\"z\":-9}]}]}"
+const ASA: str = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Asa\",\"x\":7,\"y\":-5,\"z\":3,\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":90,\"fondo\":24,\"alto\":5}},{\"tipo\":\"barra\",\"y\":2,\"medidas\":{\"diametro\":10,\"curva\":12},\"puntos\":[[-28,0,2],[-28,0,32],[28,9,32],[28,0,2]]},{\"tipo\":\"cilindro\",\"modo\":\"quitar\",\"medidas\":{\"diametro\":4,\"alto\":9},\"x\":-39,\"z\":-1}]}]}"
+
+test "una pieza de cajas choca con su forma exacta, con sus huecos y sus cortes" {
+    let (e, l) = con_choques(CAJON)?
+    assert l.golpes.len() > 5
+    // Las cajas no se enciman: juntas suman justo el volumen de la pieza.
+    let suma: f64 = 0.0
+    for g in l.golpes { assert g.caja; suma += g.medio.x * g.medio.y * g.medio.z * 8.0e9 }
+    assert std.f64.abs(suma / e.cosas[0].malla.volume() - 1.0) < 0.00001
+    for t in l.tris { for p in t.p { assert tocado(l, t.pieza, p, 0.0000001) } }
+    // Por la boca y por la ventana se pasa; el piso detiene.
+    assert !tocado(l, 0, motor.v3(0.008, 0.012, 0.0), 0.0) && !tocado(l, 0, motor.v3(0.0, 0.01, 0.014), 0.0) && tocado(l, 0, motor.v3(0.0, 0.001, 0.0), 0.0)
+}
+
+test "una barra doblada choca con cilindros que la cubren y la siguen" {
+    let (e, l) = con_choques(ASA)?
+    let rollos: u64 = 0
+    for g in l.golpes { if !g.caja { rollos += 1; assert std.f64.abs(g.medio.x - 0.005) < 0.0000001 } }
+    // Tres rectas y dos curvas de poco más o menos 90 grados.
+    assert rollos >= 9 && rollos <= 11 && l.golpes.len() == rollos + 1
+    // Entre la curva de verdad y sus tramos de 30 grados hay menos de medio milímetro.
+    for t in l.tris { for p in t.p { assert tocado(l, t.pieza, p, 0.0005) } }
+    // Por debajo del asa cabe la mano.
+    assert !tocado(l, 0, motor.v3(0.007, 0.02, 0.0), 0.0)
+    assert pantalla.de_mas(e.cosas[0].choques, e.cosas[0].malla) < 1.1
+}
+
+test "los choques no cambian lo que se ve, y los iguales comparten forma" {
+    let dos = std.text.replace(PLACA, "}]}]}", "},{\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":10,\"alto\":4},\"x\":20}]}]}")
+    let (e, l) = con_choques(dos)?
+    let sin = leer(e.glb(e.ligera()?)?)?
+    assert sin.golpes.len() == 0 && sin.doc.extensions.is_none() && sin.tris.len() == l.tris.len() && volumen(sin) == volumen(l)
+    // Placa, una caja: el agujero de 6 mm no cuenta. Taco, dos cilindros iguales.
+    assert l.golpes.len() == 3 && l.golpes[0].caja && !l.golpes[1].caja && l.golpes[1].medio == l.golpes[2].medio
+    let .Some(x) = l.doc.extensions else { assert false; return }
+    let .Some(f) = x.formas else { assert false; return }
+    assert f.shapes.len() == 2 && l.doc.nodes.len() == 5 && l.doc.nodes[1].name == "Placa «ñ» choque 1"
+}
+
+test "se avisa cuando los choques tapan un hueco redondo" {
+    let tubo = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Tubo\",\"pasos\":[{\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":20,\"alto\":30}},{\"tipo\":\"cilindro\",\"modo\":\"quitar\",\"medidas\":{\"diametro\":16,\"alto\":40},\"z\":-1}]}]}"
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("t.formir", std.bytes.of_str(tubo))?
+        let s = va(["t.formir", "t.glb", "--choque", "--lejos", "2"])
+        assert s.codigo == 0u8 && s.texto.contains("Choque de Tubo: 1 cuerpo. Tapan algún hueco")
+        // Cada versión de lejos pesa menos que la anterior, y los choques van solo en la de cerca.
+        let cerca = leer(std.sys.Fs.read("t.glb")?)?
+        let uno = leer(std.sys.Fs.read("t-lejos1.glb")?)?
+        let otro = leer(std.sys.Fs.read("t-lejos2.glb")?)?
+        assert cerca.golpes.len() == 1 && uno.golpes.len() == 0 && otro.golpes.len() == 0
+        assert uno.tris.len() * 5 <= cerca.tris.len() * 2 && otro.tris.len() * 5 <= uno.tris.len() * 2
+        // Una caja ya no puede pesar menos: se dice y no se guarda otra igual.
+        std.sys.Fs.write("c.formir", std.bytes.of_str("{\"formato\":1,\"piezas\":[{\"nombre\":\"C\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":4,\"fondo\":4,\"alto\":4}}]}]}"))?
+        assert va(["c.formir", "c.glb", "--lejos", "3"]).texto.contains("no hay versión 1") && !std.sys.Fs.exists("c-lejos1.glb")?
+        assert va(["c.formir", "d.glb", "--lejos", "5"]).codigo == 2u8 && va(["c.formir", "--giro", "d", "--choque"]).codigo == 2u8 && !std.sys.Fs.exists("d.glb")?
+    }
+}
+
+test "un letrero suelto choca con la caja que lo envuelve" {
+    provide { std.sys.SystemFs } {
+        let letra = motor.Letter.read(std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?)?
+        let e = pantalla.Escena.de(proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"L\",\"pasos\":[{\"tipo\":\"texto\",\"texto\":\"HOLA\",\"medidas\":{\"alto\":8,\"grueso\":2}}]}]}")?, letra)?
+        assert e.cosas[0].choques.len() == 1 && e.cosas[0].choques[0].es_caja() && std.f64.abs(e.cosas[0].choques[0].medio.z - 1.0) < 0.000001
     }
 }

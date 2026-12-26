@@ -26,12 +26,22 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
    porque alimenta a todo lo demás: Unity (con su paquete glTFast), Godot, Blender, Bitey, Systole y Retina leen este formato.
 2. **La vuelta en imágenes** (hecha). Un cuadro por archivo, siempre igual, y la orden de ffmpeg para el video. Sirve para enseñar una
    pieza sin abrir nada más.
-3. **Niveles y cuerpos de choque.** El mismo `.glb` con versiones de lejos y con cajas o cilindros simples para la física del juego.
-   Salen de los pasos: un cilindro ya se sabe cilindro. Quitar triángulos ya funciona.
+3. **Versiones de lejos y cuerpos de choque** (hecha). `--lejos 2` guarda dos archivos más, cada uno con dos quintos de los triángulos
+   del anterior. `--choque` agrega cajas y cilindros para la física del juego; salen de los pasos: un cilindro ya se sabe cilindro.
 4. **Materiales y texturas.** Metal, aspereza, brillo y transparencia por color; después, coordenadas para una textura, que en una
    caja o un cilindro son directas.
 5. **Movimiento.** Bisagras, ruedas y tapas que giran o corren, guardadas como animación en el `.glb` y en los cuadros. Va después de
    F5, que dice cómo se unen las piezas.
+
+## Cómo leen los juegos los cuerpos de choque
+
+glTF 2.0 no trae física. Se usan `OMI_physics_shape` y `OMI_physics_body`, de Open Metaverse, porque Godot las lee sin instalar nada.
+La propuesta de Khronos, `KHR_physics_rigid_bodies`, sigue en borrador. Quien no las conoce abre el archivo igual y ve nodos vacíos
+llamados «Placa choque 1»; en Unity hay que ponerles su `BoxCollider` a mano o con un script.
+
+- Los cortes con caja y el vaciado de una caja se respetan. Los agujeros redondos, los acabados y el texto se ignoran, y la orden avisa
+  si así se tapa un hueco grande.
+- Las versiones de lejos van en archivos aparte: la extensión que las junta en uno, `MSFT_lod`, casi nadie la lee. No llevan choques.
 
 Más adelante, formas orgánicas (uniones suaves y subdivisión) como piezas solo de `pantalla`, que nunca se ofrecen para imprimir.
 
