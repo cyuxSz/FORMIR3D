@@ -47,7 +47,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | Campo | Qué es |
 |---|---|
 | `tipo` | Uno de la tabla de abajo. Obligatorio |
-| `medidas` | Todas las de su tipo y ninguna más, en cualquier orden. Mayores que 0 y hasta 1,000,000 |
+| `medidas` | Todas las de su tipo y ninguna más, en cualquier orden. Se omite si no lleva. Mayores que 0 y hasta 1,000,000 |
 | `modo` | `unir` (si se omite; un agujero siempre quita), `quitar` o `cruzar`, que deja solo lo común |
 | `x`, `y`, `z` | El centro de su base. 0 si se omite; pueden ser negativos |
 | `nombre` | Para encontrarlo y cambiarle medidas. Conviene que no se repita |
@@ -60,6 +60,33 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
 | `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
 | `agujero` | `hondo`. Lleva `tornillo` (`M2`, `M2.5`, `M3`, `M4`), `boca` (`simple` si se omite, `avellanada`, `cilindrica`, `tuerca` o `inserto`) y `hacia`, el lado al que mira la boca (`arriba` si se omite). `x`, `y`, `z` es el centro de la boca |
+| `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
+| `barra rectangular` | `ancho`, `alto` y `curva`. También lleva `puntos` |
+| `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
+
+Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un gancho; con `quitar`, un conducto para un cable:
+
+```json
+{ "tipo": "barra", "modo": "quitar", "medidas": { "diametro": 6, "curva": 8 }, "puntos": [[0, -16, 8], [0, 0, 8], [0, 0, 25]] }
+```
+
+- Los puntos se cuentan desde `x`, `y`, `z` del paso; son de 2 a 100.
+- La curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado, y caber entre los puntos. Si el recorrido se cruza consigo mismo, falla.
+- Los dos extremos son planos: mételos en la pieza, o sácalos un poco si es un conducto.
+
+Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
+macizo y se cierra solo hasta el eje:
+
+```json
+{ "nombre": "tapón", "tipo": "torneado", "perfil": [[10, 0], [10, 3], [6, 3], [6, 12]] }
+```
+
+- Las alturas se cuentan desde `z`. Un radio de 0 solo va al principio o al final, y termina en punta.
+- El contorno no puede cruzarse. Para un hueco en el centro, quita otro torneado o un cilindro.
+
+Una `barra rectangular` lleva su `alto` hacia arriba y su `ancho` de lado; si empieza vertical, `ancho` va en X y `alto` en Y. Una canaleta son
+dos: una de fuera y otra más angosta que se quita, más arriba y más larga por las dos puntas. Está en `ejemplos/canaleta.formir`.
+Dobla a los lados o hacia arriba y abajo, pero no las dos cosas en la misma esquina: así su alto sigue derecho.
 
 ## Acabados
 
@@ -67,8 +94,8 @@ Trabajan la pieza que ya hay en ese momento. No llevan `modo` ni posición.
 
 | Tipo | Medida | Qué elige |
 |---|---|---|
-| `redondeo` | `radio` | `aristas`: las que redondea |
-| `bisel` | `largo`, desde la arista sobre cada cara | `aristas`: las que corta |
+| `redondeo` | `radio` | `aristas`, `caras` o las dos |
+| `bisel` | `largo`, desde la arista sobre cada cara | `aristas`, `caras` o las dos |
 | `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado |
 
 Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son `arriba`, `abajo`, `izquierda` (−X), `derecha`,
@@ -78,9 +105,32 @@ Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son
 { "tipo": "redondeo", "medidas": { "radio": 4 }, "aristas": [["base.frente", "base.derecha"]] }
 ```
 
+En una arista, la pared de un cilindro se llama `curva`: `["base.arriba", "agujero.curva"]` es la boca de un agujero y
+`["base.arriba", "torre.curva"]`, el pie de una torre. Donde la pared baja se quita material; donde sube, se agrega.
+
+En una `barra` y en un `torneado` cada tramo tiene nombre, en el orden en que se escribió: `asa.tramo1` va del primer punto al segundo. Así se
+distinguen las dos patas de un asa:
+
+```json
+{ "tipo": "redondeo", "medidas": { "radio": 3 }, "aristas": [["placa.arriba", "asa.tramo1"], ["placa.arriba", "asa.tramo3"]] }
+```
+
+En una barra el tramo es la parte recta, no la curva de la esquina. `curva` sigue valiendo si no hay duda de cuál es.
+
+Con `caras`, un bisel o un redondeo trabaja todo el contorno de esa cara, con sus rectas, curvas y esquinas, pero no sus agujeros.
+Este bisel evita que la primera capa salga más ancha al imprimir:
+
+```json
+{ "tipo": "bisel", "medidas": { "largo": 0.4 }, "caras": ["base.abajo"], "aristas": [["base.abajo", "agujero.curva"]] }
+```
+
 - Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
-- Solo se trabajan aristas rectas entre caras planas. Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca
-  elige otra.
+- Se trabajan aristas rectas entre caras planas y bordes curvos de una cara plana. Haz los bordes después de redondear las esquinas:
+  el contorno las sigue.
+- Un arco se trabaja solo si termina en esquinas contra caras planas. Si sigue sin esquina en otra arista, como en una ranura, o
+  termina en otra curva, elige todas las aristas de ese borde o, si es el de afuera, su cara en `caras`.
+- El filo que deja un bisel en la boca de un agujero se nombra con el paso del bisel: `["base.arriba", "bisel.curva"]`.
+- Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca elige otra.
 - Se vacía una pieza sin entrantes. Hazlo antes de agregar torres o agujeros.
 
 ## Consejos
@@ -89,6 +139,30 @@ Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son
   empieza en `z` -1.
 - Dos cuerpos que se unen deben compartir volumen, no solo tocarse.
 - Un campo mal escrito se rechaza y se dice cuál fue, para que un error de dedo no pase en silencio.
+
+## Comprobar cuánto mide
+
+`--espera` compara lo construido con lo que debe medir. Sirve para una revisión automática o para otro programa. Abajo
+dice cómo crear `formir`.
+
+```sh
+./salida/formir ejemplos/caja.formir --espera Tapa.ancho=60 --espera Tapa.cuerpos=1 --espera piezas=2
+./salida/formir ejemplos/placa.formir placa.stl --espera ancho=60 --espera "volumen=11.8:0.2"
+```
+
+| Medida | Qué es |
+|---|---|
+| `ancho`, `fondo`, `alto` | Lo que ocupa en X, Y y Z, en mm |
+| `volumen` | En cm³ |
+| `agujeros` | Cuántos la atraviesan de lado a lado. Un agujero que no llegó no cuenta; el hueco de un asa, sí |
+| `cuerpos` | Pedazos separados. Si una pieza debe salir en uno y da 2, algo quedó flotando |
+| `piezas` | Cuántas hay; va sin nombre de pieza |
+
+- Con `Tapa.ancho` se mide esa pieza; con `ancho`, todas juntas en su lugar, o la de `--pieza`.
+- Después del valor puede ir la tolerancia: `80:0.5`. Si se omite es 0.01, y `:0` pide el valor justo.
+- También comprueba que la malla quede cerrada.
+- Si algo no cumple, dice todo lo que falla con lo esperado y lo medido, termina con código 1 y no guarda ningún archivo. Una orden mal escrita
+  termina con código 2.
 
 ## Construirlo sin ventana
 
