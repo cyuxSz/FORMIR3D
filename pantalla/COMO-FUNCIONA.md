@@ -48,7 +48,7 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   que ahí no se note, usa un `mide` que quepa un número entero de veces en la vuelta.
 - En una barra sigue el recorrido: lo ancho da la vuelta y lo alto va a lo largo, sin cortarse en las curvas. Por fuera de una curva se
   estira y por dentro se junta, como una manguera que se dobla. La unión queda atrás si la barra empieza parada, y abajo si empieza
-  acostada.
+  acostada. En una barra rectangular la imagen dobla en las aristas, y la unión queda en una de las de atrás o de abajo.
 - Las demás curvas, como un redondeo, siguen a la cara plana a la que más se parecen: la imagen se estira hasta 1.7 veces y puede
   cortarse donde cambia de cara.
 - El color multiplica a la imagen, y solo cuenta el que se pide con el mismo nombre que ella; sin él, se ve tal cual. Un paso con
