@@ -17,9 +17,23 @@ pub struct Textura {
 /// Un archivo de imagen. Llega vacío hasta `Escena.cargar`.
 pub struct Foto { pub ruta: str, pub bytes: Vec<u8> = [], pub tipo: str = "", pub ancho: u32 = 0u32, pub alto: u32 = 0u32 }
 
-/// El eje de un paso que es un cilindro, para enrollar la imagen.
+/// Un tramo recto de un eje y hacia dónde mira ahí el centro de la imagen.
 @derive(Copy)
-pub struct Rollo { pub paso: u64, pub x: f64, pub y: f64, pub radio: f64 }
+priv struct Recta { desde: motor.V3, va: motor.V3, largo: f64, centro: motor.V3 }
+
+/// Una curva del eje: sale de `desde` hacia `va` y dobla hacia `lado`.
+@derive(Copy)
+priv struct Codo { desde: motor.V3, va: motor.V3, lado: motor.V3, curva: f64, angulo: f64 }
+
+/// El eje de un paso redondo, un cilindro o una barra, para enrollar la imagen a su alrededor. Entre dos rectas hay un codo.
+pub struct Rollo {
+    pub paso: u64
+    pub radio: f64
+    rectas: Vec<Recta> = []
+    codos: Vec<Codo> = []
+    /// Lo recorrido hasta donde empieza cada parte: recta, codo, recta...
+    hecho: Vec<f64> = []
+}
 
 /// Un proyecto puede venir de otra persona: estos topes evitan que uno mal hecho llene la memoria o el archivo.
 const PESO: u64 = 16777216
@@ -101,6 +115,79 @@ fn Escena.paso_de(e: Escena, t: u32) -> (f64, f64) {
     (x.mide, x.mide)
 }
 
+/// `v` girado `t` alrededor de `eje`.
+priv fn girar_en(v: motor.V3, eje: motor.V3, t: f64) -> motor.V3 {
+    v.mul(std.f64.cos(t)).add(eje.cross(v).mul(std.f64.sin(t))).add(eje.mul(eje.dot(v) * (1.0 - std.f64.cos(t))))
+}
+
+/// El eje que pasa por `puntos` y dobla con radio `curva`, igual que lo dobla el motor.
+pub fn Rollo.de(paso: u64, radio: f64, curva: f64, puntos: Vec<motor.V3>) -> Rollo {
+    // Un punto en medio de una recta no es una esquina: el motor tampoco lo cuenta.
+    let ps: Vec<motor.V3> = [puntos[0]]
+    for i in 1..puntos.len() - 1 {
+        let a = puntos[i].sub(ps[ps.len() - 1]).unit()
+        let b = puntos[i + 1].sub(puntos[i]).unit()
+        if a.cross(b).len() / (1.0 + a.dot(b)) > 0.000000001 { ps.push(puntos[i]) }
+    }
+    ps.push(puntos[puntos.len() - 1])
+    let out = Rollo { paso, radio }
+    let desde = ps[0]
+    let va = ps[1].sub(ps[0]).unit()
+    // La unión queda atrás si empieza parado, y abajo si empieza acostado.
+    let mira = if std.f64.abs(va.z) > 0.7 { motor.v3(0.0, -1.0, 0.0) } else { motor.v3(0.0, 0.0, 1.0) }
+    let centro = mira.sub(va.mul(va.dot(mira))).unit()
+    let hecho: f64 = 0.0
+    for i in 1..ps.len() {
+        out.hecho.push(hecho)
+        if i + 1 == ps.len() { out.rectas.push(Recta { desde, va, largo: ps[i].sub(desde).dot(va), centro }); break }
+        let sigue = ps[i + 1].sub(ps[i]).unit()
+        // Tangente de medio giro.
+        let medio = va.cross(sigue).len() / (1.0 + va.dot(sigue))
+        // El motor deja en esquina los giros muy chicos, y esos pueden estar más juntos de lo que mide la curva.
+        let cabe = 0.45 * std.f64.min(ps[i].sub(ps[i - 1]).len(), ps[i + 1].sub(ps[i]).len()) / medio
+        let c = Codo { desde: motor.v3(0.0, 0.0, 0.0), va, lado: sigue.sub(va.mul(va.dot(sigue))).unit(), curva: if medio < 0.05 { std.f64.min(curva, cabe) } else { curva }, angulo: 2.0 * std.f64.atan(medio) }
+        c.desde = ps[i].sub(va.mul(c.curva * medio))
+        let largo = c.desde.sub(desde).dot(va)
+        out.rectas.push(Recta { desde, va, largo, centro })
+        hecho += largo
+        out.hecho.push(hecho)
+        hecho += c.curva * c.angulo
+        centro = girar_en(centro, va.cross(c.lado), c.angulo)
+        desde = ps[i].add(sigue.mul(c.curva * medio))
+        va = sigue
+        out.codos.push(c)
+    }
+    out
+}
+
+/// A qué ángulo alrededor del eje queda un punto, cuánto lleva recorrido y hacia dónde sale del eje. `parte` es la del eje de donde
+/// salió su cara; si el punto ya cae en la de junto, se mide en esa: así dos caras vecinas dan siempre lo mismo.
+priv fn Rollo.lugar(r: Rollo, parte: u64, p: motor.V3) -> (f64, f64, motor.V3) {
+    let k = std.num.min<u64>(parte, r.hecho.len() - 1)
+    let antes = false
+    let despues = false
+    loop {
+        if k % 2 == 0 {
+            let a = r.rectas[k / 2]
+            let x = p.sub(a.desde).dot(a.va)
+            if x < 0.0 && k > 0 && !despues { k -= 1; antes = true; continue }
+            if x > a.largo && k + 1 < r.hecho.len() && !antes { k += 1; despues = true; continue }
+            let q = p.sub(a.desde).sub(a.va.mul(x))
+            return (std.f64.atan2(q.dot(a.va.cross(a.centro)), q.dot(a.centro)), r.hecho[k] + x, q)
+        }
+        let c = r.codos[k / 2]
+        let eje = c.va.cross(c.lado)
+        let v = p.sub(c.desde).sub(c.lado.mul(c.curva))
+        let t = std.f64.atan2(v.dot(c.va), -v.dot(c.lado))
+        if t < 0.0 && !despues { k -= 1; antes = true; continue }
+        if t > c.angulo && !antes { k += 1; despues = true; continue }
+        let va = girar_en(c.va, eje, t)
+        let centro = girar_en(r.rectas[k / 2].centro, eje, t)
+        let q = v.sub(girar_en(c.lado, eje, t).mul(-c.curva))
+        return (std.f64.atan2(q.dot(va.cross(centro)), q.dot(centro)), r.hecho[k] + c.curva * t, q)
+    }
+}
+
 /// Dónde cae en la imagen cada esquina de un triángulo que salió de la cara `f`, en milímetros: a la derecha y hacia arriba, vista
 /// desde fuera.
 fn Cosa.apoyo(a: Cosa, f: u64, p: [motor.V3; 3]) -> [(f64, f64); 3] {
@@ -110,17 +197,22 @@ fn Cosa.apoyo(a: Cosa, f: u64, p: [motor.V3; 3]) -> [(f64, f64); 3] {
     if marca.kind == .Round {
         for r in a.rollos {
             if r.paso != marca.op.to_u64() { continue }
-            // El ángulo empieza al frente, así que la unión de la imagen queda atrás. Cada esquina se cuenta del lado de su triángulo.
+            // Un cilindro es una sola recta. En una barra las superficies 0 y 1 son sus puntas y desde la 2 van las partes del eje.
+            let parte = if r.codos.len() > 0 && marca.part > 2u32 { marca.part.to_u64() - 2 } else { 0 }
             let vuelta = 6.283185307179586
-            let medio = p[0].add(p[1]).add(p[2]).mul(1.0 / 3.0)
-            let centro = std.f64.atan2(medio.x - r.x, r.y - medio.y)
+            let (primero, _, sale) = r.lugar(parte, p[0])
             // En un agujero se mira desde adentro y la derecha es la otra.
-            let lado = if n.x * (p[0].x - r.x) + n.y * (p[0].y - r.y) < 0.0 { -r.radio } else { r.radio }
+            let lado = if n.dot(sale) < 0.0 { -r.radio } else { r.radio }
+            let suma: f64 = 0.0
             for k in 0..3u64 {
-                let t = std.f64.atan2(p[k].x - r.x, r.y - p[k].y)
-                if t - centro > vuelta / 2.0 { t -= vuelta } else if centro - t > vuelta / 2.0 { t += vuelta }
-                out[k] = (lado * t, p[k].z)
+                let (t, s, _) = r.lugar(parte, p[k])
+                // Las tres esquinas se cuentan del mismo lado de la unión.
+                if t - primero > vuelta / 2.0 { t -= vuelta } else if primero - t > vuelta / 2.0 { t += vuelta }
+                suma += t
+                out[k] = (t, s)
             }
+            let mueve = if suma / 3.0 > vuelta / 2.0 { -vuelta } else if suma / 3.0 <= -vuelta / 2.0 { vuelta } else { 0.0f64 }
+            for k in 0..3u64 { let (t, s) = out[k]; out[k] = (lado * (t + mueve), s) }
             return out
         }
         // Otra curva, como un redondeo, sigue a la cara plana a la que más se parece.
