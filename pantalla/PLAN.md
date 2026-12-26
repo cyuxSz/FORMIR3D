@@ -19,7 +19,8 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   ```json
   "modulos": [{ "nombre": "pantalla", "datos": {
     "colores": { "Placa": "#ffcb2e", "Placa/agujero": "#1b1b1d" },
-    "acabados": { "Placa": { "metal": 1, "aspereza": 0.3 }, "Tapa": { "transparencia": 0.65 } }
+    "acabados": { "Placa": { "metal": 1, "aspereza": 0.3 }, "Tapa": { "transparencia": 0.65 } },
+    "texturas": { "Muro": { "imagen": "texturas/ladrillo.jpg", "relieve": "texturas/ladrillo-relieve.png", "mide": 32 } }
   } }]
   ```
 
@@ -37,9 +38,23 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
 4. **Materiales** (hecha). Metal, aspereza, transparencia y luz propia por pieza o por paso, solo con lo que glTF 2.0 ya trae, para que
    se vean igual en todos lados. La transparencia es sencilla: se ve a través, sin doblar la luz como un vidrio de verdad. Las
    imágenes del giro llevan solo los colores.
-   Después, coordenadas para una textura, que en una caja o un cilindro son directas.
+   **Texturas** (hecha). Una imagen de color y otra de relieve, por pieza o por paso, dentro del `.glb`.
 5. **Movimiento.** Bisagras, ruedas y tapas que giran o corren, guardadas como animación en el `.glb` y en los cuadros. Va después de
    F5, que dice cómo se unen las piezas.
+
+## Cómo se apoya una textura
+
+- `mide` dice cuántos milímetros cubre la imagen de lado a lado; de ahí se repite. Un ladrillo mide lo mismo en una pieza chica, en
+  una grande, en una pared plana y en una torre redonda. El alto sigue la proporción de la imagen.
+- En una cara plana la imagen queda derecha, con lo alto hacia Z. En un cilindro o un agujero se enrolla, y la unión queda atrás. Para
+  que ahí no se note, usa un `mide` que quepa un número entero de veces en la vuelta.
+- Las demás curvas, como un redondeo o una barra, siguen a la cara plana a la que más se parecen: la imagen se estira hasta 1.7 veces y puede
+  cortarse donde cambia de cara.
+- El color multiplica a la imagen, y solo cuenta el que se pide con el mismo nombre que ella; sin él, se ve tal cual. Un paso con
+  `{}` no lleva la textura de su pieza.
+- Las imágenes son PNG o JPEG, están en la carpeta del proyecto y tienen topes: 4096 puntos por lado, 16 MB cada una y 64 MB juntas.
+  Un proyecto puede venir de otra persona, así que la imagen no puede estar fuera de su carpeta ni ser un enlace a otra.
+- El relieve es un mapa de normales como los de glTF, con lo alto en verde. Los hechos para DirectX lo traen al revés.
 
 ## Cómo leen los juegos los cuerpos de choque
 

@@ -1,0 +1,136 @@
+/// Imágenes sobre las piezas: de color y de relieve, siempre a la misma escala en milímetros. Dónde cae cada una sale de los pasos:
+/// en una cara plana se apoya derecha y en un cilindro se enrolla. Nadie tiene que acomodar nada a mano.
+namespace pantalla
+
+/// Lo que pide el proyecto. Los nombres de archivo se cuentan desde la carpeta del proyecto.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Textura {
+    /// La de color. Vacío: solo el color de la pieza.
+    pub imagen: str = ""
+    /// La de relieve, un mapa de normales como los de glTF: hunde y levanta la luz sin cambiar la forma.
+    pub relieve: str = ""
+    /// Cuántos milímetros cubre la imagen de lado a lado antes de repetirse.
+    pub mide: f64 = 50.0
+}
+
+/// Un archivo de imagen. Llega vacío hasta `Escena.cargar`.
+pub struct Foto { pub ruta: str, pub bytes: Vec<u8> = [], pub tipo: str = "", pub ancho: u32 = 0u32, pub alto: u32 = 0u32 }
+
+/// El eje de un paso que es un cilindro, para enrollar la imagen.
+@derive(Copy)
+pub struct Rollo { pub paso: u64, pub x: f64, pub y: f64, pub radio: f64 }
+
+/// Un proyecto puede venir de otra persona: estos topes evitan que uno mal hecho llene la memoria o el archivo.
+const PESO: u64 = 16777216
+const PESO_TODAS: u64 = 67108864
+const LADO: u32 = 4096u32
+
+/// Solo un archivo dentro de la carpeta del proyecto, escrito igual en Windows y en Linux.
+priv fn adentro(ruta: str) -> bool {
+    if ruta.contains("\\") || ruta.contains(":") { return false }
+    for p in std.text.split(ruta, "/") { if p.len() == 0 || p == "." || p == ".." { return false } }
+    true
+}
+
+/// El sitio de una imagen en `fotos`; la misma en dos piezas va una sola vez.
+priv fn Escena.foto(mut e: Escena, ruta: str) -> u64 {
+    let k: u64 = 0
+    while k < e.fotos.len() && e.fotos[k].ruta != ruta { k += 1 }
+    if k == e.fotos.len() { e.fotos.push(Foto { ruta: ruta.clone() }) }
+    k
+}
+
+/// Anota una textura y sus imágenes, sin abrirlas. `quien` es para decir de cuál se habla.
+fn Escena.anotar(mut e: Escena, t: Textura, quien: str) -> u32 fails { Falla } {
+    if !(t.mide >= 0.01 && t.mide <= 1000000.0) { fail Falla { por: "textura de «$quien»: mide va en milímetros, desde 0.01" } }
+    for ruta in [t.imagen.clone(), t.relieve.clone()] {
+        if ruta.len() == 0 { continue }
+        if !adentro(ruta) { fail Falla { por: "textura de «$quien»: «$ruta» debe estar en la carpeta del proyecto, escrita como texturas/madera.png" } }
+        let _ = e.foto(ruta)
+    }
+    e.texturas.push(t.clone())
+    (e.texturas.len() - 1).to_u32()
+}
+
+/// Lee las imágenes que pide la escena. `carpeta` es la del proyecto, vacía o terminada en diagonal.
+/// Cada una se abre completa: un archivo cortado se dice aquí y no aparece roto dentro del juego.
+pub fn Escena.cargar(mut e: Escena, carpeta: str) needs { std.sys.Fs } fails { Falla } {
+    let suma: u64 = 0
+    for k in 0..e.fotos.len() {
+        let ruta = e.fotos[k].ruta.clone()
+        let bytes: Vec<u8> = []
+        try {
+            let s = std.sys.Fs.stat("$carpeta$ruta")?
+            if !(s.kind is .File) { fail Falla { por: "$ruta: no es un archivo" } }
+            suma += s.len
+            if s.len > PESO { fail Falla { por: "$ruta: pesa más de 16 MB" } }
+            if suma > PESO_TODAS { fail Falla { por: "las imágenes juntas pesan más de 64 MB" } }
+            bytes = std.sys.Fs.read("$carpeta$ruta")?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { visor.reason(kind) }}" },
+            f => fail f,
+        }
+        let caps = image.Caps { max_pixels: LADO.to_u64() * LADO.to_u64() }
+        let h = try { image.inspect(bytes.view_of(), caps)? } catch {
+            image.Error.PixelLimit { .. } => fail Falla { por: "$ruta: cada lado puede tener hasta $LADO puntos" },
+            _ => fail Falla { por: "$ruta: no es una imagen PNG o JPEG, o está dañada" },
+        }
+        // glTF 2.0 solo acepta estos dos tipos.
+        if h.format != .Png && h.format != .Jpeg { fail Falla { por: "$ruta: guárdala como PNG o JPEG" } }
+        if h.w > LADO || h.h > LADO { fail Falla { por: "$ruta: cada lado puede tener hasta $LADO puntos" } }
+        try { let _ = image.decode(bytes.view_of(), caps)? } catch { _ => fail Falla { por: "$ruta: no es una imagen PNG o JPEG, o está dañada" } }
+        e.fotos[k] = Foto { ruta, bytes, tipo: h.format.mime(), ancho: h.w, alto: h.h }
+    }
+    for t in e.texturas {
+        if t.imagen.len() == 0 || t.relieve.len() == 0 { continue }
+        let a = e.foto(t.imagen)
+        let b = e.foto(t.relieve)
+        // Las dos se apoyan igual: con otra proporción, una saldría estirada.
+        if e.fotos[a].ancho.to_u64() * e.fotos[b].alto.to_u64() != e.fotos[a].alto.to_u64() * e.fotos[b].ancho.to_u64() {
+            fail Falla { por: "${t.imagen} y ${t.relieve} deben tener la misma proporción" }
+        }
+    }
+}
+
+/// Las medidas de una repetición de la textura, en milímetros. `alto` sigue la proporción de la imagen.
+fn Escena.paso_de(e: Escena, t: u32) -> (f64, f64) {
+    let x = e.texturas[t.to_u64()]
+    let ruta = if x.imagen.len() > 0 { x.imagen } else { x.relieve }
+    for f in e.fotos { if f.ruta == ruta && f.ancho > 0u32 { return (x.mide, x.mide * f.alto.to_f64() / f.ancho.to_f64()) } }
+    (x.mide, x.mide)
+}
+
+/// Dónde cae en la imagen cada esquina de un triángulo que salió de la cara `f`, en milímetros: a la derecha y hacia arriba, vista
+/// desde fuera.
+fn Cosa.apoyo(a: Cosa, f: u64, p: [motor.V3; 3]) -> [(f64, f64); 3] {
+    let n = a.malla.normal(f)
+    let marca = a.malla.tags[f]
+    let out: [(f64, f64); 3] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    if marca.kind == .Round {
+        for r in a.rollos {
+            if r.paso != marca.op.to_u64() { continue }
+            // El ángulo empieza al frente, así que la unión de la imagen queda atrás. Cada esquina se cuenta del lado de su triángulo.
+            let vuelta = 6.283185307179586
+            let medio = p[0].add(p[1]).add(p[2]).mul(1.0 / 3.0)
+            let centro = std.f64.atan2(medio.x - r.x, r.y - medio.y)
+            // En un agujero se mira desde adentro y la derecha es la otra.
+            let lado = if n.x * (p[0].x - r.x) + n.y * (p[0].y - r.y) < 0.0 { -r.radio } else { r.radio }
+            for k in 0..3u64 {
+                let t = std.f64.atan2(p[k].x - r.x, r.y - p[k].y)
+                if t - centro > vuelta / 2.0 { t -= vuelta } else if centro - t > vuelta / 2.0 { t += vuelta }
+                out[k] = (lado * t, p[k].z)
+            }
+            return out
+        }
+        // Otra curva, como un redondeo, sigue a la cara plana a la que más se parece.
+        let x = std.f64.abs(n.x)
+        let y = std.f64.abs(n.y)
+        let z = std.f64.abs(n.z)
+        n = if z >= x && z >= y { motor.v3(0.0, 0.0, if n.z < 0.0 { -1.0 } else { 1.0 }) } else if x >= y { motor.v3(if n.x < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0) } else { motor.v3(0.0, if n.y < 0.0 { -1.0 } else { 1.0 }, 0.0) }
+    }
+    let derecha = if std.f64.abs(n.z) > 0.999999 { motor.v3(1.0, 0.0, 0.0) } else { motor.v3(-n.y, n.x, 0.0).unit() }
+    let arriba = n.cross(derecha)
+    for k in 0..3u64 { out[k] = (derecha.dot(p[k]), arriba.dot(p[k])) }
+    out
+}
