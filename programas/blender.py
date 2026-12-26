@@ -46,7 +46,7 @@ def leer(ruta):
         puntos = [o.matrix_world @ v.co for v in m.vertices]
         puntos = [(p.x, p.z, -p.y) for p in puntos]
         piezas.append({
-            "nombre": o.name, "puntos": puntos, "caras": [list(t.vertices) for t in m.loop_triangles],
+            "nombre": o.name, "malla": o.data.name, "puntos": puntos, "caras": [list(t.vertices) for t in m.loop_triangles],
             "materiales": [material(s.material) for s in o.material_slots], "con_uv": len(m.uv_layers) > 0,
         })
     return {"piezas": piezas, "vacios": vacios}
