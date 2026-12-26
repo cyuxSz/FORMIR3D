@@ -60,6 +60,8 @@ pub const NOMBRE_MAX: u64 = 120
 pub const RESUMEN_MAX: u64 = 300
 /// Un archivo dañado no puede pedir más memoria que esto.
 const BYTES_MAX: u64 = 268435456
+/// Margen para los bloques sin comprimir y la envoltura zlib.
+const ARCHIVO_MAX: u64 = CABECERA_MAX + BYTES_MAX + BYTES_MAX / 100 + 6
 
 priv fn ruta(carpeta: str, id: u64) -> str { "$carpeta/$id$FIN" }
 
@@ -133,12 +135,17 @@ pub fn listar(carpeta: str) -> Lista needs { std.sys.Fs } fails { std.sys.IoErro
     l
 }
 
-/// El contenido de una versión, comprobado.
-pub fn leer(carpeta: str, id: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
-    let b = try { std.sys.Fs.read(ruta(carpeta, id))? } catch {
+priv fn archivo_de(carpeta: str, id: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    try { std.sys.Fs.read_regular_bounded(ruta(carpeta, id), ARCHIVO_MAX)? } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Falla.NoEsta,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail Falla.Danada,
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
     }
+}
+
+/// El contenido de una versión, comprobado.
+pub fn leer(carpeta: str, id: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    let b = archivo_de(carpeta, id)?
     let .Some((v, desde)) = cabecera(b.view_of(), id, b.len()) else { fail Falla.Danada }
     if v.bytes > BYTES_MAX { fail Falla.Danada }
     let datos = try { std.compress.deflate.inflate_zlib(b.view_of()[desde..b.len()], std.compress.deflate.Options { max_out: v.bytes, size_hint: v.bytes })? } catch { _ => fail Falla.Danada }
@@ -153,9 +160,21 @@ priv fn armar(v: Version, comprimido: [u8]) -> Vec<u8> {
     out
 }
 
-/// Solo una ventana a la vez escribe en la carpeta; así dos no eligen el mismo número.
-priv fn turno(carpeta: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
-    if std.sys.Fs.try_lock_path("$carpeta/turno")? is .Some(t) { move t } else { fail Falla.Ocupado }
+/// Solo una ventana a la vez escribe en la carpeta; así dos no eligen el mismo número. `.None` si el disco no sabe dar turnos, como
+/// algunos de red: ahí se guarda sin él, porque peor es no tener historial.
+priv fn turno(carpeta: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Falla } {
+    let t = try { std.sys.Fs.try_lock_path("$carpeta/turno")? } catch { _ => return .None }
+    match move t {
+        .Some(l) => .Some(move l)
+        .None => fail Falla.Ocupado
+    }
+}
+
+priv fn soltar(move t: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move t {
+        .Some(l) => l.release()
+        .None => {}
+    }
 }
 
 /// Guarda `datos` como la versión más nueva y después limpia. Si son iguales a los de la más nueva no la repite: la devuelve, y le
@@ -163,7 +182,7 @@ priv fn turno(carpeta: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.
 pub fn guardar(carpeta: str, datos: [u8], nombre: str, resumen: str, fecha: i64, topes: Topes) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
     std.sys.Fs.make_dir_all(carpeta)?
     let t = turno(carpeta)?
-    defer t.release()
+    defer soltar(move t)
     let l = listar(carpeta)?
     let suya = huella(datos)
     let titulo = corto(nombre, NOMBRE_MAX)
@@ -212,7 +231,7 @@ priv fn limpiar(carpeta: str, l: Lista, nueva: Version, topes: Topes) needs { st
 priv fn poner(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
     // Primero se comprueba completa: a una dañada no se le escribe encima.
     let _ = leer(carpeta, id)?
-    let b = std.sys.Fs.read(ruta(carpeta, id))?
+    let b = archivo_de(carpeta, id)?
     let .Some((v, desde)) = cabecera(b.view_of(), id, b.len()) else { fail Falla.Danada }
     v.nombre = corto(nombre, NOMBRE_MAX)
     let archivo = armar(v, b.view_of()[desde..b.len()])
@@ -226,7 +245,7 @@ pub fn nombrar(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs
     // Sin esto, pedir una de una carpeta que no existe daría otro error.
     if !std.sys.Fs.exists(ruta(carpeta, id))? { fail Falla.NoEsta }
     let t = turno(carpeta)?
-    defer t.release()
+    defer soltar(move t)
     poner(carpeta, id, nombre)?
 }
 

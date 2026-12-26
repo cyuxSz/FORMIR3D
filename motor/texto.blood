@@ -48,6 +48,7 @@ pub fn Letter.read(move bytes: Vec<u8>) -> Letter fails { LetterError } {
     let os2: u64 = 0
     let map: u64 = 0
     let gpos: u64 = 0
+    let fin: u64 = 0
     let kern: u64 = 0
     for i in 0..l.u16at(4) {
         let e = 12 + 16 * i
@@ -60,7 +61,7 @@ pub fn Letter.read(move bytes: Vec<u8>) -> Letter fails { LetterError } {
             1751672161 => { hhea = at }
             1330851634 => { os2 = at }
             1668112752 => { map = at }
-            1196445523 => { gpos = at }
+            1196445523 => { gpos = at; fin = at + l.u32at(e + 12) }
             1801810542 => { kern = at }
             _ => {}
         }
@@ -77,36 +78,65 @@ pub fn Letter.read(move bytes: Vec<u8>) -> Letter fails { LetterError } {
     l.cap = if os2 != 0 && l.u16at(os2) >= 2 { l.i16at(os2 + 88) } else { l.u16at(head + 18).to_f64() * 0.7 }
     if l.cmap == 0 || l.spans == 0 || !(l.cap > 0.0) { fail LetterError.NoFont }
     // La tabla antigua solo cuenta si la nueva no trae ajustes entre pares: muchas fuentes traen las dos con lo mismo.
-    if !(gpos != 0 && l.find_pairs(gpos)) && kern != 0 { l.find_old(kern) }
+    if !(gpos != 0 && l.find_pairs(gpos, fin)?) && kern != 0 { l.find_old(kern) }
     l
 }
 
+/// Cada referencia cuenta de nuevo aunque apunte a la misma lista.
+priv fn Letter.cantidad(l: Letter, at: u64, paso: u64, fin: u64, mut resto: u64) -> u64 fails { LetterError } {
+    if at + 2 > fin { fail LetterError.NoFont }
+    let n = l.u16at(at)
+    if at + 2 + paso * n > fin || n > resto { fail LetterError.NoFont }
+    resto -= n
+    n
+}
+
 /// Apunta las tablas de ajuste entre pares del alfabeto latino, o las generales si no hay. Dice si la fuente trae alguna.
-priv fn Letter.find_pairs(mut l: Letter, gpos: u64) -> bool {
+priv fn Letter.find_pairs(mut l: Letter, gpos: u64, fin: u64) -> bool fails { LetterError } {
+    if fin > l.b.len() || gpos + 10 > fin { fail LetterError.NoFont }
+    let resto: u64 = 65536
     let any = false
     let scripts = gpos + l.u16at(gpos + 4)
     let script: u64 = 0
-    for i in 0..l.u16at(scripts) {
+    let alfabetos = l.cantidad(scripts, 6, fin, mut resto)?
+    for i in 0..alfabetos {
         let tag = l.u32at(scripts + 2 + 6 * i)
         if tag == 1818326126 || (tag == 1145457748 && script == 0) { script = scripts + l.u16at(scripts + 6 + 6 * i) }
     }
-    if script == 0 || l.u16at(script) == 0 { return false }
+    if script == 0 { return false }
+    if script + 4 > fin { fail LetterError.NoFont }
+    if l.u16at(script) == 0 { return false }
     let lang = script + l.u16at(script)
     let features = gpos + l.u16at(gpos + 6)
     let lookups = gpos + l.u16at(gpos + 8)
-    for i in 0..l.u16at(lang + 4) {
-        let f = features + 2 + 6 * l.u16at(lang + 6 + 2 * i)
+    let nf = l.cantidad(features, 6, fin, mut resto)?
+    let nl = l.cantidad(lookups, 2, fin, mut resto)?
+    let selecciones = l.cantidad(lang + 4, 2, fin, mut resto)?
+    for i in 0..selecciones {
+        let indice = l.u16at(lang + 6 + 2 * i)
+        if indice >= nf { fail LetterError.NoFont }
+        let f = features + 2 + 6 * indice
         if l.u32at(f) != 1801810542 { continue }
         any = true
         let kern = features + l.u16at(f + 4)
-        for j in 0..l.u16at(kern + 2) {
-            let look = lookups + l.u16at(lookups + 2 + 2 * l.u16at(kern + 4 + 2 * j))
-            for k in 0..l.u16at(look + 4) {
+        let consultas = l.cantidad(kern + 2, 2, fin, mut resto)?
+        for j in 0..consultas {
+            let consulta = l.u16at(kern + 4 + 2 * j)
+            if consulta >= nl { fail LetterError.NoFont }
+            let look = lookups + l.u16at(lookups + 2 + 2 * consulta)
+            let subtablas = l.cantidad(look + 4, 2, fin, mut resto)?
+            for k in 0..subtablas {
                 let kind = l.u16at(look)
                 let at = look + l.u16at(look + 6 + 2 * k)
                 // El tipo 9 solo dice dónde está la tabla de verdad.
-                if kind == 9 { kind = l.u16at(at + 2); at += l.u32at(at + 4) }
+                if kind == 9 {
+                    if at + 8 > fin { fail LetterError.NoFont }
+                    kind = l.u16at(at + 2)
+                    at += l.u32at(at + 4)
+                }
+                if at + 2 > fin { fail LetterError.NoFont }
                 if kind != 2 { continue }
+                if at + 10 > fin || (l.u16at(at) == 2 && at + 16 > fin) { fail LetterError.NoFont }
                 // Una fuente dañada puede decir que trae miles.
                 if l.pairs.len() >= 256 { return true }
                 l.pairs.push(Pairs { at, group: j })
