@@ -104,6 +104,7 @@ Python, con el comando `python` disponible.
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
+./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
