@@ -1,0 +1,244 @@
+/// Versiones guardadas de un archivo: una lista con fecha, nombre y resumen, y el contenido de cada una.
+/// El contenido son bytes cualesquiera; quien llama escribe el resumen y decide cuándo guardar.
+///
+/// Cada versión es un archivo completo y comprimido en su propia carpeta, sin índice: si uno se daña, los demás se siguen leyendo.
+namespace versiones
+
+/// Cuánto se guarda. Al pasarse se borran las más viejas sin nombre; una con nombre nunca se borra sola.
+@derive(Copy)
+pub struct Topes {
+    /// Espacio en disco de toda la carpeta.
+    pub bytes: u64 = 67108864
+    /// Versiones sin nombre.
+    pub sueltas: u64 = 100
+}
+
+@derive(Eq, Show)
+pub struct Version {
+    /// Sube con cada versión y da el orden, aunque cambie el reloj.
+    pub id: u64
+    /// Nanosegundos desde 1970, en UTC.
+    pub fecha: i64
+    /// Vacío si nadie le puso.
+    pub nombre: str
+    pub resumen: str
+    /// Tamaño del contenido y de su archivo.
+    pub bytes: u64
+    pub disco: u64
+    /// BLAKE3 del contenido.
+    pub huella: str
+}
+
+pub struct Lista {
+    /// De la más nueva a la más vieja.
+    pub versiones: Vec<Version> = []
+    /// Archivos que no se dejaron leer. No se tocan ni se borran.
+    pub danadas: u64 = 0
+    pub disco: u64 = 0
+    siguiente: u64 = 1
+}
+
+@derive(Eq, Show)
+pub enum Falla {
+    /// Las versiones con nombre ya ocupan todo el espacio.
+    Lleno
+    /// Otra ventana está guardando en esta carpeta.
+    Ocupado
+    Danada
+    NoEsta
+}
+
+/// Segundo renglón del archivo. El primero lleva su suma, y `huella` cubre el contenido.
+@derive(std.Json)
+struct Cabecera { fecha: i64, nombre: str, resumen: str, bytes: u64, huella: str }
+
+const MARCA: str = "versiones 1 "
+const FIN: str = ".version"
+/// La cabecera siempre cabe aquí, así que listar no lee el contenido.
+const CABECERA_MAX: u64 = 8192
+pub const NOMBRE_MAX: u64 = 120
+pub const RESUMEN_MAX: u64 = 300
+/// Un archivo dañado no puede pedir más memoria que esto.
+const BYTES_MAX: u64 = 268435456
+
+priv fn ruta(carpeta: str, id: u64) -> str { "$carpeta/$id$FIN" }
+
+/// El número del nombre, o 0 si no es una versión.
+priv fn numero(nombre: str) -> u64 {
+    if !std.text.ends_with(nombre, FIN) { return 0 }
+    let n = try { std.text.parse_u64(nombre[0..nombre.len - FIN.len])? } catch { _ => 0u64 }
+    if n < 1000000000000 { n } else { 0 }
+}
+
+/// Un solo renglón de hasta `tope` bytes, sin partir una letra.
+priv fn corto(texto: str, tope: u64) -> str {
+    let s = std.text.replace(std.text.replace(texto, "\r", ""), "\n", " ")
+    if s.len <= tope { return s }
+    let n = tope
+    while n > 0 && (s.byte(n) & 192u8) == 128u8 { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn suma(renglon: [u8]) -> str {
+    let c = std.hash.crc32(renglon)
+    std.enc.hex_str([(c >> 24u32).to_u8(), (c >> 16u32 & 255u32).to_u8(), (c >> 8u32 & 255u32).to_u8(), (c & 255u32).to_u8()])
+}
+
+/// Cómo se reconoce un contenido: dos iguales tienen la misma.
+pub fn huella(datos: [u8]) -> str { std.enc.hex_32(std.hash.blake3(datos)) }
+
+/// La versión que describe el principio de un archivo y dónde empieza su contenido.
+priv fn cabecera(b: [u8], id: u64, disco: u64) -> Option<(Version, u64)> {
+    let marca = std.bytes.of_str(MARCA)
+    let desde = marca.len() + 9
+    if b.len <= desde || b[0..marca.len()] != marca.view_of() || b[desde - 1] != 10u8 { return .None }
+    let hasta = std.bytes.find_byte(b, desde, b.len, 10u8)
+    if hasta >= b.len { return .None }
+    let renglon = b[desde..hasta]
+    if std.text.from_utf8_lossy(b[marca.len()..desde - 1]) != suma(renglon) { return .None }
+    let c = try { std.json.decode<Cabecera>(std.text.from_utf8_lossy(renglon))? } catch { _ => return .None }
+    .Some((Version { id, fecha: c.fecha, nombre: c.nombre.clone(), resumen: c.resumen.clone(), bytes: c.bytes, disco, huella: c.huella.clone() }, hasta + 1))
+}
+
+/// Lee solo el principio de una versión.
+priv fn mirar(carpeta: str, id: u64) -> (Option<Version>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(ruta(carpeta, id), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let disco = std.sys.Fs.size(fd)?
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, CABECERA_MAX, mut b)?
+    if cabecera(b.view_of(), id, disco) is .Some((v, _)) { (.Some(v), disco) } else { (.None, disco) }
+}
+
+/// Las versiones de esa carpeta; vacía si aún no existe. Una que no se deja leer se cuenta en `danadas` y no estorba a las demás.
+pub fn listar(carpeta: str) -> Lista needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l = Lista {}
+    let entradas = try { std.sys.Fs.list(carpeta)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return l,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    let usados: std.Set<u64> = std.Set.new<u64>()
+    for e in entradas {
+        let id = numero(e.name)
+        if id == 0 { continue }
+        // También cuenta el número de una dañada: así nunca se escribe encima. Uno enorme no lo puso este programa.
+        let _ = usados.insert(id)
+        if id >= l.siguiente && id < 1000000000 { l.siguiente = id + 1 }
+        let (v, disco) = try { mirar(carpeta, id)? } catch { _ => (Option<Version>.None, 0u64) }
+        l.disco += disco
+        if v is .Some(v) { l.versiones.push(v) } else { l.danadas += 1 }
+    }
+    while usados.contains(l.siguiente) { l.siguiente += 1 }
+    l.versiones.sort_by(|a: Version, b: Version| -> Ordering { b.id.cmp(a.id) })
+    l
+}
+
+/// El contenido de una versión, comprobado.
+pub fn leer(carpeta: str, id: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    let b = try { std.sys.Fs.read(ruta(carpeta, id))? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Falla.NoEsta,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    let .Some((v, desde)) = cabecera(b.view_of(), id, b.len()) else { fail Falla.Danada }
+    if v.bytes > BYTES_MAX { fail Falla.Danada }
+    let datos = try { std.compress.deflate.inflate_zlib(b.view_of()[desde..b.len()], std.compress.deflate.Options { max_out: v.bytes, size_hint: v.bytes })? } catch { _ => fail Falla.Danada }
+    if huella(datos.view_of()) != v.huella { fail Falla.Danada }
+    datos
+}
+
+priv fn armar(v: Version, comprimido: [u8]) -> Vec<u8> {
+    let renglon = std.json.encode<Cabecera>(Cabecera { fecha: v.fecha, nombre: v.nombre.clone(), resumen: v.resumen.clone(), bytes: v.bytes, huella: v.huella.clone() })
+    let out = std.bytes.of_str("$MARCA${suma(std.bytes.of_str(renglon).view_of())}\n$renglon\n")
+    out.push_bytes(comprimido)
+    out
+}
+
+/// Solo una ventana a la vez escribe en la carpeta; así dos no eligen el mismo número.
+priv fn turno(carpeta: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    if std.sys.Fs.try_lock_path("$carpeta/turno")? is .Some(t) { move t } else { fail Falla.Ocupado }
+}
+
+/// Guarda `datos` como la versión más nueva y después limpia. Si son iguales a los de la más nueva no la repite: la devuelve, y le
+/// pone `nombre` si no tenía. El archivo aparece completo o no aparece, aunque se vaya la luz a medio guardar.
+pub fn guardar(carpeta: str, datos: [u8], nombre: str, resumen: str, fecha: i64, topes: Topes) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    std.sys.Fs.make_dir_all(carpeta)?
+    let t = turno(carpeta)?
+    defer t.release()
+    let l = listar(carpeta)?
+    let suya = huella(datos)
+    let titulo = corto(nombre, NOMBRE_MAX)
+    if l.versiones.len() > 0 {
+        let v = l.versiones[0].clone()
+        // Se vuelve a leer: si el contenido de esa versión se dañó, hace falta otra.
+        if v.huella == suya && (titulo.len == 0 || v.nombre.len == 0 || v.nombre == titulo) && (try { let _ = leer(carpeta, v.id)?; true } catch { _ => false }) {
+            if titulo.len == 0 || v.nombre == titulo { return v }
+            return poner(carpeta, v.id, titulo)?
+        }
+    }
+    let v = Version { id: l.siguiente, fecha, nombre: titulo, resumen: corto(resumen, RESUMEN_MAX), bytes: datos.len, disco: 0, huella: suya }
+    if datos.len > BYTES_MAX { fail Falla.Lleno }
+    // Nivel 1: casi tan chico como el normal en texto y mucho más rápido.
+    let archivo = armar(v, std.compress.deflate.deflate_zlib_level(datos, 1u8).view_of())
+    v.disco = archivo.len()
+    let fijo = l.disco
+    for x in l.versiones { if x.nombre.len == 0 { fijo -= x.disco } }
+    if fijo + v.disco > topes.bytes { fail Falla.Lleno }
+    std.sys.Fs.write_durable(ruta(carpeta, v.id), archivo.view_of(), .Stable)?
+    limpiar(carpeta, l, v, topes)
+    v
+}
+
+/// Borra las más viejas sin nombre hasta caber en los topes, contando a `nueva`, y los restos de un guardado que se cortó.
+priv fn limpiar(carpeta: str, l: Lista, nueva: Version, topes: Topes) needs { std.sys.Fs } {
+    let disco = l.disco + nueva.disco
+    let sueltas: u64 = if nueva.nombre.len == 0 { 1 } else { 0 }
+    for v in l.versiones { if v.nombre.len == 0 { sueltas += 1 } }
+    let i = l.versiones.len()
+    while i > 0 && (sueltas > topes.sueltas || disco > topes.bytes) {
+        i -= 1
+        let v = l.versiones[i]
+        if v.nombre.len > 0 { continue }
+        // Si una no se deja borrar se intenta con la siguiente; la próxima vez toca otra vez.
+        try { std.sys.Fs.remove(ruta(carpeta, v.id))?; disco -= v.disco; sueltas -= 1 } catch { _ => {} }
+    }
+    try {
+        for e in std.sys.Fs.list(carpeta)? {
+            if std.text.starts_with(e.name, ".") && std.text.contains(e.name, "$FIN.blood-tmp-") { try { std.sys.Fs.remove("$carpeta/${e.name}")? } catch { _ => {} } }
+        }
+    } catch { _ => {} }
+}
+
+/// Cambia el nombre sin tocar el contenido. Pide tener el turno.
+priv fn poner(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    // Primero se comprueba completa: a una dañada no se le escribe encima.
+    let _ = leer(carpeta, id)?
+    let b = std.sys.Fs.read(ruta(carpeta, id))?
+    let .Some((v, desde)) = cabecera(b.view_of(), id, b.len()) else { fail Falla.Danada }
+    v.nombre = corto(nombre, NOMBRE_MAX)
+    let archivo = armar(v, b.view_of()[desde..b.len()])
+    v.disco = archivo.len()
+    std.sys.Fs.write_durable(ruta(carpeta, id), archivo.view_of(), .Stable)?
+    v
+}
+
+/// Le pone nombre a una versión, para que no se borre sola; con el nombre vacío se lo quita.
+pub fn nombrar(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    // Sin esto, pedir una de una carpeta que no existe daría otro error.
+    if !std.sys.Fs.exists(ruta(carpeta, id))? { fail Falla.NoEsta }
+    let t = turno(carpeta)?
+    defer t.release()
+    poner(carpeta, id, nombre)?
+}
+
+const MESES: [str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+/// «hoy 9:05», «ayer 18:30», «3 dic 18:30» o «3 dic 2025». Las dos en hora local (`std.time.local`).
+pub fn cuando(fecha: std.time.DateTime, ahora: std.time.DateTime) -> str {
+    let dias = std.time.days_from_civil(ahora.date) - std.time.days_from_civil(fecha.date)
+    let m = fecha.time.minute.to_u64()
+    let hora = "${fecha.time.hour.to_u64()}:${if m < 10 { "0" } else { "" }}$m"
+    if dias == 0 { return "hoy $hora" }
+    if dias == 1 { return "ayer $hora" }
+    let dia = "${fecha.date.day.to_u64()} ${MESES[fecha.date.month.to_u64() - 1]}"
+    if fecha.date.year == ahora.date.year { "$dia $hora" } else { "$dia ${fecha.date.year}" }
+}

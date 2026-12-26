@@ -1,19 +1,75 @@
-/// 3MF en milímetros. El STL está en malla.blood y no guarda unidades.
+/// Lo común a los archivos que se guardan, y el 3MF, en milímetros. El STL está en malla.blood y no guarda unidades.
 namespace motor
 
-/// Bytes de un archivo 3MF con la pieza. Falla si la malla está vacía, abierta o tiene puntos sin valor.
-pub fn Mesh.to_3mf(m: Mesh) -> Vec<u8> fails { CutError } {
+/// Falla si la malla está vacía, abierta o tiene puntos sin valor: ningún formato debe guardar eso.
+pub fn Mesh.whole(m: Mesh) fails { CutError } {
     if m.faces() == 0 || m.open_edges().len() > 0 { fail CutError.NotClosed }
-    let tris: Vec<u32> = []
-    m.triangles(mut tris)
-    let x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"es\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><object id=\"1\" type=\"model\"><mesh><vertices>"
-    for p in m.pts {
-        if !std.f64.is_finite(p.x + p.y + p.z) { fail CutError.BadSize }
-        x.push("<vertex x=\"${p.x}\" y=\"${p.y}\" z=\"${p.z}\"/>")
+    for p in m.pts { if !std.f64.is_finite(p.x + p.y + p.z) { fail CutError.BadSize } }
+}
+
+/// Falla si al pasar a números de 32 bits, como los de STL y GLB, algún punto se mueve más de 0.01 mm. En una pieza muy grande se
+/// permite más: una millonésima de su tamaño.
+pub fn Mesh.near_enough(m: Mesh) fails { CutError } {
+    let (lo, hi) = m.bounds()
+    let far = most(most(most(std.f64.abs(lo.x), std.f64.abs(hi.x)), most(std.f64.abs(lo.y), std.f64.abs(hi.y))), most(std.f64.abs(lo.z), std.f64.abs(hi.z)))
+    // La mitad del paso entre dos números de 32 bits de ese tamaño, cuando mucho.
+    let slip = far / 16777216.0
+    if !(far < 340000000000000000000000000000000000000.0) || (slip > 0.01 && slip > hi.sub(lo).len() * 0.000001) { fail CutError.TooFar }
+}
+
+@inline pub fn Mesh.same_f32(m: Mesh, a: u32, b: u32) -> bool {
+    let p = m.pts[a.to_u64()]
+    let q = m.pts[b.to_u64()]
+    p.x.to_f32() == q.x.to_f32() && p.y.to_f32() == q.y.to_f32() && p.z.to_f32() == q.z.to_f32()
+}
+
+/// Los bytes del formato que pide el nombre del archivo.
+pub fn encode(m: Mesh, path: str) -> Vec<u8> fails { CutError } {
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".stl") { m.to_stl()? } else if name.ends_with(".glb") { m.to_glb()? } else if name.ends_with(".3mf") { m.to_3mf()? } else { fail CutError.NoFormat }
+}
+
+/// Bytes de un archivo 3MF con la pieza. Falla si la malla está vacía, abierta o tiene puntos sin valor.
+pub fn Mesh.to_3mf(m: Mesh) -> Vec<u8> fails { CutError } { pack_3mf([Part { name: "", m: m.clone_flat() }])? }
+
+/// Una pieza en su lugar, con el nombre que muestra el laminador. Puede ir vacío.
+pub struct Part { pub name: str, pub m: Mesh }
+
+/// Un texto dentro de comillas de XML. Lo que XML no admite se cambia por un espacio.
+priv fn quoted(s: str) -> str {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let swap = if c == 38u8 { "&amp;" } else if c == 60u8 { "&lt;" } else if c == 62u8 { "&gt;" } else if c == 34u8 { "&quot;" } else if c < 32u8 { " " } else { "" }
+        if c == 239u8 && i + 2 < b.len() && b[i + 1] == 191u8 && b[i + 2] >= 190u8 { swap = " "; i += 2 }
+        if swap.len > 0 { for x in std.bytes.of_str(swap) { out.push(x) } } else { out.push(c) }
+        i += 1
     }
-    x.push("</vertices><triangles>")
-    for i in 0..tris.len() / 3 { x.push("<triangle v1=\"${tris[i * 3]}\" v2=\"${tris[i * 3 + 1]}\" v3=\"${tris[i * 3 + 2]}\"/>") }
-    x.push("</triangles></mesh></object></resources><build><item objectid=\"1\"/></build></model>")
+    std.text.from_utf8_lossy(out)
+}
+
+/// Un 3MF con cada pieza como un objeto aparte: el laminador las puede mover, y dos que se tocan no se confunden en una.
+pub fn pack_3mf(parts: Vec<Part>) -> Vec<u8> fails { CutError } {
+    if parts.len() == 0 { fail CutError.NotClosed }
+    for p in parts { p.m.whole()? }
+    let x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"es\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>"
+    let build = ""
+    for i in 0..parts.len() {
+        let m = parts[i].m
+        let tris: Vec<u32> = []
+        m.triangles(mut tris)
+        x.push("<object id=\"${i + 1}\" type=\"model\"")
+        if parts[i].name.len > 0 { x.push(" name=\"${quoted(parts[i].name)}\"") }
+        x.push("><mesh><vertices>")
+        for p in m.pts { x.push("<vertex x=\"${p.x}\" y=\"${p.y}\" z=\"${p.z}\"/>") }
+        x.push("</vertices><triangles>")
+        for t in 0..tris.len() / 3 { x.push("<triangle v1=\"${tris[t * 3]}\" v2=\"${tris[t * 3 + 1]}\" v3=\"${tris[t * 3 + 2]}\"/>") }
+        x.push("</triangles></mesh></object>")
+        build.push("<item objectid=\"${i + 1}\"/>")
+    }
+    x.push("</resources><build>$build</build></model>")
     let types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"
     let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rel0\" Target=\"/3D/3dmodel.model\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"
     try {
@@ -22,5 +78,5 @@ pub fn Mesh.to_3mf(m: Mesh) -> Vec<u8> fails { CutError } {
         z.put("_rels/.rels", rels, .Deflated)?
         z.put("3D/3dmodel.model", x, .Deflated)?
         z.to_bytes()
-    } catch { _ => fail CutError.BadSize }
+    } catch { _ => fail CutError.NotPacked }
 }

@@ -1,0 +1,198 @@
+/// Elegir caras y medir: contra la imagen, contra el recorrido completo y contra medidas conocidas.
+namespace visor.elegir_tests
+
+priv struct Part { mesh: motor.Mesh, solid: visor.dibujo.Solid, picker: visor.elegir.Picker }
+
+priv fn part(move mesh: motor.Mesh) -> Part {
+    let solid = visor.dibujo.Solid.of(mesh)
+    let picker = visor.elegir.Picker.new(mesh, mut solid)
+    Part { mesh, solid, picker }
+}
+
+/// Solo la pieza, sin aristas ni suelo: lo que no es fondo es cara.
+priv fn plain() -> visor.tema.Look { visor.tema.Look { floor: false, line_alpha: 0.0 } }
+priv fn close(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+
+test "el árbol elige lo mismo que recorrer todos los triángulos" {
+    let hits: u64 = 0
+    for n in [7u64, 9, 17] {
+        let s = visor.dibujo.Solid.of(if n > motor.PIECES { motor.sample(n - motor.PIECES)? } else { motor.piece(n)? })
+        let tree = visor.arbol.Arbol.nuevo(s)
+        let start = visor.dibujo.Orbit {}.fit(s, 200.0, 150.0)
+        for cam in [start, start.face(.Front), start.face(.Top), visor.dibujo.Orbit { dist: s.radius * 0.4, ..start }] {
+            for y in 0..12u64 { for x in 0..16u64 {
+                s.cut = if (x + y) % 2 == 0 { visor.dibujo.Cut {} } else { s.slice(x % 3, 0.6, y % 3 == 0) }
+                let ray = cam.ray(s, x.to_f32() * 12.5 + 3.0, y.to_f32() * 12.5 + 3.0, 200.0, 150.0)
+                let a = tree.elegir(ray, s)
+                let b = visor.arbol.todos(ray, s)
+                assert a.is_none() == b.is_none()
+                if a is .Some((i, t)) { if b is .Some((j, u)) { assert i == j && t == u; hits += 1 } }
+            } }
+        }
+    }
+    assert hits > 500
+}
+
+test "cada píxel elige la cara que se ve en él" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 160
+        let h: u64 = 120
+        for n in [1u64, 6, 9, 109] {
+            let p = part(motor.piece(n % 100)?)
+            // La última vez, tres tubos que se tapan entre sí, uno de ellos acostado.
+            if n > 100 { p.solid.repeat([visor.dibujo.Place {}, visor.dibujo.Place { o: motor.v3(24.0, 3.0, 0.0) }, lying(0.0, 30.0, 11.0)]) }
+            let start = visor.dibujo.Orbit {}.fit(p.solid, 160.0, 120.0)
+            // Sin corte y con uno por cada eje: lo quitado y la tapa no se eligen.
+            for (cam, cut) in [(start, visor.dibujo.Cut {}), (start.face(.Front), visor.dibujo.Cut {}), (start.spin(1.0, 0.4), visor.dibujo.Cut {}),
+                (start, p.solid.slice(0, 0.45, false)), (start, p.solid.slice(2, 0.55, false)), (start.spin(1.0, 0.4), p.solid.slice(1, 0.5, true)), (start, p.solid.slice(1, 0.5, false))] {
+                p.solid.cut = cut
+                let found = std.Vec.filled<u32>(w * h, visor.dibujo.NONE)
+                let seen: Vec<(u32, u32)> = []
+                for y in 0..h { for x in 0..w {
+                    if p.picker.hit(p.solid, cam, x.to_f32() + 0.5, y.to_f32() + 0.5, 160.0, 120.0) is .Some(k) {
+                        found[y * w + x] = k.copy * 1000 + k.face
+                        if !seen.contains((k.copy, k.face)) { seen.push((k.copy, k.face)) }
+                    }
+                } }
+                assert seen.len() > 0
+                let base = visor.dibujo.Picture {}
+                p.solid.marks = [visor.dibujo.Mark {}, visor.dibujo.Mark {}, visor.dibujo.Mark {}]
+                base.draw(p.solid, cam, w, h, plain())
+                let o = visor.dibujo.Picture {}
+                let rim: u64 = 0
+                for (copy, face) in seen {
+                    let f = copy * 1000 + face
+                    // Al teñir una cara cambian sus píxeles y ninguno más.
+                    p.solid.marks[0] = visor.dibujo.Mark { face, copy, ink: 0xff00ffu32, part: 1.0 }
+                    o.draw(p.solid, cam, w, h, plain())
+                    for y in 1..h - 1 { for x in 1..w - 1 {
+                        let k = y * w + x
+                        if (o.color(x, y) != base.color(x, y)) == (found[k] == f) { continue }
+                        // La imagen redondea a dieciseisavos de píxel: justo en un borde vale la cara vecina.
+                        let near = false
+                        for j in y - 1..y + 2 { for i in x - 1..x + 2 { if (found[j * w + i] == f) != (found[k] == f) { near = true } } }
+                        // Al redondear, una cara vista de canto puede asomar en el contorno: solo ahí, y casi nunca.
+                        if !near {
+                            for j in y - 1..y + 2 { for i in x - 1..x + 2 { if found[j * w + i] == visor.dibujo.NONE { near = true } } }
+                            rim += 1
+                        }
+                        assert near
+                    } }
+                }
+                // Cada píxel así cuenta dos veces: en la cara que asoma y en la que tapa.
+                assert rim <= 4
+            }
+        }
+    }
+}
+
+test "la transparencia no cambia lo que se elige" {
+    let p = part(motor.piece(9)?)
+    p.solid.repeat([visor.dibujo.Place {}, visor.dibujo.Place { o: motor.v3(24.0, 3.0, 0.0) }, lying(0.0, 30.0, 11.0)])
+    let cam = visor.dibujo.Orbit {}.fit(p.solid, 160.0, 120.0)
+    let hits: u64 = 0
+    for cut in [visor.dibujo.Cut {}, p.solid.slice(0, 0.45, false)] {
+        p.solid.cut = cut
+        for y in 0..60u64 { for x in 0..80u64 {
+            let (u, v) = (x.to_f32() * 2.0 + 0.5, y.to_f32() * 2.0 + 0.5)
+            for k in 0..3u64 { p.solid.places[k].alpha = 1.0 }
+            let a = p.picker.hit(p.solid, cam, u, v, 160.0, 120.0)
+            for k in 0..3u64 { p.solid.places[k].alpha = 0.3 }
+            let b = p.picker.hit(p.solid, cam, u, v, 160.0, 120.0)
+            assert a.is_none() == b.is_none()
+            if a is .Some(i) { if b is .Some(j) { assert i.copy == j.copy && i.face == j.face; hits += 1 } }
+        } }
+    }
+    assert hits > 200
+}
+
+/// Un lugar girado 90 grados: el eje Z de la pieza queda a lo largo de X.
+priv fn lying(x: f64, y: f64, z: f64) -> visor.dibujo.Place { visor.dibujo.Place { u: motor.v3(0.0, 0.0, -1.0), v: motor.v3(0.0, 1.0, 0.0), w: motor.v3(1.0, 0.0, 0.0), o: motor.v3(x, y, z) } }
+
+priv fn at(p: Part, cam: visor.dibujo.Orbit, x: f64, y: f64, z: f64) -> Option<visor.elegir.Hit> {
+    let .Some((u, v)) = cam.spot(p.solid, motor.v3(x, y, z), 800.0, 600.0) else { return .None }
+    p.picker.hit(p.solid, cam, u, v, 800.0, 600.0)
+}
+
+test "mide entre caras paralelas, inclinadas y esquinas de una caja" {
+    let p = part(motor.box(20.0, 30.0, 40.0, motor.v3(0.0, 0.0, 0.0)))
+    let start = visor.dibujo.Orbit {}.fit(p.solid, 800.0, 600.0)
+    let front = at(p, start.face(.Front), 1.0, -15.0, 2.0)
+    let back = at(p, start.face(.Back), 1.0, 15.0, 2.0)
+    let top = at(p, start.face(.Top), 1.0, 2.0, 20.0)
+    assert !front.is_none() && !back.is_none() && !top.is_none()
+    let (a, b) = p.picker.lines(p.solid, front, .None)
+    assert a.value == "Plana" && b.value == "8.00 cm²"
+    let (a, b) = p.picker.lines(p.solid, front, back)
+    assert a.name == "Distancia" && a.value == "30.00 mm" && b.value == "30.00 mm"
+    let (a, _) = p.picker.lines(p.solid, front, top)
+    assert a.name == "Ángulo" && a.value == "90.0°"
+    // Cerca de una esquina se toma la esquina exacta, y lejos el punto de la cara.
+    let .Some(c) = at(p, start.face(.Front), 9.9, -15.0, 19.9) else { assert false; return }
+    assert c.corner && close(c.at.x, 10.0) && close(c.at.y, -15.0) && close(c.at.z, 20.0)
+    let .Some(k) = front else { return }
+    assert !k.corner && close(k.at.y, -15.0) && std.f64.abs(k.at.x - 1.0) < 0.01
+    let .Some(d) = at(p, start.face(.Front), -9.9, -15.0, 19.9) else { assert false; return }
+    let (_, far) = p.picker.lines(p.solid, .Some(c), .Some(d))
+    assert far.value == "20.00 mm"
+}
+
+test "no se eligen caras ni esquinas de la parte cortada" {
+    let p = part(motor.box(20.0, 30.0, 40.0, motor.v3(0.0, 0.0, 0.0)))
+    let cam = visor.dibujo.Orbit {}.fit(p.solid, 800.0, 600.0).face(.Front)
+    let corner = at(p, cam, 9.9, -15.0, 19.9)
+    p.solid.cut = p.solid.slice(2, 0.75, false)
+    assert !corner.is_none() && at(p, cam, 9.9, -15.0, 19.9).is_none() && at(p, cam, 9.9, -15.0, 10.5).is_none()
+    // Cerca del corte se toma el punto de la cara, no la esquina que ya no está.
+    let .Some(k) = at(p, cam, 9.9, -15.0, 9.9) else { assert false; return }
+    assert !k.corner && std.f64.abs(k.at.z - 9.9) < 0.01
+    // La tapa no es una cara de la pieza.
+    assert at(p, cam.face(.Top), 1.0, 2.0, 10.0).is_none()
+    // Desde el lado que queda, el corte no estorba.
+    assert !at(p, cam.face(.Bottom), 1.0, 2.0, -20.0).is_none()
+}
+
+test "mide el diámetro de un cilindro y la distancia entre dos ejes" {
+    let m = motor.cylinder(5.0, 10.0, 64)
+    let other = motor.cylinder(3.0, 10.0, 64)
+    other.move_by(motor.v3(25.0, 0.0, 0.0))
+    other.named(1u32)
+    m.append(other)
+    let p = part(move m)
+    let cam = visor.dibujo.Orbit {}.fit(p.solid, 800.0, 600.0).face(.Front)
+    let a = at(p, cam, 0.3, -5.0, 1.0)
+    let b = at(p, cam, 25.2, -3.0, 1.0)
+    let (one, _) = p.picker.lines(p.solid, a, .None)
+    assert one.name == "Cilindro" && one.value == "Ø 10.00 mm"
+    let (gap, _) = p.picker.lines(p.solid, a, b)
+    assert gap.name == "Entre ejes" && gap.value == "25.00 mm"
+}
+
+test "mide entre copias de una pieza, también giradas" {
+    let p = part(motor.cylinder(5.0, 10.0, 64))
+    p.solid.repeat([visor.dibujo.Place {}, visor.dibujo.Place { o: motor.v3(25.0, 0.0, 4.0) }, lying(0.0, 0.0, 40.0)])
+    let cam = visor.dibujo.Orbit {}.fit(p.solid, 800.0, 600.0).face(.Front)
+    let a = at(p, cam, 0.3, -5.0, 1.0)
+    let b = at(p, cam, 25.3, -5.0, 5.0)
+    let c = at(p, cam, 1.0, -5.0, 40.2)
+    let (gap, _) = p.picker.lines(p.solid, a, b)
+    assert gap.name == "Entre ejes" && gap.value == "25.00 mm"
+    let .Some(k) = b else { assert false; return }
+    assert k.copy == 1u32 && k.at.x > 24.0
+    let (one, _) = p.picker.lines(p.solid, c, .None)
+    assert one.value == "Ø 10.00 mm"
+    // Las dos tapas de arriba quedan a 4 milímetros; con la de la copia acostada hacen 90 grados.
+    let top = cam.face(.Top)
+    let (step, _) = p.picker.lines(p.solid, at(p, cam.face(.Bottom), 1.0, 1.0, -5.0), at(p, cam.face(.Bottom), 26.0, 1.0, -1.0))
+    assert step.name == "Distancia" && step.value == "4.00 mm"
+    let (turned, _) = p.picker.lines(p.solid, at(p, top, 26.0, 1.0, 9.0), at(p, cam.face(.Right), 5.0, 1.0, 41.0))
+    assert turned.name == "Ángulo" && turned.value == "90.0°"
+}
+
+test "sin pieza o con una malla abierta no se elige nada" {
+    let p = part(motor.Mesh.new())
+    let cam = visor.dibujo.Orbit {}
+    assert p.picker.hit(p.solid, cam, 50.0, 50.0, 100.0, 100.0).is_none()
+    let (a, b) = p.picker.lines(p.solid, .None, .None)
+    assert a.name.len > 0 && a.value == "" && b.name == ""
+}

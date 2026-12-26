@@ -1,0 +1,118 @@
+/// La orden sin ventana, con un disco en memoria.
+namespace orden_tests
+
+const PLACA: str = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Placa\",\"pasos\":[{\"nombre\":\"base\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}},{\"nombre\":\"agujero\",\"tipo\":\"cilindro\",\"modo\":\"quitar\",\"medidas\":{\"diametro\":6,\"alto\":7},\"x\":20,\"z\":-1}]},{\"nombre\":\"Taco\",\"x\":100,\"pasos\":[{\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":10,\"alto\":4}}]}]}"
+
+priv fn va(args: Vec<str>) -> orden.Salida needs { std.sys.Fs, std.tasks.Tasks } { orden.correr(args, "letras") }
+
+test "construye las cuatro salidas y dice cuánto mide cada pieza" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(PLACA))?
+        let s = va(["a.formir", "a.stl", "a.3mf", "a.GLB", "a.png"])
+        assert s.codigo == 0u8 && std.text.starts_with(s.texto, "Placa: 60.00 × 40.00 × 5.00 mm, 11.86 cm³, 1 cuerpo, 1 agujero pasante\nTaco: 10.00 × 10.00 × 4.00 mm, 0.31 cm³, 1 cuerpo, sin agujeros pasantes\n")
+        let p = proyecto.de_texto(PLACA)?
+        assert std.sys.Fs.read("a.stl")? == p.malla()?.to_stl()? && std.sys.Fs.read("a.3mf")?.len() > 0 && std.sys.Fs.read("a.GLB")? == p.malla()?.to_glb()?
+        let png = std.sys.Fs.read("a.png")?
+        assert png.len() > 10000 && png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+        // Una sola pieza va en su propio origen.
+        assert va(["a.formir", "--pieza", "Taco", "t.stl"]).codigo == 0u8 && std.sys.Fs.read("t.stl")? == p.piezas[1].malla()?.to_stl()?
+    }
+}
+
+test "cambia una medida sin tocar el proyecto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(PLACA))?
+        assert va(["a.formir", "--medida", "base.ancho=80", "b.stl", "--medida", "agujero.diametro=8"]).codigo == 0u8
+        let p = proyecto.de_texto(PLACA)?
+        p.ajustar("base.ancho=80")?
+        p.ajustar("agujero.diametro=8")?
+        assert std.sys.Fs.read("b.stl")? == p.malla()?.to_stl()? && std.sys.Fs.read("a.formir")? == std.bytes.of_str(PLACA)
+    }
+}
+
+test "si algo no sirve lo dice y no deja ningún archivo" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(PLACA))?
+        let s = va(["a.formir", "c.stl", "--medida", "agujero.diametro=-1"])
+        assert s.codigo == 1u8 && s.texto == "a.formir: Placa, paso 2 (agujero): «diametro» vale -1 y debe ser mayor que 0 y hasta 1000000 mm"
+        assert va(["a.formir", "c.stl", "--pieza", "Nada"]).texto == "a.formir: no hay una pieza «Nada»"
+        assert va(["nada.formir", "c.stl"]).texto == "nada.formir: ese archivo no existe"
+        for bad in ["c.obj", "--medir"] { assert va(["a.formir", bad.clone(), "c.stl"]).codigo == 2u8 }
+        assert va([]).codigo == 2u8 && va(["a.formir", "c.stl", "--medida"]).codigo == 2u8
+        assert !std.sys.Fs.exists("c.stl")? && !std.sys.Fs.exists("c.obj")?
+        // Sin salidas solo revisa.
+        assert va(["a.formir"]).codigo == 0u8
+    }
+}
+
+test "sin letra, un texto lo dice y lo demás no la necesita" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.de_texto(PLACA)?
+        let _ = p.escribir(1, "Año", .Unir, 8.0, 1.0, motor.v3(0.0, 0.0, 4.5))?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert va(["a.formir", "c.stl"]).texto == "a.formir: Placa, paso 3: no se pudo leer la letra para el texto" && !std.sys.Fs.exists("c.stl")?
+        assert va(["a.formir", "c.stl", "--pieza", "Taco"]).codigo == 0u8
+    }
+}
+
+test "revisa cómo quedan las piezas entre sí" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(PLACA))?
+        assert std.text.contains(va(["a.formir", "--ajuste", "70"]).texto, "Placa y Taco tienen 65.00 mm de holgura en (30.00, ")
+        assert std.text.contains(va(["a.formir", "--ajuste", "1"]).texto, "Ninguna pieza está a 1.00 mm o menos de otra")
+        for bad in ["-1", "mucho"] { assert va(["a.formir", "--ajuste", bad.clone()]).codigo == 2u8 }
+    }
+}
+
+test "crea una caja con tapa y no pisa archivos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert va(["--caja", "60x40x25", "n.formir"]).codigo == 0u8
+        assert std.text.contains(va(["n.formir", "--ajuste", "1"]).texto, "Caja y Tapa se tocan")
+        assert va(["--caja", "80x40x25", "n.formir"]).texto == "n.formir: ya existe"
+        for bad in ["60x40", "axbxc", "60x40x25x3"] { assert va(["--caja", bad.clone(), "m.formir"]).codigo == 2u8 }
+        assert va(["--caja", "5x5x5", "m.formir"]).codigo == 1u8 && !std.sys.Fs.exists("m.formir")?
+    }
+}
+
+test "si una salida no se puede guardar dice cuál, por qué y cuáles sí quedaron" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("formir año ñandú")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path().clone()
+        std.sys.Fs.write("$at/a.formir", std.bytes.of_str(PLACA))?
+        std.sys.Fs.make_dir_all("$at/ya.stl")?
+        let s = va(["$at/a.formir", "$at/pieza «é».stl", "$at/no hay/b.stl", "$at/c.stl"])
+        assert s.codigo == 1u8 && s.texto == "$at/no hay/b.stl: la carpeta no existe\nAntes sí se guardó: $at/pieza «é».stl"
+        assert std.sys.Fs.exists("$at/pieza «é».stl")? && !std.sys.Fs.exists("$at/c.stl")?
+        let t = va(["$at/a.formir", "$at/ya.stl"])
+        assert t.codigo == 1u8 && std.text.starts_with(t.texto, "$at/ya.stl: ") && !std.text.contains(t.texto, "Antes")
+        // No quedan archivos a medias.
+        assert std.sys.Fs.list(at)?.len() == 3
+    }
+}
+
+test "el 3MF lleva cada pieza por separado con su nombre" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.de_texto(PLACA)?
+        p.piezas[0].nombre = "Año <1> & \"ñandú\" 字"
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert va(["a.formir", "a.3mf"]).codigo == 0u8
+        let x = std.text.from_utf8_lossy(zip.Archive.from_bytes(std.sys.Fs.read("a.3mf")?)?.bytes("3D/3dmodel.model", zip.Options.default())?)
+        assert std.text.contains(x, "<object id=\"1\" type=\"model\" name=\"Año &lt;1&gt; &amp; &quot;ñandú&quot; 字\">") && std.text.contains(x, "<object id=\"2\" type=\"model\" name=\"Taco\">")
+        assert std.text.contains(x, "<build><item objectid=\"1\"/><item objectid=\"2\"/></build>")
+        // Las dos conservan su lugar en el proyecto.
+        assert std.text.contains(x, "x=\"105.0\"") || std.text.contains(x, "x=\"105\"")
+        assert va(["a.formir", "b.3mf", "--pieza", "Taco"]).codigo == 0u8
+    }
+}
+
+test "avisa si una pieza queda tan lejos que un STL la deformaría" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.de_texto(PLACA)?
+        p.piezas[1].x = 1000000.0
+        std.sys.Fs.write("b.formir", std.bytes.of_str(p.a_texto()))?
+        let s = va(["b.formir", "b.stl"])
+        assert s.codigo == 1u8 && s.texto == "b.stl: la pieza está tan lejos del origen que este archivo la deformaría; acércala o guárdala en 3MF"
+        assert !std.sys.Fs.exists("b.stl")? && va(["b.formir", "b.3mf"]).codigo == 0u8 && va(["b.formir", "b.stl", "--pieza", "Taco"]).codigo == 0u8
+    }
+}

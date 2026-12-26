@@ -1,24 +1,39 @@
-/// Bisel y redondeo de aristas rectas entre caras planas. En una esquina saliente quita material y en
+/// Bisel y redondeo de aristas rectas entre caras planas; los bordes completos van en `contornos.blood`. En una esquina saliente quita material y en
 /// una entrante lo agrega. El resultado se comprueba por volumen y apoyo; si no queda limpio, falla.
-/// No sigue curvas: si la arista acaba en un borde ya redondeado, el corte continúa recto hasta salir de la pieza.
+/// Una arista recta no sigue curvas: si acaba en un borde ya redondeado, el corte continúa recto hasta salir de la pieza.
 namespace motor
 
-/// Bisel que se aleja `d` de la arista sobre cada cara.
-pub fn bevel(m: Mesh, edges: Vec<EdgePick>, d: f64, op: u32) -> Mesh fails { CutError } { finish(m, edges, d, 0, op)? }
+/// Bisel que se aleja `d` de la arista sobre cada cara. De las caras `around` trabaja todo el borde de afuera.
+pub fn bevel(m: Mesh, edges: Vec<EdgePick>, d: f64, op: u32, around: Vec<Pick> = []) -> Mesh fails { CutError } { finish(m, edges, around, d, 0, op)? }
 
-/// Redondeo de radio `r`, con `segs` tramos por vuelta completa.
-pub fn fillet(m: Mesh, edges: Vec<EdgePick>, r: f64, segs: u64, op: u32) -> Mesh fails { CutError } {
+/// Redondeo de radio `r`, con `segs` tramos por vuelta completa. De las caras `around` trabaja todo el borde de afuera.
+pub fn fillet(m: Mesh, edges: Vec<EdgePick>, r: f64, segs: u64, op: u32, around: Vec<Pick> = []) -> Mesh fails { CutError } {
     if segs < 8 || segs > 512 { fail CutError.BadSize }
-    finish(m, edges, r, segs, op)?
+    finish(m, edges, around, r, segs, op)?
 }
 
-priv fn finish(m: Mesh, edges: Vec<EdgePick>, size: f64, segs: u64, op: u32) -> Mesh fails { CutError } {
+/// Primer número de superficie de los bordes completos, lejos de los de las aristas rectas.
+priv const RIM_PART: u64 = 65536
+
+priv fn finish(m: Mesh, edges: Vec<EdgePick>, around: Vec<Pick>, size: f64, segs: u64, op: u32) -> Mesh fails { CutError } {
     if !(size > 0.0) || !std.f64.is_finite(size) { fail CutError.BadSize }
     let used: Vec<u32> = []
     ops_of(m, mut used)
     if used.contains(op) { fail CutError.RepeatedOp }
     let cur = m.clone_flat()
-    for i in 0..edges.len() { cur = finish_one(cur, edges[i], size, segs, Tag { op, part: i.to_u32() * 8u32 })? }
+    let done = std.Vec.filled<bool>(edges.len(), false)
+    let faces = once(m, edges, around, mut done)?
+    let last: u64 = 0
+    for d in done { if d { last += 1 } }
+    while edges.len() > 1 {
+        cur = finish_picked(cur, edges, mut done, size, segs, Tag { op, part: (RIM_PART * (edges.len() + around.len() + 1 + last)).to_u32() })?
+        let now: u64 = 0
+        for d in done { if d { now += 1 } }
+        if now == last { break }
+        last = now
+    }
+    for i in 0..edges.len() { if !done[i] { cur = finish_one(cur, edges[i], size, segs, Tag { op, part: i.to_u32() * 8u32 })? } }
+    for i in 0..faces.len() { cur = finish_outline(cur, faces[i], size, segs, Tag { op, part: (RIM_PART * (edges.len() + i + 1)).to_u32() })? }
     cur
 }
 
@@ -169,9 +184,11 @@ priv fn blade(shape: Contour, segs: u64, cw: bool, f: Frame, ends: Vec<Vec<Plane
 
 priv fn finish_one(m: Mesh, k: EdgePick, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
     let t = Topo.of(m)?
-    let e = t.edges[t.edge(k)?]
+    let at = t.edge(k)?
+    let e = t.edges[at]
     let a = t.patches[e.a]
     let b = t.patches[e.b]
+    if (a.tag.kind == .Flat) != (b.tag.kind == .Flat) && !e.straight { return finish_round(t, at, size, segs, Tag { op: tag.op, part: RIM_PART.to_u32() + tag.part * 8192u32 })? }
     if a.tag.kind != .Flat || b.tag.kind != .Flat || !e.straight { fail CutError.NotFlat }
     let d = e.q.sub(e.p).unit()
     // Hacia dentro de cada cara, perpendicular a la arista.
