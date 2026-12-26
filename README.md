@@ -19,8 +19,8 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
 - **Archivos:** STL y 3MF en milímetros.
-- **Juegos y video:** un `.glb` con color por pieza, superficies lisas y los triángulos que pidas, o la vuelta completa en imágenes.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+- **Juegos y video:** un `.glb` con color por pieza, superficies lisas y los triángulos que pidas, o la vuelta completa en imágenes.
 
 ## La ventana
 

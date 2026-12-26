@@ -23,7 +23,7 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
 ## Las primeras cinco partes
 
 1. **`.glb` para juegos** (hecha). Un nodo por pieza, color por pieza o por paso, normales suaves y meta de triángulos. Va primero
-   porque alimenta a todo lo demás: Unity, Godot, Blender, Bitey, Systole y Retina leen este archivo.
+   porque alimenta a todo lo demás: Unity (con su paquete glTFast), Godot, Blender, Bitey, Systole y Retina leen este formato.
 2. **La vuelta en imágenes** (hecha). Un cuadro por archivo, siempre igual, y la orden de ffmpeg para el video. Sirve para enseñar una
    pieza sin abrir nada más.
 3. **Niveles y cuerpos de choque.** El mismo `.glb` con versiones de lejos y con cajas o cilindros simples para la física del juego.
