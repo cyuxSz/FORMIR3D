@@ -1,0 +1,143 @@
+/// Abrir, editar y guardar un proyecto desde la ventana.
+namespace visor.edicion_tests
+
+const PLACA: str = "{\"formato\":1,\"piezas\":[{\"id\":1,\"nombre\":\"Placa\",\"pasos\":[{\"id\":2,\"tipo\":\"caja\",\"nombre\":\"base\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}}]},{\"id\":3,\"nombre\":\"Tope\",\"x\":80,\"pasos\":[{\"id\":4,\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":20,\"alto\":10}}]}]}"
+
+priv fn placa() -> visor.edicion.Abierto needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla } {
+    std.sys.Fs.make_dir_all("dir")?
+    std.sys.Fs.write("dir/placa.formir", std.bytes.of_str(PLACA))?
+    visor.edicion.Abierto.de("dir/placa.formir", proyecto.historia.abrir("dir/placa.formir")?)
+}
+
+priv fn ventana() -> visor.vista.App needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla } {
+    let mesh = motor.box(60.0, 40.0, 5.0, motor.v3(0.0, 0.0, 0.0))
+    let solid = visor.dibujo.Solid.of(mesh)
+    let picker = visor.elegir.Picker.new(mesh, mut solid)
+    visor.vista.App { cam: visor.dibujo.Orbit {}.fit(solid, 800.0, 700.0), solid, picker, dirty: false, fit: false, doc: placa()? }
+}
+
+priv fn on(mut s: visor.vista.App, move msg: visor.vista.Msg, move cmds: ui.Cmds<visor.vista.Msg>) -> ui.Cmds<visor.vista.Msg> {
+    visor.vista.update(mut s, msg)
+    cmds
+}
+
+test "el nombre sale de la ruta" {
+    for (path, name) in [("C:\\cosas\\Caja.formir", "Caja"), ("/a/b/c.FORMIR", "c"), ("sola", "sola")] {
+        assert visor.edicion.Abierto.de(path, proyecto.Proyecto.nuevo()).nombre() == name
+    }
+    assert !visor.edicion.Abierto.ninguno().hay()
+}
+
+test "una medida se cambia al escribirla y una mala deja todo igual" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        assert d.campos() == ["ancho", "fondo", "alto", "x", "y", "z"] && d.ver("ancho") == "60"
+        assert d.escribir("ancho", "8") == "" && d.escribir("ancho", "80") == "" && d.escribir("ancho", "80,5") == ""
+        assert d.ver("ancho") == "80,5" && d.p.piezas[0].pasos[0].medidas[0].valor == 80.5 && d.cambiado
+        let before = d.p.clone()
+        for bad in ["", "-", "0", "-3", "hola", "1e999"] {
+            assert d.escribir("ancho", bad).len > 0
+            assert d.p == before && d.ver("ancho") == bad
+        }
+        d.soltar()
+        assert d.ver("ancho") == "80.5"
+        assert d.escribir("x", "-12") == "" && d.p.piezas[0].pasos[0].x == -12.0
+    }
+}
+
+test "deshacer junta lo escrito en un campo y rehacer lo devuelve" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        let start = d.p.clone()
+        let _ = d.escribir("ancho", "7")
+        let _ = d.escribir("ancho", "70")
+        let _ = d.escribir("alto", "6")
+        let end = d.p.clone()
+        assert d.deshacer() && d.ver("alto") == "5" && d.ver("ancho") == "70" && d.cambiado
+        assert d.deshacer() && d.p == start && !d.cambiado && !d.deshacer()
+        assert d.rehacer() && d.rehacer() && d.p == end && !d.rehacer()
+        // Un cambio nuevo borra lo que se podía rehacer.
+        assert d.deshacer() && d.escribir("fondo", "30") == "" && !d.rehacer()
+    }
+}
+
+test "elegir otra pieza muestra sus medidas y moverla no toca las demás" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        d.elegir(9, .None)
+        d.elegir(0, .Some(9))
+        assert d.pieza == 0 && d.paso == .Some(0u64)
+        d.elegir(1, .None)
+        assert d.campos() == ["x", "y", "z"] && d.ver("x") == "80"
+        assert d.escribir("x", "95") == "" && d.p.piezas[1].x == 95.0 && d.p.piezas[0].x == 0.0
+        assert d.escribir("x", "2000000").len > 0 && d.p.piezas[1].x == 95.0
+        d.elegir(1, .Some(0))
+        assert d.campos()[0] == "diametro" && d.ver("x") == "0"
+    }
+}
+
+test "guardar deja en el disco lo que se ve y abrir algo malo no pierde lo abierto" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        assert app.doc.escribir("ancho", "75") == ""
+        assert visor.keep(mut app, 5) && !app.doc.cambiado && app.note == "Proyecto guardado"
+        assert proyecto.historia.abrir("dir/placa.formir")? == app.doc.p
+        std.sys.Fs.write("dir/mala.formir", std.bytes.of_str("{"))?
+        for path in ["dir/mala.formir", "dir/nada.formir"] {
+            visor.open(mut app, path)
+            assert std.text.starts_with(app.note, "No se abrió: ") && app.doc.ruta == "dir/placa.formir" && !app.build
+        }
+        visor.open(mut app, "dir/placa.formir")
+        assert app.build && app.note == "" && app.doc.ver("ancho") == "75"
+    }
+}
+
+test "con cambios sin guardar se pregunta antes de cerrar o abrir otro" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        visor.vista.update(mut app, .Quit)
+        assert app.next is .Quit && app.ask is .None
+        app.next = .None
+        visor.vista.update(mut app, .Write { n: 0, text: "61" })
+        assert app.build
+        visor.vista.update(mut app, .Quit)
+        assert app.next is .None && app.ask is .Quit
+        visor.vista.update(mut app, .Stay)
+        visor.vista.update(mut app, .Answer { keep: false })
+        assert app.next is .None && app.ask is .None && !app.keep
+        visor.vista.update(mut app, .Open)
+        visor.vista.update(mut app, .Answer { keep: true })
+        assert app.next is .Open && app.keep
+    }
+}
+
+test "en la ventana se escribe en un campo sin disparar los atajos" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        let scene = ui.Scene.open<visor.vista.Msg>(1024, 900.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+        let side = ui.key("root").child("cuerpo").child("propiedades")
+        let z = visor.vista.Zones.of(900.0, 600.0, 1.0, true, true)
+        let save = scene.rect_of(side.child("guardar")) ?? ui.Rect.zero()
+        assert save.h == 30.0 && save.bottom() <= z.props.bottom()
+        let list = ui.key("root").child("cuerpo").child("piezas")
+        let keep = scene.rect_of(list.child("conservar")) ?? ui.Rect.zero()
+        assert keep.h == 36.0 && keep.bottom() <= z.list.bottom()
+        let field = side.child("todo").child("c1-2-ancho").child("fondo").child("valor")
+        let at = scene.rect_of(field) ?? ui.Rect.zero()
+        assert at.w == 90.0 && at.right() <= z.props.right()
+        let cam = app.cam
+        scene.input_with(mut app, .Focus { id: field }, visor.vista.draw, on)
+        scene.input_with(mut app, .Key { key: .Char { ch: 49u32 } }, visor.vista.draw, on)
+        scene.input_with(mut app, .Commit { text: "1", composed: false }, visor.vista.draw, on)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+        let now = app.doc.p.piezas[0].pasos[0].medidas[0].valor
+        assert now != 60.0 && app.build && app.cam.yaw == cam.yaw && app.cam.pitch == cam.pitch
+        // Ctrl+S guarda el proyecto y Ctrl+E lo saca en otro formato.
+        scene.input_with(mut app, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } }, visor.vista.draw, on)
+        assert app.keep && !app.save
+        scene.input_with(mut app, .Key { key: .Char { ch: 101u32 }, mods: ui.Mods { cmd: true } }, visor.vista.draw, on)
+        assert app.save
+    }
+}

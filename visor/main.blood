@@ -21,6 +21,46 @@ priv fn pick(name: str) -> str needs { ui.desktop.Host } fails { ui.desktop.Erro
     if got is .Some(path) { path.clone() } else { "" }
 }
 
+/// El proyecto que se quiere abrir; vacío si se canceló.
+priv fn pick_project() -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Abrir proyecto"), allowed_extensions: ["formir"] })?
+    if got is .Some(paths) { if paths.len() > 0 { return paths[0].clone() } }
+    ""
+}
+
+/// Un proyecto razonable no pesa más que esto.
+const HEAVY: u64 = 16777216
+
+/// Abre un proyecto en la ventana. Si no se puede, dice por qué y deja lo que estaba.
+pub fn open(mut app: visor.vista.App, path: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > HEAVY { app.note = "No se abrió: es demasiado grande para ser un proyecto"; return }
+        let p = proyecto.historia.abrir(path)?
+        app.doc = visor.edicion.Abierto.de(path, p)
+        app.build = true
+        app.fit = true
+        app.note = ""
+    } catch {
+        std.sys.IoError { kind, .. } => { app.note = "No se abrió: ${if kind is .NotFound { "ese archivo no existe" } else { reason(kind) }}" },
+        f => { app.note = "No se abrió: ${f.texto()}" },
+    }
+}
+
+/// Guarda el proyecto y una versión suya. Devuelve si quedó guardado.
+pub fn keep(mut app: visor.vista.App, now: i64) -> bool needs { std.sys.Fs } {
+    try { let _ = proyecto.historia.guardar(app.doc.ruta, app.doc.p, "", now)? } catch {
+        std.sys.IoError { kind, .. } => { app.note = "No se guardó: ${reason(kind)}"; return false },
+        versiones.Falla.Lleno => { app.note = "No se guardó: las versiones con nombre ya ocupan todo el espacio"; return false },
+        versiones.Falla.Ocupado => { app.note = "No se guardó: otra ventana está guardando este proyecto"; return false },
+        versiones.Falla.Danada => { app.note = "No se guardó: la carpeta de versiones está dañada"; return false },
+        versiones.Falla.NoEsta => { app.note = "No se guardó: falta una versión anterior"; return false },
+        f => { app.note = "No se guardó: ${f.texto()}"; return false },
+    }
+    app.doc.quedo()
+    app.note = "Proyecto guardado"
+    true
+}
+
 /// El archivo que corresponde al nombre: STL, GLB o, con cualquier otro, 3MF.
 pub fn encoded(m: motor.Mesh, path: str) -> Vec<u8> fails { motor.CutError } {
     let name = std.text.ascii_lower_str(path)
@@ -31,6 +71,18 @@ pub fn encoded(m: motor.Mesh, path: str) -> Vec<u8> fails { motor.CutError } {
 pub fn save(m: motor.Mesh, path: str) -> str needs { std.sys.Fs } {
     try {
         let bytes = encoded(m, path)?
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        "Guardado"
+    } catch {
+        std.sys.IoError { kind, .. } => "No se guardó: ${reason(kind)}",
+        e => "No se guardó: ${e.text()}",
+    }
+}
+
+/// Lo mismo en 3MF, con cada pieza aparte y con su nombre.
+pub fn save_parts(parts: Vec<motor.Part>, path: str) -> str needs { std.sys.Fs } {
+    try {
+        let bytes = motor.pack_3mf(parts)?
         std.sys.Fs.write_atomic(path, bytes.view_of())?
         "Guardado"
     } catch {
@@ -51,11 +103,16 @@ pub fn reason(kind: std.sys.IoKind) -> str {
     }
 }
 
+/// La carpeta `letras` que va junto al ejecutable; vacía si no se sabe dónde está.
+priv fn letters_home() -> str needs { std.os.Libc } {
+    let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    try { std.path.join_in(kind, std.path.parent_in(kind, std.os.self_path()?)?, "letras") } catch { _ => "" }
+}
+
 /// Registra las letras de la carpeta `letras`, que va junto al ejecutable. Si falta una, usa la del sistema.
 priv fn letters(mut r: ui.app.Runner<ui.app.Main, visor.vista.Msg>) needs { ui.WindowHost, std.os.Libc } {
     let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
-    let home = ""
-    try { home = std.path.join_in(kind, std.path.parent_in(kind, std.os.self_path()?)?, "letras") } catch { _ => {} }
+    let home = letters_home()
     for f in visor.tema.faces() {
         let path = std.path.join_in(kind, home, f.file)
         let there = false
@@ -70,13 +127,18 @@ const TIMES: u64 = 9
 priv fn middle(mut took: Vec<u64>) -> u64 { took.sort_u64(); took[took.len() / 2] }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, visor.gpu.Puente, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, visor.gpu.Puente, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
         let mesh = motor.Mesh.new()
         let asked = visor.vista.start(std.os.args())
         let app = visor.vista.App { solid: visor.dibujo.Solid.of(mesh), piece: asked.piece, wanted: asked.piece, still: asked.still }
         if asked.side is .Some(side) { app.cam = app.cam.face(side) }
         // `forget` lo aplica al llegar la pieza.
         if asked.cut is .Some(axis) { visor.vista.update(mut app, .Cut { axis }) }
+        // Las piezas del proyecto ya construidas; vacía si lo que se ve no corresponde al proyecto.
+        let parts: Vec<motor.Part> = []
+        let letter = motor.Letter {}
+        let lettered = false
+        if asked.open.len > 0 { open(mut app, asked.open); if app.doc.hay() { app.wanted = 0 } else { std.sys.Stdio.eprintln("${asked.open}: ${app.note}") } }
         let picture = visor.dibujo.Picture {}
         let r = ui.app.Runner.open<ui.app.Main, visor.vista.Msg>()
         defer r.close()
@@ -96,11 +158,56 @@ pub fn main() -> u8 {
                     theme: .Light
                     capacity: NODES
                 })
+                // Con cambios sin guardar, cerrar pregunta antes.
+                sh.on_close(.Quit)
                 // Solo mientras falta mostrar algo; quieta, la ventana no gasta.
-                if s.dirty || s.stale || s.wanted != 0 { sh.every("reloj", std.time.millis(16), .Tick) }
+                if s.dirty || s.stale || s.wanted != 0 || s.build { sh.every("reloj", std.time.millis(16), .Tick) }
             },
             { _, s, mut v => points = ui.Size { w: v.width(), h: v.height() }; visor.vista.draw(s, mut v) },
             visor.vista.on) {
+            if app.keep {
+                app.keep = false
+                // Si no se pudo guardar, no se cierra ni se abre otro.
+                if !keep(mut app, std.sys.Clock.wall().ns) { app.next = .None }
+                app.stale = true
+            }
+            if app.next is .Quit { break }
+            if app.next is .Open {
+                app.next = .None
+                try { let path = pick_project()?; if path.len > 0 { open(mut app, path) } } catch { _ => { app.note = "No se pudo abrir la ventana para elegir el archivo" } }
+                app.stale = true
+            }
+            if app.build {
+                app.build = false
+                app.stale = true
+                parts.truncate(0)
+                try {
+                    if app.doc.p.lleva_texto() && !lettered { letter = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)?; lettered = true }
+                } catch { _ => {} }
+                let t0 = std.perf.now_ns()
+                try {
+                    let made: Vec<motor.Part> = []
+                    let all = motor.Mesh.new()
+                    for a in app.doc.p.piezas {
+                        let one = a.malla(letter)?
+                        one.move_by(motor.v3(a.x, a.y, a.z))
+                        all.append(one)
+                        made.push(motor.Part { name: a.nombre.clone(), m: one })
+                    }
+                    let ms = (std.perf.now_ns() - t0) / 1000000
+                    let alpha = app.alpha()
+                    parts = made
+                    mesh = all
+                    app.solid = visor.dibujo.Solid.of(mesh)
+                    app.picker = visor.elegir.Picker.new(mesh, mut app.solid)
+                    app.forget()
+                    if alpha < 1.0 { visor.vista.update(mut app, .Fade { alpha }) }
+                    app.volume = mesh.volume()
+                    gpu.renew()
+                    app.dirty = true
+                    app.note = if parts.len() == 0 { "El proyecto no tiene piezas" } else { "Construida en $ms ms" }
+                } catch { f => { app.note = "No se puede construir: ${f.texto()}" } }
+            }
             if app.wanted != 0 {
                 let n = app.wanted
                 app.wanted = 0
@@ -120,16 +227,17 @@ pub fn main() -> u8 {
                     gpu.renew()
                     app.fit = true
                     app.dirty = true
-                    app.note = "Construida en $ms ms"
+                    // Lo que dijo abrir un proyecto importa más.
+                    if !std.text.starts_with(app.note, "No se abrió") { app.note = "Construida en $ms ms" }
                 } catch { _ => { app.note = "No se pudo construir esa pieza" } }
                 app.stale = true
             }
             if app.save {
                 app.save = false
-                if mesh.faces() == 0 { app.note = "No hay pieza que guardar" } else {
+                if mesh.faces() == 0 { app.note = "No hay pieza que guardar" } else if app.doc.hay() && parts.len() == 0 { app.note = "No se guardó: antes corrige lo que no se puede construir" } else {
                     try {
-                        let path = pick(visor.vista.NAMES[app.piece - 1])?
-                        if path.len > 0 { app.note = save(mesh, path) }
+                        let path = pick(if app.doc.hay() { app.doc.nombre() } else { visor.vista.NAMES[app.piece - 1].clone() })?
+                        if path.len > 0 { app.note = if app.doc.hay() && std.text.ends_with(std.text.ascii_lower_str(path), ".3mf") { save_parts(parts, path) } else { save(mesh, path) } }
                     } catch { _ => { app.note = "No se pudo abrir la ventana para guardar" } }
                 }
                 app.stale = true
