@@ -182,5 +182,6 @@ medida, termina con código 1 y no guarda ningún archivo.
 
 En 3MF cada pieza sale como un objeto aparte, con su nombre, para que el laminador las pueda acomodar. STL y GLB llevan todo junto; en
 el GLB se llama como la pieza o, si son varias, como el archivo del proyecto. El
-STL y el GLB usan números de 32 bits: si una pieza está tan lejos del origen que se deformaría más de 0.01 mm, no se guarda y lo dice.
+STL y el GLB usan números de 32 bits: si una pieza está tan lejos del origen que se deformaría más de 0.01 mm,
+o más de una millonésima de su diagonal si es muy grande, no se guarda y lo dice.
 Los archivos se guardan en orden; si uno falla, el aviso dice cuáles sí quedaron. El mismo proyecto da siempre los mismos bytes.
