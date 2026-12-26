@@ -67,7 +67,7 @@ def abrir(ruta):
                 if "material" in p:
                     mats.append(material(g["materials"][p["material"]]))
                 uv = uv or "TEXCOORD_0" in p["attributes"]
-            piezas.append({"nombre": o.get("name", ""), "puntos": puntos, "caras": caras, "materiales": mats, "con_uv": uv})
+            piezas.append({"nombre": o.get("name", ""), "malla": g["meshes"][o["mesh"]].get("name", ""), "puntos": puntos, "caras": caras, "materiales": mats, "con_uv": uv})
         cuerpo = o.get("extensions", {}).get("OMI_physics_body")
         if cuerpo:
             f = formas[cuerpo["collider"]["shape"]]
@@ -124,6 +124,8 @@ def main():
                 if q is None:
                     quejas.append("no está «%s»; hay %s" % (p["nombre"], sorted(suyas)))
                     continue
+                if p["malla"] and q.get("malla", p["malla"]) != p["malla"]:
+                    quejas.append("%s: su malla se llama «%s» y debía «%s»" % (p["nombre"], q["malla"], p["malla"]))
                 (ea, va), (eb, vb) = medir(p), medir(q)
                 peor = max(peor, lejos(ea, eb))
                 if lejos(ea, eb) > CERCA:
