@@ -58,6 +58,17 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
 | `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
+| `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
+
+Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un gancho; con `quitar`, un conducto para un cable:
+
+```json
+{ "tipo": "barra", "modo": "quitar", "medidas": { "diametro": 6, "curva": 8 }, "puntos": [[0, -16, 8], [0, 0, 8], [0, 0, 25]] }
+```
+
+- Los puntos se cuentan desde `x`, `y`, `z` del paso; son de 2 a 100.
+- La curva debe ser mayor que la mitad del diámetro y caber entre los puntos. Si el recorrido se cruza consigo mismo, falla.
+- Los dos extremos son planos: mételos en la pieza, o sácalos un poco si es un conducto.
 
 ## Acabados
 

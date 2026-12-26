@@ -1,0 +1,91 @@
+/// La barra por un recorrido: cierra, conserva su grosor en las curvas y rechaza lo que no se puede hacer.
+namespace motor_tests
+
+priv fn bar_error(points: Vec<motor.V3>, r: f64, bend: f64) -> Option<motor.PathError> {
+    try { let _ = motor.sweep(points, r, bend, 64)?; Option.None } catch { e => Option.Some(e) }
+}
+/// Área de una sección de 64 lados y largo de una curva de radio `bend` que gira `turn` en `n` tramos.
+priv fn slice(r: f64) -> f64 { 32.0 * r * r * std.f64.sin(STEP) }
+priv fn elbow(bend: f64, turn: f64, n: u64) -> f64 { 2.0 * bend * n.to_f64() * std.f64.sin(turn / (2.0 * n.to_f64())) }
+
+test "una barra recta es un cilindro en cualquier dirección" {
+    for d in [motor.v3(0.0, 0.0, 1.0), motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, -1.0, 0.0), motor.v3(1.0, 2.0, -2.0)] {
+        let to = d.unit().mul(20.0)
+        // El punto de en medio no dobla nada, así que la curva no importa.
+        let m = motor.sweep([motor.v3(0.0, 0.0, 0.0), to.mul(0.3), to], 3.0, 0.0, 64)?
+        assert m.open_edges().len() == 0 && m.faces() == 66
+        assert near(m.volume(), slice(3.0) * 20.0)
+    }
+}
+
+test "las curvas conservan el grosor y el volumen es sección por largo" {
+    let quarter = 1.5707963267948966
+    // Una escuadra: 30 y 20 menos 8 que toma la curva de cada lado.
+    let l = motor.sweep([motor.v3(0.0, 0.0, 0.0), motor.v3(30.0, 0.0, 0.0), motor.v3(30.0, 0.0, 20.0)], 3.0, 8.0, 64)?
+    assert l.open_edges().len() == 0
+    assert near(l.volume(), slice(3.0) * (22.0 + 12.0 + elbow(8.0, quarter, 16)))
+    let (lo, hi) = l.bounds()
+    assert std.f64.abs(hi.z - 20.0) < 0.000001 && std.f64.abs(lo.z + 3.0) < 0.000001 && std.f64.abs(hi.x - 33.0) < 0.000001
+    // Tres esquinas en tres direcciones distintas; entre las dos últimas no queda recta.
+    let ps: Vec<motor.V3> = [motor.v3(0.0, 0.0, 0.0), motor.v3(25.0, 0.0, 0.0), motor.v3(25.0, 25.0, 0.0), motor.v3(25.0, 25.0, 12.0), motor.v3(5.0, 25.0, 12.0)]
+    let m = motor.sweep(ps, 2.0, 6.0, 64)?
+    assert m.open_edges().len() == 0
+    assert near(m.volume(), slice(2.0) * (19.0 + 13.0 + 14.0 + 3.0 * elbow(6.0, quarter, 16)))
+    // Al revés mide lo mismo.
+    ps.reverse()
+    assert near(motor.sweep(ps, 2.0, 6.0, 64)?.volume(), m.volume())
+}
+
+test "cada recta de una barra es un cilindro que se puede medir" {
+    let m = motor.sweep([motor.v3(0.0, 0.0, 0.0), motor.v3(30.0, 0.0, 0.0), motor.v3(30.0, 0.0, 20.0)], 3.0, 8.0, 64)?
+    let t = motor.Topo.of(m)?
+    // Dos extremos, dos rectas y una curva.
+    assert t.patches.len() == 5
+    let straight: u64 = 0
+    let bent: u64 = 0
+    for p in t.patches { if p.tag.kind == .Round { if p.dir.len() > 0.5 { straight += 1 } else { bent += 1 } } }
+    assert straight == 2 && bent == 1
+}
+
+test "los recorridos malos se rechazan con su motivo" {
+    let o = motor.v3(0.0, 0.0, 0.0)
+    let x = motor.v3(20.0, 0.0, 0.0)
+    assert bar_error([o, x], 0.0, 5.0) == .Some(.BadSize) && bar_error([o, x], 2.0, -1.0) == .Some(.BadSize)
+    assert bar_error([o, motor.v3(1.0 / 0.0, 0.0, 0.0)], 2.0, 5.0) == .Some(.BadSize)
+    assert bar_error([o], 2.0, 5.0) == .Some(.BadPoints) && bar_error([o, o, x], 2.0, 5.0) == .Some(.BadPoints)
+    assert bar_error([o, x, motor.v3(5.0, 0.0, 0.0)], 2.0, 5.0) == .Some(.BackTurn)
+    assert bar_error([o, x, motor.v3(20.0, 20.0, 0.0)], 2.0, 2.0) == .Some(.SmallBend)
+    assert bar_error([o, x, motor.v3(20.0, 20.0, 0.0)], 2.0, 21.0) == .Some(.NoSpace)
+    // Dos curvas de 6 no caben en una recta de 10.
+    assert bar_error([o, x, motor.v3(20.0, 10.0, 0.0), motor.v3(0.0, 10.0, 0.0)], 2.0, 6.0) == .Some(.NoSpace)
+    for e in [motor.PathError.BadSize, motor.PathError.BadPoints, motor.PathError.BackTurn, motor.PathError.SmallBend, motor.PathError.NoSpace, motor.PathError.Touches] { assert e.text().len > 10 }
+}
+
+test "una barra no pasa dos veces por el mismo lugar, pero sus extremos pueden quedar de frente" {
+    // Un cuadro que cruza su primer tramo, y el mismo cuadro pasando por arriba.
+    let loop3 = |z: f64| [motor.v3(-20.0, 0.0, 0.0), motor.v3(20.0, 0.0, 0.0), motor.v3(20.0, 30.0, z / 2.0), motor.v3(0.0, 30.0, z), motor.v3(0.0, -20.0, z)]
+    assert bar_error(loop3(0.0), 3.0, 5.0) == .Some(.Touches)
+    assert bar_error(loop3(5.0), 3.0, 5.0) == .Some(.Touches)
+    assert bar_error(loop3(7.0), 3.0, 5.0) == .None
+    // Un aro abierto con 1 mm entre sus dos extremos, mucho menos que el grosor.
+    let ring = |gap: f64| [motor.v3(gap / 2.0, 0.0, 0.0), motor.v3(15.0, 0.0, 0.0), motor.v3(15.0, 30.0, 0.0), motor.v3(-15.0, 30.0, 0.0), motor.v3(-15.0, 0.0, 0.0), motor.v3(-gap / 2.0, 0.0, 0.0)]
+    assert bar_error(ring(1.0), 3.0, 6.0) == .None
+    assert bar_error(ring(-1.0), 3.0, 6.0) == .Some(.Touches)
+}
+
+test "una barra se une y se corta como cualquier cuerpo" {
+    let base = motor.box(90.0, 24.0, 5.0, motor.v3(0.0, 0.0, 2.5))
+    base.named(1u32)
+    let grip = motor.sweep([motor.v3(-28.0, 0.0, 2.0), motor.v3(-28.0, 0.0, 32.0), motor.v3(28.0, 0.0, 32.0), motor.v3(28.0, 0.0, 2.0)], 5.0, 12.0, 64)?
+    grip.named(2u32)
+    let m = motor.combine(base, grip, .Join)?
+    assert m.open_edges().len() == 0
+    // De cada pata quedan 3 mm dentro de la placa.
+    assert near(m.volume(), 10800.0 + grip.volume() - 2.0 * 3.0 * slice(5.0))
+    // Un conducto que entra por el frente, sube en diagonal y sale por arriba.
+    let block = motor.box(40.0, 40.0, 30.0, motor.v3(0.0, 0.0, 15.0))
+    let duct = motor.sweep([motor.v3(-6.0, -25.0, 8.0), motor.v3(-6.0, -4.0, 8.0), motor.v3(7.0, 6.0, 17.0), motor.v3(7.0, 6.0, 35.0)], 2.5, 7.0, 64)?
+    let cut = motor.combine(block, duct, .Cut)?
+    assert cut.open_edges().len() == 0
+    assert near(cut.volume() + motor.combine(block, duct, .Common)?.volume(), 48000.0)
+}
