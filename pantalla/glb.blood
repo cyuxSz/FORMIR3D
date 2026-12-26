@@ -1,0 +1,120 @@
+/// glTF 2.0 binario para juegos: un nodo por pieza con su nombre y su lugar, y un material por color.
+/// `motor` tiene otro para una malla exacta y sin colores; este no lo usa ni lo cambia.
+namespace pantalla
+
+priv const TOPE_GLB: u64 = 4294967295
+
+/// De milímetros con Z arriba a metros con Y arriba.
+priv fn a_metros(p: motor.V3) -> [f32; 3] { [(p.x / 1000.0).to_f32() + 0.0, (p.z / 1000.0).to_f32() + 0.0, (-p.y / 1000.0).to_f32() + 0.0] }
+
+/// glTF pide la luz lineal; un color de página web viene comprimido.
+priv fn lineal(c: u32) -> f64 {
+    let v = (c & 255u32).to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn cifra(c: u32) -> str {
+    let hex = "0123456789abcdef"
+    let out = "#"
+    for i in 0..6u64 { let d = ((c >> (20 - i * 4).to_u32()) & 15u32).to_u64(); out.push(hex[d..d + 1]) }
+    out
+}
+
+/// El archivo en partes: los números van en `bin` y cada bloque se anota al escribirse.
+priv struct Obra { bin: Vec<u8> = [], vistas: Vec<str> = [], accesos: Vec<str> = [] }
+
+/// Anota lo escrito desde `desde`. `que` completa el acceso: su tipo y, si son posiciones, sus límites. Devuelve su número.
+priv fn Obra.cerrar(mut o: Obra, desde: u64, destino: u64, cuenta: u64, que: str) -> u64 {
+    o.vistas.push("{\"buffer\":0,\"byteOffset\":$desde,\"byteLength\":${o.bin.len() - desde},\"target\":$destino}")
+    // Cada bloque empieza en un múltiplo de cuatro.
+    while o.bin.len() % 4 != 0 { o.bin.push(0u8) }
+    o.accesos.push("{\"bufferView\":${o.vistas.len() - 1},\"count\":$cuenta,$que}")
+    o.accesos.len() - 1
+}
+
+priv fn trio(v: [f32; 3]) -> str { let xyz: Vec<f32> = [v[0], v[1], v[2]]; std.json.encode(xyz) }
+
+/// Los bytes del archivo con los triángulos de `m`, que salió de esta escena.
+pub fn Escena.glb(e: Escena, m: Ligera) -> Vec<u8> fails { Falla } {
+    let o = Obra {}
+    let mallas: Vec<str> = []
+    let nodos: Vec<str> = []
+    let raices: Vec<str> = []
+    let materiales: Vec<str> = []
+    let material = std.Vec.filled<u32>(e.colores.len(), NADIE)
+    for i in 0..e.cosas.len() {
+        let puntos: Vec<u32> = []
+        let normales: Vec<u32> = []
+        let ids = std.Map.new<u64, u32>()
+        let indices: Vec<Vec<u32>> = []
+        for _ in e.colores { indices.push([]) }
+        for t in 0..m.triangulos() {
+            if m.piezas[t].to_u64() != i { continue }
+            for k in t * 3..t * 3 + 3 {
+                let clave = (m.esquinas[k].to_u64() << 32u64) | m.luces[k].to_u64()
+                let id = puntos.len().to_u32()
+                if ids.lookup(clave) is .Some(ya) { id = ya } else {
+                    ids.insert(clave, id)
+                    puntos.push(m.esquinas[k])
+                    normales.push(m.luces[k])
+                }
+                indices[m.tintas[t].to_u64()].push(id)
+            }
+        }
+        if puntos.len() == 0 { continue }
+        // Los límites se toman de los números ya redondeados: deben ser exactamente los que lee quien abre el archivo.
+        let lo = a_metros(m.puntos[puntos[0].to_u64()])
+        let hi = lo
+        let desde = o.bin.len()
+        for p in puntos {
+            let v = a_metros(m.puntos[p.to_u64()])
+            for k in 0..3u64 {
+                if !std.f32.is_finite(v[k]) { fail Falla { por: "${e.cosas[i].nombre}: mide demasiado para un .glb" } }
+                lo[k] = std.f32.min(lo[k], v[k])
+                hi[k] = std.f32.max(hi[k], v[k])
+                o.bin.push_u32_le(std.f32.to_bits(v[k]))
+            }
+        }
+        let posicion = o.cerrar(desde, 34962, puntos.len(), "\"componentType\":5126,\"type\":\"VEC3\",\"min\":${trio(lo)},\"max\":${trio(hi)}")
+        desde = o.bin.len()
+        for n in normales {
+            let v = m.normales[n.to_u64()]
+            for x in [v.x, v.z, -v.y] { o.bin.push_u32_le(std.f32.to_bits(x.to_f32() + 0.0)) }
+        }
+        let normal = o.cerrar(desde, 34962, normales.len(), "\"componentType\":5126,\"type\":\"VEC3\"")
+        // Con 65,535 vértices o menos bastan dos bytes por índice: el último número está reservado.
+        let corto = puntos.len() <= 65535
+        let partes: Vec<str> = []
+        for c in 0..e.colores.len() {
+            if indices[c].len() == 0 { continue }
+            if material[c] == NADIE {
+                material[c] = materiales.len().to_u32()
+                let rgb: Vec<f64> = [lineal(e.colores[c] >> 16u32), lineal(e.colores[c] >> 8u32), lineal(e.colores[c]), 1.0]
+                materiales.push("{\"name\":\"${cifra(e.colores[c])}\",\"pbrMetallicRoughness\":{\"baseColorFactor\":${std.json.encode(rgb)},\"metallicFactor\":0,\"roughnessFactor\":0.65}}")
+            }
+            desde = o.bin.len()
+            for id in indices[c] { if corto { o.bin.push_u16_le(id.to_u16()) } else { o.bin.push_u32_le(id) } }
+            let orden = o.cerrar(desde, 34963, indices[c].len(), "\"componentType\":${if corto { 5123u64 } else { 5125u64 }},\"type\":\"SCALAR\"")
+            partes.push("{\"attributes\":{\"POSITION\":$posicion,\"NORMAL\":$normal},\"indices\":$orden,\"material\":${material[c]}}")
+        }
+        let nombre = std.json.encode<str>(e.cosas[i].nombre)
+        mallas.push("{\"name\":$nombre,\"primitives\":[${std.text.join(partes, ",")}]}")
+        let lugar = a_metros(e.cosas[i].lugar)
+        raices.push("${nodos.len()}")
+        nodos.push("{\"name\":$nombre,\"mesh\":${mallas.len() - 1},\"translation\":${trio(lugar)}}")
+    }
+    if nodos.len() == 0 { fail Falla { por: "no hay nada que guardar" } }
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"FORMIR3D\"},\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(raices, ",")}]}],\"nodes\":[${std.text.join(nodos, ",")}],\"meshes\":[${std.text.join(mallas, ",")}],\"materials\":[${std.text.join(materiales, ",")}],\"buffers\":[{\"byteLength\":${o.bin.len()}}],\"bufferViews\":[${std.text.join(o.vistas, ",")}],\"accessors\":[${std.text.join(o.accesos, ",")}]}"
+    let texto = std.bytes.of_str(json)
+    let relleno = (texto.len() + 3) / 4 * 4
+    let total = 28 + relleno + o.bin.len()
+    if total > TOPE_GLB { fail Falla { por: "son demasiados triángulos para un .glb; pide menos" } }
+    let out = std.Vec.with_capacity<u8>(total)
+    for x in [0x46546c67u32, 2u32, total.to_u32(), relleno.to_u32(), 0x4e4f534au32] { out.push_u32_le(x) }
+    out.append_copy(texto)
+    for _ in texto.len()..relleno { out.push(32u8) }
+    out.push_u32_le(o.bin.len().to_u32())
+    out.push_u32_le(0x004e4942u32)
+    out.append_copy(o.bin)
+    out
+}
