@@ -16,6 +16,7 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
   suelto o de todo el contorno de una cara.
 - **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
+- **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
 - **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.

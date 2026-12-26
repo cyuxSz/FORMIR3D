@@ -37,6 +37,7 @@ por letra, al guardar.
 | `nombre` | Obligatorio |
 | `pasos` | Lista de pasos, en orden. El primero debe `unir` |
 | `x`, `y`, `z` | Dónde va en el proyecto. 0 si se omite |
+| `uniones` | Dónde se junta con otras: `[{ "nombre": "boca", "hacia": "arriba", "z": 20 }]`, medido desde la pieza. Dos se unen si miran en sentidos contrarios. Puede omitirse |
 | `id` | Número que no se repite en todo el proyecto. Si se omite, la app pone uno |
 
 ## Paso
@@ -171,6 +172,8 @@ dice cómo crear `formir`.
 ./salida/formir ejemplos/caja.formir tapa.3mf --pieza Tapa
 ./salida/formir ejemplos/placa.formir ancha.glb --medida base.ancho=80 --medida "agujero derecho.diametro=8"
 ```
+
+`--ajuste 1` dice qué piezas chocan, dónde y cuánto, y cuáles quedan a 1 mm o menos de otra.
 
 `--medida` cambia una medida o una posición solo en esa salida; el archivo no se toca. El paso se nombra por su nombre o su `id`; si
 dos piezas tienen un paso que se llama igual, escribe antes la pieza: `Tapa/borde.alto=4`. Si algo no sirve, dice en qué paso y
