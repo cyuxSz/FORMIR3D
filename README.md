@@ -4,7 +4,7 @@
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
 [Blood](https://github.com/anomalyco/blood) 0.0.23 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
-ejemplo y guardarlas; crear piezas propias todavía se hace en código.
+ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se escriben en el archivo del proyecto.
 
 ## Qué hace hoy
 
@@ -20,9 +20,11 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 - **Bloques para imprimir:** caja con tapa y broche, torre de tornillo, hueco de USB y rejilla. Se agregan como pasos normales.
 - **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
-- **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación.
+- **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación. Abre, cambia y guarda proyectos.
 - **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
 - **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+- **Juegos y video:** un `.glb` con color, material y textura por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
+  o la vuelta completa en imágenes. También figuras que se funden como barro, que solo se ven y no se imprimen.
 
 ## La ventana
 
@@ -51,7 +53,13 @@ ejemplo y guardarlas; crear piezas propias todavía se hace en código.
 | `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
 | `C` | Pone o quita el corte |
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
-| `Ctrl+S` | Guarda en STL, 3MF o GLB |
+| `Ctrl+O` | Abre un proyecto |
+| `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
+| `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
+| `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
+
+Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir. Si hay cambios
+sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
 
 La tira **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
 más cercana, aunque sea transparente.
@@ -64,6 +72,7 @@ Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un
 
 ```sh
 ./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6 --opacidad 50
+./salida/formir3d --proyecto ejemplos/caja.formir
 ```
 
 ## Cómo funciona
@@ -89,10 +98,12 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 - Lo transparente se junta por píxel, se ordena de cerca a lejos y se mezcla sobre lo opaco: el orden de las piezas no cambia la
   imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
 - `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
-  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana todavía no
-  lo usa. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
+  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana los
+  abre, cambia sus medidas y los guarda. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
   formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
+- `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
+  detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -107,6 +118,11 @@ Python, con el comando `python` disponible.
 ./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
 ./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
+./construir.sh pantalla   # crea ./salida/formir-pantalla, para juegos y video
+./salida/formir-pantalla ejemplos/etiqueta.formir etiqueta.glb --triangulos 2000
+./salida/formir-pantalla ejemplos/soporte.formir soporte.glb --lejos 2 --choque   # además, soporte-lejos1.glb y soporte-lejos2.glb
+./salida/formir-pantalla ejemplos/torre.formir torre.glb   # con textura de ladrillo
+./salida/formir-pantalla ejemplos/etiqueta.formir --giro vuelta --cuadros 120 --tamano 1280x720   # al final da la orden de ffmpeg
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
