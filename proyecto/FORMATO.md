@@ -115,3 +115,7 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 `--medida` cambia una medida o una posición solo en esa salida; el archivo no se toca. El paso se nombra por su nombre o su `id`; si
 dos piezas tienen un paso que se llama igual, escribe antes la pieza: `Tapa/borde.alto=4`. Si algo no sirve, dice en qué paso y
 medida, termina con código 1 y no guarda ningún archivo.
+
+En 3MF cada pieza sale como un objeto aparte, con su nombre, para que el laminador las pueda acomodar. STL y GLB llevan todo junto. El
+STL y el GLB usan números de 32 bits: si una pieza está tan lejos del origen que se deformaría más de 0.01 mm, no se guarda y lo dice.
+Los archivos se guardan en orden; si uno falla, el aviso dice cuáles sí quedaron. El mismo proyecto da siempre los mismos bytes.
