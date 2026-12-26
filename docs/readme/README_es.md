@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../assets/logo.png" alt="Logo de FORMIR3D: una hormiga inclinada" width="180" />
+<img src="../assets/banner.png" alt="FORMIR3D, con su hormiga en camino" width="960" />
 
 # FORMIR3D
 
@@ -23,13 +23,13 @@ Empieza con formas simples. Únelas, córtalas, agrega agujeros para tornillos y
   <a href="#en-desarrollo">En desarrollo</a>
 </p>
 
-<img src="../assets/banner.png" alt="FORMIR3D, diseña piezas para impresión 3D" width="960" />
-
 </div>
 
 ---
 
 ## Por qué FORMIR3D
+
+<img src="../assets/logo.png" alt="Logo de FORMIR3D: una hormiga inclinada" width="130" align="right" />
 
 Una pieza para imprimir tiene que ser una forma cerrada y con la medida correcta. Un hueco pequeño en la superficie puede arruinar la impresión.
 

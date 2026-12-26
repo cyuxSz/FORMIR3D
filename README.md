@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="FORMIR3D logo: a tilted ant" width="180" />
+<img src="docs/assets/banner.png" alt="FORMIR3D, with its ant on the move" width="960" />
 
 # FORMIR3D
 
@@ -23,13 +23,13 @@ Start from simple shapes. Join them, cut them, add screw holes, and save a file 
   <a href="#in-development">In development</a>
 </p>
 
-<img src="docs/assets/banner.png" alt="FORMIR3D, design parts for 3D printing" width="960" />
-
 </div>
 
 ---
 
 ## Why FORMIR3D
+
+<img src="docs/assets/logo.png" alt="FORMIR3D logo: a tilted ant" width="130" align="right" />
 
 A part for printing has to be a closed shape with the right size. A small hole in the surface can ruin the print.
 
