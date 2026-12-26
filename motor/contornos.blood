@@ -43,13 +43,15 @@ priv struct Rim {
     p: Vec<V3> = []
     d: Vec<V3> = []
     u: Vec<V3> = []
-    /// Lo que se corre cada punto por milímetro hacia dentro.
-    miter: Vec<V3> = []
     kind: Vec<Kind> = []
     wall: Vec<u32> = []
     /// Tramos sin esquina entre ellos: son una sola superficie.
     run: Vec<u64> = []
+    stages: Vec<Stage> = []
 }
+
+/// El borde corrido `s` hacia dentro: dónde va cada punto y cuánto avanza por milímetro desde ahí.
+priv struct Stage { s: f64, p: Vec<V3>, miter: Vec<V3> }
 
 priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>) -> Rim fails { CutError } {
     let n = t.patches[x].dir
@@ -99,8 +101,6 @@ priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>) -> Rim fails { CutError } {
     for i in 0..k {
         let j = (i + k - 1) % k
         let c = r.u[i].dot(r.u[j])
-        if c < -0.999 { fail CutError.NotClean }
-        r.miter.push(r.u[i].add(r.u[j]).mul(1.0 / (1.0 + c)))
         let sharp = r.wall[i] != r.wall[j] && c < 0.99
         if sharp { if i == 0 { corner = true } else { turns += 1 } }
         r.run.push(turns)
@@ -109,11 +109,62 @@ priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>) -> Rim fails { CutError } {
     r
 }
 
-/// El punto `s` de la sección en la esquina `i`: `x` hacia dentro de la cara, `y` a lo largo de la pared.
-priv fn Rim.at(r: Rim, i: u64, s: P2) -> V3 { r.p[i].add(r.miter[i].mul(s.x)).add(r.n.mul(if r.up { s.y } else { -s.y })) }
+/// Corre el borde hacia dentro hasta `size`. Un tramo corto junto a una esquina se acaba antes: desde ahí se encuentran sus vecinos.
+priv fn Rim.shrink(mut r: Rim, size: f64, tol: f64) fails { CutError } {
+    let k = r.p.len()
+    let live = std.Vec.filled<bool>(k, true)
+    let left = k
+    let p = r.p.clone()
+    let s: f64 = 0.0
+    loop {
+        // El inglete de cada punto va entre los tramos que quedan a sus lados.
+        let miter: Vec<V3> = []
+        for i in 0..k {
+            let a = (i + k - 1) % k
+            while !live[a] { a = (a + k - 1) % k }
+            let b = i
+            while !live[b] { b = (b + 1) % k }
+            let c = r.u[a].dot(r.u[b])
+            if c < -0.999 { fail CutError.NotClean }
+            miter.push(r.u[a].add(r.u[b]).mul(1.0 / (1.0 + c)))
+        }
+        r.stages.push(Stage { s, p: p.clone(), miter: miter.clone() })
+        if s >= size { return }
+        let step = size - s
+        for i in 0..k {
+            if !live[i] { continue }
+            let j = (i + 1) % k
+            let less = miter[i].sub(miter[j]).dot(r.d[i])
+            if less > 0.0 { step = least(step, p[j].sub(p[i]).dot(r.d[i]) / less) }
+        }
+        s = if step >= size - s { size } else { s + step }
+        for i in 0..k { p[i] = p[i].add(miter[i].mul(step)) }
+        let last = k
+        let ended = false
+        for i in 0..k {
+            if !live[i] { continue }
+            if p[(i + 1) % k].sub(p[i]).dot(r.d[i]) <= tol { live[i] = false; left -= 1; ended = true } else { last = i }
+        }
+        if left < 3 { fail CutError.NotClean }
+        if !ended { return }
+        // Los puntos de un tramo que se acabó quedan justo en el mismo lugar.
+        for m in 1..k {
+            let i = (last + m) % k
+            if !live[i] { p[(i + 1) % k] = p[i] }
+        }
+    }
+}
 
-/// La sección llevada por todo el borde. Empieza en la arista, sigue por la cara y termina en la pared.
-priv fn Rim.sweep(r: Rim, shape: Vec<P2>, round: bool, tag: Tag) -> Mesh fails { CutError } {
+/// El punto `s` de la sección en la esquina `i`: `x` hacia dentro de la cara, `y` a lo largo de la pared.
+priv fn Rim.at(r: Rim, i: u64, s: P2) -> V3 {
+    let k = r.stages.len() - 1
+    while r.stages[k].s > s.x { k -= 1 }
+    let g = r.stages[k]
+    g.p[i].add(g.miter[i].mul(s.x - g.s)).add(r.n.mul(if r.up { s.y } else { -s.y }))
+}
+
+/// La sección llevada por todo el borde. Empieza en la arista, sigue `flat` tramos por la cara y termina en la pared.
+priv fn Rim.sweep(r: Rim, shape: Vec<P2>, flat: u64, round: bool, tag: Tag) -> Mesh fails { CutError } {
     let s = Soup {}
     let k = r.p.len()
     let n = shape.len()
@@ -123,9 +174,9 @@ priv fn Rim.sweep(r: Rim, shape: Vec<P2>, round: bool, tag: Tag) -> Mesh fails {
             let a = shape[c]
             let b = shape[(c + 1) % n]
             s.face([r.at(i, a), r.at(j, a), r.at(j, b), r.at(i, b)], r.up)
-            let finish = c > 0 && c + 1 < n
-            let part = r.run[i] * 3 + if finish { 0 } else if c == 0 { 1 } else { 2 }
-            s.mark(Tag { op: tag.op, part: tag.part + part.to_u32(), kind: if c == 0 { .Flat } else if finish && round { .Round } else { r.kind[i] } })
+            let finish = c >= flat && c + 1 < n
+            let part = r.run[i] * 3 + if finish { 0 } else if c < flat { 1 } else { 2 }
+            s.mark(Tag { op: tag.op, part: tag.part + part.to_u32(), kind: if c < flat { .Flat } else if finish && round { .Round } else { r.kind[i] } })
         }
     }
     let m = s.weld(0.0)
@@ -137,19 +188,25 @@ priv fn Rim.sweep(r: Rim, shape: Vec<P2>, round: bool, tag: Tag) -> Mesh fails {
 priv fn finish_laps(t: Topo, x: u64, laps: Vec<Lap>, size: f64, segs: u64, tag: Tag) -> Mesh fails { CutError } {
     let r = Rim.of(t, x, laps)?
     let k = r.p.len()
-    // Si un tramo se acaba antes de llegar adentro, la medida no cabe en esa curva.
-    for i in 0..k {
-        let j = (i + 1) % k
-        if r.at(j, P2 { x: size, y: 0.0 }).sub(r.at(i, P2 { x: size, y: 0.0 })).dot(r.d[i]) <= t.tol { fail CutError.NotClean }
-    }
-    let shape: Vec<P2> = [P2 { x: 0.0, y: 0.0 }, P2 { x: size, y: 0.0 }]
-    let steps = (segs + 3) / 4
-    for i in 1..steps {
+    r.shrink(size, t.tol * 0.01)?
+    // La sección se parte donde cambian los tramos del borde, para que cada cara de la herramienta sea plana.
+    let shape: Vec<P2> = [P2 { x: 0.0, y: 0.0 }]
+    for g in r.stages { if g.s > 0.0 && g.s < size { shape.push(P2 { x: g.s, y: 0.0 }) } }
+    let flat = shape.len()
+    let old = P2 { x: size, y: 0.0 }
+    shape.push(old)
+    let steps = most(1.0, std.f64.ceil(segs.to_f64() / 4.0)).to_u64()
+    for i in 1..steps + 1 {
         let a = 1.5707963267948966 * i.to_f64() / steps.to_f64()
-        shape.push(P2 { x: size * (1.0 - std.f64.sin(a)), y: size * (1.0 - std.f64.cos(a)) })
+        let next = if i == steps { P2 { x: 0.0, y: size } } else { P2 { x: size * (1.0 - std.f64.sin(a)), y: size * (1.0 - std.f64.cos(a)) } }
+        for q in 0..r.stages.len() {
+            let x = r.stages[r.stages.len() - 1 - q].s
+            if x < old.x && x > next.x { shape.push(P2 { x, y: old.y + (next.y - old.y) * (old.x - x) / (old.x - next.x) }) }
+        }
+        shape.push(next)
+        old = next
     }
-    shape.push(P2 { x: 0.0, y: size })
-    let tool = r.sweep(shape, segs > 0, tag)?
+    let tool = r.sweep(shape, flat, segs > 0, tag)?
     let volume = tool.volume()
     if !(volume > 0.0) || !covers(t.m, tool, r.n, r.n.dot(r.p[0]), t.tol) { fail CutError.NotClean }
     for i in 0..k {
@@ -192,30 +249,4 @@ priv fn finish_outline(m: Mesh, face: Pick, size: f64, segs: u64, tag: Tag) -> M
         if sum > 0.0 { return finish_laps(t, x, ring, size, segs, tag)? }
     }
     fail CutError.RefMissing
-}
-
-pub fn depura_mordida() -> Vec<str> fails { CutError } {
-    let out: Vec<str> = []
-    let a = box(20.0, 20.0, 4.0, v3(0.0, 0.0, 2.0))
-    a.named(1u32)
-    let c = cylinder(4.0, 10.0, 64)
-    c.move_by(v3(0.0, -10.0, 2.0))
-    c.named(2u32)
-    let m = combine(a, c, .Cut)?
-    let t = Topo.of(m)?
-    let x = t.face(facing(1u32, 0.0, 0.0, 1.0))?
-    let rings = t.laps(x)?
-    out.push("anillos ${rings.len()}")
-    let r = Rim.of(t, x, rings[0])?
-    out.push("puntos ${r.p.len()}")
-    for i in 0..r.p.len() { let j = (i + 1) % r.p.len(); let l = r.at(j, P2 { x: 1.0, y: 0.0 }).sub(r.at(i, P2 { x: 1.0, y: 0.0 })).dot(r.d[i]); out.push("$i p=${r.p[i].x},${r.p[i].y},${r.p[i].z} l=$l run=${r.run[i]} m=${r.miter[i].x},${r.miter[i].y}") }
-    let tool = r.sweep([P2 { x: 0.0, y: 0.0 }, P2 { x: 1.0, y: 0.0 }, P2 { x: 0.0, y: 1.0 }], false, Tag { op: 3u32 })?
-    out.push("vol ${tool.volume()}")
-    out.push("cubre ${covers(t.m, tool, r.n, r.n.dot(r.p[0]), t.tol)}")
-    for i in 0..r.p.len() { let w = r.u[i].mul(-1.0); if !covers(t.m, tool, w, w.dot(r.p[i]), t.tol) { out.push("no cubre $i") } }
-    for l in diagnose(m, tool, .Cut) { out.push(l.clone()) }
-    let q = m.clone_flat()
-    try { q = attempt_closed(m, tool, .Cut)? } catch { _ => { out.push("no cierra") } }
-    out.push("quitado ${m.volume() - q.volume()}")
-    out
 }
