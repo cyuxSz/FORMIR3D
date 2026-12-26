@@ -1,0 +1,415 @@
+/// Figuras para juegos y video: bolas, cajas y barras que se funden unas con otras como si fueran de barro.
+/// No son piezas. No guardan medidas exactas, no pasan por el motor y nunca se ofrecen para imprimir.
+///
+/// Cada parte dice a qué distancia queda un punto de su superficie, por dentro con signo menos. Fundirlas es mezclar esas
+/// distancias, y la figura es donde la mezcla vale cero.
+namespace pantalla
+
+/// Una parte como se escribe en el proyecto.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ParteEscrita { nombre: str = "", tipo: str, modo: str = "unir", @std.Json(default: true) medidas: std.Map<str, f64>, @std.Json(default: true) puntos: Vec<Vec<f64>>, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, @std.Json(default: true) suave: Option<f64> }
+
+/// `suave` es de qué tamaño, en milímetros, es la zona donde dos partes se funden. `detalle`, cada cuántos milímetros se mira la forma.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FiguraEscrita { nombre: str, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, suave: f64 = 0.0, @std.Json(default: true) detalle: Option<f64>, partes: Vec<ParteEscrita> }
+
+@derive(Copy, Eq)
+priv enum Forma { Bola, Caja, Barra }
+
+/// Una parte lista para medir. `medio` es la mitad de sus tres medidas y `radio` lo que se redondea una caja.
+priv struct Parte { nombre: str, forma: Forma, quita: bool, suave: f64, centro: motor.V3, medio: motor.V3, radio: f64 = 0.0, puntos: Vec<motor.V3> = [], radios: Vec<f64> = [] }
+
+/// Más partes o más puntos que estos tardan demasiado.
+const PARTES: u64 = 256
+const NUDOS: u64 = 3000000
+const LEJOS: f64 = 1000000.0
+
+priv fn sirve(v: f64) -> bool { std.f64.abs(v) <= LEJOS }
+
+priv fn Parte.de(s: ParteEscrita, suave: f64) -> Parte fails { Falla } {
+    let forma = if s.tipo == "bola" { Forma.Bola } else if s.tipo == "caja" { Forma.Caja } else if s.tipo == "barra" { Forma.Barra } else { fail Falla { por: "no hay partes de tipo «${s.tipo}»; hay bola, caja y barra" } }
+    if s.modo != "unir" && s.modo != "quitar" { fail Falla { por: "no hay un modo «${s.modo}»; hay unir y quitar" } }
+    let k = s.suave ?? suave
+    if !(k >= 0.0 && k <= LEJOS) { fail Falla { por: "suave va en milímetros, desde 0" } }
+    for v in [s.x, s.y, s.z] { if !sirve(v) { fail Falla { por: "el lugar debe estar entre -1000000 y 1000000 mm" } } }
+    let lleva: Vec<str> = if forma == .Barra { ["diametro", "punta"] } else if forma == .Caja { ["ancho", "fondo", "alto", "radio"] } else if s.medidas.contains("diametro") { ["diametro"] } else { ["ancho", "fondo", "alto"] }
+    for (n, v) in s.medidas.entries() {
+        if !lleva.contains(n) { fail Falla { por: "«$n» no va en una ${s.tipo}; lleva ${std.text.join(lleva, ", ")}" } }
+        if !(v > 0.0 && v <= LEJOS) && !(n == "radio" && v == 0.0) { fail Falla { por: "«$n» debe ser mayor que 0 y hasta 1000000 mm" } }
+    }
+    // Lo que puede faltar tiene un valor de siempre: la punta mide lo mismo que la barra y la caja no va redondeada.
+    for n in lleva { if n != "punta" && n != "radio" && !s.medidas.contains(n) { fail Falla { por: "falta la medida «$n»" } } }
+    let en = motor.v3(s.x, s.y, s.z)
+    if forma != .Barra && s.puntos.len() > 0 { fail Falla { por: "una ${s.tipo} no lleva puntos" } }
+    if forma == .Barra {
+        if s.puntos.len() < 2 || s.puntos.len() > 100 { fail Falla { por: "una barra lleva de 2 a 100 puntos" } }
+        let puntos: Vec<motor.V3> = []
+        for q in s.puntos {
+            if q.len() != 3 || !(sirve(q[0]) && sirve(q[1]) && sirve(q[2])) { fail Falla { por: "un punto lleva tres números, x, y, z, entre -1000000 y 1000000 mm" } }
+            puntos.push(en.add(motor.v3(q[0], q[1], q[2])))
+        }
+        let largo: f64 = 0.0
+        for i in 1..puntos.len() { largo += puntos[i].sub(puntos[i - 1]).len() }
+        if !(largo > 0.0) { fail Falla { por: "los puntos de la barra no pueden ser todos el mismo" } }
+        // Se adelgaza parejo a lo largo de todo el recorrido.
+        let a = (s.medidas.lookup("diametro") ?? 0.0) / 2.0
+        let b = (s.medidas.lookup("punta") ?? 2.0 * a) / 2.0
+        let radios: Vec<f64> = [a]
+        let va: f64 = 0.0
+        for i in 1..puntos.len() { va += puntos[i].sub(puntos[i - 1]).len(); radios.push(a + (b - a) * va / largo) }
+        return Parte { nombre: s.nombre.clone(), forma, quita: s.modo == "quitar", suave: k, centro: en, medio: motor.v3(0.0, 0.0, 0.0), puntos, radios }
+    }
+    let d = s.medidas.lookup("diametro") ?? 0.0
+    let medio = motor.v3(s.medidas.lookup("ancho") ?? d, s.medidas.lookup("fondo") ?? d, s.medidas.lookup("alto") ?? d).mul(0.5)
+    let radio = if forma == .Caja { s.medidas.lookup("radio") ?? 0.0 } else { 0.0f64 }
+    if radio > std.f64.min(medio.x, std.f64.min(medio.y, medio.z)) { fail Falla { por: "«radio» no puede pasar de la mitad del lado más corto" } }
+    // Una caja se apoya en su z, como en las piezas; una bola se pone por su centro.
+    Parte { nombre: s.nombre.clone(), forma, quita: s.modo == "quitar", suave: k, centro: if forma == .Caja { en.add(motor.v3(0.0, 0.0, medio.z)) } else { en }, medio, radio }
+}
+
+/// A qué distancia queda `p` de la superficie; por dentro, con signo menos. En una bola estirada es una buena aproximación.
+priv fn Parte.lejos(a: Parte, p: motor.V3) -> f64 {
+    if a.forma == .Barra {
+        let out: f64 = 1.0e300
+        for i in 1..a.puntos.len() {
+            let u = a.puntos[i].sub(a.puntos[i - 1])
+            let v = p.sub(a.puntos[i - 1])
+            let uu = u.dot(u)
+            let t = if uu > 0.0 { std.f64.clamp(v.dot(u) / uu, 0.0, 1.0) } else { 0.0f64 }
+            out = std.f64.min(out, v.sub(u.mul(t)).len() - a.radios[i - 1] - (a.radios[i] - a.radios[i - 1]) * t)
+        }
+        return out
+    }
+    let q = p.sub(a.centro)
+    if a.forma == .Bola {
+        if a.medio.x == a.medio.y && a.medio.y == a.medio.z { return q.len() - a.medio.x }
+        let m = a.medio
+        let k = motor.v3(q.x / m.x, q.y / m.y, q.z / m.z)
+        let g = motor.v3(k.x / m.x, k.y / m.y, k.z / m.z).len()
+        // Justo en el centro no hay hacia dónde medir.
+        if !(g > 0.0) { return -std.f64.min(m.x, std.f64.min(m.y, m.z)) }
+        return k.len() * (k.len() - 1.0) / g
+    }
+    let d = motor.v3(std.f64.abs(q.x) - a.medio.x + a.radio, std.f64.abs(q.y) - a.medio.y + a.radio, std.f64.abs(q.z) - a.medio.z + a.radio)
+    let fuera = motor.v3(std.f64.max(d.x, 0.0), std.f64.max(d.y, 0.0), std.f64.max(d.z, 0.0)).len()
+    fuera + std.f64.min(std.f64.max(d.x, std.f64.max(d.y, d.z)), 0.0) - a.radio
+}
+
+/// La caja donde cabe la parte.
+priv fn Parte.caja(a: Parte) -> (motor.V3, motor.V3) {
+    if a.forma != .Barra { return (a.centro.sub(a.medio), a.centro.add(a.medio)) }
+    let r = motor.v3(a.radios[0], a.radios[0], a.radios[0])
+    let lo = a.puntos[0].sub(r)
+    let hi = a.puntos[0].add(r)
+    for i in 1..a.puntos.len() {
+        r = motor.v3(a.radios[i], a.radios[i], a.radios[i])
+        lo = lo.low(a.puntos[i].sub(r))
+        hi = hi.high(a.puntos[i].add(r))
+    }
+    (lo, hi)
+}
+
+/// La menor de dos distancias, redondeando el quiebre en una zona de tamaño `k`.
+priv fn fundir(a: f64, b: f64, k: f64) -> f64 {
+    if !(k > 0.0) { return std.f64.min(a, b) }
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0) / k
+    std.f64.min(a, b) - h * h * k / 4.0
+}
+
+/// La distancia a las primeras `n` partes ya fundidas.
+priv fn mezcla(ps: Vec<Parte>, n: u64, p: motor.V3) -> f64 {
+    let d: f64 = 1.0e300
+    for i in 0..n {
+        let x = ps[i].lejos(p)
+        d = if ps[i].quita { 0.0 - fundir(0.0 - d, x, ps[i].suave) } else { fundir(d, x, ps[i].suave) }
+    }
+    d
+}
+
+/// Cuánto gana la parte `i` a las de antes: con más de cero, ese punto de la superficie es suyo.
+priv fn gana(ps: Vec<Parte>, i: u64, p: motor.V3) -> f64 {
+    let antes = mezcla(ps, i, p)
+    let suyo = ps[i].lejos(p)
+    if ps[i].quita { 0.0 - suyo - antes } else { antes - suyo }
+}
+
+/// Hacia dónde crece la distancia: la normal de la superficie que pasa por ahí.
+priv fn hacia(ps: Vec<Parte>, p: motor.V3, paso: f64) -> motor.V3 {
+    let n = ps.len()
+    let x = motor.v3(paso, 0.0, 0.0)
+    let y = motor.v3(0.0, paso, 0.0)
+    let z = motor.v3(0.0, 0.0, paso)
+    motor.v3(mezcla(ps, n, p.add(x)) - mezcla(ps, n, p.sub(x)), mezcla(ps, n, p.add(y)) - mezcla(ps, n, p.sub(y)), mezcla(ps, n, p.add(z)) - mezcla(ps, n, p.sub(z))).unit()
+}
+
+/// Los seis cuerpos de cuatro esquinas en que se parte cada cubo. Van todos de la esquina 0 a la 7, así que dos cubos vecinos
+/// parten igual la cara que comparten y la superficie siempre queda cerrada. En cada esquina, el bit 1 es x, el 2 es y, y el 4 es z.
+const CUERPOS: [[u64; 4]; 6] = [[0, 1, 3, 7], [0, 1, 5, 7], [0, 2, 3, 7], [0, 2, 6, 7], [0, 4, 5, 7], [0, 4, 6, 7]]
+
+/// Triángulos sueltos de una figura mientras se arma, con la parte que manda en cada uno.
+/// `corta` dice si la rejilla quedó chica.
+priv struct Barro { puntos: Vec<motor.V3> = [], esquinas: Vec<u32> = [], quien: Vec<u32> = [], corta: bool = false }
+
+/// Dónde cruza el cero entre `a`, con valor `x`, y `b`, con valor `y`. Nunca muy pegado a un extremo: saldrían astillas.
+priv fn cruce(a: motor.V3, x: f64, b: motor.V3, y: f64) -> motor.V3 { a.add(b.sub(a).mul(std.f64.clamp(x / (x - y), 0.05, 0.95))) }
+
+priv struct Rejilla { lo: motor.V3, celda: f64, n: [u64; 3] }
+priv fn Rejilla.en(r: Rejilla, i: u64, j: u64, k: u64) -> motor.V3 { r.lo.add(motor.v3(i.to_f64(), j.to_f64(), k.to_f64()).mul(r.celda)) }
+/// Hacia dónde queda, desde la esquina 0 de un cubo, la que está en medio de `cs`.
+priv fn en_medio(cs: Vec<u64>) -> motor.V3 {
+    let s = motor.v3(0.0, 0.0, 0.0)
+    for c in cs { s = s.add(motor.v3((c % 2).to_f64(), (c / 2 % 2).to_f64(), (c / 4).to_f64())) }
+    s.mul(1.0 / cs.len().to_f64())
+}
+
+/// Recorre la rejilla y saca la superficie donde la mezcla vale cero.
+priv fn Barro.de(ps: Vec<Parte>, r: Rejilla) -> Barro {
+    let out = Barro {}
+    let ids = std.Map.new<u64, u32>()
+    let nx = r.n[0] + 1
+    let ny = r.n[1] + 1
+    // Dos pisos de la rejilla a la vez bastan.
+    let abajo: Vec<f64> = []
+    let arriba: Vec<f64> = []
+    for j in 0..ny { for i in 0..nx { arriba.push(mezcla(ps, ps.len(), r.en(i, j, 0))) } }
+    for k in 0..r.n[2] {
+        abajo = arriba.clone()
+        arriba.clear()
+        for j in 0..ny { for i in 0..nx { arriba.push(mezcla(ps, ps.len(), r.en(i, j, k + 1))) } }
+        for j in 0..ny {
+            for i in 0..nx {
+                let orilla = i == 0 || j == 0 || i + 1 == nx || j + 1 == ny
+                if (orilla && abajo[j * nx + i] < 0.0) || (k == 0 && abajo[j * nx + i] < 0.0) || (k + 1 == r.n[2] && arriba[j * nx + i] < 0.0) { out.corta = true; return out }
+            }
+        }
+        for j in 0..r.n[1] {
+            for i in 0..r.n[0] {
+                let v: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                let dentro: u64 = 0
+                for c in 0..8u64 {
+                    let en = (j + c / 2 % 2) * nx + i + c % 2
+                    v[c] = if c < 4 { abajo[en] } else { arriba[en] }
+                    if v[c] < 0.0 { dentro += 1 }
+                }
+                if dentro == 0 || dentro == 8 { continue }
+                for t in CUERPOS {
+                    let si: Vec<u64> = []
+                    let no: Vec<u64> = []
+                    for c in t { if v[c] < 0.0 { si.push(c) } else { no.push(c) } }
+                    if si.len() == 0 || no.len() == 0 { continue }
+                    // Los puntos de corte, en orden alrededor del corte.
+                    let cortes: Vec<(u64, u64)> = if si.len() == 1 { [(si[0], no[0]), (si[0], no[1]), (si[0], no[2])] } else if no.len() == 1 { [(si[0], no[0]), (si[1], no[0]), (si[2], no[0])] } else { [(si[0], no[0]), (si[0], no[1]), (si[1], no[1]), (si[1], no[0])] }
+                    let suyos: Vec<u32> = []
+                    for (a, b) in cortes {
+                        // Una arista se nombra por su esquina baja y por cuál de las siete que salen de ahí es.
+                        let (u, w) = if a < b { (a, b) } else { (b, a) }
+                        let clave = (((k + u / 4) * ny + j + u / 2 % 2) * nx + i + u % 2) * 8 + (w - u)
+                        if ids.lookup(clave) is .Some(ya) { suyos.push(ya); continue }
+                        let id = out.puntos.len().to_u32()
+                        out.puntos.push(cruce(r.en(i + u % 2, j + u / 2 % 2, k + u / 4), v[u], r.en(i + w % 2, j + w / 2 % 2, k + w / 4), v[w]))
+                        ids.insert(clave, id)
+                        suyos.push(id)
+                    }
+                    // De dentro hacia fuera.
+                    let sale = en_medio(no).sub(en_medio(si))
+                    let q: Vec<motor.V3> = []
+                    for id in suyos { q.push(out.puntos[id.to_u64()]) }
+                    let mira = if q.len() == 3 { q[1].sub(q[0]).cross(q[2].sub(q[0])) } else { q[2].sub(q[0]).cross(q[3].sub(q[1])) }
+                    if mira.dot(sale) < 0.0 { suyos.reverse() }
+                    for h in 1..suyos.len() - 1 { for x in [suyos[0], suyos[h], suyos[h + 1]] { out.esquinas.push(x) }; out.quien.push(0u32) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parte los triángulos por donde la parte `i` empieza a mandar y se los da: así el cambio de color sigue una línea y no la rejilla.
+priv fn Barro.repartir(mut b: Barro, ps: Vec<Parte>, i: u64) {
+    let v: Vec<f64> = []
+    for p in b.puntos { v.push(gana(ps, i, p)) }
+    let nuevos = std.Map.new<u64, u32>()
+    let esquinas: Vec<u32> = []
+    let quien: Vec<u32> = []
+    for t in 0..b.quien.len() {
+        let e: [u32; 3] = [b.esquinas[t * 3], b.esquinas[t * 3 + 1], b.esquinas[t * 3 + 2]]
+        let si: u64 = 0
+        for x in e { if v[x.to_u64()] > 0.0 { si += 1 } }
+        if si == 0 || si == 3 {
+            for x in e { esquinas.push(x) }
+            quien.push(if si == 3 { i.to_u32() } else { b.quien[t] })
+            continue
+        }
+        // Se empieza por la esquina que quedó sola de su lado.
+        let sola = si == 1
+        let h: u64 = 0
+        while (v[e[h].to_u64()] > 0.0) != sola { h += 1 }
+        let a = e[h]
+        let medios: [u32; 2] = [0u32, 0u32]
+        for k in 0..2u64 {
+            let c = e[(h + 1 + k) % 3]
+            let clave = if a < c { (a.to_u64() << 32u64) | c.to_u64() } else { (c.to_u64() << 32u64) | a.to_u64() }
+            if nuevos.lookup(clave) is .Some(ya) { medios[k] = ya; continue }
+            // Siempre del menor al mayor: el triángulo de junto debe dar justo el mismo punto.
+            let (p, q) = if a < c { (a.to_u64(), c.to_u64()) } else { (c.to_u64(), a.to_u64()) }
+            medios[k] = b.puntos.len().to_u32()
+            b.puntos.push(cruce(b.puntos[p], v[p], b.puntos[q], v[q]))
+            nuevos.insert(clave, medios[k])
+        }
+        let c = e[(h + 1) % 3]
+        let d = e[(h + 2) % 3]
+        for x in [a, medios[0], medios[1], medios[0], c, d, medios[0], d, medios[1]] { esquinas.push(x) }
+        let otro = b.quien[t]
+        for uno in [sola, !sola, !sola] { quien.push(if uno { i.to_u32() } else { otro }) }
+    }
+    b.esquinas = esquinas
+    b.quien = quien
+}
+
+/// La figura en triángulos, con la parte que manda en cada uno. Parte de una rejilla fina y se queda con los que se notan.
+/// Reparte los puntos sobre la superficie sin cambiar la forma: cada uno va a medio camino de sus vecinos y de ahí vuelve a ella.
+/// La rejilla deja triángulos muy delgados, que se notan en la luz y en las líneas del dibujo.
+priv fn Barro.alisar(mut b: Barro, ps: Vec<Parte>, celda: f64) {
+    for _ in 0..4u64 {
+        let suma = std.Vec.filled<motor.V3>(b.puntos.len(), motor.v3(0.0, 0.0, 0.0))
+        let cuantos = std.Vec.filled<f64>(b.puntos.len(), 0.0)
+        // Cada arista va una vez en cada sentido: así cada vecino cuenta una sola vez.
+        for k in 0..b.esquinas.len() {
+            let p = b.esquinas[k].to_u64()
+            let q = b.esquinas[if k % 3 == 2 { k - 2 } else { k + 1 }].to_u64()
+            suma[p] = suma[p].add(b.puntos[q])
+            cuantos[p] += 1.0
+        }
+        for i in 0..b.puntos.len() {
+            let p = suma[i].mul(1.0 / cuantos[i])
+            for _ in 0..2u64 { p = p.sub(hacia(ps, p, celda * 0.05).mul(std.f64.clamp(mezcla(ps, ps.len(), p), 0.0 - celda, celda))) }
+            b.puntos[i] = p
+        }
+    }
+}
+
+priv fn moldear(ps: Vec<Parte>, celda: f64, mut b: Barro, distintas: Vec<u64>) -> (motor.Mesh, Ligera) {
+    b.alisar(ps, celda)
+    for i in distintas { b.repartir(ps, i) }
+    let m = motor.Mesh { pts: b.puntos.clone(), idx: b.esquinas.clone() }
+    for t in 0..b.quien.len() {
+        m.ends.push((t * 3 + 3).to_u32())
+        m.tags.push(motor.Tag { kind: .Round })
+    }
+    let l = Ligera.de(m, b.quien, 0u32)
+    // La luz sale de la forma y no de los triángulos. Donde hay un filo se queda la de su lado.
+    let vista = std.Vec.filled<bool>(l.normales.len(), false)
+    for k in 0..l.esquinas.len() {
+        let x = l.luces[k].to_u64()
+        if vista[x] { continue }
+        vista[x] = true
+        let g = hacia(ps, l.puntos[l.esquinas[k].to_u64()], celda * 0.25)
+        if g.dot(l.normales[x]) > 0.9 { l.normales[x] = g }
+    }
+    // Más de unos 20 grados de diferencia ya se vería como un quiebre.
+    l.aligerar(0, celda * celda / 100.0, 0.93)
+    // Lo mismo como malla, sin los puntos que ya nadie usa.
+    let chica = motor.Mesh.new()
+    let donde = std.Vec.filled<u32>(l.puntos.len(), 4294967295u32)
+    for k in 0..l.esquinas.len() {
+        let p = l.esquinas[k].to_u64()
+        if donde[p] == 4294967295u32 { donde[p] = chica.pts.len().to_u32(); chica.pts.push(l.puntos[p]) }
+        l.esquinas[k] = donde[p]
+        chica.idx.push(donde[p])
+    }
+    l.puntos = chica.pts.clone()
+    for t in 0..l.triangulos() {
+        chica.ends.push((t * 3 + 3).to_u32())
+        chica.tags.push(motor.Tag { kind: .Round })
+        l.caras[t] = t.to_u32()
+    }
+    (chica, l)
+}
+
+/// Con qué choca una parte en un juego: una caja, o cilindros a lo largo de una barra. Una bola va en el cilindro que la envuelve.
+priv fn Parte.golpes(a: Parte, mut out: Vec<Cuerpo>) {
+    if a.quita { return }
+    if a.forma == .Caja { out.push(Cuerpo { centro: a.centro, medio: a.medio }); return }
+    if a.forma == .Bola {
+        if a.medio.x == a.medio.y { out.push(Cuerpo { centro: a.centro, eje: motor.v3(0.0, 0.0, 1.0), radio: a.medio.x, alto: 2.0 * a.medio.z }) } else { out.push(Cuerpo { centro: a.centro, medio: a.medio }) }
+        return
+    }
+    for i in 1..a.puntos.len() {
+        let va = a.puntos[i].sub(a.puntos[i - 1])
+        if va.len() == 0.0 { continue }
+        let r = std.f64.max(a.radios[i - 1], a.radios[i])
+        out.push(Cuerpo { centro: a.puntos[i].add(a.puntos[i - 1]).mul(0.5), eje: va.unit(), radio: r, alto: va.len() + 2.0 * r })
+    }
+}
+
+/// Cuántos puntos tiene la rejilla de algo que mide `mide`, con una celda de aire por lado.
+priv fn celdas(largo: f64, celda: f64) -> f64 { std.f64.ceil(largo / celda) + 2.0 }
+priv fn nudos(mide: motor.V3, celda: f64) -> f64 { (celdas(mide.x, celda) + 1.0) * (celdas(mide.y, celda) + 1.0) * (celdas(mide.z, celda) + 1.0) }
+
+priv fn rejilla(lo: motor.V3, hi: motor.V3, celda: f64, quien: str) -> Rejilla fails { Falla } {
+    let mide = hi.sub(lo)
+    if !(nudos(mide, celda) <= NUDOS.to_f64()) {
+        let cabe = celda
+        while !(nudos(mide, cabe) <= NUDOS.to_f64()) { cabe *= 1.05 }
+        fail Falla { por: "$quien: es demasiado detalle; usa uno de ${proyecto.cifra(std.f64.ceil(cabe * 100.0) / 100.0)} mm o más" }
+    }
+    Rejilla { lo: lo.sub(motor.v3(celda, celda, celda)), celda, n: [celdas(mide.x, celda).to_u64(), celdas(mide.y, celda).to_u64(), celdas(mide.z, celda).to_u64()] }
+}
+
+/// Agrega una figura a la escena, con el color y el acabado que se le pidan a ella o a sus partes.
+fn Escena.poner(mut e: Escena, f: FiguraEscrita, mut pedidos: Vec<Pedido>) fails { Falla } {
+    let quien = "figura «${f.nombre}»"
+    if f.nombre.len() == 0 { fail Falla { por: "a una figura le falta su nombre" } }
+    for c in e.cosas { if c.nombre == f.nombre { fail Falla { por: "$quien: ya hay algo que se llama así" } } }
+    if f.partes.len() == 0 || f.partes.len() > PARTES { fail Falla { por: "$quien: lleva de 1 a $PARTES partes" } }
+    for v in [f.x, f.y, f.z] { if !sirve(v) { fail Falla { por: "$quien: el lugar debe estar entre -1000000 y 1000000 mm" } } }
+    let ps: Vec<Parte> = []
+    for i in 0..f.partes.len() {
+        let s = f.partes[i]
+        ps.push(try { Parte.de(s, f.suave)? } catch { x => fail Falla { por: "$quien, parte ${i + 1}${if s.nombre.len() > 0 { " (${s.nombre})" } else { "" }}: ${x.por}" } })
+    }
+    if ps[0].quita { fail Falla { por: "$quien: la primera parte debe ser unir" } }
+    let (lo, hi) = ps[0].caja()
+    for p in ps {
+        if p.quita { continue }
+        // Al fundirse con otra, la superficie crece a lo más un cuarto de la zona.
+        let (a, b) = p.caja()
+        let mas = motor.v3(p.suave, p.suave, p.suave).mul(0.25)
+        lo = lo.low(a.sub(mas))
+        hi = hi.high(b.add(mas))
+    }
+    let mayor = std.f64.max(hi.x - lo.x, std.f64.max(hi.y - lo.y, hi.z - lo.z))
+    let celda = f.detalle ?? mayor / 80.0
+    if !(celda > 0.0 && celda <= mayor) { fail Falla { por: "$quien: detalle va en milímetros, mayor que 0 y no más grande que la figura" } }
+    let juntas: f64 = 0.0
+    for p in ps { juntas += p.suave * 0.25 }
+    let b = Barro {}
+    // Donde se funden varias crece más. Casi nunca pasa: se prueba justo y, si no cupo, con lugar para todas.
+    for aire in [0.0f64, juntas] {
+        let mas = motor.v3(aire, aire, aire)
+        b = Barro.de(ps, rejilla(lo.sub(mas), hi.add(mas), celda, quien)?)
+        if !b.corta { break }
+    }
+    let base = Tinta { color: DE_SERIE[e.cosas.len() % 6] }
+    for i in 0..pedidos.len() { if pedidos[i].quien == f.nombre { base = base.con(pedidos[i]); pedidos[i].usado = true } }
+    let tintas: Vec<Tinta> = []
+    for p in ps {
+        let t = base
+        for i in 0..pedidos.len() { if p.nombre.len() > 0 && pedidos[i].quien == "${f.nombre}/${p.nombre}" { t = t.con(pedidos[i]); pedidos[i].usado = true } }
+        tintas.push(t)
+    }
+    // Solo se busca la frontera de una parte si su color cambia el de las de antes.
+    let distintas: Vec<u64> = []
+    let iguales = true
+    for i in 1..ps.len() { if tintas[i] != tintas[i - 1] { iguales = false }; if !iguales { distintas.push(i) } }
+    let (malla, lista) = moldear(ps, celda, mut b, distintas)
+    if malla.faces() == 0 { fail Falla { por: "$quien: no queda nada; revisa lo que quitas o usa un detalle menor" } }
+    let caras: Vec<u32> = []
+    for t in 0..malla.faces() { caras.push(e.tinta(tintas[lista.tintas[t].to_u64()])) }
+    lista.tintas = caras.clone()
+    let choques: Vec<Cuerpo> = []
+    for p in ps { p.golpes(mut choques) }
+    e.cosas.push(Cosa { nombre: f.nombre.clone(), malla, lugar: motor.v3(f.x, f.y, f.z), tintas: caras, choques, lista: .Some(lista) })
+}
