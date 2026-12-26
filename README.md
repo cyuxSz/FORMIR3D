@@ -57,9 +57,11 @@ ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se
 | `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
 | `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
 | `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
+| `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
 
-Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir. Si hay cambios
-sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
+Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir.
+Debajo de la lista se agregan cajas, cajas redondeadas y cilindros que unen o quitan, y piezas nuevas. Un paso del que depende otro no
+se borra hasta quitar ese otro. Si hay cambios sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
 
 La tira **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
 más cercana, aunque sea transparente.
@@ -99,7 +101,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
 - `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
   anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana los
-  abre, cambia sus medidas y los guarda. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
+  abre, les agrega o quita pasos y piezas, cambia sus medidas y los guarda. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
   formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
