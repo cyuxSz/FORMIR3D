@@ -174,9 +174,9 @@ priv fn Bombilla.desde(b: Bombilla, p: motor.V3, u: f64, v: f64) -> (motor.V3, f
 @inline
 priv fn margen(p: motor.V3) -> f64 { 0.0004 + 0.000002 * (std.f64.abs(p.x) + std.f64.abs(p.y) + std.f64.abs(p.z)) }
 
-priv fn Plato.libre(s: Plato, p: motor.V3, hacia: motor.V3, largo: f64) -> bool {
+priv fn Plato.libre(s: Plato, p: motor.V3, hacia: motor.V3, largo: f64, lampara: u64, mut paso: trazo.arbol.Paso) -> bool {
     let e = margen(p)
-    !s.arbol.tapa(trazo.arbol.Rayo { o: trazo.dibujo.narrow(p), d: trazo.dibujo.narrow(hacia), near: e.to_f32(), far: std.f64.min(largo - e, 1.0e30).to_f32() }, s.solido)
+    !s.arbol.tapa(trazo.arbol.Rayo { o: trazo.dibujo.narrow(p), d: trazo.dibujo.narrow(hacia), near: e.to_f32(), far: std.f64.min(largo - e, 1.0e30).to_f32() }, lampara, mut paso)
 }
 
 /// Una estrella por celda, en pocas celdas; casi todas débiles.
@@ -330,14 +330,21 @@ priv fn Plato.chocar(s: Plato, tri: u64, o: motor.V3, d: motor.V3, lejos: f64, v
     Choque { p, cara, n, t, luz: pintada.luz }
 }
 
-fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az: Azar, mut partes: Vec<motor.V3>) -> Camino {
+/// Lo que manda una lámpara a un punto, antes de ver si algo la tapa.
+@derive(Copy)
+priv struct Prueba { peso: f64 = 0.0, mira: motor.V3, hasta: f64 = 0.0, tono: motor.V3 }
+
+/// Lo que cada hilo reutiliza entre caminos.
+priv struct Mesa { paso: trazo.arbol.Paso, lamparas: Vec<Prueba> }
+
+fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az: Azar, mut mesa: Mesa, mut partes: Vec<motor.V3>) -> Camino {
     let o = desde
     let d = hacia
     let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 1.0e6 }
     let paso = parejo(1.0)
     let espejo = true
     for b in 0..s.imagen.rebotes + 1 {
-        let golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: if b == 0 { 0.001f32 } else { margen(o).to_f32() } }, s.solido)
+        let golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: if b == 0 { 0.001f32 } else { margen(o).to_f32() } }, mut mesa.paso)
         let lejos: f64 = if golpe is .Some((_, t)) { t.to_f64() } else { 1.0e30 }
         if b == 0 {
             if s.aires.len() > 0 { out.luz = out.luz.add(s.aire(o, d, lejos)) }
@@ -351,9 +358,9 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
                 let cuantas = s.luces.len()
                 if cuantas > 0 {
                     // Basta una lámpara por camino.
-                    let l = s.luces[std.num.min((az.va() * cuantas.to_f64()).to_u64(), cuantas - 1)]
-                    let (mira, hasta, tono) = l.desde(p, az.va(), az.va())
-                    if brillo(tono) > 0.0001 && s.libre(p, mira, hasta) { out.luz = out.luz.add(por_canal(s.niebla, tono).mul(densidad * largo * motas * std.f64.exp(0.0 - densidad * k) * 0.3 * cuantas.to_f64())) }
+                    let cual = std.num.min((az.va() * cuantas.to_f64()).to_u64(), cuantas - 1)
+                    let (mira, hasta, tono) = s.luces[cual].desde(p, az.va(), az.va())
+                    if brillo(tono) > 0.0001 && s.libre(p, mira, hasta, cual, mut mesa.paso) { out.luz = out.luz.add(por_canal(s.niebla, tono).mul(densidad * largo * motas * std.f64.exp(0.0 - densidad * k) * 0.3 * cuantas.to_f64())) }
                 }
                 paso = paso.mul(std.f64.exp(0.0 - densidad * largo))
             }
@@ -380,11 +387,6 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
         let p = c.p
         // La primera lámpara se prueba siempre en lo que ve la cámara. De las demás se prueba una, y más seguido la que más alumbra.
         let n = s.luces.len()
-        // Una toma admite 32.
-        let pesos = [0.0f64; 32]
-        let miras = [parejo(0.0); 32]
-        let hastas = [0.0f64; 32]
-        let tonos = [parejo(0.0); 32]
         let suma: f64 = 0.0
         let desde: u64 = if b == 0 { 1 } else { 0 }
         let (con_aire, alza) = s.bajo_aire(tri, p)
@@ -392,26 +394,27 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
             let (x, y) = if b == 0 && i == 0 { (u[4], u[5]) } else { (az.va(), az.va()) }
             let (mira, hasta, tono) = s.luces[i].desde(p, x, y)
             if con_aire && s.luces[i].sol { tono = por_canal(tono, atardecer(alza.dot(mira))) }
-            if c.n.dot(mira) <= 0.0 || c.cara.dot(mira) <= 0.0 || brillo(tono) < 0.00001 { continue }
-            miras[i] = mira
-            hastas[i] = hasta
-            tonos[i] = por_canal(paso, sup.directa(mira, tono))
-            pesos[i] = brillo(tonos[i])
-            if i >= desde { suma += pesos[i] }
+            if c.n.dot(mira) <= 0.0 || c.cara.dot(mira) <= 0.0 || brillo(tono) < 0.00001 { mesa.lamparas[i].peso = 0.0; continue }
+            let llega = por_canal(paso, sup.directa(mira, tono))
+            let peso = brillo(llega)
+            mesa.lamparas[i] = Prueba { peso, mira, hasta, tono: llega }
+            if i >= desde { suma += peso }
         }
         let lejano = s.nitido && s.pintadas[s.tinta[tri].to_u64()].materia.clase == .Planeta
-        if b == 0 && n > 0 && pesos[0] > 0.00001 {
-            if (lejano && s.luces[0].sol) || s.libre(p, miras[0], hastas[0]) { out.aportar(tonos[0], b, LAMPARAS, mut partes) } else if partes.len() > 0 { partes[SOMBRAS] = tonos[0] }
+        if b == 0 && n > 0 && mesa.lamparas[0].peso > 0.00001 {
+            let x = mesa.lamparas[0]
+            if (lejano && s.luces[0].sol) || s.libre(p, x.mira, x.hasta, 0, mut mesa.paso) { out.aportar(x.tono, b, LAMPARAS, mut partes) } else if partes.len() > 0 { partes[SOMBRAS] = x.tono }
         }
         if suma > 0.00001 {
             let cae = az.va() * suma
             let k = n
-            for i in desde..n { if pesos[i] > 0.0 { k = i; cae -= pesos[i]; if cae <= 0.0 { break } } }
+            for i in desde..n { let peso = mesa.lamparas[i].peso; if peso > 0.0 { k = i; cae -= peso; if cae <= 0.0 { break } } }
             if k < n {
-                if (lejano && s.luces[k].sol) || s.libre(p, miras[k], hastas[k]) {
-                    out.aportar(tonos[k].mul(suma / pesos[k]), b, LAMPARAS, mut partes)
+                let x = mesa.lamparas[k]
+                if (lejano && s.luces[k].sol) || s.libre(p, x.mira, x.hasta, k, mut mesa.paso) {
+                    out.aportar(x.tono.mul(suma / x.peso), b, LAMPARAS, mut partes)
                 } else if b == 0 && partes.len() > 0 {
-                    partes[SOMBRAS] = partes[SOMBRAS].add(tonos[k].mul(suma / pesos[k]))
+                    partes[SOMBRAS] = partes[SOMBRAS].add(x.tono.mul(suma / x.peso))
                 }
             }
         }
@@ -476,6 +479,7 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
     // Capas: cada fila tiene su propio reparto y conserva el orden de las muestras.
     let paso = CAMPOS + 3 * pedidas.len()
     std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * paso, |fila: u64, mut out: [f32]| -> () {
+        let mesa = Mesa { paso: trazo.arbol.Paso.nuevo(s.luces.len()), lamparas: std.Vec.filled<Prueba>(s.luces.len(), Prueba { mira: parejo(0.0), tono: parejo(0.0) }) }
         let partes: Vec<motor.V3> = []
         if pedidas.len() > 0 { partes = std.Vec.filled<motor.V3>(CAPAS.len, parejo(0.0)) }
         for x in 0..ancho {
@@ -500,7 +504,7 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
                     d = d.sub(sale.mul(1.0 / foco))
                 }
                 for i in 0..partes.len() { partes[i] = parejo(0.0) }
-                let r = s.camino(o, d.unit(), u, mut az, mut partes)
+                let r = s.camino(o, d.unit(), u, mut az, mut mesa, mut partes)
                 let bien = brillo(r.luz)
                 if !std.f64.is_finite(bien) { continue }
                 let y = bien / std.f64.max(brillo(r.color), 0.02)
