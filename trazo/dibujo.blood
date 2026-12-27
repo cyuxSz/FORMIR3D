@@ -259,6 +259,13 @@ priv fn cast(s: Solid) -> Shade {
     out
 }
 
+/// Si la sombra puede tocar ese punto del suelo.
+@inline
+priv fn Shade.near(s: Shade, x: f32, y: f32) -> bool {
+    let side = s.cell * SIDE.to_f32()
+    s.cover.len() > 0 && x >= s.x && y >= s.y && x <= s.x + side && y <= s.y + side
+}
+
 /// Sombra en un punto del suelo, de 0 a 1. `foot` es lo que mide ahí un píxel, en milímetros.
 priv fn Shade.at(s: Shade, x: f32, y: f32, foot: f32) -> f32 {
     if s.cover.len() == 0 { return 0.0 }
@@ -943,6 +950,11 @@ priv fn fill(a: Spot, b: Spot, c: Spot, l: [F3; 3], alpha: f32, slice: Slice, w:
                 let d = deep(q + dq * step)
                 // Solo la profundidad: si dos caras coinciden se queda la primera, como con la tarjeta y al elegir.
                 if d < (band[row + k] & 0xffffffff00000000u64) {
+                    // Visibility pide el índice entero en vez de luz. Interpolarlo como color perdería bits.
+                    if l[0].x == INDEX_ONLY {
+                        band[row + k] = d | (l[0].y.to_u64() << 16u64) | l[0].z.to_u64()
+                        continue
+                    }
                     let v = if back { d } else { d | 0xff000000u64 | (level(t.x + dl.x * step) << 16u64) | (level(t.y + dl.y * step) << 8u64) | level(t.z + dl.z * step) }
                     if alpha < 1.0 { veil.add(row + k, v, alpha) } else { band[row + k] = v }
                 }
@@ -1030,18 +1042,22 @@ priv fn Ground.of(s: Solid, eye: Eye, from: F3, look: trazo.tema.Look, scale: f3
     Ground { a: eye.a, from, high: from.z - s.floor(), lens: eye.lens, w: eye.w, h: eye.h, mid: s.center, step: trazo.tema.grid_step(s.radius), near: s.radius * 1.5, far: s.radius * 4.0, thick: 0.5 * scale }
 }
 
+/// Distancia a la línea más cercana de una rejilla.
+@inline
+priv fn gap_to(x: f32, step: f32) -> f32 { let n = x / step; std.f32.abs(n - std.f32.floor(n + 0.5)) * step }
+
 /// Qué tanto cubre a un píxel la línea más cercana de una rejilla. `foot` es el tamaño del píxel en el suelo.
 @inline
 priv fn ruled(x: f32, step: f32, foot: f32, half: f32) -> f32 {
-    let n = x / step
-    let off = std.f32.abs(n - std.f32.floor(n + 0.5)) * step
-    std.f32.clamp(half + 0.5 - off / foot, 0.0, 1.0)
+    std.f32.clamp(half + 0.5 - gap_to(x, step) / foot, 0.0, 1.0)
 }
 
 priv fn Ground.paint(g: Ground, shade: Shade, look: trazo.tema.Look, w: u64, top: u64, have: u64, mut band: [u64]) {
     let grid = look.grid.to_u64()
     let strong = look.strong.to_u64()
     let dark = look.shade > 0.0 && g.high > 0.0
+    // Lo más que alcanza una línea, contando los ejes, en tamaños de píxel. Lleva un margen por el redondeo.
+    let reach = (g.thick * 1.6 + 0.5) * 1.1
     for row in 0..have {
         let sy = (g.h * 0.5 - (top + row).to_f32() - 0.5) / g.lens
         // El eje horizontal de la cámara nunca se inclina, así que toda la fila toca el suelo a la misma distancia.
@@ -1070,13 +1086,15 @@ priv fn Ground.paint(g: Ground, shade: Shade, look: trazo.tema.Look, w: u64, top
             let k = i.to_f32()
             let x = x0 + ax * k
             let y = y0 + ay * k
+            // Lo que avanza el suelo al pasar al píxel de abajo.
+            let bx = ((x - g.from.x) * lean + t * g.a.up.x) / g.lens
+            let by = ((y - g.from.y) * lean + t * g.a.up.y) / g.lens
+            // Casi todo el suelo queda lejos de las líneas y de la sombra. Las gruesas y los ejes caen sobre las finas.
+            if gap_to(x, g.step) > reach * (std.f32.abs(ax) + std.f32.abs(bx)) && gap_to(y, g.step) > reach * (std.f32.abs(ay) + std.f32.abs(by)) && !(dark && shade.near(x, y)) { continue }
             let rx = x - g.mid.x
             let ry = y - g.mid.y
             let fade = std.f32.clamp((g.far - std.f32.sqrt(rx * rx + ry * ry)) / (g.far - g.near), 0.0, 1.0)
             if fade <= 0.0 { continue }
-            // Lo que avanza el suelo al pasar al píxel de abajo.
-            let bx = ((x - g.from.x) * lean + t * g.a.up.x) / g.lens
-            let by = ((y - g.from.y) * lean + t * g.a.up.y) / g.lens
             let fx = std.f32.sqrt(ax * ax + bx * bx)
             let fy = std.f32.sqrt(ay * ay + by * by)
             let v = band[at]
@@ -1140,3 +1158,123 @@ priv fn parts(c: u32) -> [f32; 4] { [((c >> 16u32) & 255u32).to_f32(), ((c >> 8u
 /// Fuerza de la rejilla según la parte de un cuadro que ocupa un píxel.
 @inline
 priv fn calm(part: f32) -> f32 { std.f32.clamp(1.6 - part * 5.0, 0.0, 1.0) }
+
+/// Fuera del intervalo de luz de una esquina. Los otros dos canales llevan 16 bits cada uno.
+priv const INDEX_ONLY: f32 = -1.0
+
+/// Filas de cada franja. Quien la dibuja aparta su memoria y la suelta al terminar: no hace falta la imagen completa.
+pub const BAND: u64 = 8
+
+/// Qué triángulo se ve en cada píxel de un sólido sin cortes ni copias, con el suelo donde no hay pieza.
+pub struct Visibility {
+    spots: Vec<Spot> = []
+    cuts: Vec<Piece> = []
+    faces: Bins = Bins {}
+    w: u64 = 0
+    look: trazo.tema.Look = trazo.tema.Look {}
+    view: Option<Eye> = .None
+    ground: Option<Ground> = .None
+    pub eye: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub draws: u64 = 0
+}
+
+pub fn Solid.corner(s: Solid, i: u64) -> Corner { s.corners[i] }
+pub fn Solid.normal(s: Solid, i: u64) -> F3 { s.normals[s.corners[i].n.to_u64()] }
+
+/// El número de un triángulo escrito donde iría su luz.
+priv fn index(i: u64) -> [F3; 3] { let id = f3(INDEX_ONLY, (i >> 16u64).to_f32(), (i & 65535u64).to_f32()); [id, id, id] }
+
+/// Coloca la cámara y reparte los triángulos por franja.
+pub fn Visibility.aim(mut v: Visibility, s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, scale: f32) {
+    v.draws += 1
+    v.w = w
+    v.look = look
+    let eye = Eye.of(s, cam, w.to_f32(), h.to_f32())
+    v.view = .Some(eye)
+    v.eye = eye.from()
+    v.ground = if look.floor { .Some(Ground.of(s, eye, v.eye, look, scale)) } else { .None }
+    v.spots.clear()
+    for p in s.pts { v.spots.push(eye.spot(eye.see(p))) }
+    v.cuts.clear()
+    v.faces.first.clear()
+    v.faces.last.clear()
+    for i in 0..s.triangles() {
+        let a = v.spots[s.corners[i * 3].p.to_u64()]
+        let b = v.spots[s.corners[i * 3 + 1].p.to_u64()]
+        let c = v.spots[s.corners[i * 3 + 2].p.to_u64()]
+        let whole = a.ok && b.ok && c.ok
+        v.faces.add(whole && side(a, b, c.x, c.y) < 0i64, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), BAND, h)
+        if whole || !(a.ok || b.ok || c.ok) { continue }
+        let (p, q, r) = s.triangle(i)
+        eye.cut([eye.see(p), eye.see(q), eye.see(r)], index(i), 1.0, mut v.cuts)
+    }
+    // Los pedazos van después de los triángulos enteros.
+    for p in v.cuts { v.faces.add(side(p.a, p.b, p.c.x, p.c.y) < 0i64, least(least(p.a.y, p.b.y), p.c.y), most(most(p.a.y, p.b.y), p.c.y), BAND, h) }
+    v.faces.sort((h - 1) / BAND + 1)
+}
+
+/// Llena la franja `k`. Cada valor se lee con `seen` y, si es fondo, su color va en los 24 bits de abajo.
+pub fn Visibility.band(v: Visibility, s: Solid, k: u64, mut band: [u64]) {
+    let blank = (EMPTY << 32u64) | v.look.back.to_u64()
+    for i in 0..band.len { band[i] = blank }
+    let .Some(eye) = v.view else { return }
+    let slice = Slice.of(eye, Cut {})
+    let veil = Veil {}
+    let have = band.len / v.w
+    let top = k * BAND
+    let every = s.triangles()
+    for j in v.faces.starts[k]..v.faces.starts[k + 1] {
+        let i = v.faces.items[j].to_u64()
+        if i >= every {
+            let p = v.cuts[i - every]
+            fill(p.a, p.b, p.c, p.l, 1.0, slice, v.w, top, have, mut band, mut veil)
+            continue
+        }
+        let a = v.spots[s.corners[i * 3].p.to_u64()]
+        let b = v.spots[s.corners[i * 3 + 1].p.to_u64()]
+        let c = v.spots[s.corners[i * 3 + 2].p.to_u64()]
+        fill(a, b, c, index(i), 1.0, slice, v.w, top, have, mut band, mut veil)
+    }
+    if v.ground is .Some(g) { g.paint(s.shade, v.look, v.w, top, have, mut band) }
+}
+
+/// Hacia dónde mira un punto de la imagen, desde `eye`.
+pub fn Visibility.toward(v: Visibility, x: f64, y: f64) -> motor.V3 {
+    let .Some(e) = v.view else { return motor.v3(0.0, 0.0, 0.0) }
+    let k = 1.0 / e.lens.to_f64()
+    wide(e.a.right).mul((x - e.w.to_f64() * 0.5) * k).add(wide(e.a.up).mul((e.h.to_f64() * 0.5 - y) * k)).sub(wide(e.a.out))
+}
+
+/// El triángulo que se ve en un valor de la franja, o `NONE` si es fondo.
+@inline
+pub fn seen(p: u64) -> u32 { if p >> 32u64 == EMPTY { NONE } else { (p & 0xffffffffu64).to_u32() } }
+
+/// Pesos de las tres esquinas en el espacio de la pieza y cuánto varían por píxel.
+@derive(Copy)
+pub struct Hit { pub weights: motor.V3, pub dx: motor.V3, pub dy: motor.V3 }
+
+/// El plano de un triángulo visto desde la cámara. Se prepara una vez y sirve para todos sus píxeles.
+@derive(Copy)
+pub struct Plane { a: motor.V3, b: motor.V3, c: motor.V3, k: f64, x: f64, y: f64 }
+
+priv fn wide(p: F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+priv fn slope(w: motor.V3, d: motor.V3, q: f64) -> motor.V3 { d.sub(w.mul(d.x + d.y + d.z)).mul(1.0 / q) }
+
+pub fn Visibility.plane(v: Visibility, s: Solid, i: u64) -> Option<Plane> {
+    let .Some(e) = v.view else { return .None }
+    let (p0, p1, p2) = s.triangle(i)
+    let a = wide(e.see(p0))
+    let b = wide(e.see(p1))
+    let c = wide(e.see(p2))
+    .Some(Plane { a: b.cross(c), b: c.cross(a), c: a.cross(b), k: 1.0 / e.lens.to_f64(), x: e.w.to_f64() * 0.5, y: e.h.to_f64() * 0.5 })
+}
+
+/// Cruza con el plano el rayo que pasa por un punto de la imagen. Sirve igual si una esquina queda detrás de la cámara.
+pub fn Plane.at(p: Plane, x: f64, y: f64) -> Option<Hit> {
+    let ray = motor.v3((x - p.x) * p.k, (p.y - y) * p.k, 1.0)
+    let l = motor.v3(ray.dot(p.a), ray.dot(p.b), ray.dot(p.c))
+    let q = l.x + l.y + l.z
+    if q == 0.0 { return .None }
+    let w = l.mul(1.0 / q)
+    .Some(Hit { weights: w, dx: slope(w, motor.v3(p.a.x, p.b.x, p.c.x).mul(p.k), q), dy: slope(w, motor.v3(p.a.y, p.b.y, p.c.y).mul(-p.k), q) })
+}
