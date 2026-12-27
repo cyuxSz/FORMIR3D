@@ -37,7 +37,8 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
    del anterior. `--choque` agrega cajas y cilindros para la física del juego; salen de los pasos: un cilindro ya se sabe cilindro.
 4. **Materiales**. Metal, aspereza, transparencia y luz propia por pieza o por paso, solo con lo que glTF 2.0 ya trae, para que
    se vean igual en todos lados. La transparencia es sencilla: se ve a través, sin doblar la luz como un vidrio de verdad. Las
-   imágenes del giro llevan solo los colores.
+   imágenes del giro llevan los mismos colores, metal, aspereza, luz propia, texturas y relieve, con tres luces de estudio fijas, y el
+   suelo con su sombra. Ahí lo transparente se ve opaco y una pieza no hace sombra sobre otra. Las luces de una toma todavía no cambian la imagen. El ejemplo es `ejemplos/materiales.formir`.
    **Texturas**. Una imagen de color y otra de relieve, por pieza o por paso, dentro del `.glb`.
 
 ## Tomas

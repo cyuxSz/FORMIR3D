@@ -943,6 +943,11 @@ priv fn fill(a: Spot, b: Spot, c: Spot, l: [F3; 3], alpha: f32, slice: Slice, w:
                 let d = deep(q + dq * step)
                 // Solo la profundidad: si dos caras coinciden se queda la primera, como con la tarjeta y al elegir.
                 if d < (band[row + k] & 0xffffffff00000000u64) {
+                    // Visibility pide el índice entero en vez de luz. Interpolarlo como color perdería bits.
+                    if l[0].x == INDEX_ONLY {
+                        band[row + k] = d | (l[0].y.to_u64() << 16u64) | l[0].z.to_u64()
+                        continue
+                    }
                     let v = if back { d } else { d | 0xff000000u64 | (level(t.x + dl.x * step) << 16u64) | (level(t.y + dl.y * step) << 8u64) | level(t.z + dl.z * step) }
                     if alpha < 1.0 { veil.add(row + k, v, alpha) } else { band[row + k] = v }
                 }
@@ -1140,3 +1145,105 @@ priv fn parts(c: u32) -> [f32; 4] { [((c >> 16u32) & 255u32).to_f32(), ((c >> 8u
 /// Fuerza de la rejilla según la parte de un cuadro que ocupa un píxel.
 @inline
 priv fn calm(part: f32) -> f32 { std.f32.clamp(1.6 - part * 5.0, 0.0, 1.0) }
+
+/// Fuera del intervalo de luz de una esquina. Los otros dos canales llevan 16 bits cada uno.
+priv const INDEX_ONLY: f32 = -1.0
+
+/// Qué triángulo se ve en cada píxel de un sólido sin cortes ni copias.
+pub struct Visibility {
+    spots: Vec<Spot> = []
+    cuts: Vec<Piece> = []
+    faces: Bins = Bins {}
+    pixels: Vec<u64> = []
+    w: u64 = 0
+    view: Option<Eye> = .None
+    pub eye: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub draws: u64 = 0
+}
+
+pub fn Solid.corner(s: Solid, i: u64) -> Corner { s.corners[i] }
+pub fn Solid.normal(s: Solid, i: u64) -> F3 { s.normals[s.corners[i].n.to_u64()] }
+
+/// El número de un triángulo escrito donde iría su luz.
+priv fn index(i: u64) -> [F3; 3] { let id = f3(INDEX_ONLY, (i >> 16u64).to_f32(), (i & 65535u64).to_f32()); [id, id, id] }
+
+pub fn Visibility.draw(mut v: Visibility, s: Solid, cam: Orbit, w: u64, h: u64) needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 { return }
+    v.draws += 1
+    v.w = w
+    let eye = Eye.of(s, cam, w.to_f32(), h.to_f32())
+    v.view = .Some(eye)
+    v.eye = eye.from()
+    v.spots.clear()
+    for p in s.pts { v.spots.push(eye.spot(eye.see(p))) }
+    let rows: u64 = 8
+    v.cuts.clear()
+    v.faces.first.clear()
+    v.faces.last.clear()
+    for i in 0..s.triangles() {
+        let a = v.spots[s.corners[i * 3].p.to_u64()]
+        let b = v.spots[s.corners[i * 3 + 1].p.to_u64()]
+        let c = v.spots[s.corners[i * 3 + 2].p.to_u64()]
+        let whole = a.ok && b.ok && c.ok
+        v.faces.add(whole && side(a, b, c.x, c.y) < 0i64, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
+        if whole || !(a.ok || b.ok || c.ok) { continue }
+        let (p, q, r) = s.triangle(i)
+        eye.cut([eye.see(p), eye.see(q), eye.see(r)], index(i), 1.0, mut v.cuts)
+    }
+    // Los pedazos van después de los triángulos enteros.
+    for p in v.cuts { v.faces.add(side(p.a, p.b, p.c.x, p.c.y) < 0i64, least(least(p.a.y, p.b.y), p.c.y), most(most(p.a.y, p.b.y), p.c.y), rows, h) }
+    v.faces.sort((h - 1) / rows + 1)
+    if v.pixels.len() != w * h { v.pixels = std.Vec.filled<u64>(w * h, 0) }
+    let spots = v.spots.view_of()
+    let cuts = v.cuts.view_of()
+    let faces = v.faces.items.view_of()
+    let starts = v.faces.starts.view_of()
+    let slice = Slice.of(eye, Cut {})
+    let every = s.triangles()
+    std.tasks.par_for_chunks_mut<u64>(mut v.pixels.view_of_mut(), rows * w, |ci: u64, mut band: [u64]| -> () {
+        for k in 0..band.len { band[k] = EMPTY << 32u64 }
+        let veil = Veil {}
+        let have = band.len / w
+        for j in starts[ci]..starts[ci + 1] {
+            let i = faces[j].to_u64()
+            if i >= every {
+                let p = cuts[i - every]
+                fill(p.a, p.b, p.c, p.l, 1.0, slice, w, ci * rows, have, mut band, mut veil)
+                continue
+            }
+            let a = spots[s.corners[i * 3].p.to_u64()]
+            let b = spots[s.corners[i * 3 + 1].p.to_u64()]
+            let c = spots[s.corners[i * 3 + 2].p.to_u64()]
+            fill(a, b, c, index(i), 1.0, slice, w, ci * rows, have, mut band, mut veil)
+        }
+    })
+}
+
+/// Pesos de las tres esquinas en el espacio de la pieza y cuánto varían por píxel.
+@derive(Copy)
+pub struct Hit { pub triangle: u64, pub weights: motor.V3, pub dx: motor.V3, pub dy: motor.V3 }
+
+priv fn wide(p: F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+priv fn slope(w: motor.V3, d: motor.V3, q: f64) -> motor.V3 { d.sub(w.mul(d.x + d.y + d.z)).mul(1.0 / q) }
+
+/// Cruza el rayo del píxel con el plano de su triángulo. Sirve igual si una esquina queda detrás de la cámara.
+pub fn Visibility.at(v: Visibility, s: Solid, x: u64, y: u64) -> Option<Hit> {
+    let p = v.pixels[y * v.w + x]
+    if p >> 32u64 == EMPTY { return .None }
+    let .Some(e) = v.view else { return .None }
+    let i = p & 0xffffffffu64
+    let (p0, p1, p2) = s.triangle(i)
+    let a = wide(e.see(p0))
+    let b = wide(e.see(p1))
+    let c = wide(e.see(p2))
+    let na = b.cross(c)
+    let nb = c.cross(a)
+    let nc = a.cross(b)
+    let k = 1.0 / e.lens.to_f64()
+    let ray = motor.v3((x.to_f64() + 0.5 - e.w.to_f64() * 0.5) * k, (e.h.to_f64() * 0.5 - y.to_f64() - 0.5) * k, 1.0)
+    let l = motor.v3(ray.dot(na), ray.dot(nb), ray.dot(nc))
+    let q = l.x + l.y + l.z
+    if q == 0.0 { return .None }
+    let w = l.mul(1.0 / q)
+    .Some(Hit { triangle: i, weights: w, dx: slope(w, motor.v3(na.x, nb.x, nc.x).mul(k), q), dy: slope(w, motor.v3(na.y, nb.y, nc.y).mul(-k), q) })
+}

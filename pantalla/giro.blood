@@ -8,79 +8,194 @@ pub struct Giro { pub ancho: u64 = 1280, pub alto: u64 = 720, pub cuadros: u64 =
 /// Se dibuja al doble y se promedia: así los bordes no se ven escalonados ni brincan de un cuadro a otro.
 const DOBLE: u64 = 2
 
-/// Lo que se repite en todos los cuadros. `quien` es la misma forma y dice de qué color es cada triángulo.
-pub struct Estudio { solido: trazo.dibujo.Solid, quien: trazo.dibujo.Solid, colores: Vec<u32> }
+/// Una cara lleva el material de su paso. Solo las caras con textura necesitan coordenadas.
+@derive(Copy)
+priv struct Cara { tinta: u32, apoyo: u64 }
+
+@derive(Copy)
+priv struct Material {
+    base: motor.V3
+    acabado: Acabado
+    imagen: Option<u64> = .None
+    relieve: Option<u64> = .None
+}
+
+pub struct Estudio {
+    solido: trazo.dibujo.Solid
+    caras: Vec<Cara> = []
+    materiales: Vec<Material> = []
+    apoyos: Vec<Apoyo> = []
+    mapas: Vec<Mapa> = []
+    vista: trazo.dibujo.Visibility = trazo.dibujo.Visibility {}
+    fondo: trazo.dibujo.Picture = trazo.dibujo.Picture {}
+}
+
+priv fn rgb(c: u32) -> motor.V3 { motor.v3(lineal(c >> 16u32), lineal(c >> 8u32), lineal(c)) }
 
 pub fn Estudio.de(e: Escena) -> Estudio {
     let m = motor.Mesh.new()
-    let tintas: Vec<u32> = []
-    // Este dibujo no distingue acabados: dos tintas del mismo color son una.
-    let colores: Vec<u32> = []
-    let cual: Vec<u32> = []
-    for t in e.tintas {
-        let k: u64 = 0
-        while k < colores.len() && colores[k] != t.color { k += 1 }
-        if k == colores.len() { colores.push(t.color) }
-        cual.push(k.to_u32())
-    }
     for c in e.cosas {
         let una = c.malla.clone_flat()
         una.move_by(c.lugar)
         m.append(una)
-        // El sólido parte cada cara en triángulos seguidos, dos menos que sus puntos.
-        for f in 0..c.malla.faces() { for _ in 0..c.malla.to(f) - c.malla.from(f) - 2 { tintas.push(cual[c.tintas[f].to_u64()]) } }
     }
-    let quien = trazo.dibujo.Solid.of(m)
-    quien.skin = tintas
-    Estudio { solido: trazo.dibujo.Solid.of(m), quien, colores }
+    let s = Estudio { solido: trazo.dibujo.Solid.of(m) }
+    for t in e.tintas {
+        let mat = Material { base: rgb(t.color), acabado: t.acabado }
+        if t.textura is .Some(k) {
+            let x = e.texturas[k.to_u64()]
+            mat.imagen = e.mapa(x.imagen, false, mut s.mapas)
+            mat.relieve = e.mapa(x.relieve, true, mut s.mapas)
+        }
+        s.materiales.push(mat)
+    }
+    let inicio: u64 = 0
+    for c in e.cosas {
+        s.anotar_caras(e, c, inicio)
+        inicio += c.malla.pts.len()
+    }
+    s
 }
 
+priv fn Estudio.anotar_caras(mut s: Estudio, e: Escena, c: Cosa, inicio: u64) {
+    for f in 0..c.malla.faces() {
+        let tinta = c.tintas[f]
+        for _ in 0..c.malla.to(f) - c.malla.from(f) - 2 {
+            let t = s.caras.len() * 3
+            s.caras.push(Cara { tinta, apoyo: s.apoyos.len() })
+            if e.tintas[tinta.to_u64()].textura is .Some(k) {
+                // El sólido ya trianguló la pieza trasladada. Para apoyar la textura vuelven a contar sus puntos locales.
+                let a = c.malla.pts[s.solido.corner(t).p.to_u64() - inicio]
+                let b = c.malla.pts[s.solido.corner(t + 1).p.to_u64() - inicio]
+                let d = c.malla.pts[s.solido.corner(t + 2).p.to_u64() - inicio]
+                let (ancho, alto) = e.paso_de(k)
+                s.apoyos.push(c.coordenadas(f, [a, b, d], ancho, alto))
+            }
+        }
+    }
+}
+
+priv fn por_canal(a: motor.V3, b: motor.V3) -> motor.V3 { motor.v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+priv fn combinar(a: trazo.dibujo.F3, b: trazo.dibujo.F3, c: trazo.dibujo.F3, w: motor.V3) -> motor.V3 {
+    amplio(a).mul(w.x).add(amplio(b).mul(w.y)).add(amplio(c).mul(w.z))
+}
+
+@derive(Copy)
+priv struct Foco { hacia: motor.V3, fuerza: f64 }
+
+@derive(Copy)
+priv struct Superficie { n: motor.V3, v: motor.V3, nv: f64, difusa: motor.V3, f0: motor.V3, alfa2: f64 }
+
+priv fn smith(c: f64, alfa2: f64) -> f64 {
+    2.0 * c / (c + std.f64.sqrt(alfa2 + (1.0 - alfa2) * c * c))
+}
+
+priv fn Superficie.directa(s: Superficie, foco: Foco) -> motor.V3 {
+    let nl = s.n.dot(foco.hacia)
+    if nl <= 0.0 { return motor.v3(0.0, 0.0, 0.0) }
+    let h = s.v.add(foco.hacia).unit()
+    let nh = std.f64.clamp(s.n.dot(h), 0.0, 1.0)
+    let t = 1.0 - std.f64.clamp(s.v.dot(h), 0.0, 1.0)
+    let blanco = motor.v3(1.0, 1.0, 1.0)
+    let fresnel = s.f0.add(blanco.sub(s.f0).mul(t * t * t * t * t))
+    // GGX y la difusa comparten el divisor pi. El coseno de entrada se cancela en el reflejo.
+    let d = 1.0 + (s.alfa2 - 1.0) * nh * nh
+    let reflejo = s.alfa2 * smith(s.nv, s.alfa2) * smith(nl, s.alfa2) / (4.0 * s.nv * d * d)
+    let mate = por_canal(s.difusa, blanco.sub(fresnel)).mul(nl)
+    mate.add(fresnel.mul(reflejo)).mul(foco.fuerza / 3.141592653589793)
+}
+
+priv fn iluminar(base: motor.V3, mat: Material, n: motor.V3, v: motor.V3, luces: [Foco; 3]) -> motor.V3 {
+    let a = mat.acabado
+    let r = std.f64.max(0.045, a.aspereza)
+    let f0 = motor.v3(0.04, 0.04, 0.04).mul(1.0 - a.metal).add(base.mul(a.metal))
+    let s = Superficie { n, v, nv: std.f64.max(n.dot(v), 0.0001), difusa: base.mul(1.0 - a.metal), f0, alfa2: r * r * r * r }
+    // El metal también refleja el estudio entre las luces. La emisión lleva el color de la tinta, como en glTF.
+    let suma = s.difusa.mul(0.24 + 0.09 * n.z).add(f0.mul(0.34 + 0.12 * n.z)).add(mat.base.mul(a.luz))
+    for foco in luces { suma = suma.add(s.directa(foco)) }
+    suma
+}
+
+/// La luz que llega de la pieza por un píxel; nada si ahí se ve el fondo.
+priv fn Estudio.muestra(s: Estudio, x: u64, y: u64, luces: [Foco; 3]) -> Option<motor.V3> {
+    let .Some(h) = s.vista.at(s.solido, x, y) else { return .None }
+    let cara = s.caras[h.triangle]
+    let mat = s.materiales[cara.tinta.to_u64()]
+    let i = h.triangle * 3
+    let (a, b, c) = s.solido.triangle(h.triangle)
+    let punto = combinar(a, b, c, h.weights)
+    let v = amplio(s.vista.eye).sub(punto).unit()
+    let n = combinar(s.solido.normal(i), s.solido.normal(i + 1), s.solido.normal(i + 2), h.weights).unit()
+    let base = mat.base
+    if mat.imagen is .Some(k) { base = por_canal(base, s.mapas[k].muestra(s.apoyos[cara.apoyo], h)) }
+    if mat.relieve is .Some(k) {
+        let apoyo = s.apoyos[cara.apoyo]
+        n = apoyo.inclinar(n, s.mapas[k].muestra(apoyo, h), amplio(b).sub(amplio(a)), amplio(c).sub(amplio(a)))
+    }
+    .Some(iluminar(base, mat, n, v, luces))
+}
+
+/// La curva se acerca al blanco sin llegar al último nivel. El fondo ya tiene su color final.
+priv fn antes(v: f64) -> f64 { let x = std.f64.min(v, 0.95); 0.72 * x / (0.99 - x) }
+priv fn salida_srgb(luz: f64) -> u8 {
+    let v = 0.99 * luz / (0.72 + luz)
+    let c = if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+    (c * 255.0 + 0.5).to_u8()
+}
+
+pub fn Estudio.dibujos(s: Estudio) -> u64 { s.vista.draws }
+
 /// La imagen del cuadro `k`. El último cuadro queda justo antes del primero, para que el video se pueda repetir sin brinco.
-pub fn Estudio.cuadro(mut e: Estudio, g: Giro, k: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn Estudio.cuadro(mut s: Estudio, g: Giro, k: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let vuelta = 6.283185307179586 * (k % g.cuadros).to_f64() / g.cuadros.to_f64()
-    let cam = trazo.dibujo.Orbit {}.fit(e.solido, g.ancho.to_f32(), g.alto.to_f32()).spin(vuelta.to_f32(), 0.0)
-    e.foto(cam, g.ancho, g.alto)
+    let cam = trazo.dibujo.Orbit {}.fit(s.solido, g.ancho.to_f32(), g.alto.to_f32()).spin(vuelta.to_f32(), 0.0)
+    s.foto(cam, g.ancho, g.alto)
 }
 
 /// Lo que ve una cámara, con rojo, verde, azul y opacidad por píxel.
-pub fn Estudio.foto(mut e: Estudio, cam: trazo.dibujo.Orbit, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+pub fn Estudio.foto(mut s: Estudio, cam: trazo.dibujo.Orbit, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks } {
     let w = ancho * DOBLE
     let h = alto * DOBLE
-    let escala = h.to_f32() / 600.0
-    let o = trazo.dibujo.Picture {}
-    // El dibujo pinta la pieza de un solo color. Se saca una vez con cada uno y de cada imagen se toman sus píxeles.
-    let ver = trazo.tema.Look { body: e.colores[0] }
-    o.draw(e.solido, cam, w, h, ver, escala)
-    let imagen = o.bytes.clone()
-    if e.colores.len() > 1 {
-        // Quién es cada píxel: tres colores por dibujo, uno en rojo, otro en verde y otro en azul puros.
-        let nada: [f32; 3] = [0.0, 0.0, 0.0]
-        let ciego = trazo.tema.Look { back: 0u32, body: 0u32, line_alpha: 0.0, sun: nada, fill: nada, sky: nada, ground: nada, floor: false }
-        let mapa = trazo.dibujo.Picture {}
-        for c in 1..e.colores.len() {
-            let sitio = (c - 1) % 3
-            if sitio == 0 {
-                for j in 0..3u64 { e.quien.marks[j] = trazo.dibujo.Mark { face: (c + j).to_u32(), ink: 0xff0000u32 >> (j * 8).to_u32(), part: 1.0 } }
-                mapa.draw(e.quien, cam, w, h, ciego, escala)
+    // Sin copias de la pieza, el dibujo de siempre deja solo el suelo con su rejilla y la sombra.
+    let lugares = s.solido.places.clone()
+    s.solido.places = []
+    s.fondo.draw(s.solido, cam, w, h, trazo.tema.Look {}, h.to_f32() / 600.0)
+    s.solido.places = lugares
+    s.vista.draw(s.solido, cam, w, h)
+    let bytes = std.Vec.filled<u8>(ancho * alto * 4, 255u8)
+    s.revelar(ancho, mut bytes.view_of_mut())
+    bytes
+}
+
+priv fn Estudio.revelar(s: Estudio, ancho: u64, mut bytes: [u8]) needs { std.tasks.Tasks } {
+    let luces: [Foco; 3] = [
+        Foco { hacia: motor.v3(-0.36, -0.52, 0.775).unit(), fuerza: 3.4 },
+        Foco { hacia: motor.v3(0.86, -0.2, 0.35).unit(), fuerza: 1.35 },
+        Foco { hacia: motor.v3(-0.15, 0.95, 0.55).unit(), fuerza: 2.1 },
+    ]
+    let tabla: [f64; 256] = [0.0f64; 256]
+    for i in 0..256u64 { tabla[i] = antes(lineal(i.to_u32())) }
+    let filas: u64 = 4
+    std.tasks.par_for_chunks_mut<u8>(mut bytes, filas * ancho * 4, |j: u64, mut out: [u8]| -> () {
+        for i in 0..out.len / 4 {
+            let x = (i % ancho) * DOBLE
+            let y = (j * filas + i / ancho) * DOBLE
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            for v in 0..DOBLE {
+                for u in 0..DOBLE {
+                    if s.muestra(x + u, y + v, luces) is .Some(luz) { suma = suma.add(luz); continue }
+                    // Los bytes del dibujo van en azul, verde y rojo.
+                    let k = ((y + v) * ancho * DOBLE + x + u) * 4
+                    suma = suma.add(motor.v3(tabla[s.fondo.bytes[k + 2].to_u64()], tabla[s.fondo.bytes[k + 1].to_u64()], tabla[s.fondo.bytes[k].to_u64()]))
+                }
             }
-            o.draw(e.solido, cam, w, h, trazo.tema.Look { body: e.colores[c], ..ver }, escala)
-            // Los bytes van en azul, verde y rojo.
-            let canal = 2 - sitio
-            for i in 0..w * h { if mapa.bytes[i * 4 + canal] > 127u8 { for j in 0..3u64 { imagen[i * 4 + j] = o.bytes[i * 4 + j] } } }
+            let media = suma.mul(0.25)
+            out[i * 4] = salida_srgb(media.x)
+            out[i * 4 + 1] = salida_srgb(media.y)
+            out[i * 4 + 2] = salida_srgb(media.z)
         }
-    }
-    let out = std.Vec.with_capacity<u8>(ancho * alto * 4)
-    for y in 0..alto {
-        for x in 0..ancho {
-            for j in 0..3u64 {
-                let suma: u64 = 0
-                for v in 0..DOBLE { for u in 0..DOBLE { suma += imagen[((y * DOBLE + v) * w + x * DOBLE + u) * 4 + 2 - j].to_u64() } }
-                out.push(((suma + DOBLE * DOBLE / 2) / (DOBLE * DOBLE)).to_u8())
-            }
-            out.push(255u8)
-        }
-    }
-    out
+    })
 }
 
 /// Cómo se llama el archivo del cuadro `k`.

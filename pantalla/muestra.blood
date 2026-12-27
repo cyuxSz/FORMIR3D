@@ -1,0 +1,116 @@
+/// La imagen del giro a varias distancias. Cada nivel guarda promedios de luz o de direcciones.
+namespace pantalla
+
+@derive(Copy)
+priv struct Nivel { inicio: u64, ancho: u64, alto: u64 }
+
+struct Mapa { foto: u64, relieve: bool, niveles: Vec<Nivel> = [], puntos: Vec<trazo.dibujo.F3> = [] }
+
+fn amplio(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+/// Cada punto del nivel nuevo cubre un rectángulo del anterior. Si el lado es impar,
+/// las dos celdas que comparten un punto se reparten su luz según el área.
+priv fn Mapa.reducir(mut m: Mapa, n: Nivel) {
+    let a = std.num.max<u64>(1, n.ancho / 2)
+    let b = std.num.max<u64>(1, n.alto / 2)
+    m.niveles.push(Nivel { inicio: m.puntos.len(), ancho: a, alto: b })
+    let peso = 1.0 / (n.ancho * n.alto).to_f64()
+    for y in 0..b {
+        let v = y * n.alto
+        for x in 0..a {
+            let u = x * n.ancho
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            for j in v / b..(v + n.alto + b - 1) / b {
+                let dy = std.num.min<u64>((j + 1) * b, v + n.alto) - std.num.max<u64>(j * b, v)
+                for i in u / a..(u + n.ancho + a - 1) / a {
+                    let dx = std.num.min<u64>((i + 1) * a, u + n.ancho) - std.num.max<u64>(i * a, u)
+                    suma = suma.add(amplio(m.puntos[n.inicio + j * n.ancho + i]).mul((dx * dy).to_f64()))
+                }
+            }
+            m.puntos.push(trazo.dibujo.narrow(suma.mul(peso)))
+        }
+    }
+}
+
+/// La misma foto puede usarse como color y como relieve. Solo el color viene en sRGB.
+fn Escena.mapa(e: Escena, ruta: str, relieve: bool, mut mapas: Vec<Mapa>) -> Option<u64> {
+    if ruta.len() == 0 { return .None }
+    let foto: u64 = 0
+    while foto < e.fotos.len() && e.fotos[foto].ruta != ruta { foto += 1 }
+    if foto == e.fotos.len() { return .None }
+    for i in 0..mapas.len() { if mapas[i].foto == foto && mapas[i].relieve == relieve { return .Some(i) } }
+    // Escena.cargar ya comprobó el archivo y sus medidas.
+    let f = e.fotos[foto]
+    let im = try { image.decode(f.bytes.view_of(), image.Caps { max_pixels: 16777216 })? } catch { _ => return .None }
+    let n = Nivel { inicio: 0, ancho: im.w.to_u64(), alto: im.h.to_u64() }
+    let cuenta = n.ancho * n.alto
+    let m = Mapa { foto, relieve, niveles: [n], puntos: std.Vec.with_capacity<trazo.dibujo.F3>(cuenta * 4 / 3 + 1) }
+    let tabla: [f32; 256] = [0.0f32; 256]
+    for i in 0..256u64 { tabla[i] = if relieve { i.to_f32() / 127.5 - 1.0 } else { lineal(i.to_u32()).to_f32() } }
+    for i in 0..cuenta {
+        m.puntos.push(trazo.dibujo.f3(tabla[im.pixels[i * 4].to_u64()], tabla[im.pixels[i * 4 + 1].to_u64()], tabla[im.pixels[i * 4 + 2].to_u64()]))
+    }
+    while n.ancho > 1 || n.alto > 1 {
+        m.reducir(n)
+        n = m.niveles[m.niveles.len() - 1]
+    }
+    mapas.push(m)
+    .Some(mapas.len() - 1)
+}
+
+priv fn entre(a: motor.V3, b: motor.V3, t: f64) -> motor.V3 { a.add(b.sub(a).mul(t)) }
+
+/// El centro del primer punto está a media celda de la unión con la copia anterior.
+priv fn celda(u: f64, ancho: u64) -> (u64, u64, f64) {
+    let x = (u - std.f64.floor(u)) * ancho.to_f64() + 0.5
+    let i = x.to_u64()
+    ((i + ancho - 1) % ancho, i % ancho, x - i.to_f64())
+}
+
+priv fn Mapa.en(m: Mapa, n: Nivel, u: f64, v: f64) -> motor.V3 {
+    let (x, x1, fx) = celda(u, n.ancho)
+    let (y, y1, fy) = celda(v, n.alto)
+    let a = n.inicio + y * n.ancho
+    let b = n.inicio + y1 * n.ancho
+    entre(entre(amplio(m.puntos[a + x]), amplio(m.puntos[a + x1]), fx), entre(amplio(m.puntos[b + x]), amplio(m.puntos[b + x1]), fx), fy)
+}
+
+@derive(Copy)
+struct Apoyo { u: motor.V3, v: motor.V3, signo: f64 }
+
+fn Cosa.coordenadas(c: Cosa, f: u64, p: [motor.V3; 3], ancho: f64, alto: f64) -> Apoyo {
+    let q = c.apoyo(f, p)
+    let (x, y) = q[0]
+    let (a, b) = q[1]
+    let (d, e) = q[2]
+    // La imagen se lee de arriba abajo, pero el verde del relieve apunta hacia arriba.
+    let signo: f64 = if (a - x) * (e - y) < (d - x) * (b - y) { -1.0 } else { 1.0 }
+    Apoyo { u: motor.v3(x, a, d).mul(1.0 / ancho), v: motor.v3(y, b, e).mul(-1.0 / alto), signo }
+}
+
+priv fn huella(a: Apoyo, paso: motor.V3, n: Nivel) -> f64 {
+    let x = a.u.dot(paso) * n.ancho.to_f64()
+    let y = a.v.dot(paso) * n.alto.to_f64()
+    x * x + y * y
+}
+
+fn Mapa.muestra(m: Mapa, a: Apoyo, h: trazo.dibujo.Hit) -> motor.V3 {
+    let u = a.u.dot(h.weights)
+    let v = a.v.dot(h.weights)
+    let n = m.niveles[0]
+    let lado2 = std.f64.max(huella(a, h.dx, n), huella(a, h.dy, n))
+    if lado2 <= 1.0 { return m.en(n, u, v) }
+    let nivel = 0.5 * std.f64.log2(lado2)
+    let ultimo = m.niveles.len() - 1
+    if nivel >= ultimo.to_f64() { return m.en(m.niveles[ultimo], u, v) }
+    let i = nivel.to_u64()
+    entre(m.en(m.niveles[i], u, v), m.en(m.niveles[i + 1], u, v), nivel - i.to_f64())
+}
+
+/// `lado` y `otro` son dos lados del triángulo como está ahora: así el relieve gira con la pieza.
+fn Apoyo.inclinar(a: Apoyo, n: motor.V3, r: motor.V3, lado: motor.V3, otro: motor.V3) -> motor.V3 {
+    let derecha = otro.mul(a.v.y - a.v.x).sub(lado.mul(a.v.z - a.v.x)).mul(a.signo)
+    let arriba = n.cross(derecha).unit()
+    if arriba.dot(arriba) == 0.0 { return n }
+    arriba.cross(n).mul(r.x).add(arriba.mul(a.signo * r.y)).add(n.mul(r.z)).unit()
+}
