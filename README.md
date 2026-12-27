@@ -144,6 +144,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
   detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
 - `escena/` guarda las tomas: qué hacen la cámara, las piezas y las luces en cada segundo. No depende de la ventana ni del dibujo.
+- `corto/` guarda los planos, las capas, las transiciones y los sonidos de un video. [Cómo funciona](corto/COMO-FUNCIONA.md).
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
