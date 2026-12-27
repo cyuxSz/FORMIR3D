@@ -1,0 +1,157 @@
+/// Cada capa ocupa tres números más por punto, solo si se pide.
+namespace pantalla
+
+const CAPAS: [str; 11] = ["directa", "rebotes", "niebla", "emision", "fondo", "sombras", "resplandor", "color", "profundidad", "normales", "objeto"]
+const LAMPARAS: u64 = 0
+const REBOTES: u64 = 1
+const NIEBLA: u64 = 2
+const EMISION: u64 = 3
+const FONDO: u64 = 4
+const SOMBRAS: u64 = 5
+const RESPLANDOR: u64 = 6
+const COLOR: u64 = 7
+const PROFUNDIDAD: u64 = 8
+const NORMALES: u64 = 9
+const OBJETO: u64 = 10
+
+fn pedir_capas(v: str) -> Vec<u64> fails { Falla } {
+    let out: Vec<u64> = []
+    if v == "todas" {
+        for i in 0..CAPAS.len { out.push(i) }
+        return out
+    }
+    if v.len() == 0 || v.len() > 128 || v.starts_with(",") || v.ends_with(",") || v.contains(",,") {
+        fail Falla { por: "--capas lleva todas o nombres separados por comas." }
+    }
+    for x in std.text.split(v, ",") {
+        let i: u64 = 0
+        while i < CAPAS.len && CAPAS[i] != x { i += 1 }
+        if i == CAPAS.len { fail Falla { por: "No hay capa «$x». Usa todas o ${std.text.join(CAPAS.to_vec(), ", ")}." } }
+        if out.contains(i) { fail Falla { por: "La capa «$x» está repetida." } }
+        out.push(i)
+    }
+    out
+}
+
+/// La luz del cuadro se suma en el orden del camino. La copia se reparte por origen.
+@inline
+fn Camino.aportar(mut r: Camino, luz: motor.V3, b: u64, origen: u64, mut partes: Vec<motor.V3>) {
+    let f = if b == 0 { luz } else { topar(luz, 8.0) }
+    r.luz = r.luz.add(f)
+    if partes.len() > 0 {
+        let capa = if b == 0 { origen } else { REBOTES }
+        partes[capa] = partes[capa].add(f)
+    }
+}
+
+/// Un paso impar recorre todos los colores de 24 bits antes de repetirse.
+priv fn marca_pieza(i: u64) -> motor.V3 {
+    let c = (i + 1).wrapping_mul(0x9e3779u64)
+    motor.v3(((c >> 16u64) & 255u64).to_f64(), ((c >> 8u64) & 255u64).to_f64(), (c & 255u64).to_f64()).mul(1.0 / 255.0)
+}
+
+fn Camino.superficie(r: Camino, color: motor.V3, pieza: u32, mut partes: Vec<motor.V3>) {
+    partes[COLOR] = color
+    partes[PROFUNDIDAD] = parejo(r.lejos)
+    partes[NORMALES] = parejo(0.5).add(r.mira.mul(0.5))
+    partes[OBJETO] = marca_pieza(pieza.to_u64())
+}
+
+/// La primera muestra fija las máscaras para que dos piezas no den un tercer color.
+fn sumar_capas(pedidas: Vec<u64>, partes: Vec<motor.V3>, primera: bool, en: u64, mut out: [f32]) {
+    for j in 0..pedidas.len() {
+        let i = pedidas[j]
+        if i == RESPLANDOR || (i >= PROFUNDIDAD && !primera) { continue }
+        let k = en + CAMPOS + j * 3
+        let v = partes[i]
+        out[k] += v.x.to_f32()
+        out[k + 1] += v.y.to_f32()
+        out[k + 2] += v.z.to_f32()
+    }
+}
+
+struct Capas {
+    pedidas: Vec<u64> = []
+    datos: Vec<f32> = []
+    muestras: f64 = 1.0
+}
+
+fn Capas.paso(c: Capas) -> u64 { CAMPOS + c.pedidas.len() * 3 }
+
+/// La limpieza recibe los mismos campos de siempre. Las capas conservan la luz sin limpiar.
+fn Capas.separar(mut c: Capas, move suma: Vec<f32>, muestras: f64) -> Vec<f32> {
+    if c.pedidas.len() == 0 { return suma }
+    let paso = c.paso()
+    let base = std.Vec.with_capacity<f32>(suma.len() / paso * CAMPOS)
+    for i in 0..suma.len() / paso {
+        for k in 0..CAMPOS { base.push(suma[i * paso + k]) }
+    }
+    c.muestras = muestras
+    c.datos = move suma
+    base
+}
+
+/// El halo nace de la imagen limpia. Se guarda antes de que se sume a la imagen.
+fn Capas.halo(mut c: Capas, luz: Vec<f32>, m: Resplandor, ancho: u64, alto: u64) {
+    if m.fuerza == 0.0 { return }
+    let paso = c.paso()
+    for j in 0..c.pedidas.len() {
+        if c.pedidas[j] != RESPLANDOR { continue }
+        let halo = derramar(luz, ancho, alto, m.umbral)
+        for y in 0..alto { for x in 0..ancho {
+            let en = (y * ancho + x) * paso + CAMPOS + j * 3
+            let u = (x.to_f64() + 0.5) / ancho.to_f64()
+            let v = (y.to_f64() + 0.5) / alto.to_f64()
+            for k in 0..3u64 { c.datos[en + k] = (halo.en(u, v, k) * m.fuerza).to_f32() }
+        } }
+    }
+}
+
+fn Capas.revelar_capa(c: Capas, j: u64, g: Giro, tono: Tono, semilla: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let capa = c.pedidas[j]
+    let inicio = CAMPOS + j * 3
+    let paso = c.paso()
+    let total = g.ancho * g.alto
+    if capa <= RESPLANDOR {
+        let luz = std.Vec.with_capacity<f32>(total * 3)
+        let n = if capa == RESPLANDOR { 1.0f64 } else { c.muestras }
+        for i in 0..total {
+            for k in 0..3u64 { luz.push((c.datos[i * paso + inicio + k].to_f64() / n).to_f32()) }
+        }
+        return revelar(mut luz, Imagen { tono: tono.clone() }, g.ancho, g.alto, semilla)
+    }
+    let cerca: f64 = 1.0e30
+    let lejos: f64 = 0.0
+    if capa == PROFUNDIDAD {
+        for i in 0..total {
+            let z = c.datos[i * paso + inicio].to_f64()
+            if z > 0.0 { cerca = std.f64.min(cerca, z); lejos = std.f64.max(lejos, z) }
+        }
+    }
+    let out = std.Vec.filled<u8>(total * 4, 255u8)
+    for i in 0..total {
+        for k in 0..3u64 {
+            let v = c.datos[i * paso + inicio + k].to_f64()
+            if capa == COLOR {
+                out[i * 4 + k] = a_byte(std.f64.clamp(v / c.muestras, 0.0, 1.0))
+            } else {
+                if capa == PROFUNDIDAD && v > 0.0 { v = if lejos > cerca { (lejos - v) / (lejos - cerca) } else { 1.0 } }
+                out[i * 4 + k] = (std.f64.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Se termina y escribe una capa a la vez.
+fn Rodaje.guardar_cuadro(mut r: Rodaje, carpeta: str, k: u64, g: Giro, pedidas: Vec<u64>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let segundo = k.to_f64() / g.por_segundo.to_f64()
+    if pedidas.len() == 0 { return guardar(carpeta, k, g, r.cuadro(segundo, g.ancho, g.alto)) }
+    let capas = Capas { pedidas: pedidas.clone() }
+    if guardar(carpeta, k, g, r.con_capas(segundo, g.ancho, g.alto, mut capas)) is .Some(por) { return .Some(por.clone()) }
+    for j in 0..pedidas.len() {
+        let pixels = capas.revelar_capa(j, g, r.plato[0].imagen.tono, segundo.to_bits())
+        if guardar(carpeta, k, g, move pixels, CAPAS[pedidas[j]]) is .Some(por) { return .Some(por.clone()) }
+    }
+    .None
+}

@@ -304,7 +304,7 @@ priv fn Plato.chocar(s: Plato, tri: u64, o: motor.V3, d: motor.V3, lejos: f64, v
     Choque { p, cara, n, t, luz: pintada.luz }
 }
 
-fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az: Azar) -> Camino {
+fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az: Azar, mut partes: Vec<motor.V3>) -> Camino {
     let o = desde
     let d = hacia
     let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 1.0e6 }
@@ -331,16 +331,18 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
                 }
                 paso = paso.mul(std.f64.exp(0.0 - densidad * largo))
             }
+            // Capas: hasta aquí solo llegó la luz del aire.
+            if partes.len() > 0 { partes[NIEBLA] = out.luz }
         }
         let .Some((tri, _)) = golpe else {
             let f = por_canal(paso, s.fondo(d, b == 0))
-            out.luz = out.luz.add(if b == 0 { f } else { topar(f, 8.0) })
+            out.aportar(f, b, FONDO, mut partes)
             break
         }
         let c = s.chocar(tri, o, d, lejos, b == 0 || espejo, b == 0)
         let brilla = brillo(c.luz) > 0.0
         // El foco de una lámpara ya alumbra como lámpara: solo se cuenta si se ve o se refleja.
-        if brilla && espejo { let f = por_canal(paso, c.luz); out.luz = out.luz.add(if b == 0 { f } else { topar(f, 8.0) }) }
+        if brilla && espejo { out.aportar(por_canal(paso, c.luz), b, EMISION, mut partes) }
         let v = d.mul(-1.0)
         let nv = std.f64.max(c.n.dot(v), 0.0001)
         let r = std.f64.max(0.045, c.t.aspereza)
@@ -348,6 +350,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
         let f0 = parejo(0.04 * (1.0 - c.t.metal)).add(c.t.color.mul(c.t.metal))
         let sup = Superficie { n: c.n, v, nv, difusa: c.t.color.mul(1.0 - c.t.metal), f0, alfa2, sale: smith(nv, alfa2) }
         if b == 0 { out.color = if brilla { parejo(1.0) } else { sup.difusa.add(f0) }; out.mira = c.n; out.lejos = lejos }
+        if b == 0 && partes.len() > 0 { out.superficie(c.t.color, s.pieza[tri], mut partes) }
         let p = c.p
         // La primera lámpara se prueba siempre en lo que ve la cámara. De las demás se prueba una, y más seguido la que más alumbra.
         let n = s.luces.len()
@@ -369,14 +372,19 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
             if i >= desde { suma += pesos[i] }
         }
         let lejano = s.nitido && s.pintadas[s.tinta[tri].to_u64()].materia.clase == .Planeta
-        if b == 0 && n > 0 && pesos[0] > 0.00001 && ((lejano && s.luces[0].sol) || s.libre(p, miras[0], hastas[0])) { out.luz = out.luz.add(tonos[0]) }
+        if b == 0 && n > 0 && pesos[0] > 0.00001 {
+            if (lejano && s.luces[0].sol) || s.libre(p, miras[0], hastas[0]) { out.aportar(tonos[0], b, LAMPARAS, mut partes) } else if partes.len() > 0 { partes[SOMBRAS] = tonos[0] }
+        }
         if suma > 0.00001 {
             let cae = az.va() * suma
             let k = n
             for i in desde..n { if pesos[i] > 0.0 { k = i; cae -= pesos[i]; if cae <= 0.0 { break } } }
-            if k < n && ((lejano && s.luces[k].sol) || s.libre(p, miras[k], hastas[k])) {
-                let f = tonos[k].mul(suma / pesos[k])
-                out.luz = out.luz.add(if b == 0 { f } else { topar(f, 8.0) })
+            if k < n {
+                if (lejano && s.luces[k].sol) || s.libre(p, miras[k], hastas[k]) {
+                    out.aportar(tonos[k].mul(suma / pesos[k]), b, LAMPARAS, mut partes)
+                } else if b == 0 && partes.len() > 0 {
+                    partes[SOMBRAS] = partes[SOMBRAS].add(tonos[k].mul(suma / pesos[k]))
+                }
             }
         }
         if b == s.imagen.rebotes { break }
@@ -426,7 +434,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az:
 const CAMPOS: u64 = 11
 
 /// Suma `cuantas` muestras por punto a las que ya hay en `suma`.
-fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cuantas: u64, semilla: u64, mut suma: Vec<f32>) needs { std.tasks.Tasks } {
+fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cuantas: u64, semilla: u64, mut suma: Vec<f32>, pedidas: Vec<u64>) needs { std.tasks.Tasks } {
     let frente = c.frente()
     let arriba = c.arriba()
     let alza = c.pendiente()
@@ -437,7 +445,11 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
     let alfas = [0.0f64; 8]
     let raiz: f64 = 1.0
     for i in 0..8u64 { raiz /= 1.0850702; alfas[i] = raiz }
-    std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * CAMPOS, |fila: u64, mut out: [f32]| -> () {
+    // Capas: cada fila tiene su propio reparto y conserva el orden de las muestras.
+    let paso = CAMPOS + 3 * pedidas.len()
+    std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * paso, |fila: u64, mut out: [f32]| -> () {
+        let partes: Vec<motor.V3> = []
+        if pedidas.len() > 0 { partes = std.Vec.filled<motor.V3>(CAPAS.len, parejo(0.0)) }
         for x in 0..ancho {
             let h = revolver((fila * ancho + x).wrapping_mul(0x9e3779b97f4a7c15u64) ^ semilla.wrapping_mul(0xd1342543de82ef95u64))
             let corre = [0.0f64; 8]
@@ -459,24 +471,26 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
                     o = o.add(sale)
                     d = d.sub(sale.mul(1.0 / foco))
                 }
-                let r = s.camino(o, d.unit(), u, mut az)
+                for i in 0..partes.len() { partes[i] = parejo(0.0) }
+                let r = s.camino(o, d.unit(), u, mut az, mut partes)
                 let bien = brillo(r.luz)
                 if !std.f64.is_finite(bien) { continue }
                 let y = bien / std.f64.max(brillo(r.color), 0.02)
-                let en = x * CAMPOS
+                let en = x * paso
                 let datos = [r.luz.x, r.luz.y, r.luz.z, r.color.x, r.color.y, r.color.z, r.mira.x, r.mira.y, r.mira.z, std.f64.min(r.lejos, 1.0e6), y * y]
                 for i in 0..CAMPOS { out[en + i] += datos[i].to_f32() }
+                if partes.len() > 0 { sumar_capas(pedidas, partes, k == 0, en, mut out) }
             }
         }
     })
 }
 
 /// La imagen terminada de un segundo de la toma. Si la cámara queda abierta, el tiempo se reparte en varios instantes.
-fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, mut capas: Capas) -> Vec<u8> needs { std.tasks.Tasks } {
     let m = s.imagen.clone()
     let tandas: u64 = if m.obturador > 0.0 { std.num.min(m.muestras, 8u64) } else { 1 }
     let cada = (m.muestras + tandas - 1) / tandas
-    let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
+    let suma = std.Vec.filled<f32>(ancho * alto * capas.paso(), 0.0f32)
     let semilla = segundo.to_bits()
     let foco: f64 = 0.0
     for j in 0..tandas {
@@ -485,8 +499,11 @@ fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u
         s.alumbrar(i.luces)
         s.punto = 2.0 * i.camara.pendiente() / alto.to_f64()
         foco = if m.lente.distancia > 0.0 { m.lente.distancia } else { i.camara.hacia.sub(i.camara.desde).len() }
-        s.exponer(i.camara, ancho, alto, j * cada, cada, semilla, mut suma)
+        s.exponer(i.camara, ancho, alto, j * cada, cada, semilla, mut suma, capas.pedidas)
     }
-    let luz = limpiar(suma, ancho, alto, (cada * tandas).to_f64(), m.limpiar, m.lente.apertura / (foco * s.punto), foco)
+    let n = (cada * tandas).to_f64()
+    let base = capas.separar(move suma, n)
+    let luz = limpiar(base, ancho, alto, n, m.limpiar, m.lente.apertura / (foco * s.punto), foco)
+    capas.halo(luz, m.resplandor, ancho, alto)
     revelar(mut luz, m, ancho, alto, semilla)
 }
