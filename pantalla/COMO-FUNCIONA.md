@@ -114,6 +114,12 @@ El color de la pieza es el principal y `otro`, el segundo. `escala` va en milím
 **Tallas.** `tallas` agrega figuras hechas de bloques de caras planas: cada bloque es lo que envuelve a sus `puntos`, con las aristas
 matadas a `bisel` milímetros. Sirven para la imagen y el juego, no para imprimir.
 
+## Piezas que se mueven
+
+Para saber qué toca un rayo, las piezas quietas comparten un árbol de cajas y cada una que se mueve lleva el suyo. Entre un cuadro y
+otro solo se ajustan los de las piezas que se movieron. La imagen es la misma, byte por byte, que con un solo árbol rehecho cada vez;
+`--sin arboles` vuelve a ese modo para comparar.
+
 ## Capas
 
 Si la toma tiene imagen final, `--capas` guarda también las partes del cuadro en la misma carpeta.
