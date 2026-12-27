@@ -55,14 +55,14 @@ PY
 test ! -e "$J/robada.tscn"
 
 echo "== Armar"
-puente "nueva cuarto.tscn" "pieza Caja '$CAJA' posicion=0,0.5,0" "poner Sol sol giro=-50,30,0 shadow_enabled=si" "poner Piso malla mesh=PlaneMesh mesh:size=4,4" guardar
-tiene "Caja pieza 0,0.5,0"; tiene "Sol DirectionalLight3D"
-grep -q "Caja-.*\.glb" "$J/cuarto.tscn" && grep -q "PlaneMesh" "$J/cuarto.tscn" && grep -q "shadow_enabled = true" "$J/cuarto.tscn"
+puente "nueva cuarto.tscn" "pieza Caja '$CAJA' posicion=0,0.02,0" "poner Sol sol giro=-50,30,0 shadow_enabled=si" "poner Piso malla mesh=PlaneMesh mesh:size=0.3,0.3" guardar
+tiene "Caja pieza 0,0.02,0"; tiene "Sol DirectionalLight3D"
+grep -q "Caja-.*\.glb" "$J/cuarto.tscn"; grep -q "PlaneMesh" "$J/cuarto.tscn"; grep -q "shadow_enabled = true" "$J/cuarto.tscn"
 cp "$J/cuarto.tscn" "$T/antes.tscn"
 
 echo "== Todo o nada"
 no "No entró ninguno" "poner Extra luz" "cambiar Caja posicion=9,9,9" "cambiar Nadie visible=no"
-falta Extra; tiene "Caja pieza 0,0.5,0"
+falta Extra; tiene "Caja pieza 0,0.02,0"
 no "no sirve para position" "cambiar Caja posicion=arriba"
 no "no tiene una propiedad" "cambiar Caja nada=1"
 no "ya hay un" "poner Sol sol"
@@ -73,7 +73,7 @@ puente guardar; cmp "$T/antes.tscn" "$J/cuarto.tscn"
 
 echo "== Actualizar una pieza, quitar y deshacer"
 puente "pieza Caja '$OTRA'" "quitar Piso" "cambiar Sol light_energy=2.5" guardar
-tiene "Caja pieza 0,0.5,0"; falta Piso
+tiene "Caja pieza 0,0.02,0"; falta Piso
 if cmp -s "$T/antes.tscn" "$J/cuarto.tscn"; then exit 1; fi; cp "$J/cuarto.tscn" "$T/despues.tscn"
 puente deshacer guardar; tiene Piso; cmp "$T/antes.tscn" "$J/cuarto.tscn"
 puente rehacer guardar; falta Piso; cmp "$T/despues.tscn" "$J/cuarto.tscn"
@@ -81,7 +81,7 @@ puente deshacer guardar; cmp "$T/antes.tscn" "$J/cuarto.tscn"
 
 echo "== Captura, juego y errores"
 puente "captura captura-godot-escena.png"
-puente "poner Ojo camara posicion=1.2,1.4,1.8 giro=-25,33,0" guardar jugar > "$T/jugar.txt"; cat "$T/jugar.txt"; grep -q "Sin errores" "$T/jugar.txt"
+puente "poner Ojo camara posicion=0.12,0.14,0.17 giro=-34,35,0" guardar jugar > "$T/jugar.txt"; cat "$T/jugar.txt"; grep -q "Sin errores" "$T/jugar.txt"
 no "ya está corriendo" jugar
 puente "captura captura-godot-juego.png" detener
 no "no está corriendo" detener
@@ -91,14 +91,16 @@ cat > "$J/mala.tscn" <<'P'
 [node name="Mala" type="Node3D"]
 script = ExtResource("1")
 P
-puente "jugar mala.tscn" > "$T/mala.txt"; cat "$T/mala.txt"
-grep -q "Aviso: aviso a propósito" "$T/mala.txt" && grep -q "^\(Jugando. \)\?Error: .*falla.gd:5" "$T/mala.txt"
+no "en pausa por un error" "jugar mala.tscn"; cat "$T/no.txt"
+grep -q "Aviso: aviso a propósito" "$T/no.txt"; grep -q "Error: .*falla.gd:5" "$T/no.txt"
+puente errores | grep -q "falla.gd:5"
+no "en pausa" "captura no.png"
 puente detener
 
 echo "== Por MCP"
-python3 - "$FORMIR" "$J" <<'PY'
+python3 - "$(dirname "$FORMIR")/modulos/puente-godot/formir-puente" "$J" <<'PY'
 import json, subprocess, sys
-p = subprocess.Popen([sys.argv[1], "puente-godot", sys.argv[2], "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+p = subprocess.Popen([sys.argv[1], sys.argv[2], "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
 def pide(id, que, datos):
     p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": id, "method": que, "params": datos}) + "\n"); p.stdin.flush()
     return json.loads(p.stdout.readline())
@@ -115,5 +117,5 @@ p.stdin.close(); assert p.wait(10) == 0
 PY
 
 echo "== El complemento no se quejó"
-grep -E "SCRIPT ERROR|addons/formir" "$T/godot.txt" && { echo "El complemento falló"; exit 1; } || true
+grep "res://addons/formir" "$T/godot.txt" && { echo "El complemento falló"; exit 1; } || true
 echo Bien

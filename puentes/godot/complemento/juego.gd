@@ -48,14 +48,22 @@ func _exit_tree() -> void:
 
 
 func _process(_delta: float) -> void:
+	mandar()
+
+
+func mandar() -> void:
 	for s in oyente.sacar():
 		EngineDebugger.send_message("formir:error", [s])
 
 
 func pedido(mensaje: String, datos: Array) -> bool:
-	if mensaje != "captura":
-		return false
-	fotografiar(datos[0])
+	match mensaje:
+		"captura":
+			fotografiar(datos[0])
+		"errores":
+			mandar()
+		_:
+			return false
 	return true
 
 

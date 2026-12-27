@@ -30,7 +30,9 @@ Son las mismas para todos los motores.
 - **Los cambios seguidos entran juntos.** Si uno falla no entra ninguno, y se deshacen de una vez.
 - Si cambiaste algo a mano después, `deshacer` no lo toca: te dice que uses Ctrl+Z.
 - Los nombres con espacios van entre comillas simples.
-- Con `--mcp` en lugar de las órdenes, una IA las usa por MCP. Ve una sola herramienta, para gastar poco.
+- Una IA las usa por MCP con el mismo programa y `--mcp`; `conectar` dice la ruta exacta. Se abre directo y no con `formir`, que no le pasa
+  la entrada a los módulos. La IA ve una sola herramienta, para gastar poco.
+- Si el juego falla, Godot lo pausa: `jugar` lo dice y trae el error con su archivo y su renglón.
 
 ## Cómo está hecho
 

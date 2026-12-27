@@ -7,6 +7,18 @@ const LISTO_MS := 30000
 var fallas := {}
 var listo := false
 var foto: Variant = null
+## Godot pausa el juego cuando un programa suyo falla.
+var pausa := false
+
+
+func _setup_session(id: int) -> void:
+	var s := get_session(id)
+	s.breaked.connect(func(_puede: bool) -> void:
+		pausa = true
+		# En pausa el juego ya no avanza, pero sí contesta.
+		s.send_message("formir:errores", []))
+	s.continued.connect(func() -> void: pausa = false)
+	s.stopped.connect(func() -> void: pausa = false)
 
 
 func _has_capture(prefijo: String) -> bool:
@@ -40,6 +52,7 @@ func jugar(escena: String, dicho: PackedStringArray) -> String:
 		return "no hay una escena abierta"
 	fallas.clear()
 	listo = false
+	pausa = false
 	if escena == "":
 		EditorInterface.play_current_scene()
 	else:
@@ -52,6 +65,10 @@ func jugar(escena: String, dicho: PackedStringArray) -> String:
 			return "el juego no arrancó. " + errores()
 	# Lo que falla al arrancar sale en los primeros cuadros.
 	await arbol.create_timer(1.0).timeout
+	if pausa:
+		return "El juego quedó en pausa por un error; usa detener.\n" + errores()
+	if not EditorInterface.is_playing_scene():
+		return "El juego se cerró solo.\n" + errores()
 	dicho.append("Jugando. " + errores())
 	return ""
 
@@ -70,6 +87,8 @@ func errores() -> String:
 
 
 func captura(ruta: String, dicho: PackedStringArray) -> String:
+	if pausa:
+		return "el juego está en pausa por un error; usa errores"
 	foto = null
 	var mandada := false
 	for s in get_sessions():

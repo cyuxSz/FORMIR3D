@@ -13,7 +13,7 @@ La base construye, mide y guarda piezas. Lo demás se instala aparte: lo que no 
 ```
 
 - Un módulo es un programa, o solo datos, en su propia carpeta junto a `formir`: `modulos/pantalla/`. La base nunca lo carga dentro:
-  abre su programa, espera y devuelve su mismo código de salida.
+  abre su programa, espera y devuelve su mismo código de salida. No le pasa lo que se escriba en el teclado.
 - Si usas uno que falta, `formir` dice cuánto pesa, su licencia y cómo instalarlo.
 - **Al instalar** se comprueban el tamaño y la huella SHA-256 antes de escribir. Un paquete con rutas que salen de su carpeta se rechaza.
   La versión nueva se arma aparte y entra de una vez: si algo falla, queda la que había.
