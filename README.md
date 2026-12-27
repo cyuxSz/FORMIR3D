@@ -137,6 +137,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   acabados y texturas. Los datos de módulos como la electrónica se conservan sin interpretarlos. El formato está en
   [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `biblioteca/` tiene piezas y materiales listos para poner en un proyecto. [Cómo funciona](biblioteca/COMO-FUNCIONA.md).
+- `modulos/` instala, enciende y quita lo que no trae la base, como `pantalla`. [Cómo funciona](modulos/COMO-FUNCIONA.md).
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `revisor/` busca destellos, saltos y ruido en los cuadros de un video. [Cómo funciona](revisor/COMO-FUNCIONA.md).
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
@@ -167,6 +168,9 @@ Python, con el comando `python` disponible.
 ./salida/formir revisar vuelta --cps 30 --cuadros 120
 ./salida/formir funciones
 ./salida/formir funcion revisar
+./construir.sh paquetes   # arma ./salida/paquetes con los módulos ya compilados
+./salida/formir modulos instalar pantalla
+./salida/formir pantalla ejemplos/etiqueta.formir --giro vuelta
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba

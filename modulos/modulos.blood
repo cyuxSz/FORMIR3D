@@ -1,0 +1,210 @@
+/// Los módulos instalados: cada uno en su carpeta, con `modulo.json` al lado de lo que traía su paquete.
+namespace modulos
+
+const FICHA: str = "modulo.json"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Puesto {
+    pub modulo: u64
+    pub nombre: str
+    pub version: str
+    pub resumen: str
+    pub licencia: str
+    pub programa: str
+    pub uso: str
+    pub sha256: str
+    /// Lo que ocupa ya instalado.
+    pub bytes: u64
+    pub encendido: bool
+}
+
+pub struct Rota { pub nombre: str, pub por: str }
+
+priv fn revisar_nombre(nombre: str) fails { Falla } {
+    if !nombre_bueno(nombre) { fail Falla { por: "«$nombre» no es el nombre de un módulo" } }
+}
+
+/// Nada si no está instalado.
+pub fn hallar(carpeta: str, nombre: str) -> Option<Puesto> needs { std.sys.Fs } fails { Falla } {
+    if !nombre_bueno(nombre) { return .None }
+    let ruta = "$carpeta/$nombre/$FICHA"
+    let hay = try { std.sys.Fs.exists(ruta)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${que_paso(kind)}" } }
+    if !hay { return .None }
+    let p = try { std.json.decode<Puesto>(como_texto(traer(ruta, LISTA_MAX)?, ruta)?)? } catch {
+        Falla { por } => fail Falla { por },
+        _ => fail Falla { por: "$ruta no se entiende; quita el módulo e instálalo otra vez" },
+    }
+    if p.modulo != VERSION || p.nombre != nombre || (p.programa.len > 0 && !ruta_buena(p.programa)) { fail Falla { por: "$ruta no es de este módulo; quítalo e instálalo otra vez" } }
+    .Some(p)
+}
+
+/// En orden de nombre. Uno roto no esconde a los demás.
+pub fn puestos(carpeta: str) -> (Vec<Puesto>, Vec<Rota>) needs { std.sys.Fs } fails { Falla } {
+    let bien: Vec<Puesto> = []
+    let mal: Vec<Rota> = []
+    let nombres: Vec<str> = []
+    try { for e in std.sys.Fs.list(carpeta)? { if nombre_bueno(e.name) { nombres.push(e.name.clone()) } } } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return (bien, mal),
+        std.sys.IoError { kind, .. } => fail Falla { por: "$carpeta: ${que_paso(kind)}" },
+    }
+    nombres.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    for n in nombres {
+        try {
+            if hallar(carpeta, n)? is .Some(p) { bien.push(p) } else { mal.push(Rota { nombre: n.clone(), por: "le falta $FICHA; quítalo e instálalo otra vez" }) }
+        } catch { f => mal.push(Rota { nombre: n.clone(), por: f.por.clone() }) }
+    }
+    (bien, mal)
+}
+
+/// Un cambio a la vez. En un disco sin turnos se sigue sin él.
+priv fn turno(carpeta: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { Falla } {
+    try { std.sys.Fs.make_dir_all(carpeta)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$carpeta: ${que_paso(kind)}" } }
+    let t = try { std.sys.Fs.try_lock_path("$carpeta/.turno")? } catch {
+        // No tener permiso no es lo mismo: otra orden sí podría tener el turno.
+        std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => fail Falla { por: "$carpeta: sin permiso para cambiar los módulos" },
+        std.sys.IoError { kind: std.sys.IoKind.NotPermitted, .. } => fail Falla { por: "$carpeta: sin permiso para cambiar los módulos" },
+        _ => return .None,
+    }
+    match move t {
+        .Some(l) => .Some(move l)
+        .None => fail Falla { por: "otra orden está cambiando los módulos; espera a que termine" }
+    }
+}
+
+priv fn soltar(move t: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move t {
+        .Some(l) => l.release()
+        .None => {}
+    }
+}
+
+/// Si se cortó un cambio después de apartar la versión anterior, la devuelve a su lugar.
+priv fn recuperar(carpeta: str, nombre: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$carpeta/$nombre")? && std.sys.Fs.exists("$carpeta/.viejo-$nombre")? { std.sys.Fs.rename("$carpeta/.viejo-$nombre", "$carpeta/$nombre")? }
+    std.sys.Fs.remove_tree("$carpeta/.viejo-$nombre")?
+    std.sys.Fs.remove_tree("$carpeta/.nuevo-$nombre")?
+}
+
+priv fn escribir(ruta: str, datos: Vec<u8>, corre: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(ruta, .CreateNew)?
+    let error: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, datos.view_of())?; .None } catch { e => .Some(e) }
+    // Fuera de Windows un programa necesita permiso para correr. En un disco de prueba no hay permisos.
+    if corre && std.sys.Fs.native_fd(fd).is_some() && error.is_none() { error = try { std.sys.set_file_mode(fd, 493)?; .None } catch { e => .Some(e) } }
+    std.sys.Fs.close_quiet(move fd)
+    if error is .Some(e) { fail e }
+}
+
+pub fn Puesto.ruta_programa(p: Puesto, carpeta: str) -> str { "$carpeta/${p.nombre}/${p.programa}${if std.os.target() is .Windows { ".exe" } else { "" }}" }
+
+/// Lo que trae el paquete, con cada ruta revisada.
+priv fn abrir(datos: Vec<u8>, corto: str) -> Vec<(str, Vec<u8>)> fails { Falla } {
+    let tope = zip.Options { max_archive_bytes: PAQUETE_MAX, max_entry_bytes: PAQUETE_MAX, max_inflated_bytes: ABIERTO_MAX, max_inflate_bytes: PAQUETE_MAX }
+    let out: Vec<(str, Vec<u8>)> = []
+    let vistas = std.Map.new<str, bool>()
+    try {
+        let z = zip.Archive.from_bytes_with(datos.view_of(), tope)?
+        let n = z.entries().len
+        for i in 0..n {
+            let ruta = z.entries()[i].path.clone()
+            if std.text.ends_with(ruta, "/") { continue }
+            let baja = std.text.ascii_lower_str(ruta)
+            if !ruta_buena(ruta) || baja == FICHA { fail Falla { por: "$corto trae «$ruta», que no se puede instalar" } }
+            if vistas.contains(baja) { fail Falla { por: "$corto trae dos veces «$ruta»" } }
+            vistas.insert(baja, true)
+            out.push((ruta, z.bytes_at(i, tope)?))
+        }
+    } catch {
+        Falla { por } => fail Falla { por },
+        _ => fail Falla { por: "$corto está dañado o no es un paquete" },
+    }
+    if out.len() == 0 { fail Falla { por: "$corto está vacío" } }
+    out
+}
+
+/// Comprueba el paquete antes de escribir y cambia la versión anterior de una sola vez: si algo falla, queda la que había.
+pub fn instalar(carpeta: str, fuente: str, m: Modulo, para: str) -> Puesto needs { std.sys.Fs } fails { Falla } {
+    revisar_nombre(m.nombre)?
+    let .Some(q) = m.paquete(para) else { fail Falla { por: "«${m.nombre}» no tiene paquete para este sistema" } }
+    let datos = traer("$fuente/${q.archivo}", PAQUETE_MAX)?
+    if datos.len() != q.bytes || std.enc.hex_32(std.crypto.sha256(datos.view_of())) != std.text.ascii_lower_str(q.sha256) { fail Falla { por: "${q.archivo} no es el que dice la lista: su huella o su tamaño no coinciden. No se instaló" } }
+    let archivos = abrir(datos, q.archivo)?
+    let p = Puesto { modulo: VERSION, nombre: m.nombre.clone(), version: m.version.clone(), resumen: m.resumen.clone(), licencia: m.licencia.clone(), programa: m.programa.clone(), uso: m.uso.clone(), sha256: std.text.ascii_lower_str(q.sha256), bytes: 0, encendido: true }
+    let programa = if m.programa.len > 0 { "${m.programa}${if para == "windows" { ".exe" } else { "" }}" } else { "" }
+    let esta = programa.len == 0
+    for (ruta, x) in archivos { p.bytes += x.len(); if ruta == programa { esta = true } }
+    if !esta { fail Falla { por: "a ${q.archivo} le falta su programa «$programa»" } }
+    let t = turno(carpeta)?
+    defer soltar(move t)
+    let nuevo = "$carpeta/.nuevo-${m.nombre}"
+    try {
+        recuperar(carpeta, m.nombre)?
+        // Actualizar un módulo apagado no lo enciende.
+        let habia: Option<Puesto> = try { hallar(carpeta, m.nombre)? } catch { _ => .None }
+        if habia is .Some(antes) { p.encendido = antes.encendido }
+        std.sys.Fs.make_dir_all(nuevo)?
+        for (ruta, x) in archivos {
+            let corte = try { std.text.rfind(ruta, "/")? } catch { _ => 0u64 }
+            if corte > 0 { std.sys.Fs.make_dir_all("$nuevo/${ruta[0..corte]}")? }
+            escribir("$nuevo/$ruta", x, ruta == programa)?
+        }
+        escribir("$nuevo/$FICHA", std.bytes.of_str(std.json.encode(p)), false)?
+        cambiar(carpeta, m.nombre)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => { let _ = try std.sys.Fs.remove_tree(nuevo); fail Falla { por: "$path: ${que_paso(kind)}. Queda lo que había" } },
+        _ => { let _ = try std.sys.Fs.remove_tree(nuevo); fail Falla { por: "no se pudo instalar «${m.nombre}»" } },
+    }
+    p
+}
+
+priv fn cambiar(carpeta: str, nombre: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let destino = "$carpeta/$nombre"
+    let viejo = "$carpeta/.viejo-$nombre"
+    let habia = std.sys.Fs.exists(destino)?
+    if habia { std.sys.Fs.rename(destino, viejo)? }
+    try { std.sys.Fs.rename("$carpeta/.nuevo-$nombre", destino)? } catch { e => {
+        if habia { let _ = try std.sys.Fs.rename(viejo, destino) }
+        fail e
+    } }
+    // Si algo de lo viejo sigue abierto, se borra en el siguiente cambio.
+    let _ = try std.sys.Fs.remove_tree(viejo)
+}
+
+/// Un módulo apagado sigue en el disco, pero no aparece ni corre.
+pub fn encender(carpeta: str, nombre: str, si: bool) needs { std.sys.Fs } fails { Falla } {
+    revisar_nombre(nombre)?
+    let t = turno(carpeta)?
+    defer soltar(move t)
+    let .Some(p) = hallar(carpeta, nombre)? else { fail Falla { por: "«$nombre» no está instalado" } }
+    p.encendido = si
+    let ruta = "$carpeta/$nombre/$FICHA"
+    try { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(std.json.encode(p)).view_of())? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${que_paso(kind)}" } }
+}
+
+/// Borra solo la carpeta del módulo, también si está rota. Primero la aparta: si algo está en uso no queda a medias.
+pub fn quitar(carpeta: str, nombre: str) needs { std.sys.Fs } fails { Falla } {
+    revisar_nombre(nombre)?
+    let t = turno(carpeta)?
+    defer soltar(move t)
+    try {
+        recuperar(carpeta, nombre)?
+        if !std.sys.Fs.exists("$carpeta/$nombre")? { fail Falla { por: "«$nombre» no está instalado" } }
+        std.sys.Fs.rename("$carpeta/$nombre", "$carpeta/.viejo-$nombre")?
+        std.sys.Fs.remove_tree("$carpeta/.viejo-$nombre")?
+    } catch {
+        std.sys.IoError { kind, path, .. } => fail Falla { por: "$path: ${que_paso(kind)}" },
+        f => fail f,
+    }
+}
+
+/// Abre el programa del módulo con la misma terminal y espera. Devuelve el código con que terminó.
+pub fn Puesto.correr(p: Puesto, carpeta: str, args: Vec<str>) -> u8 needs { std.sys.Process } fails { Falla } {
+    if p.programa.len == 0 { fail Falla { por: "«${p.nombre}» solo trae datos; no se corre" } }
+    let ruta = p.ruta_programa(carpeta)
+    let c = std.sys.command(ruta)
+    c.args = args.clone()
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let r = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${que_paso(kind)}" } }
+    match r.status { .Code { code } => code, _ => fail Falla { por: "«${p.nombre}» se cerró antes de terminar" } }
+}
