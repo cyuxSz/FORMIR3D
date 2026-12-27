@@ -138,6 +138,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `biblioteca/` tiene piezas y materiales listos para poner en un proyecto. [Cómo funciona](biblioteca/COMO-FUNCIONA.md).
 - `modulos/` instala, enciende y quita lo que no trae la base, como `pantalla`. [Cómo funciona](modulos/COMO-FUNCIONA.md).
+- `puente/` y `puentes/` ponen las piezas y arman escenas en un Godot abierto. Es un módulo aparte. [Cómo funciona](puentes/COMO-FUNCIONA.md).
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `revisor/` busca destellos, saltos y ruido en los cuadros de un video. [Cómo funciona](revisor/COMO-FUNCIONA.md).
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
