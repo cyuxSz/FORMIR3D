@@ -38,7 +38,7 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
 4. **Materiales**. Metal, aspereza, transparencia y luz propia por pieza o por paso, solo con lo que glTF 2.0 ya trae, para que
    se vean igual en todos lados. La transparencia es sencilla: se ve a través, sin doblar la luz como un vidrio de verdad. Las
    imágenes del giro llevan los mismos colores, metal, aspereza, luz propia, texturas y relieve, con tres luces de estudio fijas, y el
-   suelo con su sombra. Ahí lo transparente se ve opaco y una pieza no hace sombra sobre otra. Las luces de una toma todavía no cambian la imagen. El ejemplo es `ejemplos/materiales.formir`.
+   suelo con su sombra. Ahí lo transparente se ve opaco. Una pieza hace sombra sobre otra solo con las luces de una toma. El ejemplo es `ejemplos/materiales.formir`.
    **Texturas**. Una imagen de color y otra de relieve, por pieza o por paso, dentro del `.glb`.
 
 ## Tomas
@@ -60,7 +60,12 @@ Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en
 - Todo arranca y frena suave en su primera y última clave, no se detiene en las de en medio y nunca se pasa de los valores escritos.
 - El horizonte siempre queda nivelado. Si la cámara pasa justo por encima, la imagen sigue su giro y termina de cabeza, sin voltearse de golpe.
 - Sin `camara`, una vista fija encuadra todo el movimiento. La orden avisa si una pieza sale de cuadro y qué tan rápido va la cámara.
-- **Las luces se guardan, pero todavía no cambian la imagen:** el dibujo usa siempre su luz de taller.
+- Sin `luces`, la toma usa la misma luz de estudio que el giro. Con ellas, solo alumbran las que escribas, hasta 32.
+- Un `sol` alumbra parejo desde `direccion`; un `punto`, desde `lugar`, y se apaga al alejarse. Con fuerza 1, un sol deja el suelo casi
+  con su color de siempre, y un punto hace lo mismo a 100 mm: al doble de distancia llega la cuarta parte.
+- `claves` cambia la fuerza con el tiempo: `"claves": [{ "segundo": 0, "fuerza": 0 }, { "segundo": 2, "fuerza": 1 }]`.
+- Todas dan sombra, entre piezas y en el suelo, con el borde nítido. Una parte de la luz rebota, así que la sombra no queda negra. Lo
+  transparente da sombra como si fuera opaco, y una pieza con luz propia brilla pero no alumbra a las demás.
 
 ## Cómo se apoya una textura
 
