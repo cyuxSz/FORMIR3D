@@ -1,0 +1,80 @@
+/// Un solo cuadro en vuelo. La filmación conserva las mallas entre pedidos.
+namespace visor.proyeccion
+
+pub struct Material { pub montaje: visor.edicion.Montaje, pub dir: str, pub letras: str }
+pub struct Pedido {
+    pub k: u64
+    pub soltar: bool = false
+    pub material: Option<Material> = .None
+    pub pistas: Option<u64> = .None
+}
+pub struct Foto {
+    pub k: u64
+    pub rgba: Vec<u8> = []
+    pub error: str = ""
+    pub plano: Option<u64> = .None
+    pub pistas: Vec<visor.linea.Fila> = []
+}
+
+pub struct Trabajo {
+    pub pedidos: std.sync.Channel<Pedido>
+    pub fotos: std.sync.Sink<Foto>
+}
+
+pub fn liberar(move t: Trabajo) {
+    let Trabajo { pedidos, fotos } = move t
+    std.sync.Channel.release(move pedidos)
+    std.sync.Sink.release(move fotos)
+}
+
+/// Filmación abre por ruta. Sustituir solo las lecturas de los proyectos abiertos.
+priv struct Copia { ruta: str, datos: Vec<u8> }
+
+priv layer EnEdicion(move copias: Vec<Copia>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        for c in copias { if c.ruta == path { return c.datos.clone() } }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv fn recibir(t: Trabajo) -> Option<Pedido> {
+    try { .Some(t.pedidos.recv()?) } catch { _ => .None }
+}
+
+priv fn proyectar(t: Trabajo, m: Material, primero: u64, plano: Option<u64>) -> Option<Pedido> needs { std.sys.Fs, std.tasks.Tasks } {
+    let f = try { pantalla.Filmacion.abrir(m.montaje.c.clone(), m.dir, m.letras)? } catch {
+        x => { let _ = t.fotos.send(Foto { k: primero, error: x.por.clone() }); return recibir(t) }
+    }
+    let k = primero
+    let faltan = plano
+    loop {
+        let foto = try { Foto { k, rgba: f.cuadro(k)? } } catch { x => Foto { k, error: x.por.clone() } }
+        if faltan is .Some(i) {
+            foto.plano = faltan
+            try { foto.pistas = visor.linea.filas(m.montaje, i)? } catch { x => { foto.error = x.por.clone() } }
+        }
+        if t.fotos.send(move foto) is .Err(_) { return .None }
+        let .Some(p) = recibir(t) else { return .None }
+        if p.soltar || !p.material.is_none() { return .Some(p.clone()) }
+        k = p.k
+        faltan = p.pistas
+    }
+}
+
+pub fn atender(move t: Trabajo) {
+    provide { std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let pedido = recibir(t)
+        while pedido is .Some(p) {
+            if p.soltar { pedido = recibir(t); continue }
+            let .Some(m) = p.material else { break }
+            let copias: Vec<Copia> = []
+            for f in m.montaje.fuentes {
+                copias.push(Copia { ruta: "${m.dir}${f.archivo}", datos: std.bytes.of_str(f.p.a_texto()) })
+            }
+            let siguiente = provide { EnEdicion(move copias) } { proyectar(t, m, p.k, p.pistas) }
+            pedido = move siguiente
+        }
+    }
+    liberar(move t)
+}
