@@ -45,13 +45,18 @@ pub struct Luz {
 /// Extremos de la pieza ya en su sitio, antes de la toma.
 pub struct Caja { pub nombre: str, pub bajo: motor.V3, pub alto: motor.V3 }
 
-struct Movimiento { tiempos: Vec<f64> = [], lugares: Vec<Lugar> = [] }
-struct Foco { luz: Luz, tiempos: Vec<f64> = [], fuerzas: Vec<f64> = [] }
+/// Cómo se va de una clave a la siguiente. `Suave` pasa por las claves sin frenar; las demás van derecho de una a otra: parejo, quieto
+/// hasta el salto, arrancando despacio o llegando despacio.
+@derive(Copy, Eq, Show)
+pub enum Curva { Suave, Recta, Quieta, Arranca, Llega }
+
+struct Movimiento { tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], lugares: Vec<Lugar> = [] }
+struct Foco { luz: Luz, tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], fuerzas: Vec<f64> = [] }
 
 pub struct Toma {
     /// 0 si el proyecto no le puso.
     pub id: u64 = 0, pub nombre: str, pub segundos: f64
-    tiempos: Vec<f64> = [], camaras: Vec<Camara> = [], rectos: Vec<bool> = []
+    tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], camaras: Vec<Camara> = [], rectos: Vec<bool> = []
     cajas: Vec<Caja> = [], movimientos: Vec<Movimiento> = [], focos: Vec<Foco> = []
     /// Si las luces se escribieron en el proyecto o son las de siempre.
     propias: bool = false
@@ -68,10 +73,10 @@ pub struct Instante {
 /// En qué tramo cae un segundo: de la clave `i` a la `j`, con `u` de 0 a 1 y lo que duran el tramo anterior, este y el siguiente.
 /// Un vecino que no cuenta dura 0.
 @derive(Copy)
-struct Tramo { i: u64, j: u64, u: f64 = 0.0, antes: f64 = 0.0, dura: f64 = 0.0, luego: f64 = 0.0 }
+struct Tramo { i: u64, j: u64, u: f64 = 0.0, curva: Curva = Curva.Suave, antes: f64 = 0.0, dura: f64 = 0.0, luego: f64 = 0.0 }
 
 /// `rectos` marca los tramos que van en línea recta y frenan en sus dos claves.
-fn tramo(t: Vec<f64>, s: f64, rectos: Vec<bool>) -> Tramo {
+fn tramo(t: Vec<f64>, s: f64, curvas: Vec<Curva>, rectos: Vec<bool>) -> Tramo {
     if s <= t[0] { return Tramo { i: 0, j: 0 } }
     let i: u64 = 0
     let j = t.len() - 1
@@ -80,11 +85,11 @@ fn tramo(t: Vec<f64>, s: f64, rectos: Vec<bool>) -> Tramo {
         let k = (i + j) / 2
         if s < t[k] { j = k } else { i = k }
     }
-    let r = Tramo { i, j, u: (s - t[i]) / (t[j] - t[i]), dura: t[j] - t[i] }
+    let r = Tramo { i, j, u: (s - t[i]) / (t[j] - t[i]), dura: t[j] - t[i], curva: curvas[i] }
     let hay = rectos.len() > 0
-    if hay && rectos[i] { return r }
-    if i > 0 && !(hay && rectos[i - 1]) { r.antes = t[i] - t[i - 1] }
-    if j + 1 < t.len() && !(hay && rectos[j]) { r.luego = t[j + 1] - t[j] }
+    if r.curva != .Suave || (hay && rectos[i]) { return r }
+    if i > 0 && curvas[i - 1] == .Suave && !(hay && rectos[i - 1]) { r.antes = t[i] - t[i - 1] }
+    if j + 1 < t.len() && curvas[j] == .Suave && !(hay && rectos[j]) { r.luego = t[j + 1] - t[j] }
     r
 }
 
@@ -99,9 +104,21 @@ priv fn cuesta(a: f64, b: f64, c: f64, h0: f64, h1: f64) -> f64 {
     (w0 + w1) / (w0 / d0 + w1 / d1)
 }
 
+/// Qué parte del camino se lleva a `u` del tramo, con su velocidad y su aceleración.
+fn Tramo.forma(k: Tramo) -> (f64, f64, f64) {
+    let u = k.u
+    match k.curva {
+        .Quieta => (0.0, 0.0, 0.0)
+        .Arranca => (u * u, 2.0 * u, 2.0)
+        .Llega => (u * (2.0 - u), 2.0 - 2.0 * u, -2.0)
+        _ => (u, 1.0, 0.0)
+    }
+}
+
 /// Cúbica de Hermite entre `b` y `c`: la velocidad es continua y, con esas cuestas, nunca se sale de los valores de sus claves.
 fn Tramo.valor(k: Tramo, a: f64, b: f64, c: f64, d: f64) -> f64 {
     if k.u == 0.0 || b == c { return b }
+    if k.curva != .Suave { return b + (c - b) * k.forma().0 }
     let u = k.u
     let v = 1.0 - u
     let m0 = cuesta(a, b, c, k.antes, k.dura) * k.dura
@@ -116,6 +133,7 @@ fn Tramo.punto(k: Tramo, a: motor.V3, b: motor.V3, c: motor.V3, d: motor.V3) -> 
 
 /// Velocidad y aceleración, por segundo.
 fn Tramo.ritmo(k: Tramo, a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    if k.curva != .Suave { let (_, v, w) = k.forma(); return ((c - b) * v / k.dura, (c - b) * w / (k.dura * k.dura)) }
     let u = k.u
     let m0 = cuesta(a, b, c, k.antes, k.dura) * k.dura
     let m1 = cuesta(b, c, d, k.dura, k.luego) * k.dura
@@ -126,7 +144,7 @@ fn Tramo.ritmo(k: Tramo, a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 
 /// Qué tan rápido va la cámara y cuánto acelera a `u` del tramo que empieza en la clave `i`.
 fn Toma.empuje(t: Toma, i: u64, u: f64) -> (f64, f64) {
-    let k = tramo(t.tiempos, (t.tiempos[i] + t.tiempos[i + 1]) * 0.5, t.rectos)
+    let k = tramo(t.tiempos, (t.tiempos[i] + t.tiempos[i + 1]) * 0.5, t.curvas, t.rectos)
     k.u = u
     let a = t.camaras[if i > 0 { i - 1 } else { i }].desde
     let b = t.camaras[i].desde
@@ -175,7 +193,7 @@ fn Toma.nivelar(mut t: Toma, donde: str) fails { Falla } {
 }
 
 fn Toma.vista(t: Toma, s: f64) -> Camara {
-    let k = tramo(t.tiempos, s, t.rectos)
+    let k = tramo(t.tiempos, s, t.curvas, t.rectos)
     let b = t.camaras[k.i]
     if k.u == 0.0 { return b }
     let a = t.camaras[if k.i > 0 { k.i - 1 } else { 0 }]
@@ -188,7 +206,7 @@ fn Toma.vista(t: Toma, s: f64) -> Camara {
 
 fn Movimiento.en(m: Movimiento, s: f64) -> Lugar {
     if m.tiempos.len() == 0 { return Lugar {} }
-    let k = tramo(m.tiempos, s, [])
+    let k = tramo(m.tiempos, s, m.curvas, [])
     let b = m.lugares[k.i]
     if k.u == 0.0 { return b }
     let a = m.lugares[if k.i > 0 { k.i - 1 } else { 0 }]
@@ -205,7 +223,7 @@ pub fn Toma.en(t: Toma, segundo: f64) -> Instante {
     for f in t.focos {
         let luz = f.luz
         if f.tiempos.len() > 0 {
-            let k = tramo(f.tiempos, segundo, [])
+            let k = tramo(f.tiempos, segundo, f.curvas, [])
             let a = f.fuerzas[if k.i > 0 { k.i - 1 } else { 0 }]
             let d = f.fuerzas[if k.j + 1 < f.fuerzas.len() { k.j + 1 } else { k.j }]
             luz.fuerza = k.valor(a, f.fuerzas[k.i], f.fuerzas[k.j], d)
