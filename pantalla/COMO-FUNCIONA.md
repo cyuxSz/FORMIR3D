@@ -103,6 +103,28 @@ El color de la pieza es el principal y `otro`, el segundo. `escala` va en milím
 **Tallas.** `tallas` agrega figuras hechas de bloques de caras planas: cada bloque es lo que envuelve a sus `puntos`, con las aristas
 matadas a `bisel` milímetros. Sirven para la imagen y el juego, no para imprimir.
 
+## Capas
+
+Si la toma tiene imagen final, `--capas` guarda también las partes del cuadro en la misma carpeta.
+
+```
+formir-pantalla proyecto.formir --toma abrir salida --cuadro 12 --capas directa,rebotes
+formir-pantalla proyecto.formir --toma abrir salida --capas todas
+```
+
+La primera orden escribe `cuadro-0012.png`, `cuadro-0012-directa.png` y `cuadro-0012-rebotes.png`.
+La segunda guarda las once capas de cada cuadro.
+
+- `directa` es la luz de las lámparas en la primera superficie. `rebotes` recoge lo que llega después, incluidos los reflejos.
+- `niebla` incluye el aire de los planetas. `emision` es la luz propia que ve la cámara y `fondo`, el entorno que ve directamente.
+- Esas cinco capas suman la luz lineal del cuadro antes de limpiar y revelar. Cada PNG lleva la curva de tono de la toma,
+  así que sumar los PNG ya revelados da otro resultado.
+- `sombras` muestra la luz directa que taparon las piezas. `resplandor` muestra el halo que se añade después de limpiar.
+- `color` es el color del material sin iluminación.
+- `profundidad` va del blanco en la superficie más cercana del cuadro al negro en la más lejana. `normales` guarda
+  las direcciones X, Y y Z en rojo, verde y azul, con cada componente en `0.5 + 0.5 n`.
+- `objeto` da un color fijo a cada pieza. Las tres últimas capas usan la primera muestra de cada punto y dejan el fondo negro.
+
 ## Cómo se apoya una textura
 
 - `mide` dice cuántos milímetros cubre la imagen de lado a lado; de ahí se repite. Un ladrillo mide lo mismo en una pieza chica, en
