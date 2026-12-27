@@ -26,6 +26,7 @@ tiene() { puente ver > "$T/ver.txt"; grep -qF -- "$1" "$T/ver.txt" || { echo "Fa
 falta() { puente ver > "$T/ver.txt"; if grep -qF -- "$1" "$T/ver.txt"; then echo "Sobra «$1» en:"; cat "$T/ver.txt"; exit 1; fi; }
 
 "$FORMIR" puente-godot conectar "$J"
+grep -q "MIT License" "$J/addons/formir/LICENSE"
 no "no está abierto" ver
 xvfb-run -a -s "-screen 0 1600x900x24" "$GODOT" --editor --path "$J" --rendering-driver opengl3 > "$T/godot.txt" 2>&1 &
 cerrar() { r=$?; if [ $r != 0 ]; then echo "--- Godot dijo:"; tail -60 "$T/godot.txt"; fi; pkill -f -- "--path $J" || true; exit $r; }
