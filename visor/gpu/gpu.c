@@ -37,6 +37,7 @@ uint32_t fg_ready(uint64_t queue) { (void)queue; snprintf(why, sizeof why, "solo
 uint32_t fg_break(uint64_t h) { (void)h; return 0; }
 void fg_limit(uint64_t h, uint32_t most) { (void)h; (void)most; }
 void fg_close(uint64_t h) { (void)h; }
+void fg_plain(void) {}
 
 #else
 
@@ -106,6 +107,12 @@ static HRESULT STDMETHODCALLTYPE mark_query(IUnknown *u, REFIID id, void **out) 
 static IUnknownVtbl mark_calls = { .QueryInterface = mark_query, .AddRef = mark_add, .Release = mark_release };
 static IUnknown mark = { .lpVtbl = &mark_calls };
 static const GUID MARK_KEY = { 0x6f1d3a52, 0x8c47, 0x4e0b, { 0x9a, 0x35, 0x71, 0xc2, 0x5e, 0x08, 0xd4, 0x16 } };
+
+// Las letras a color de Windows (ClearType) guardan otras copias de todas las letras: decenas de MB. Sin ellas se suavizan en gris.
+// Si alguien ya eligió, se respeta.
+void fg_plain(void) {
+    if (!GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", NULL, 0)) SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "0");
+}
 
 uint32_t fg_live(void) { return (uint32_t)InterlockedCompareExchange(&live, 0, 0); }
 
