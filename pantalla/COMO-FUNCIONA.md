@@ -66,6 +66,42 @@ Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en
 - `claves` cambia la fuerza con el tiempo: `"claves": [{ "segundo": 0, "fuerza": 0 }, { "segundo": 2, "fuerza": 1 }]`.
 - Todas dan sombra, entre piezas y en el suelo, con el borde nítido. Una parte de la luz rebota, así que la sombra no queda negra. Lo
   transparente da sombra como si fuera opaco, y una pieza con luz propia brilla pero no alumbra a las demás.
+- `tamano` es lo que mide la lámpara: radio en milímetros para un punto, grados para un sol. `cono` son los grados que abre un punto
+  que solo alumbra hacia `direccion`. El tamaño solo suaviza sombras en una toma con imagen final.
+
+## Imagen final
+
+Una toma con su nombre en `imagen`, dentro del módulo `pantalla`, se calcula siguiendo la luz: sale de la cámara, rebota y llega a las
+lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, lo oscuro de los contactos y los reflejos.
+
+```json
+"imagen": { "abrir": {
+  "muestras": 64, "rebotes": 3, "limpiar": 1, "obturador": 0.02,
+  "lente": { "apertura": 5, "distancia": 0 },
+  "entorno": { "arriba": "#8fa6c8", "horizonte": "#8a8f98", "abajo": "#3a3532", "fuerza": 0.3, "ventanas": [{ "direccion": [0, -1, 1], "ancho": 40, "color": "#bcd2ff", "fuerza": 2 }] },
+  "niebla": { "densidad": 0.5, "color": "#ffffff" }, "resplandor": { "fuerza": 0.1, "umbral": 2 },
+  "tono": { "exposicion": 0, "contraste": 1.2, "saturacion": 1, "temperatura": 0, "sombras": "#808080", "luces": "#808080" },
+  "vineta": 0.2, "grano": 0.05 } }
+```
+
+- Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
+  la calidad y `--cuadro N` saca uno solo.
+- `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
+- `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
+- El mismo proyecto da siempre los mismos cuadros.
+- El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
+
+**Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
+`planeta`, `roca`, `paneles` o `plano`.
+
+```json
+"materiales": { "Mesa": { "tipo": "madera", "escala": 60, "otro": "#c79a6b", "desgaste": 0.6, "polvo": 0.2, "relieve": 1, "semilla": 3 } }
+```
+
+El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
+
+**Tallas.** `tallas` agrega figuras hechas de bloques de caras planas: cada bloque es lo que envuelve a sus `puntos`, con las aristas
+matadas a `bisel` milímetros. Sirven para la imagen y el juego, no para imprimir.
 
 ## Cómo se apoya una textura
 
