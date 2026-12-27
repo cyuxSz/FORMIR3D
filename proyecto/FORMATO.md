@@ -74,7 +74,7 @@ Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un ganc
 - La curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado, y caber entre los puntos. Si el recorrido se cruza consigo mismo, falla.
 - Los dos extremos son planos: mételos en la pieza, o sácalos un poco si es un conducto.
 
-Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
+El perfil también admite de 2 a 100 puntos. Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
 macizo y se cierra solo hasta el eje:
 
 ```json
@@ -141,6 +141,44 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
   empieza en `z` -1.
 - Dos cuerpos que se unen deben compartir volumen, no solo tocarse.
 - Un campo mal escrito se rechaza y se dice cuál fue, para que un error de dedo no pase en silencio.
+
+## Editar sin ventana
+
+`formir --editar archivo.formir "orden" ["orden" …]` crea el proyecto si falta. Aplica el lote en memoria, construye
+cada pieza y guarda por el historial del proyecto. Si falla una orden o una pieza no se construye, identifica la orden y
+deja el archivo intacto. Termina con 0 si guarda, 2 si la sintaxis es incorrecta y 1 si el cambio o el guardado falla.
+
+```sh
+formir --editar asa.formir "pieza 'Mi soporte'" "poner 'Mi soporte' caja nombre=base ancho=90 fondo=24 alto=5"
+formir --editar asa.formir "poner barra nombre=asa diametro=10 curva=12 puntos=-28,0,2;-28,0,32;28,0,32;28,0,2"
+formir asa.formir --aristas --pieza "Mi soporte"
+formir --editar asa.formir "mover asa 1,0,0" "poner redondeo radio=3 aristas=base.arriba|asa.tramo1;base.arriba|asa.tramo3"
+```
+
+| Orden | Efecto |
+|---|---|
+| `pieza Nombre` | Agrega una pieza vacía. Ponle el primer cuerpo en el mismo lote |
+| `quitar Pieza` o `quitar Pieza/paso` | Borra la pieza o el paso |
+| `poner Pieza tipo nombre=… medida=valor …` | Agrega un paso con todas las medidas de su tipo. El nombre es opcional |
+| `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas |
+| `mover Pieza[/paso] dx,dy,dz` | Suma el desplazamiento |
+| `llevar Pieza[/paso] x,y,z` | Fija la posición. La del paso se mide desde la pieza |
+| `punto Pieza/paso N x,y,z` | Cambia el punto N, desde 1 |
+| `punto Pieza/paso +N x,y,z` | Inserta después del punto N |
+| `punto Pieza/paso -N` | Quita el punto N |
+
+Con una sola pieza se puede omitir su nombre antes del tipo o del paso. Para nombres con espacios usa comillas
+simples dentro de la orden, como `medir 'Mi soporte'/'base ancha' alto=7`. El paso también puede indicarse con `#id`.
+Los tipos de dos palabras pueden ir juntos entre comillas simples o separados. Usa punto decimal.
+
+En `poner` se aceptan los campos de las tablas de arriba, incluidos `modo=quitar`, `x=`, `y=`, `z=`, `texto='Mi caja'`,
+`tornillo=M3`, `boca=simple` y `hacia=arriba`. Separa los puntos o las caras con punto y coma, como en
+`perfil=10,0;10,3;6,12` o `caras=base.arriba;base.frente`. En un perfil, `punto` acepta `radio,altura` o `radio,0,altura`.
+Los acabados no se mueven. El vaciado solo admite caras.
+
+`formir archivo.formir --aristas [--pieza nombre]` imprime una línea por arista identificable con su referencia
+para `aristas=` y su largo en mm, separados por tabuladores. Si hay varias piezas y no se pidió una, primero va el
+nombre de la pieza. Las curvas se miden sumando los segmentos de la malla.
 
 ## Comprobar cuánto mide
 

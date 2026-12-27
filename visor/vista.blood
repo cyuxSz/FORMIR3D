@@ -36,6 +36,8 @@ pub enum Msg {
     /// Suelta lo elegido.
     Clear
     Move { x: f32, y: f32 }
+    Fine { x: f32, y: f32 }
+    Release { x: f32, y: f32, fine: bool }
     Up
     /// La ventana perdió el ratón a medio arrastre: no cuenta como clic.
     Lost
@@ -67,6 +69,11 @@ pub enum Msg {
     /// Agrega una figura de `visor.edicion.FIGURAS` a la pieza elegida; `Carve` dice si las siguientes quitan material.
     Add { shape: u64 }
     Carve { on: bool }
+    SelectPoint { i: u64 }
+    ChangePoint { i: u64, axis: u64, text: str }
+    Insert { remove: bool }
+    ToggleEdge
+    DropEdge { i: u64 }
     /// Lo que va en la cara elegida con el ratón: un agujero, un texto o un acabado de `visor.edicion.ACABADOS`.
     Drill
     Letter
@@ -109,6 +116,8 @@ pub struct App {
     /// Volumen en milímetros cúbicos.
     pub volume: f64 = 0.0
     pub note: str = ""
+    pub mano: Option<visor.arrastre.Agarre> = .None
+    pub copia: u64 = 0
     pub drag: Drag = Drag.None
     pub picker: visor.elegir.Picker = visor.elegir.Picker {}
     /// Dónde empezó un clic que todavía no es arrastre, y lo que mide la vista.
@@ -153,6 +162,8 @@ pub struct Start {
     pub open: str = ""
     /// Paso de la primera pieza del proyecto que se elige al abrir; 0 si no se pidió.
     pub step: u64 = 0
+    pub arista: str = ""
+    pub arrastre: Option<motor.V3> = .None
     pub piece: u64 = 17
     pub side: Option<visor.dibujo.Side> = Option.None
     pub cut: Option<u64> = Option.None
@@ -181,9 +192,11 @@ pub fn start(args: Vec<str>) -> Start {
         let copies = args[i] == "--copias"
         let alpha = args[i] == "--opacidad"
         let open = args[i] == "--proyecto"
+        let borde = args[i] == "--arista"
+        let arrastre = args[i] == "--arrastre"
         let step = args[i] == "--paso"
         i += 1
-        if !(piece || side || cut || copies || alpha || open || step) || i >= args.len() { continue }
+        if !(piece || side || cut || copies || alpha || open || step || borde || arrastre) || i >= args.len() { continue }
         // Lo que sigue es su valor, aunque parezca otra opción.
         if piece { for n in 1..NAMES.len + 1 { if args[i] == "$n" { out.piece = n } } }
         if side {
@@ -191,6 +204,8 @@ pub fn start(args: Vec<str>) -> Start {
             if args[i] == "derecha" { out.side = .Some(.Right) }
             if args[i] == "arriba" { out.side = .Some(.Top) }
         }
+        if borde { out.arista = args[i].clone() }
+        if arrastre { out.arrastre = proyecto.coordenadas(args[i]) }
         if open { out.open = args[i].clone() }
         if step { for n in 1..100u64 { if args[i] == "$n" { out.step = n } } }
         if alpha { for n in 10..101u64 { if args[i] == "$n" { out.alpha = n } } }
@@ -224,6 +239,7 @@ pub fn Zones.pixels(z: Zones, scale: f32) -> (u64, u64) { ((z.view.w * scale + 0
 pub fn on(mut s: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { update(mut s, msg) }
 
 priv fn mark(h: Option<visor.elegir.Hit>, ink: u32, part: f32) -> visor.dibujo.Mark {
+    if h is .Some(k) { if !k.edge.is_none() { return visor.dibujo.Mark {} } }
     if h is .Some(k) { visor.dibujo.Mark { face: k.face, copy: k.copy, ink, part } } else { visor.dibujo.Mark {} }
 }
 
@@ -236,7 +252,7 @@ priv fn App.shine(mut s: App) {
 }
 
 /// Otra pieza: lo elegido en la anterior ya no vale.
-pub fn App.forget(mut s: App) { s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.shine(); s.slice() }
+pub fn App.forget(mut s: App) { s.mano = .None; s.drag = .None; if s.copia >= s.solid.places.len() { s.copia = 0 }; s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.shine(); s.slice() }
 
 /// Lleva el corte a la pieza. Lo elegido que quedó en la parte quitada se suelta.
 priv fn App.slice(mut s: App) {
@@ -264,22 +280,95 @@ pub fn App.cut_at(s: App) -> f32 {
 
 /// El primer clic elige una cara, el segundo mide hasta otra y el tercero empieza de nuevo. En el vacío suelta todo.
 priv fn App.choose(mut s: App, hit: Option<visor.elegir.Hit>) {
+    if hit is .Some(h) {
+        s.copia = h.copy.to_u64()
+        if !h.edge.is_none() { s.first = .None }
+    }
+    if s.first is .Some(a) { if !a.edge.is_none() { s.first = .None } }
     if hit.is_none() || s.first.is_none() || !s.second.is_none() { s.first = hit; s.second = .None } else { s.second = hit }
     s.shine()
 }
 
+priv fn App.vista(s: App, w: f32, h: f32) -> visor.arrastre.Vista {
+    visor.arrastre.Vista { cam: s.cam, w, h, copia: s.copia }
+}
+
+priv fn App.soltar(mut s: App) {
+    s.drag = .None
+    if s.mano is .Some(m) {
+        s.mano = .None
+        if m.delta.len() > 0.0 { let why = s.doc.desplazar(m.punto, m.delta); s.changed(why) }
+    } else if s.tap is .Some((x, y, w, h)) {
+        s.tap = .None
+        let halla = if s.doc.hay() { s.picker.clic(s.solid, s.cam, x, y, w, h) } else { s.picker.hit(s.solid, s.cam, x, y, w, h) }
+        s.choose(halla)
+    }
+}
+
+priv fn App.trabajar(mut s: App, nuevo: Option<u64>) {
+    if s.first is .Some(h) {
+        if !h.edge.is_none() {
+            let .Some((i, e)) = s.picker.borde(s.doc.p, h) else { s.changed("no se puede nombrar esa arista sin duda"); return }
+            let why = s.doc.borde(i, e, nuevo)
+            s.changed(why)
+            return
+        }
+    }
+    if nuevo is .Some(kind) {
+        let (q, ok) = s.spot()
+        if ok && kind < visor.edicion.ACABADOS.len { let why = s.doc.acabar(kind, q); s.changed(why) }
+    }
+}
+
+pub fn App.captura(mut s: App, pedido: Start) {
+    if s.doc.p.piezas.len() == 0 { return }
+    if pedido.arista.len > 0 {
+        let hit = s.picker.buscar(s.doc.p.piezas[0], pedido.arista)
+        s.choose(hit)
+        if hit.is_none() { s.note = "No se identifica esa arista" }
+    }
+    if pedido.arrastre is .Some(delta) {
+        if visor.arrastre.guias(s.doc) is .Some(g) {
+            s.mano = .Some(visor.arrastre.Agarre { vista: s.vista(1.0, 1.0), inicio: g.base, lugar: g.lugar, delta })
+        }
+    }
+}
+
 pub fn update(mut s: App, msg: Msg) {
+    if s.mano is .Some(m) {
+        match msg {
+            .Move { x, y } => { s.mano = .Some(m.mover(s.solid, x, y, false)) }
+            .Fine { x, y } => { s.mano = .Some(m.mover(s.solid, x, y, true)) }
+            .Release { x, y, fine } => { s.mano = .Some(m.mover(s.solid, x, y, fine)); s.soltar() }
+            .Up => s.soltar()
+            .Clear | .Lost => { s.mano = .None; s.drag = .None; s.tap = .None }
+            .Quit => { s.mano = .None; s.drag = .None; s.leave(.Quit) }
+            .Tick => { s.stale = false }
+            _ => {}
+        }
+        return
+    }
     match msg {
         .Down { twice: true, .. } => { s.tap = .None; s.fit = true; s.dirty = true }
         .Down { x, y, w, h, hand, pick, .. } => {
             s.tall = h
             s.drag = .On { hand, x, y }
-            s.tap = if pick { .Some((x, y, w, h)) } else { .None }
+            if pick {
+                if visor.arrastre.guias(s.doc) is .Some(g) {
+                    if s.vista(w, h).agarrar(s.solid, g, x, y) is .Some(m) {
+                        s.mano = .Some(m)
+                        s.tap = .None
+                        if m.punto is .Some(k) { s.doc.marcar(k) }
+                        return
+                    }
+                }
+            }
+            s.tap = if pick && hand == .Turn { .Some((x, y, w, h)) } else { .None }
         }
         .Hover { x, y, w, h } => { s.over = s.picker.hit(s.solid, s.cam, x, y, w, h); s.shine() }
         .Leave => { s.over = .None; s.shine() }
         .Clear => { s.first = .None; s.second = .None; s.shine() }
-        .Move { x, y } => {
+        .Move { x, y } | .Fine { x, y } => {
             let .On { hand, x: x0, y: y0 } = s.drag else { return }
             // Una mano que tiembla no es un arrastre.
             if s.tap is .Some((tx, ty, _, _)) {
@@ -294,10 +383,7 @@ pub fn update(mut s: App, msg: Msg) {
             s.drag = .On { hand, x, y }
             s.dirty = true
         }
-        .Up => {
-            s.drag = .None
-            if s.tap is .Some((x, y, w, h)) { s.tap = .None; s.choose(s.picker.hit(s.solid, s.cam, x, y, w, h)) }
-        }
+        .Up | .Release { .. } => s.soltar()
         .Lost => { s.drag = .None; s.tap = .None }
         .Wheel { dy } => { s.cam = s.cam.zoom(s.solid, std.f32.exp(dy * 0.003)); s.dirty = true }
         .Piece { n } => { s.wanted = n }
@@ -335,11 +421,23 @@ pub fn update(mut s: App, msg: Msg) {
             s.note = if why.len > 0 { "No cambia: $why" } else { "" }
             if s.doc.p != old { s.build = true }
         }
-        .Add { shape } => { if s.doc.hay() && shape < visor.edicion.FIGURAS.len { let why = s.doc.agregar(shape, s.carve); s.changed(why) } }
+        .Add { shape } => { if s.doc.hay() && shape < visor.edicion.FIGURAS.len + visor.edicion.TRAZOS.len { let why = s.doc.agregar(shape, s.carve); s.changed(why) } }
         .Carve { on } => { s.carve = on }
         .Drill => { let (q, ok) = s.spot(); if ok { let why = s.doc.taladrar(q); s.changed(why) } }
         .Letter => { let (q, ok) = s.spot(); if ok { let why = s.doc.rotular(q, s.carve); s.changed(why) } }
-        .Finish { kind } => { let (q, ok) = s.spot(); if ok && kind < visor.edicion.ACABADOS.len { let why = s.doc.acabar(kind, q); s.changed(why) } }
+        .Finish { kind } => s.trabajar(.Some(kind))
+        .ToggleEdge => s.trabajar(.None)
+        .DropEdge { i } => {
+            if s.doc.elegido() is .Some(p) { if i < p.aristas.len() { let why = s.doc.borde(s.doc.pieza, p.aristas[i], .None); s.changed(why) } }
+        }
+        .SelectPoint { i } => s.doc.marcar(i)
+        .Insert { remove } => { let why = s.doc.insertar(remove); s.changed(why) }
+        .ChangePoint { i, axis, text } => {
+            let old = s.doc.p.clone()
+            let why = s.doc.escribir_punto(i, axis, text)
+            s.note = if why.len > 0 { "No cambia: $why" } else { "" }
+            if s.doc.p != old { s.build = true }
+        }
         .Say { text } => {
             let old = s.doc.p.clone()
             let why = s.doc.decir(text)
@@ -378,7 +476,7 @@ priv fn App.spot(mut s: App) -> (Option<visor.edicion.Punto>, bool) {
     if !s.doc.hay() { return (.None, false) }
     let .Some(h) = s.first else { return (.None, true) }
     if s.picker.plana(h) is .Some((op, dir, marca)) {
-        let q = s.doc.punto(op, dir, h.at, marca)
+        let q = s.doc.punto(op, dir, visor.arrastre.local(s.solid.places[h.copy.to_u64()], h.at), marca)
         if !q.is_none() { return (q, true) }
     }
     s.changed("esa cara es curva o está inclinada; elige una plana y derecha")
@@ -400,10 +498,10 @@ priv fn hand(button: ui.Button, mods: ui.Mods) -> Hand {
 
 priv fn listen(busy: bool, w: f32, h: f32, move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Down { button, clicks } => .Send(.Down { x: e.x, y: e.y, w, h, hand: hand(button, e.mods), twice: button == .Left && clicks == 2u32, pick: button == .Left && !e.mods.shift })
-        .Move => if busy { .Send(.Move { x: e.x, y: e.y }) } else { .Send(.Hover { x: e.x, y: e.y, w, h }) }
+        .Down { button, clicks } => .Send(.Down { x: e.x, y: e.y, w, h, hand: hand(button, e.mods), twice: button == .Left && clicks == 2u32, pick: button == .Left })
+        .Move => if busy && e.mods.shift { .Send(.Fine { x: e.x, y: e.y }) } else if busy { .Send(.Move { x: e.x, y: e.y }) } else { .Send(.Hover { x: e.x, y: e.y, w, h }) }
         .Leave => .Send(.Leave)
-        .Up { .. } => if busy { .Send(.Up) } else { .Pass }
+        .Up { .. } => if busy { .Send(.Release { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
         .Cancel => if busy { .Send(.Lost) } else { .Pass }
         .Wheel { dy, .. } => .Send(.Wheel { dy })
         _ => .Pass
@@ -411,6 +509,11 @@ priv fn listen(busy: bool, w: f32, h: f32, move e: ui.InputEvent) -> ui.Reply<Ms
 }
 
 priv fn keys(s: App, mut v: ui.View<Msg>) {
+    if !s.mano.is_none() {
+        v.key(.Escape, ui.Mods {}, .Clear)
+        v.key(.Escape, ui.Mods { shift: true }, .Clear)
+        return
+    }
     let ctrl = ui.Mods { cmd: true }
     let faces: [(u32, visor.dibujo.Side); 3] = [(49u32, .Front), (51u32, .Right), (55u32, .Top)]
     for (ch, side) in faces {
@@ -548,7 +651,7 @@ priv fn list(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
 }
 
 /// Lo que miden los botones para armar la pieza, con su aire.
-const BUILD: f32 = 154.0
+const BUILD: f32 = 214.0
 
 /// Agregar y borrar: si lo que se agrega une o quita, la figura, lo que va en una cara, y la pieza.
 priv fn build(s: App, mut v: ui.View<Msg>, w: f32) {
@@ -563,12 +666,17 @@ priv fn build(s: App, mut v: ui.View<Msg>, w: f32) {
                 chip(mut v, s.still, key, label, "Agregar ${visor.edicion.FIGURAS[shape]}", wide, false, .Add { shape })
             }
         }
+        v.row("recorrido", ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 4.0 }) { mut v =>
+            chip(mut v, s.still, "barra", "Barra", "Agregar barra", half, false, .Add { shape: 3 })
+            chip(mut v, s.still, "torneado", "Torneado", "Agregar torneado", half, false, .Add { shape: 5 })
+        }
+        chip(mut v, s.still, "rectangular", "Barra rectangular", "Agregar barra rectangular", w, false, .Add { shape: 4 })
         v.row("cara", ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 4.0 }) { mut v =>
             chip(mut v, s.still, "agujero", "Agujero", "Agregar un agujero para tornillo en la cara elegida", half, false, .Drill)
             chip(mut v, s.still, "texto", "Texto", "Agregar un texto en la cara elegida", half, false, .Letter)
         }
         v.row("acabado", ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 4.0 }) { mut v =>
-            for (key, label, about, wide, kind) in [("redondeo", "Redondeo", "Redondear el borde de la cara elegida", 78.0f32, 0u64), ("bisel", "Bisel", "Biselar el borde de la cara elegida", 48.0, 1), ("vaciado", "Vaciado", "Vaciar la pieza y abrir la cara elegida", w - 134.0, 2)] {
+            for (key, label, about, wide, kind) in [("redondeo", "Redondeo", "Redondear la arista o el borde de la cara", 78.0f32, 0u64), ("bisel", "Bisel", "Biselar la arista o el borde de la cara", 48.0, 1), ("vaciado", "Vaciado", "Vaciar la pieza y abrir la cara elegida", w - 134.0, 2)] {
                 chip(mut v, s.still, key, label, about, wide, false, .Finish { kind })
             }
         }
@@ -627,6 +735,70 @@ priv fn fields(s: App, mut v: ui.View<Msg>, w: f32) {
                 v.field("valor", "${names[n]} de $name, en milímetros", d.ver(names[n]), ui.FieldSpec { w: .Fixed(90.0), h: .Fixed(26.0), style: box }, { move text => .Write { n, text: move text } })
             } }
             v.text_box("mm", "mm", .Fixed(24.0), .Fixed(18.0), soft)
+        }
+    }
+    if d.elegido() is .Some(p) {
+        if p.cuantos() > 0 { puntos(s, mut v, p, w) }
+        for i in 0..p.aristas.len() {
+            let e = p.aristas[i]
+            let nombre = a.referencia(e)
+            chip(mut v, s.still, "sacar$i", "− $nombre", "Quitar $nombre del acabado", w, false, .DropEdge { i })
+        }
+    }
+}
+
+/// Cuatro filas por página dejan sitio para las medidas de la barra rectangular.
+priv fn puntos(s: App, mut v: ui.View<Msg>, p: proyecto.Paso, w: f32) {
+    let n = p.cuantos()
+    let k = s.doc.indice
+    let perfil = p.perfil.len() > 0
+    let cols: f32 = if perfil { 2.0 } else { 3.0 }
+    let cell = (w - 36.0) / cols - 3.0
+    let fondo = v.style(ui.Style { bg: .Some(visor.tema.ink(visor.tema.SOFT)), radius: 4.0 })
+    let letra = v.style(ui.Style { pad: .xy(4.0, 0.0), ..letter(13.0, visor.tema.TEXT, visor.tema.INK) })
+    v.row("puntos", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
+        chip(mut v, s.still, "anterior", "<", "Punto anterior", 30.0, false, .SelectPoint { i: if k > 0 { k - 1 } else { 0 } })
+        v.text_box("actual", "${if perfil { "Perfil" } else { "Puntos" }}  ${k + 1} de $n", .Fixed(w - 68.0), .Fixed(26.0), letra)
+        chip(mut v, s.still, "siguiente", ">", "Punto siguiente", 30.0, false, .SelectPoint { i: k + 1 })
+    }
+    let titulos: [str; 3] = if perfil { ["radio", "", "altura"] } else { ["x", "y", "z"] }
+    v.row("ejes", ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 3.0 }) { mut v =>
+        v.text_box("unidad", "mm", .Fixed(36.0), .Fixed(20.0), letra)
+        for eje in 0..3u64 { if titulos[eje].len > 0 { v.text_box("e$eje", titulos[eje], .Fixed(cell), .Fixed(20.0), letra) } }
+    }
+    let inicio = k / 4 * 4
+    for i in inicio..std.num.min<u64>(n, inicio + 4) {
+        v.row("p${p.id}-$i", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 3.0 }) { mut v =>
+            chip(mut v, s.still, "numero", "${i + 1}", "Elegir punto ${i + 1}", 36.0, k == i, .SelectPoint { i })
+            for eje in 0..3u64 {
+                if titulos[eje].len == 0 { continue }
+                let valor = s.doc.ver_punto(i, eje)
+                v.stack("coord$eje", ui.Box { w: .Fixed(cell), h: .Fixed(26.0), style: fondo }) { mut v =>
+                    if s.still { v.text_box("valor", valor, .Fixed(cell), .Fixed(26.0), letra) } else {
+                        v.field("valor", "${titulos[eje]} del punto ${i + 1}", valor, ui.FieldSpec { w: .Fixed(cell), h: .Fixed(26.0), style: letra }, { move text => .ChangePoint { i, axis: eje, text: move text } })
+                    }
+                }
+            }
+        }
+    }
+    v.row("editar", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
+        chip(mut v, s.still, "mas", "+ Punto", "Agregar después del elegido", (w - 4.0) / 2.0, false, .Insert { remove: false })
+        chip(mut v, s.still, "menos", "− Punto", "Quitar el elegido", (w - 4.0) / 2.0, false, .Insert { remove: true })
+    }
+}
+
+priv fn arista(s: App, mut v: ui.View<Msg>, w: f32) {
+    let .Some(h) = s.first else { return }
+    if h.edge.is_none() { return }
+    heading(mut v, "borde", "Arista", 13.0, 26.0)
+    let .Some((i, e)) = s.picker.borde(s.doc.p, h) else { heading(mut v, "duda", "Arista sin nombre único", 13.0, 26.0); return }
+    let a = s.doc.p.piezas[i]
+    let tinta = v.style(letter(13.0, visor.tema.TEXT, visor.tema.INK))
+    v.text_box("una", a.etiqueta(e.a), .Fixed(w), .Fixed(21.0), tinta)
+    v.text_box("otra", a.etiqueta(e.b), .Fixed(w), .Fixed(21.0), tinta)
+    if s.doc.elegido() is .Some(p) {
+        if p.tipo == "redondeo" || p.tipo == "bisel" {
+            chip(mut v, s.still, "alternar", "Agregar o quitar arista", "Cambiar las aristas del acabado", w, true, .ToggleEdge)
         }
     }
 }
@@ -724,14 +896,22 @@ priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     }
 }
 
+priv fn medida_arrastre(m: visor.arrastre.Agarre) -> str {
+    let q = m.lugar.add(m.delta)
+    let d = m.delta
+    "Δ ${proyecto.cifra(d.x)}, ${proyecto.cifra(d.y)}, ${proyecto.cifra(d.z)} mm · ${proyecto.cifra(q.x)}, ${proyecto.cifra(q.y)}, ${proyecto.cifra(q.z)}"
+}
+
 /// La imagen de la pieza y lo que hace el ratón en ella.
 priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     v.stack("escena", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h) }) { mut v =>
         v.image("pieza", ui.Size { w: z.w, h: z.h }, if s.image.is_none() { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { s.image })
         if s.first is .Some(a) {
+            if !a.edge.is_none() { visor.iconos.borde(mut v, ui.Size { w: z.w, h: z.h }, s.picker.lineas(s.solid, s.cam, a, z.w, z.h)) }
             let b: Option<(f32, f32)> = if s.second is .Some(k) { s.cam.spot(s.solid, k.at, z.w, z.h) } else { .None }
             visor.iconos.ruler(mut v, ui.Size { w: z.w, h: z.h }, [s.cam.spot(s.solid, a.at, z.w, z.h), b])
         }
+        if visor.arrastre.guias(s.doc) is .Some(g) { visor.iconos.controles(mut v, s.vista(z.w, z.h), s.solid, g, s.doc.indice, s.mano) }
         v.row("pie", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), align: .End, pad: .all(PAD) }) { mut v =>
             visor.iconos.compass(mut v, 76.0, s.cam)
             v.space()
@@ -739,7 +919,7 @@ priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
             let small = v.style(letter(13.0, visor.tema.TEXT, visor.tema.MUTED))
             v.row("nota", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: .xy(9.0, 0.0), style: pill }) { mut v =>
                 let grid = "Rejilla de ${step_text(visor.tema.grid_step(s.solid.radius))}"
-                v.text_box("texto", if std.text.starts_with(s.note, "No ") { s.note.clone() } else if s.note.len > 0 { "${s.note} · $grid" } else { grid }, .Hug, .Fixed(18.0), small)
+                v.text_box("texto", if s.mano is .Some(m) { medida_arrastre(m) } else if std.text.starts_with(s.note, "No ") { s.note.clone() } else if s.note.len > 0 { "${s.note} · $grid" } else { grid }, .Hug, .Fixed(18.0), small)
             }
         }
     }
@@ -783,6 +963,7 @@ priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
             heading(mut v, "titulo", "Propiedades", 15.0, 36.0)
             v.rect("r0", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
             v.scroll("todo", ui.Box { w: .Fill, h: .Fixed(std.f32.max(z.h - 101.0, 0.0)) }) { mut v =>
+                arista(s, mut v, w)
                 fields(s, mut v, w)
                 v.spacer("a4", .Fill, .Fixed(10.0))
                 v.rect("r4", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
