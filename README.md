@@ -139,6 +139,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
   detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
+- `escena/` guarda las tomas: qué hacen la cámara, las piezas y las luces en cada segundo. No depende de la ventana ni del dibujo.
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -158,6 +159,8 @@ Python, con el comando `python` disponible.
 ./salida/formir-pantalla ejemplos/soporte.formir soporte.glb --lejos 2 --choque   # además, soporte-lejos1.glb y soporte-lejos2.glb
 ./salida/formir-pantalla ejemplos/torre.formir torre.glb   # con textura de ladrillo
 ./salida/formir-pantalla ejemplos/etiqueta.formir --giro vuelta --cuadros 120 --tamano 1280x720   # al final da la orden de ffmpeg
+./salida/formir-pantalla ejemplos/caja-abre.formir --tomas   # qué tomas trae el proyecto
+./salida/formir-pantalla ejemplos/caja-abre.formir --toma abrir toma --cps 30   # la cámara y las piezas se mueven
 ./construir.sh compilar   # crea ./salida/motor, para la terminal
 ./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
