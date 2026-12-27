@@ -1,0 +1,225 @@
+namespace cielos
+
+@derive(Copy)
+priv struct Cabecera {
+    ancho: u64 = 0, alto: u64 = 0, origen: i64 = 0
+    rojo: u64 = 0, verde: u64 = 0, azul: u64 = 0
+    metodo: u8 = 0, baja: bool = false, tabla: u64 = 0
+}
+
+priv fn nombre(b: [u8], mut i: u64, limite: u64) -> str fails { Falla } {
+    if i >= b.len { fail Falla { por: "falta el final de la lista EXR" } }
+    let fin = std.num.min(b.len, i + limite + 1)
+    let j = std.bytes.find_byte(b, i, fin, 0u8)
+    if j >= fin { fail Falla { por: "nombre EXR cortado o demasiado largo" } }
+    let s = try { std.text.from_utf8_slice(b[i..j])? } catch { _ => fail Falla { por: "nombre EXR inválido" } }
+    i = j + 1
+    s
+}
+
+priv fn canales(b: [u8], mut c: Cabecera) fails { Falla } {
+    let i = 0u64
+    while true {
+        let s = nombre(b, mut i, 255)?
+        if s.len == 0 { break }
+        if i + 16 > b.len { fail Falla { por: "canal EXR cortado" } }
+        let tipo = std.bytes.load_u32_le(b, i)
+        if tipo == 0u32 { fail Falla { por: "canal UINT en EXR, se admite HALF o FLOAT" } }
+        if tipo > 2u32 { fail Falla { por: "tipo de canal EXR desconocido, $tipo" } }
+        if std.bytes.load_u32_le(b, i + 4) > 1u32 { fail Falla { por: "indicadores de canal EXR inválidos" } }
+        if std.bytes.load_u32_le(b, i + 8) != 1u32 || std.bytes.load_u32_le(b, i + 12) != 1u32 {
+            fail Falla { por: "canal EXR con submuestreo" }
+        }
+        let n = tipo.to_u64() * 2
+        if s == "R" && c.rojo == 0 { c.rojo = n }
+        else if s == "G" && c.verde == 0 { c.verde = n }
+        else if s == "B" && c.azul == 0 { c.azul = n }
+        else { fail Falla { por: "canal EXR extra o repetido, $s" } }
+        i += 16
+    }
+    if i != b.len || c.rojo == 0 || c.verde == 0 || c.azul == 0 { fail Falla { por: "se esperan los canales RGB en EXR" } }
+}
+
+priv fn atributo(tipo: str, esperado: str, n: u64, largo: u64, s: str) fails { Falla } {
+    if tipo != esperado || n != largo { fail Falla { por: "tipo o tamaño incorrecto en $s de EXR" } }
+}
+
+priv fn ventana(b: [u8], datos: bool, mut c: Cabecera) fails { Falla } {
+    let x = std.bytes.load_i32_le(b, 0).to_i64()
+    let y = std.bytes.load_i32_le(b, 4).to_i64()
+    let w = std.bytes.load_i32_le(b, 8).to_i64() - x + 1
+    let h = std.bytes.load_i32_le(b, 12).to_i64() - y + 1
+    if w <= 0 || h <= 0 { fail Falla { por: "ventana EXR invertida" } }
+    if datos {
+        c.ancho = w.to_u64()
+        c.alto = h.to_u64()
+        c.origen = y
+        medidas(c.ancho, c.alto)?
+    }
+}
+
+priv fn compresion(m: u8) fails { Falla } {
+    if m <= 3u8 { return }
+    let tipos: [str; 12] = ["NONE", "RLE", "ZIPS", "ZIP", "PIZ", "PXR24", "B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32"]
+    if m.to_u64() < tipos.len { fail Falla { por: "compresión EXR no admitida, ${tipos[m.to_u64()]}" } }
+    fail Falla { por: "compresión EXR desconocida, $m" }
+}
+
+priv fn cabecera(b: [u8]) -> Cabecera fails { Falla } {
+    if b.len < 8 { fail Falla { por: "versión EXR cortada" } }
+    let v = std.bytes.load_u32_le(b, 4)
+    if (v & 4096u32) != 0u32 { fail Falla { por: "EXR de varias partes" } }
+    if (v & 2048u32) != 0u32 { fail Falla { por: "EXR con datos profundos" } }
+    if (v & 512u32) != 0u32 { fail Falla { por: "EXR por mosaicos" } }
+    if v != 2u32 && v != 1026u32 { fail Falla { por: "versión o indicadores EXR no admitidos, $v" } }
+    let limite = if v == 2u32 { 31u64 } else { 255u64 }
+    let c = Cabecera {}
+    let vistos = std.Set.new<str>()
+    let i = 8u64
+    while true {
+        let s = nombre(b, mut i, limite)?
+        if s.len == 0 { break }
+        if vistos.len() >= 4096 { fail Falla { por: "más de 4096 atributos EXR" } }
+        if !vistos.insert(s.clone()) { fail Falla { por: "atributo EXR repetido, $s" } }
+        let tipo = nombre(b, mut i, limite)?
+        if tipo.len == 0 || i + 4 > b.len { fail Falla { por: "atributo EXR incompleto, $s" } }
+        let n = std.bytes.load_u32_le(b, i).to_u64()
+        i += 4
+        if i + n > b.len { fail Falla { por: "atributo EXR cortado, $s" } }
+        let valor = b[i..i + n]
+        if s == "channels" {
+            if tipo != "chlist" { fail Falla { por: "tipo de lista de canales EXR inválido" } }
+            canales(valor, mut c)?
+        } else if s == "compression" {
+            atributo(tipo, "compression", n, 1, s)?
+            c.metodo = valor[0]
+            compresion(c.metodo)?
+        } else if s == "dataWindow" || s == "displayWindow" {
+            atributo(tipo, "box2i", n, 16, s)?
+            ventana(valor, s == "dataWindow", mut c)?
+        } else if s == "lineOrder" {
+            atributo(tipo, "lineOrder", n, 1, s)?
+            if valor[0] > 1u8 { fail Falla { por: "orden de líneas EXR no admitido" } }
+            c.baja = valor[0] == 1u8
+        } else if s == "tiles" { fail Falla { por: "EXR por mosaicos" } }
+        else if s == "type" {
+            if tipo != "string" || valor != std.bytes.of_str("scanlineimage").view_of() { fail Falla { por: "tipo EXR distinto de scanlineimage" } }
+        } else if s == "pixelAspectRatio" || s == "screenWindowWidth" {
+            atributo(tipo, "float", n, 4, s)?
+            let f = std.f32.from_bits(std.bytes.load_u32_le(valor, 0))
+            if !std.f32.is_finite(f) || f < 0.0f32 || (s == "pixelAspectRatio" && f == 0.0f32) { fail Falla { por: "valor EXR inválido en $s" } }
+        } else if s == "screenWindowCenter" {
+            atributo(tipo, "v2f", n, 8, s)?
+            for j in 0..2u64 {
+                if !std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(valor, j * 4))) { fail Falla { por: "centro EXR no finito" } }
+            }
+        }
+        i += n
+    }
+    for s in ["channels", "compression", "dataWindow", "displayWindow", "lineOrder", "pixelAspectRatio", "screenWindowCenter", "screenWindowWidth"] {
+        if !vistos.contains(s) { fail Falla { por: "falta el atributo EXR $s" } }
+    }
+    c.tabla = i
+    c
+}
+
+/// Un control negativo anuncia bytes literales. El positivo repite un byte una vez más.
+priv fn rle(b: [u8], n: u64) -> Vec<u8> fails { Falla } {
+    let salida = std.Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < b.len {
+        let marca = b[i].to_u64()
+        i += 1
+        let cuantos = if marca < 128 { marca + 1 } else { 256 - marca }
+        let ocupa = if marca < 128 { 1u64 } else { cuantos }
+        if i + ocupa > b.len || salida.len() + cuantos > n { fail Falla { por: "tramo RLE de EXR fuera del bloque" } }
+        for j in 0..cuantos { salida.push(b[i + j % ocupa]) }
+        i += ocupa
+    }
+    salida
+}
+
+priv fn deshacer(b: [u8], metodo: u8, n: u64) -> Vec<u8> fails { Falla } {
+    if metodo == 0u8 || b.len == 0 || b.len > n { fail Falla { por: "tamaño del bloque EXR incorrecto" } }
+    // Dos bytes RLE dan hasta 128 bytes. Dos bits DEFLATE dan hasta 258.
+    let factor = if metodo == 1u8 { 64u64 } else { 1032u64 }
+    if n > b.len * factor { fail Falla { por: "faltan bytes comprimidos en EXR" } }
+    let datos = if metodo == 1u8 { rle(b, n)? } else {
+        try { std.compress.deflate.inflate_zlib(b, std.compress.deflate.Options { max_out: n, size_hint: n })? }
+        catch { _ => fail Falla { por: "bloque ZIP de EXR dañado" } }
+    }
+    if datos.len() != n { fail Falla { por: "bloque EXR incompleto al descomprimir" } }
+    // Deshace las diferencias módulo 256 y junta los bytes pares e impares.
+    let salida = std.Vec.filled<u8>(n, 0u8)
+    let anterior = 0u64
+    for j in 0..n {
+        let valor = datos[j].to_u64()
+        anterior = if j == 0 { valor } else { (anterior + valor + 128) % 256 }
+        let k = if j < n / 2 { 2 * j } else { 2 * (j - n / 2) + 1 }
+        salida[k] = anterior.to_u8()
+    }
+    salida
+}
+
+@inline
+priv fn canal(b: [u8], i: u64, n: u64) -> f64 fails { Falla } {
+    let f = if n == 2 { std.f16.from_bits(std.bytes.load_u16_le(b, i)).to_f32() }
+        else { std.f32.from_bits(std.bytes.load_u32_le(b, i)) }
+    if !std.f32.is_finite(f) { fail Falla { por: "canal EXR con NaN o infinito" } }
+    f.to_f64()
+}
+
+/// Dentro del bloque siempre sube Y y los canales van en orden alfabético.
+priv fn bloque(b: [u8], c: Cabecera, y: u64, filas: u64, mut linea: Vec<motor.V3>, mut r: Reduccion) fails { Falla } {
+    let inicio = 0u64
+    for j in 0..filas {
+        let verde = inicio + c.azul * c.ancho
+        let rojo = verde + c.verde * c.ancho
+        for x in 0..c.ancho {
+            let a = canal(b, inicio + x * c.azul, c.azul)?
+            let v = canal(b, verde + x * c.verde, c.verde)?
+            let t = canal(b, rojo + x * c.rojo, c.rojo)?
+            if r.ancho > 0 { linea[x] = motor.v3(t, v, a) }
+        }
+        if r.ancho > 0 { r.linea(y + j, linea) }
+        inicio = rojo + c.rojo * c.ancho
+    }
+}
+
+priv fn lineas_exr(b: [u8], c: Cabecera, mut r: Reduccion) fails { Falla } {
+    let paso = if c.metodo == 3u8 { 16u64 } else { 1u64 }
+    let cuantos = (c.alto + paso - 1) / paso
+    let fin = c.tabla + cuantos * 8
+    if fin > b.len { fail Falla { por: "tabla de desplazamientos EXR cortada" } }
+    let borde = if c.baja { b.len } else { fin }
+    let linea: Vec<motor.V3> = []
+    if r.ancho > 0 { linea = std.Vec.filled<motor.V3>(c.ancho, motor.v3(0.0, 0.0, 0.0)) }
+    for j in 0..cuantos {
+        let i = std.bytes.load_u64_le(b, c.tabla + j * 8)
+        if i < fin || i > b.len - 8 { fail Falla { por: "desplazamiento EXR fuera del archivo" } }
+        let y = j * paso
+        if std.bytes.load_i32_le(b, i).to_i64() != c.origen + y.to_i64() { fail Falla { por: "línea EXR fuera de lugar" } }
+        let largo = std.bytes.load_u32_le(b, i + 4).to_u64()
+        let hasta = i + 8 + largo
+        if hasta > b.len { fail Falla { por: "bloque EXR cortado" } }
+        if (c.baja && hasta != borde) || (!c.baja && i != borde) { fail Falla { por: "bloques EXR solapados o fuera de orden" } }
+        borde = if c.baja { i } else { hasta }
+        let filas = std.num.min(paso, c.alto - y)
+        let n = filas * c.ancho * (c.rojo + c.verde + c.azul)
+        let datos = b[i + 8..hasta]
+        // Si la compresión no ahorra espacio, el bloque va directo.
+        if largo == n { bloque(datos, c, y, filas, mut linea, mut r)? }
+        else {
+            let abiertos = deshacer(datos, c.metodo, n)?
+            bloque(abiertos.view_of(), c, y, filas, mut linea, mut r)?
+        }
+    }
+    if (c.baja && borde != fin) || (!c.baja && borde != b.len) { fail Falla { por: "sobran datos en EXR" } }
+}
+
+fn exr(b: [u8], maximo: u64, mut r: Reduccion) fails { Falla } {
+    let c = cabecera(b)?
+    lineas_exr(b, c, mut r)?
+    r = reducir(c.ancho, c.alto, maximo, false, false, false)
+    lineas_exr(b, c, mut r)?
+}

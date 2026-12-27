@@ -1,0 +1,170 @@
+namespace cielos_exr_tests
+
+priv fn cadena(mut b: Vec<u8>, s: str) {
+    b.append_copy(std.bytes.of_str(s))
+    b.push(0u8)
+}
+
+priv fn atributo(mut b: Vec<u8>, s: str, tipo: str, valor: Vec<u8>) {
+    cadena(mut b, s)
+    cadena(mut b, tipo)
+    b.push_u32_le(valor.len().to_u32())
+    b.append_copy(valor)
+}
+
+priv fn cabecera(m: u8, h: u64, baja: bool) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(20000630u32)
+    b.push_u32_le(2u32)
+    let canales: Vec<u8> = []
+    for s in ["B", "G", "R"] {
+        cadena(mut canales, s)
+        canales.push_u32_le(if s == "G" && m != 1u8 { 2u32 } else { 1u32 })
+        canales.push_u32_le(0u32)
+        canales.push_u32_le(1u32)
+        canales.push_u32_le(1u32)
+    }
+    canales.push(0u8)
+    atributo(mut b, "channels", "chlist", canales)
+    atributo(mut b, "compression", "compression", [m])
+    let marco: Vec<u8> = []
+    marco.push_u32_le(7u32)
+    marco.push_u32_le(0xffffffffu32)
+    marco.push_u32_le(22u32)
+    marco.push_u32_le(if h == 1 { 0xffffffffu32 } else { (h - 2).to_u32() })
+    atributo(mut b, "dataWindow", "box2i", marco)
+    atributo(mut b, "displayWindow", "box2i", marco)
+    atributo(mut b, "lineOrder", "lineOrder", [if baja { 1u8 } else { 0u8 }])
+    let uno: Vec<u8> = []
+    uno.push_u32_le(0x3f800000u32)
+    atributo(mut b, "pixelAspectRatio", "float", uno)
+    atributo(mut b, "screenWindowCenter", "v2f", std.Vec.filled<u8>(8, 0u8))
+    atributo(mut b, "screenWindowWidth", "float", uno)
+    b.push(0u8)
+    b
+}
+
+priv fn datos(desde: u64, filas: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for y in desde..desde + filas {
+        for _ in 0..16u64 { b.push_u16_le(0x4000u16) }
+        for _ in 0..16u64 { b.push_u32_le(0x3f000000u32) }
+        for _ in 0..16u64 { b.push_u16_le(if y == 0 { 0x3c00u16 } else { 0x4400u16 }) }
+    }
+    b
+}
+
+priv fn comprimir(b: Vec<u8>) -> Vec<u8> {
+    let cambios: Vec<u8> = []
+    let anterior = 128u64
+    for par in 0..2u64 {
+        for j in 0..b.len() / 2 {
+            let valor = b[j * 2 + par].to_u64()
+            cambios.push(((valor + 384 - anterior) % 256).to_u8())
+            anterior = valor
+        }
+    }
+    std.compress.deflate.deflate_zlib_level(cambios.view_of(), 1u8)
+}
+
+priv fn archivo(m: u8, h: u64, baja: bool, directo: bool) -> (Vec<u8>, u64) {
+    let b = cabecera(m, h, baja)
+    let tabla = b.len()
+    let paso = if m == 3u8 { 16u64 } else { 1u64 }
+    let n = (h + paso - 1) / paso
+    let bloques: Vec<Vec<u8>> = []
+    for i in 0..n {
+        let j = if baja { n - 1 - i } else { i }
+        let y = j * paso
+        let fila: Vec<u8> = []
+        fila.push_u32_le(if y == 0 { 0xffffffffu32 } else { (y - 1).to_u32() })
+        let d = datos(y, std.num.min(paso, h - y))
+        if m == 1u8 {
+            // 16 rojos HALF de valor 1, con verde y azul a cero.
+            d = [255u8, 0u8, 78u8, 128u8, 255u8, 188u8, 14u8, 128u8]
+        } else if !directo && m != 0u8 { d = comprimir(d) }
+        fila.push_u32_le(d.len().to_u32())
+        fila.append_copy(d)
+        bloques.push(move fila)
+    }
+    let posiciones: Vec<u64> = []
+    let inicio = tabla + n * 8
+    for bloque in bloques { posiciones.push(inicio); inicio += bloque.len() }
+    for j in 0..n { b.push_u64_le(posiciones[if baja { n - 1 - j } else { j }]) }
+    for bloque in bloques { b.append_copy(bloque) }
+    (b, tabla)
+}
+
+priv fn error(b: [u8]) -> str {
+    try { let _ = cielos.leer(b)?; "" } catch { f => f.por.clone() }
+}
+
+test "EXR directo, ZIPS y ZIP leen HALF y FLOAT con origen negativo y bloque final corto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for m in [0u8, 2u8, 3u8] {
+            let h = if m == 3u8 { 17u64 } else { 2u64 }
+            for baja in [true, false] {
+                let (b, tabla) = archivo(m, h, baja, false)
+                if m > 0u8 { assert b.len() - tabla < h * 128 }
+                std.sys.Fs.write("luz.exr", b)?
+                let c = cielos.abrir("luz.exr")?
+                assert c.ancho() == 16 && c.alto() == h
+                let arriba = c.en(motor.v3(0.0, 0.0, 1.0))?
+                let abajo = c.en(motor.v3(0.0, 0.0, -1.0))?
+                assert arriba.x == 1.0 && arriba.y == 0.5 && arriba.z == 2.0
+                assert abajo.x == 4.0 && abajo.y == 0.5 && abajo.z == 2.0
+            }
+        }
+    }
+}
+
+test "RLE combina literales y repeticiones, ZIP admite bloques directos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for m in [1u8, 2u8, 3u8] {
+            let (b, _) = archivo(m, 1, false, true)
+            let c = cielos.leer(b.view_of())?
+            let luz = c.en(motor.v3(1.0, 0.0, 0.0))?
+            assert luz.x == 1.0
+            if m == 1u8 { assert luz.y == 0.0 && luz.z == 0.0 }
+            else { assert luz.y == 0.5 && luz.z == 2.0 }
+        }
+    }
+}
+
+test "EXR rechaza cortes, desplazamientos, bloques dañados y valores no finitos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for m in [0u8, 1u8, 2u8, 3u8] {
+            let (b, tabla) = archivo(m, 1, false, false)
+            for i in 0..b.len() { assert error(b.view_of()[0..i]).len > 0 }
+            let mal = b.clone()
+            for j in 0..8u64 { mal[tabla + j] = 255u8 }
+            assert error(mal.view_of()).contains("desplazamiento")
+            mal = b.clone()
+            mal[tabla] = 0u8
+            mal[tabla + 1] = 0u8
+            assert error(mal.view_of()).contains("desplazamiento")
+            let k = tabla + 16
+            if m == 0u8 {
+                mal = b.clone()
+                mal[k + 1] = 124u8
+                assert error(mal.view_of()).contains("infinito")
+                mal = b.clone()
+                mal[k + 34] = 192u8
+                mal[k + 35] = 127u8
+                assert error(mal.view_of()).contains("NaN")
+            } else {
+                mal = b.clone()
+                mal[k] = if m == 1u8 { 127u8 } else { 0u8 }
+                assert error(mal.view_of()).len > 0
+            }
+        }
+        let (b, _) = archivo(4u8, 1, false, true)
+        assert error(b.view_of()).contains("PIZ")
+        b[5] = 16u8
+        assert error(b.view_of()).contains("partes")
+        b[5] = 2u8
+        assert error(b.view_of()).contains("mosaicos")
+        b[5] = 8u8
+        assert error(b.view_of()).contains("profundos")
+    }
+}

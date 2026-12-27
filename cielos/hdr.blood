@@ -1,0 +1,123 @@
+namespace cielos
+
+priv fn renglon(b: [u8], mut i: u64) -> str fails { Falla } {
+    if i >= b.len { fail Falla { por: "cabecera HDR incompleta" } }
+    let fin = std.num.min(b.len, i + 8192)
+    let j = std.bytes.find_byte(b, i, fin, 10u8)
+    if j >= fin { fail Falla { por: "renglón HDR cortado o de más de 8192 bytes" } }
+    let s = std.text.trim(std.text.from_utf8_lossy(b[i..j]))
+    i = j + 1
+    s
+}
+
+priv fn cantidad(s: str) -> u64 fails { Falla } {
+    try { std.text.parse_u64(s)? } catch { _ => fail Falla { por: "medida HDR inválida" } }
+}
+
+/// Una línea nueva lleva cuatro series independientes de valores sueltos o repetidos.
+priv fn nueva(b: [u8], mut i: u64, n: u64, mut fila: Vec<u8>) fails { Falla } {
+    if std.bytes.load_u16_be(b, i + 2).to_u64() != n { fail Falla { por: "el ancho del RLE HDR no coincide" } }
+    i += 4
+    for canal in 0..4u64 {
+        let x = 0u64
+        while x < n {
+            if i >= b.len { fail Falla { por: "falta un tramo RLE HDR" } }
+            let marca = b[i].to_u64()
+            i += 1
+            let repite = marca > 128
+            let cuantos = if repite { marca - 128 } else { marca }
+            let ocupa = if repite { 1u64 } else { cuantos }
+            if cuantos == 0 || x + cuantos > n { fail Falla { por: "tramo RLE HDR fuera de la línea" } }
+            if i + ocupa > b.len { fail Falla { por: "tramo RLE HDR cortado" } }
+            if fila.len() > 0 {
+                for k in 0..cuantos { fila[(x + k) * 4 + canal] = b[i + k % ocupa] }
+            }
+            i += ocupa
+            x += cuantos
+        }
+    }
+}
+
+/// En el formato viejo las marcas seguidas añaden cifras en base 256.
+priv fn directa(b: [u8], mut i: u64, n: u64, mut fila: Vec<u8>) fails { Falla } {
+    let x = 0u64
+    let escala = 1u64
+    let pendiente = false
+    while x < n {
+        if i + 4 > b.len { fail Falla { por: "línea RGBE cortada" } }
+        if b[i] == 1u8 && b[i + 1] == 1u8 && b[i + 2] == 1u8 {
+            if x == 0 || escala > n { fail Falla { por: "repetición HDR vieja sin punto o demasiado larga" } }
+            let cuantos = b[i + 3].to_u64() * escala
+            if x + cuantos > n { fail Falla { por: "repetición HDR fuera de la línea" } }
+            pendiente = cuantos == 0
+            if fila.len() > 0 {
+                for k in x..x + cuantos {
+                    for c in 0..4u64 { fila[k * 4 + c] = fila[(x - 1) * 4 + c] }
+                }
+            }
+            x += cuantos
+            escala *= 256
+        } else {
+            if pendiente { fail Falla { por: "repetición HDR de largo cero" } }
+            if fila.len() > 0 { for c in 0..4u64 { fila[x * 4 + c] = b[i + c] } }
+            x += 1
+            escala = 1
+        }
+        i += 4
+    }
+}
+
+priv fn lineas_hdr(b: [u8], inicio: u64, lineas: u64, n: u64, mut r: Reduccion) fails { Falla } {
+    let i = inicio
+    let largo = if r.ancho == 0 { 0u64 } else { n }
+    let fila = std.Vec.filled<u8>(largo * 4, 0u8)
+    let luz = std.Vec.filled<motor.V3>(largo, motor.v3(0.0, 0.0, 0.0))
+    for y in 0..lineas {
+        if i + 4 > b.len { fail Falla { por: "faltan líneas HDR" } }
+        if b[i] == 2u8 && b[i + 1] == 2u8 && b[i + 2] < 128u8 {
+            nueva(b, mut i, n, mut fila)?
+        } else { directa(b, mut i, n, mut fila)? }
+        if largo == 0 { continue }
+        for x in 0..n {
+            let k = x * 4
+            let e = fila[k + 3].to_u64()
+            // El exponente compartido multiplica los tres bytes por 2 elevado a e - 136.
+            let f = if e == 0 { 0.0f64 } else { std.f64.from_bits((e + 887) << 52u64) }
+            luz[x] = motor.v3(fila[k].to_f64(), fila[k + 1].to_f64(), fila[k + 2].to_f64()).mul(f)
+        }
+        r.linea(y, luz)
+    }
+    if i != b.len { fail Falla { por: "sobran datos tras las líneas HDR" } }
+}
+
+fn hdr(b: [u8], maximo: u64, mut r: Reduccion) fails { Falla } {
+    let i = 0u64
+    let firma = renglon(b, mut i)?
+    if firma != "#?RADIANCE" && firma != "#?RGBE" { fail Falla { por: "firma HDR desconocida" } }
+    let formato = false
+    while true {
+        let s = renglon(b, mut i)?
+        if s.len == 0 { break }
+        if std.text.starts_with(s, "FORMAT=") {
+            if s != "FORMAT=32-bit_rle_rgbe" { fail Falla { por: "formato HDR no admitido, $s" } }
+            if formato { fail Falla { por: "FORMAT repetido en HDR" } }
+            formato = true
+        }
+    }
+    if !formato { fail Falla { por: "falta FORMAT en HDR" } }
+    let e = std.text.split_whitespace(renglon(b, mut i)?)
+    if e.len() != 4 { fail Falla { por: "resolución HDR incompleta" } }
+    let columnas = e[0] == "+X" || e[0] == "-X"
+    let x = if columnas { 0u64 } else { 2u64 }
+    let y = 2u64 - x
+    if (e[x] != "+X" && e[x] != "-X") || (e[y] != "+Y" && e[y] != "-Y") {
+        fail Falla { por: "la resolución HDR lleva un eje X y uno Y" }
+    }
+    let w = cantidad(e[x + 1])?
+    let h = cantidad(e[y + 1])?
+    medidas(w, h)?
+    let (lineas, n) = if columnas { (w, h) } else { (h, w) }
+    lineas_hdr(b, i, lineas, n, mut r)?
+    r = reducir(w, h, maximo, columnas, e[x] == "-X", e[y] == "+Y")
+    lineas_hdr(b, i, lineas, n, mut r)?
+}

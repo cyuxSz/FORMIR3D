@@ -1,0 +1,193 @@
+/// Mapas de luz lineal. La primera fila mira hacia +Z y el centro hacia +X.
+namespace cielos
+
+const PI: f64 = 3.141592653589793
+const TOPE: u64 = 268435456
+
+@derive(Eq, Show)
+pub struct Falla { pub por: str }
+
+@derive(Copy)
+pub struct Opciones {
+    pub ancho_maximo: u64 = 16384
+    /// Grados de +X hacia +Y.
+    pub giro: f64 = 0.0
+    pub fuerza: f64 = 1.0
+}
+
+@derive(Copy)
+pub struct Muestra {
+    pub direccion: motor.V3
+    pub luz: motor.V3
+    /// Densidad por estereorradián.
+    pub probabilidad: f64
+}
+
+pub struct Cielo {
+    ancho: u64, alto: u64, giro: f64, fuerza: f64
+    puntos: Vec<Punto>
+    bordes: Vec<f64> = [], mezcla: Vec<f64> = []
+    filas: Vec<f64> = [0.0f64], columnas: Vec<f64> = []
+    total: f64 = 0.0
+}
+
+pub fn Cielo.ancho(c: Cielo) -> u64 { c.ancho }
+pub fn Cielo.alto(c: Cielo) -> u64 { c.alto }
+
+pub fn abrir(ruta: str, opciones: Opciones = Opciones {}) -> Cielo needs { std.sys.Fs } fails { Falla } {
+    let b = try { std.sys.Fs.read_regular_bounded(ruta, TOPE)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail Falla { por: "el cielo debe ser un archivo de hasta 256 MB" },
+        _ => fail Falla { por: "no se pudo leer el cielo $ruta" },
+    }
+    leer(b.view_of(), opciones)?
+}
+
+/// Reconoce el formato por la firma. La primera pasada comprueba las líneas antes de reservar la imagen.
+pub fn leer(bytes: [u8], opciones: Opciones = Opciones {}) -> Cielo fails { Falla } {
+    if bytes.len > TOPE { fail Falla { por: "el cielo pasa de 256 MB" } }
+    if opciones.ancho_maximo == 0 || opciones.ancho_maximo > 16384 { fail Falla { por: "ancho_maximo va de 1 a 16384" } }
+    if !std.f64.is_finite(opciones.giro) { fail Falla { por: "el giro debe ser finito" } }
+    if !(opciones.fuerza >= 0.0 && opciones.fuerza <= 1.0e269) { fail Falla { por: "la fuerza va de 0 a 1e269" } }
+    let r = Reduccion {}
+    if bytes.len >= 4 && std.bytes.load_u32_le(bytes, 0) == 20000630u32 {
+        exr(bytes, opciones.ancho_maximo, mut r)?
+    } else if bytes.len >= 2 && bytes[0] == 35u8 && bytes[1] == 63u8 {
+        hdr(bytes, opciones.ancho_maximo, mut r)?
+    } else { fail Falla { por: "falta la firma Radiance HDR u OpenEXR" } }
+    r.volcar()
+    let vueltas = opciones.giro / 360.0
+    let c = Cielo { ancho: r.ancho, alto: r.alto, puntos: move r.puntos, giro: vueltas - std.f64.floor(vueltas), fuerza: opciones.fuerza }
+    c.preparar()
+    c
+}
+
+/// El peso también cubre los canales negativos de un EXR.
+priv fn brillo(p: motor.V3) -> f64 {
+    0.2126 * std.f64.abs(p.x) + 0.7152 * std.f64.abs(p.y) + 0.0722 * std.f64.abs(p.z)
+}
+
+priv fn Cielo.preparar(mut c: Cielo) {
+    let paso = PI / c.alto.to_f64()
+    // La diferencia de cosenos es proporcional al seno del ángulo polar central.
+    for y in 0..c.alto + 1 {
+        let t = y.to_f64() * paso
+        let z = std.f64.cos(t)
+        c.bordes.push(z)
+        // La transición es simétrica en altura, así conserva el área de cada fila.
+        let margen = if y == 0 || y == c.alto { 0.0f64 } else {
+            std.f64.min(std.f64.cos(t - paso * 0.5) - z, z - std.f64.cos(t + paso * 0.5))
+        }
+        c.mezcla.push(margen)
+    }
+    if c.fuerza == 0.0 { return }
+    c.columnas = std.Vec.with_capacity<f64>((c.ancho + 1) * c.alto)
+    for y in 0..c.alto {
+        let suma = 0.0f64
+        c.columnas.push(suma)
+        for x in 0..c.ancho {
+            suma += brillo(c.puntos[y * c.ancho + x].luz())
+            c.columnas.push(suma)
+        }
+        c.total += suma * (c.bordes[y] - c.bordes[y + 1]) * (2.0 * PI / c.ancho.to_f64())
+        c.filas.push(c.total)
+    }
+}
+
+priv fn fraccion(t: f64) -> f64 { t - std.f64.floor(t) }
+
+priv fn Cielo.horizontal(c: Cielo, y: u64, x: u64, t: f64) -> (motor.V3, f64) {
+    let a = c.puntos[y * c.ancho + x].luz()
+    let b = c.puntos[y * c.ancho + (x + 1) % c.ancho].luz()
+    (a.mul(1.0 - t).add(b.mul(t)), brillo(a) * (1.0 - t) + brillo(b) * t)
+}
+
+priv fn Cielo.consulta(c: Cielo, d: motor.V3) -> Muestra fails { Falla } {
+    if !std.f64.is_finite(d.x) || !std.f64.is_finite(d.y) || !std.f64.is_finite(d.z) {
+        fail Falla { por: "la dirección debe ser finita" }
+    }
+    let escala = std.f64.max(std.f64.abs(d.x), std.f64.max(std.f64.abs(d.y), std.f64.abs(d.z)))
+    if escala == 0.0 { fail Falla { por: "la dirección no puede ser cero" } }
+    let n = motor.v3(d.x / escala, d.y / escala, d.z / escala).unit()
+    let z = std.f64.clamp(n.z, -1.0, 1.0)
+    let vuelta = if n.x == 0.0 && n.y == 0.0 { 0.0f64 } else { std.f64.atan2(n.y, n.x) / (2.0 * PI) }
+    let u = fraccion(vuelta + 0.5 - c.giro) * c.ancho.to_f64() + c.ancho.to_f64() - 0.5
+    let x = u.to_u64() % c.ancho
+    let y = std.num.min((std.f64.acos(z) * c.alto.to_f64() / PI).to_u64(), c.alto - 1)
+    let (base, brillo_base) = c.horizontal(y, x, fraccion(u))
+    let luz = base
+    let peso = brillo_base
+    let vecino = y
+    let t = 0.0f64
+    if y > 0 && z > c.bordes[y] - c.mezcla[y] {
+        vecino = y - 1
+        t = 0.5 - (c.bordes[y] - z) / (2.0 * c.mezcla[y])
+    } else if y + 1 < c.alto && z < c.bordes[y + 1] + c.mezcla[y + 1] {
+        vecino = y + 1
+        t = 0.5 - (z - c.bordes[y + 1]) / (2.0 * c.mezcla[y + 1])
+    }
+    if vecino != y {
+        let (otra, p) = c.horizontal(vecino, x, fraccion(u))
+        luz = luz.mul(1.0 - t).add(otra.mul(t))
+        peso = peso * (1.0 - t) + p * t
+    }
+    let pdf = if c.total > 0.0 { peso / c.total } else { 1.0 / (4.0 * PI) }
+    Muestra { direccion: n, luz: luz.mul(c.fuerza), probabilidad: pdf }
+}
+
+pub fn Cielo.en(c: Cielo, direccion: motor.V3) -> motor.V3 fails { Falla } {
+    let m = c.consulta(direccion)?
+    m.luz
+}
+
+pub fn Cielo.probabilidad(c: Cielo, direccion: motor.V3) -> f64 fails { Falla } {
+    let m = c.consulta(direccion)?
+    m.probabilidad
+}
+
+/// Devuelve también la fracción que sobra dentro del intervalo elegido.
+priv fn buscar(tabla: Vec<f64>, inicio: u64, n: u64, u: f64) -> (u64, f64) {
+    let total = tabla[inicio + n]
+    let objetivo = u * total
+    let a = inicio
+    let b = inicio + n
+    while b > a + 1 {
+        let k = (a + b) / 2
+        if tabla[k] <= objetivo && tabla[k] < total { a = k } else { b = k }
+    }
+    let t = (objetivo - tabla[a]) / (tabla[b] - tabla[a])
+    // En el extremo exacto de una rampa la densidad puede ser cero.
+    (a - inicio, if t > 0.0 && t < 1.0 { t } else { 0.5f64 })
+}
+
+/// Invierte las dos rampas de la mezcla y el tramo plano que queda entre ellas.
+priv fn Cielo.altura(c: Cielo, y: u64, v: f64) -> f64 {
+    let arriba = c.bordes[y]
+    let abajo = c.bordes[y + 1]
+    let a = c.mezcla[y]
+    let b = c.mezcla[y + 1]
+    let paso = (arriba - abajo) * v
+    if paso < a { return arriba + a - 2.0 * std.f64.sqrt(paso * a) }
+    let falta = (arriba - abajo) * (1.0 - v)
+    if falta < b { return abajo - b + 2.0 * std.f64.sqrt(falta * b) }
+    arriba - paso
+}
+
+priv fn Cielo.mirar(c: Cielo, vuelta: f64, z: f64) -> Muestra fails { Falla } {
+    let angulo = (vuelta - 0.5 + c.giro) * 2.0 * PI
+    let radio = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+    c.consulta(motor.v3(radio * std.f64.cos(angulo), radio * std.f64.sin(angulo), z))?
+}
+
+/// Dos números uniformes en [0, 1). La mezcla reparte luz y probabilidad de la misma forma.
+pub fn Cielo.elegir(c: Cielo, u: f64, v: f64) -> Muestra fails { Falla } {
+    if !(u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) { fail Falla { por: "u y v van de 0 a menos de 1" } }
+    if c.total == 0.0 { return c.mirar(u, 1.0 - 2.0 * v)? }
+    let (y, fy) = buscar(c.filas, 0, c.alto, v)
+    let (x, fx) = buscar(c.columnas, y * (c.ancho + 1), c.ancho, u)
+    let delta = if fx < 0.5 { std.f64.sqrt(2.0 * fx) - 1.0 } else { 1.0 - std.f64.sqrt(2.0 - 2.0 * fx) }
+    let vuelta = (x.to_f64() + 0.5 + delta) / c.ancho.to_f64()
+    let muestra = c.mirar(vuelta, c.altura(y, fy))?
+    if muestra.probabilidad > 0.0 { return muestra }
+    // El redondeo al polo o al fin de una rampa puede caer en un vecino negro.
+    c.mirar((x.to_f64() + 0.5) / c.ancho.to_f64(), c.altura(y, 0.5))?
+}

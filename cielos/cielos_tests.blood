@@ -1,0 +1,145 @@
+namespace cielos_tests
+
+const PI: f64 = 3.141592653589793
+
+priv fn hdr(medida: str, datos: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.of_str("#?RADIANCE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n$medida\r\n")
+    b.append_copy(datos)
+    b
+}
+
+priv fn error(b: [u8]) -> str {
+    try { let _ = cielos.leer(b)?; "" } catch { f => f.por.clone() }
+}
+
+test "RGBE directo, giro en grados, fuerza y cierre de la vuelta" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let b = hdr("-Y 1 +X 2", [128u8, 0u8, 0u8, 129u8, 0u8, 128u8, 0u8, 130u8])
+        std.sys.Fs.write("dos.hdr", b)?
+        let c = cielos.abrir("dos.hdr")?
+        let rojo = c.en(motor.v3(0.0, -1.0, 0.0))?
+        assert rojo.x == 1.0 && rojo.y == 0.0
+        let a = c.en(motor.v3(-1.0, 0.00000001, 0.0))?
+        let z = c.en(motor.v3(-1.0, -0.00000001, 0.0))?
+        assert a.sub(z).len() < 0.000001 && std.f64.abs(a.x - 0.5) < 0.000001
+        let g = cielos.leer(b.view_of(), cielos.Opciones { giro: 90.0, fuerza: 3.0 })?
+        let luz = g.en(motor.v3(2.0, 0.0, 0.0))?
+        assert luz.x == 3.0 && luz.y == 0.0
+        let columnas = hdr("-X 2 +Y 1", [0u8, 128u8, 0u8, 130u8, 128u8, 0u8, 0u8, 129u8])
+        let otro = cielos.leer(columnas.view_of())?
+        assert otro.en(motor.v3(0.0, -1.0, 0.0))?.x == rojo.x
+    }
+}
+
+test "RLE viejo cuenta con dos bytes y el nuevo mezcla tramos y literales" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let viejo = hdr("-Y 1 +X 257", [128u8, 32u8, 0u8, 129u8, 1u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8])
+        let nuevo = hdr("-Y 1 +X 8", [
+            2u8, 2u8, 0u8, 8u8, 136u8, 128u8, 2u8, 32u8, 32u8, 134u8, 32u8, 136u8, 0u8, 136u8, 129u8
+        ])
+        for b in [viejo, nuevo] {
+            let c = cielos.leer(b.view_of(), cielos.Opciones { ancho_maximo: 1 })?
+            let p = c.en(motor.v3(1.0, 0.0, 0.0))?
+            assert p.x == 1.0 && p.y == 0.25 && p.z == 0.0
+            for i in 0..b.len() { assert error(b.view_of()[0..i]).len > 0 }
+        }
+    }
+}
+
+test "HDR rechaza medidas falsas, series fuera de línea y controles vacíos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for s in ["-Y 0 +X 1", "-Y 1 +X 16385", "-Y 8193 +X 1", "-Y 8192 +X 16384", "-Y 1 +Y 2", "-Y 1 +X 18446744073709551616"] {
+            let b = hdr(s, [])
+            assert error(b.view_of()).len > 0
+        }
+        let b = hdr("-Y 1 +X 8", [2u8, 2u8, 0u8, 8u8, 0u8])
+        assert error(b.view_of()).contains("RLE")
+        let d = hdr("-Y 1 +X 8", [2u8, 2u8, 0u8, 8u8, 137u8, 0u8])
+        assert error(d.view_of()).contains("RLE")
+        let v = hdr("-Y 1 +X 2", [128u8, 0u8, 0u8, 129u8, 1u8, 1u8, 1u8, 2u8])
+        assert error(v.view_of()).contains("repetición")
+        let xyz = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n")
+        assert error(xyz.view_of()).contains("xyze")
+    }
+}
+
+test "cielo negro uniforme y límites de las consultas" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let b = hdr("-Y 1 +X 1", [0u8, 0u8, 0u8, 0u8])
+        let c = cielos.leer(b.view_of())?
+        let m = c.elegir(0.25, 0.75)?
+        assert m.luz.len() == 0.0 && std.f64.abs(m.probabilidad * 4.0 * PI - 1.0) < 0.000001
+        assert std.f64.abs(m.direccion.z + 0.5) < 0.000001
+        let nan = std.f64.from_bits(0x7ff8000000000000u64)
+        assert try { let _ = c.en(motor.v3(nan, 0.0, 0.0))?; false } catch { _ => true }
+        assert try { let _ = c.probabilidad(motor.v3(0.0, 0.0, 0.0))?; false } catch { _ => true }
+        for t in [-0.1f64, 1.0f64, nan] {
+            assert try { let _ = c.elegir(t, 0.0)?; false } catch { _ => true }
+            assert try { let _ = c.elegir(0.0, t)?; false } catch { _ => true }
+        }
+        for o in [cielos.Opciones { ancho_maximo: 0 }, cielos.Opciones { fuerza: -1.0 }, cielos.Opciones { giro: nan }] {
+            assert try { let _ = cielos.leer(b.view_of(), o)?; false } catch { _ => true }
+        }
+    }
+}
+
+test "un sol entre dos celdas conserva su energía hasta un solo punto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let datos = std.Vec.filled<u8>(60, 0u8)
+        datos[8] = 128u8
+        datos[11] = 139u8
+        let b = hdr("-Y 3 +X 5", datos)
+        // La primera fila cubre un cuarto de la esfera. Una columna ocupa un quinto.
+        for ancho in [1u64, 2u64, 5u64] {
+            let c = cielos.leer(b.view_of(), cielos.Opciones { ancho_maximo: ancho })?
+            let m = c.elegir(0.37, 0.61)?
+            assert m.probabilidad > 0.0
+            assert c.elegir(0.0, 0.0)?.probabilidad > 0.0
+            assert c.elegir(1.0e-40, 1.0e-40)?.probabilidad > 0.0
+            assert std.f64.abs(m.luz.x / m.probabilidad / (4.0 * PI) - 51.2) < 0.0001
+            if ancho == 1 { assert std.f64.abs(m.luz.x - 51.2) < 0.0001 }
+        }
+    }
+}
+
+test "la densidad integra uno y la luz muestreada coincide con la suma por áreas" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let datos: Vec<u8> = []
+        let directa = motor.v3(0.0, 0.0, 0.0)
+        for y in 0..3u64 {
+            let area = if y == 1 { 0.1f64 } else { 0.05f64 }
+            for x in 0..5u64 {
+                let r = (128 + 16 * x).to_u8()
+                let g = (32 + 32 * y).to_u8()
+                let a = if x == 2 && y == 1 { 224u8 } else { 16u8 }
+                datos.push(r); datos.push(g); datos.push(a); datos.push(129u8)
+                directa = directa.add(motor.v3(r.to_f64(), g.to_f64(), a.to_f64()).mul(area / 128.0))
+            }
+        }
+        let b = hdr("-Y 3 +X 5", datos)
+        let c = cielos.leer(b.view_of(), cielos.Opciones { giro: -72.0, fuerza: 2.0 })?
+        let suma = motor.v3(0.0, 0.0, 0.0)
+        let integral = 0.0f64
+        let filas = 240u64
+        let columnas = 320u64
+        for j in 0..filas {
+            let v = (j.to_f64() + 0.5) / filas.to_f64()
+            let z = 1.0 - 2.0 * v
+            let radio = std.f64.sqrt(1.0 - z * z)
+            for i in 0..columnas {
+                let u = (i.to_f64() + 0.5) / columnas.to_f64()
+                let t = u * 2.0 * PI
+                let d = motor.v3(radio * std.f64.cos(t), radio * std.f64.sin(t), z)
+                integral += c.probabilidad(d)?
+                let m = c.elegir(u, v)?
+                assert m.probabilidad > 0.0
+                assert std.f64.abs(m.probabilidad - c.probabilidad(m.direccion)?) < 0.0000001
+                assert m.luz.sub(c.en(m.direccion)?).len() < 0.0000001
+                suma = suma.add(m.luz.mul(1.0 / m.probabilidad))
+            }
+        }
+        let n = (filas * columnas).to_f64()
+        assert std.f64.abs(integral * (4.0 * PI / n) - 1.0) < 0.0001
+        assert suma.mul(1.0 / (n * 4.0 * PI)).sub(directa.mul(2.0)).len() < 0.01
+    }
+}
