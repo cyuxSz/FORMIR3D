@@ -4,16 +4,34 @@ namespace pantalla
 @derive(Copy)
 priv struct Nivel { inicio: u64, ancho: u64, alto: u64 }
 
-struct Mapa { foto: u64, relieve: bool, niveles: Vec<Nivel> = [], puntos: Vec<trazo.dibujo.F3> = [] }
+/// Cada punto ocupa cuatro bytes, como en el archivo; `valor` dice cuánta luz o qué dirección es cada byte.
+struct Mapa { foto: u64, relieve: bool, niveles: Vec<Nivel> = [], puntos: Vec<u8> = [], valor: Vec<f64> = [] }
+
+@inline
+priv fn Mapa.punto(m: Mapa, i: u64) -> motor.V3 {
+    motor.v3(m.valor[m.puntos[i * 4].to_u64()], m.valor[m.puntos[i * 4 + 1].to_u64()], m.valor[m.puntos[i * 4 + 2].to_u64()])
+}
+
+/// Escalones de las tablas que van de luz a byte: suficientes para que ninguno se note ni en lo oscuro.
+const PASOS: u64 = 16384
+/// Cuánta luz cabe en un byte con la curva de las pantallas.
+fn a_byte(v: f64) -> u8 { ((if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8() }
+fn tabla_bytes() -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(PASOS)
+    for i in 0..PASOS { out.push(a_byte(i.to_f64() / (PASOS - 1).to_f64())) }
+    out
+}
+@inline
+fn escalon(v: f64) -> u64 { (v * (PASOS - 1).to_f64() + 0.5).to_u64() }
 
 fn amplio(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
 
 /// Cada punto del nivel nuevo cubre un rectángulo del anterior. Si el lado es impar,
 /// las dos celdas que comparten un punto se reparten su luz según el área.
-priv fn Mapa.reducir(mut m: Mapa, n: Nivel) {
+priv fn Mapa.reducir(mut m: Mapa, n: Nivel, bytes: Vec<u8>) {
     let a = std.num.max<u64>(1, n.ancho / 2)
     let b = std.num.max<u64>(1, n.alto / 2)
-    m.niveles.push(Nivel { inicio: m.puntos.len(), ancho: a, alto: b })
+    m.niveles.push(Nivel { inicio: m.puntos.len() / 4, ancho: a, alto: b })
     let peso = 1.0 / (n.ancho * n.alto).to_f64()
     for y in 0..b {
         let v = y * n.alto
@@ -24,10 +42,14 @@ priv fn Mapa.reducir(mut m: Mapa, n: Nivel) {
                 let dy = std.num.min<u64>((j + 1) * b, v + n.alto) - std.num.max<u64>(j * b, v)
                 for i in u / a..(u + n.ancho + a - 1) / a {
                     let dx = std.num.min<u64>((i + 1) * a, u + n.ancho) - std.num.max<u64>(i * a, u)
-                    suma = suma.add(amplio(m.puntos[n.inicio + j * n.ancho + i]).mul((dx * dy).to_f64()))
+                    suma = suma.add(m.punto(n.inicio + j * n.ancho + i).mul((dx * dy).to_f64()))
                 }
             }
-            m.puntos.push(trazo.dibujo.narrow(suma.mul(peso)))
+            let q = suma.mul(peso)
+            for v in [q.x, q.y, q.z] {
+                m.puntos.push(if m.relieve { std.f64.clamp((v + 1.0) * 127.5 + 0.5, 0.0, 255.0).to_u8() } else { bytes[escalon(std.f64.clamp(v, 0.0, 1.0))] })
+            }
+            m.puntos.push(255u8)
         }
     }
 }
@@ -43,15 +65,13 @@ fn Escena.mapa(e: Escena, ruta: str, relieve: bool, mut mapas: Vec<Mapa>) -> Opt
     let f = e.fotos[foto]
     let im = try { image.decode(f.bytes.view_of(), image.Caps { max_pixels: 16777216 })? } catch { _ => return .None }
     let n = Nivel { inicio: 0, ancho: im.w.to_u64(), alto: im.h.to_u64() }
-    let cuenta = n.ancho * n.alto
-    let m = Mapa { foto, relieve, niveles: [n], puntos: std.Vec.with_capacity<trazo.dibujo.F3>(cuenta * 4 / 3 + 1) }
-    let tabla: [f32; 256] = [0.0f32; 256]
-    for i in 0..256u64 { tabla[i] = if relieve { i.to_f32() / 127.5 - 1.0 } else { lineal(i.to_u32()).to_f32() } }
-    for i in 0..cuenta {
-        m.puntos.push(trazo.dibujo.f3(tabla[im.pixels[i * 4].to_u64()], tabla[im.pixels[i * 4 + 1].to_u64()], tabla[im.pixels[i * 4 + 2].to_u64()]))
-    }
+    let m = Mapa { foto, relieve, niveles: [n], puntos: move im.pixels }
+    // Los niveles chicos suman un tercio de la imagen, y algo más si es muy larga.
+    m.puntos.reserve(n.ancho * n.alto * 4 / 3 + (n.ancho + n.alto) * 4)
+    for i in 0..256u64 { m.valor.push(if relieve { i.to_f64() / 127.5 - 1.0 } else { lineal(i.to_u32()) }) }
+    let bytes = tabla_bytes()
     while n.ancho > 1 || n.alto > 1 {
-        m.reducir(n)
+        m.reducir(n, bytes)
         n = m.niveles[m.niveles.len() - 1]
     }
     mapas.push(m)
@@ -72,7 +92,7 @@ priv fn Mapa.en(m: Mapa, n: Nivel, u: f64, v: f64) -> motor.V3 {
     let (y, y1, fy) = celda(v, n.alto)
     let a = n.inicio + y * n.ancho
     let b = n.inicio + y1 * n.ancho
-    entre(entre(amplio(m.puntos[a + x]), amplio(m.puntos[a + x1]), fx), entre(amplio(m.puntos[b + x]), amplio(m.puntos[b + x1]), fx), fy)
+    entre(entre(m.punto(a + x), m.punto(a + x1), fx), entre(m.punto(b + x), m.punto(b + x1), fx), fy)
 }
 
 @derive(Copy)
@@ -98,7 +118,8 @@ fn Mapa.muestra(m: Mapa, a: Apoyo, h: trazo.dibujo.Hit) -> motor.V3 {
     let u = a.u.dot(h.weights)
     let v = a.v.dot(h.weights)
     let n = m.niveles[0]
-    let lado2 = std.f64.max(huella(a, h.dx, n), huella(a, h.dy, n))
+    // Un punto de la imagen mide `DOBLE` del dibujo.
+    let lado2 = std.f64.max(huella(a, h.dx, n), huella(a, h.dy, n)) * (DOBLE * DOBLE).to_f64()
     if lado2 <= 1.0 { return m.en(n, u, v) }
     let nivel = 0.5 * std.f64.log2(lado2)
     let ultimo = m.niveles.len() - 1
