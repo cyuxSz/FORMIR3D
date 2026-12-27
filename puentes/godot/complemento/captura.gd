@@ -37,7 +37,7 @@ static func tomar(ruta: String, arbol: SceneTree, dicho: PackedStringArray) -> S
 		aire.background_color = Color(0.86, 0.87, 0.89)
 		aire.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 		aire.ambient_light_color = Color.WHITE
-		aire.ambient_light_energy = 0.4
+		aire.ambient_light_energy = 0.12
 		camara.environment = aire
 	if raiz.find_children("*", "Light3D", true, false).is_empty():
 		var luz := DirectionalLight3D.new()

@@ -92,7 +92,7 @@ cat > "$J/mala.tscn" <<'P'
 script = ExtResource("1")
 P
 no "en pausa por un error" "jugar mala.tscn"; cat "$T/no.txt"
-grep -q "Aviso: aviso a propósito" "$T/no.txt"; grep -q "Error: .*falla.gd:5" "$T/no.txt"
+grep -q "Aviso: aviso a propósito (res://falla.gd:3)" "$T/no.txt"; grep -q "Error: .*falla.gd:5" "$T/no.txt"
 puente errores | grep -q "falla.gd:5"
 no "en pausa" "captura no.png"
 puente detener

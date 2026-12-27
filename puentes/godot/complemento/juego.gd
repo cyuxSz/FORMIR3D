@@ -7,7 +7,11 @@ class Oyente extends Logger:
 	var nuevos := PackedStringArray()
 
 	# Puede llegar desde cualquier hilo.
-	func _log_error(_funcion: String, archivo: String, linea: int, codigo: String, por: String, _avisar: bool, tipo: int, _rastros: Array[ScriptBacktrace]) -> void:
+	func _log_error(_funcion: String, archivo: String, linea: int, codigo: String, por: String, _avisar: bool, tipo: int, rastros: Array[ScriptBacktrace]) -> void:
+		# Un aviso puesto a mano nace dentro del motor; sirve más el renglón que lo pidió.
+		if not rastros.is_empty() and rastros[0].get_frame_count() > 0:
+			archivo = rastros[0].get_frame_file(0)
+			linea = rastros[0].get_frame_line(0)
 		var que := "Aviso" if tipo == ERROR_TYPE_WARNING else "Error"
 		candado.lock()
 		if nuevos.size() < 100:
