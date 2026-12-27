@@ -420,7 +420,7 @@ func ver(nombre: String, dicho: PackedStringArray) -> String:
 func listar(nodo: Node, nivel: int, lineas: PackedStringArray) -> void:
 	var s := "%s%s %s" % ["  ".repeat(nivel), nodo.name, "pieza" if nodo.has_meta(MARCA) else nodo.get_class()]
 	if nodo is Node3D and nodo.position != Vector3.ZERO:
-		s += " %.4g,%.4g,%.4g" % [nodo.position.x, nodo.position.y, nodo.position.z]
+		s += " %s,%s,%s" % [String.num(nodo.position.x, 3), String.num(nodo.position.y, 3), String.num(nodo.position.z, 3)]
 	lineas.append(s)
 	for h in nodo.get_children():
 		if h.owner == raiz() and not (nodo.has_meta(MARCA) and h.name == &"Modelo"):
