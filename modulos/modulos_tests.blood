@@ -1,0 +1,119 @@
+/// Instalar, encender y quitar con un disco en memoria.
+namespace modulos_tests
+
+priv fn empacar(archivos: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let z = zip.Archive.new()
+    for (ruta, texto) in archivos { z.put(ruta, std.bytes.of_str(texto).view_of(), .Deflated)? }
+    z.to_bytes()
+}
+
+/// Deja en `f` un módulo con este paquete y su lista.
+priv fn surtir(version: str, archivos: Vec<(str, str)>) needs { std.sys.Fs } fails { zip.Error, std.sys.IoError } {
+    let datos = empacar(archivos)?
+    let n = datos.len()
+    let huella = std.enc.hex_32(std.crypto.sha256(datos.view_of()))
+    std.sys.Fs.make_dir_all("f")?
+    std.sys.Fs.write("f/m.zip", datos)?
+    std.sys.Fs.write("f/lista.json", std.bytes.of_str("{\"lista\":1,\"modulos\":[{\"nombre\":\"cine\",\"version\":\"$version\",\"resumen\":\"Une tomas\",\"licencia\":\"MIT\",\"programa\":\"p\",\"paquetes\":[{\"sistema\":\"linux\",\"archivo\":\"m.zip\",\"bytes\":$n,\"sha256\":\"$huella\"}]}]}"))?
+}
+
+priv fn poner() -> modulos.Puesto needs { std.sys.Fs } fails { modulos.Falla } { modulos.instalar("i", "f", modulos.leer_lista("f")?[0], "linux")? }
+
+priv fn dice() -> str needs { std.sys.Fs } { try { let _ = poner()?; "" } catch { f => f.por.clone() } }
+
+test "instalar, apagar, actualizar y quitar" {
+    provide { std.sys.MemFs } {
+        surtir("1", [("p", "uno"), ("datos/a/b.txt", "hola")])?
+        assert modulos.hallar("i", "cine")?.is_none()
+        let p = poner()?
+        assert p.encendido && p.bytes == 7 && std.sys.Fs.read("i/cine/datos/a/b.txt")? == std.bytes.of_str("hola")
+        modulos.encender("i", "cine", false)?
+        // Actualizar no lo enciende, y lo que ya no trae el paquete se va.
+        surtir("2", [("p", "dos")])?
+        let q = poner()?
+        assert !q.encendido && q.version == "2" && std.sys.Fs.read("i/cine/p")? == std.bytes.of_str("dos") && !std.sys.Fs.exists("i/cine/datos")?
+        modulos.encender("i", "cine", true)?
+        let (bien, mal) = modulos.puestos("i")?
+        assert bien.len() == 1 && bien[0].encendido && mal.len() == 0
+        std.sys.Fs.make_dir_all("i/otro")?
+        std.sys.Fs.write("i/otro/suyo.txt", std.bytes.of_str("x"))?
+        modulos.quitar("i", "cine")?
+        assert !std.sys.Fs.exists("i/cine")? && std.sys.Fs.exists("i/otro/suyo.txt")?
+        // Uno sin ficha se ve como roto y se puede quitar.
+        let (_, rotos) = modulos.puestos("i")?
+        assert rotos.len() == 1 && rotos[0].nombre == "otro"
+        modulos.quitar("i", "otro")?
+        assert !std.sys.Fs.exists("i/otro")?
+    }
+}
+
+test "un paquete que no es el de la lista no toca lo instalado" {
+    provide { std.sys.MemFs } {
+        surtir("1", [("p", "uno")])?
+        let _ = poner()?
+        surtir("2", [("p", "dos")])?
+        let datos = std.sys.Fs.read("f/m.zip")?
+        let otro = datos.clone()
+        otro[40] = otro[40] ^ 1u8
+        std.sys.Fs.write("f/m.zip", otro)?
+        assert std.text.contains(dice(), "huella")
+        datos.push(0u8)
+        std.sys.Fs.write("f/m.zip", datos)?
+        assert std.text.contains(dice(), "tamaño")
+        std.sys.Fs.remove("f/m.zip")?
+        assert std.text.contains(dice(), "no existe")
+        surtir("2", [("q", "dos")])?
+        assert std.text.contains(dice(), "le falta su programa")
+        assert std.sys.Fs.read("i/cine/p")? == std.bytes.of_str("uno") && !std.sys.Fs.exists("i/.nuevo-cine")?
+    }
+}
+
+test "una ruta que sale de la carpeta no se instala" {
+    provide { std.sys.MemFs } {
+        for ruta in ["../fuera", "a/../../fuera", "/fuera", "C:/fuera", "a\\fuera", "a//b", "con", "a/NUL.txt", "fin.", "fin ", "a:b", "modulo.json", "P"] {
+            surtir("1", [("p", "uno"), (ruta.clone(), "x")])?
+            let por = dice()
+            assert std.text.contains(por, "no se puede instalar") || std.text.contains(por, "dos veces") || std.text.contains(por, "dañado")
+            assert !std.sys.Fs.exists("i/cine")? && !std.sys.Fs.exists("fuera")? && !std.sys.Fs.exists("i/fuera")?
+        }
+        for nombre in ["..", "a/b", "Cine", "con", "com1", "", ".turno", "-a"] {
+            assert !modulos.nombre_bueno(nombre)
+            assert try { modulos.quitar("i", nombre)?; false } catch { _ => true }
+        }
+    }
+}
+
+test "si un cambio se cortó, el siguiente parte de lo que había" {
+    provide { std.sys.MemFs } {
+        surtir("1", [("p", "uno")])?
+        let _ = poner()?
+        modulos.encender("i", "cine", false)?
+        std.sys.Fs.rename("i/cine", "i/.viejo-cine")?
+        std.sys.Fs.make_dir_all("i/.nuevo-cine")?
+        std.sys.Fs.write("i/.nuevo-cine/p", std.bytes.of_str("a medias"))?
+        surtir("2", [("p", "dos")])?
+        let p = poner()?
+        assert !p.encendido && std.sys.Fs.read("i/cine/p")? == std.bytes.of_str("dos")
+        assert !std.sys.Fs.exists("i/.viejo-cine")? && !std.sys.Fs.exists("i/.nuevo-cine")?
+    }
+}
+
+test "la lista mal escrita lo dice" {
+    provide { std.sys.MemFs } {
+        surtir("1", [("p", "uno")])?
+        let bien = std.text.from_utf8_lossy(std.sys.Fs.read("f/lista.json")?.view_of())
+        for (de, a, por) in [
+            ("\"lista\":1", "\"lista\":2", "otra versión"),
+            ("\"cine\"", "\"../cine\"", "no sirve de nombre"),
+            ("\"MIT\"", "\" \"", "le falta licencia"),
+            ("\"p\"", "\"../p\"", "ruta válida"),
+            ("\"m.zip\"", "\"../m.zip\"", "tiene mal"),
+            ("\"resumen\"", "\"resumne\"", "no se entiende"),
+        ] {
+            std.sys.Fs.write("f/lista.json", std.bytes.of_str(std.text.replace(bien, de, a)))?
+            assert std.text.contains(dice(), por)
+        }
+        std.sys.Fs.write("f/lista.json", std.bytes.of_str(bien))?
+        assert std.text.contains(try { let _ = modulos.instalar("i", "f", modulos.leer_lista("f")?[0], "macos")?; "" } catch { f => f.por.clone() }, "para este sistema")
+    }
+}
