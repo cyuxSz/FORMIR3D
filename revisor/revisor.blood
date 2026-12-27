@@ -1,112 +1,417 @@
 namespace revisor
 
-priv const MAX_CUADROS: u64 = 1000000
-priv const MAX_BYTES: u64 = 67108864
-priv const MAX_PIXELES: u64 = 16777216
-
 pub struct Opciones {
-    pub cps: f64 = 30.0
-    pub cortes: Vec<u64> = []
-    pub cuadros: u64 = 0
+    pub cps: f64 = 30.0,
+    pub cortes: Vec<u64> = [],
+    pub cuadros: u64 = 0,
 }
 
 pub struct Informe { pub codigo: u8, pub texto: str }
 
+priv const FALTA: u64 = 0
+priv const ERROR_LECTURA: u64 = 1
+priv const TAMANO: u64 = 2
+priv const REPETIDO: u64 = 3
+priv const DESTELLO: u64 = 4
+priv const SALTO: u64 = 5
+priv const RITMO: u64 = 6
+priv const NEGRO: u64 = 7
+priv const TOPE: u64 = 8
+priv const CHISPAS: u64 = 9
+priv const GRANO: u64 = 10
+
+priv struct Aviso { tipo: u64, inicio: u64, fin: u64, valor: u64 }
+
+priv struct Lista {
+    avisos: Vec<Aviso> = [],
+    total: u64 = 0,
+    activos: [u64; 11] = [0; 11],
+    leidos: u64 = 0,
+}
+
+priv fn registrar(mut lista: Lista, i: u64, marcas: [u64; 11]) {
+    for t in 0u64..11u64 {
+        let v = marcas[t]
+        if v == 0 {
+            lista.activos[t] = 0
+        } else if lista.activos[t] == 0 {
+            lista.total += 1
+            lista.activos[t] = lista.total
+            if lista.total <= 20 {
+                lista.avisos.push(Aviso { tipo: t, inicio: i, fin: i, valor: v })
+            }
+        } else if lista.activos[t] <= 20 {
+            let j = lista.activos[t] - 1
+            let mayor = std.num.max(lista.avisos[j].valor, v)
+            lista.avisos[j].fin = i
+            lista.avisos[j].valor = mayor
+        }
+    }
+}
+
+priv fn detalle(t: u64, v: u64) -> str {
+    if t == FALTA { return "falta" }
+    if t == ERROR_LECTURA { return "no se pudo leer" }
+    if t == TAMANO { return "tamaño distinto, ${v / 100000000} × ${v % 100000000}" }
+    if t == REPETIDO { return "repetido" }
+    if t == DESTELLO { return "destello en $v %" }
+    if t == SALTO { return "salto en $v %" }
+    if t == RITMO { return "ritmo irregular, paso al $v %" }
+    if t == NEGRO { return "casi negro en $v %" }
+    if t == TOPE { return "blanco o color al tope en $v %" }
+    if t == CHISPAS { return "chispas, $v puntos" }
+    "grano en $v % de las muestras"
+}
+
+priv fn informe(lista: Lista, cps: f64) -> Informe {
+    let texto: str = ""
+    for a in lista.avisos {
+        let ms = (a.inicio.to_f64() * 1000.0f64 / cps + 0.5f64).to_u64()
+        let parte = std.text.show(1000u64 + ms % 1000)
+        texto.push("Cuadro ${a.inicio}")
+        if a.fin != a.inicio { texto.push("–${a.fin}") }
+        texto.push(" (${ms / 1000}.${parte[1..4]} s) ${detalle(a.tipo, a.valor)}\n")
+    }
+    if lista.total > 20 { texto.push("Quedan ${lista.total - 20} avisos.\n") }
+    texto.push("Cuadros revisados: ${lista.leidos}. Avisos: ${lista.total}.")
+    Informe { codigo: if lista.total == 0 { 0 } else { 1 }, texto }
+}
+
 priv fn nombre(i: u64) -> str {
-    let n = "$i"
-    while n.len() < 4 { n = "0$n" }
-    "cuadro-$n.png"
+    let cifras = std.text.show(i)
+    let ceros = "0000"
+    let n = std.num.min(4u64, cifras.len())
+    "cuadro-${ceros[n..4]}${cifras}.png"
 }
 
-priv fn numero(archivo: str) -> Option<u64> {
-    let resto = std.text.strip_prefix(archivo, "cuadro-") ?? return .None
-    let cifras = std.text.strip_suffix(resto, ".png") ?? return .None
-    let i = std.text.parse_u64(cifras) ?? return .None
-    if nombre(i) == archivo { .Some(i) } else { .None }
-}
-
-priv fn buscar(carpeta: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entradas = std.sys.Fs.list(carpeta)?
-    let indices: Vec<u64> = []
-    for e in entradas {
-        if numero(e.name) is .Some(i) { indices.push(i) }
+priv fn numero(s: str) -> u64 {
+    if s.len() < 15 || !s.starts_with("cuadro-") || !s.ends_with(".png") { return 1000001 }
+    if s.len() > 15 && s.byte(7) == 48 { return 1000001 }
+    let n: u64 = 0
+    for i in 7u64..(s.len() - 4) {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return 1000001 }
+        n = std.num.min(1000000u64, n * 10 + c.to_u64() - 48)
     }
-    std.slice.sort_u64(mut indices.view_of_mut())
-    indices
+    n
 }
 
-priv fn leer(ruta: str) -> Cuadro needs { std.sys.Fs } {
-    try {
-        let bytes = std.sys.Fs.read_regular_bounded(ruta, MAX_BYTES)?
-        Cuadro { archivo: std.bytes.Bytes.into_vec(move bytes) }
-    } catch {
-        std.sys.IoError { kind, .. } => Cuadro { datos: Datos { estado: if kind is .NotFound { .Falta } else { .Lectura } } }
+priv fn directorio(ruta: str) -> bool needs { std.sys.Fs } {
+    if ruta.is_empty() { return false }
+    for i in 0u64..=ruta.len() {
+        if i < ruta.len() && ruta.byte(i) != 47 && ruta.byte(i) != 92 { continue }
+        if i == 0 || ruta.byte(i - 1) == 47 || ruta.byte(i - 1) == 92 { continue }
+        if i == 2 && ruta.byte(1) == 58 { continue }
+        let .Ok(st) = try std.sys.Fs.lstat(ruta[0..i]) else { return false }
+        if st.kind != std.sys.FileKind.Dir { return false }
     }
+    let .Ok(st) = try std.sys.Fs.lstat(ruta) else { return false }
+    st.kind == std.sys.FileKind.Dir
 }
 
-priv fn abrir(mut f: Cuadro) {
-    if f.datos.estado != .Ok { return }
-    let img = image.png_decode(f.archivo, image.Caps { max_pixels: MAX_PIXELES }, .Libpng) ?? {
-        f.datos.estado = .Danado
-        return
-    }
-    f.archivo = []
-    f.w = img.w.to_u64()
-    f.h = img.h.to_u64()
-    f.pixels = move img.pixels
-    medir(mut f)
-}
-
-// Se descodifican hasta cuatro a la vez. La comparación siempre sigue el orden de los cuadros.
-priv fn recorrer(carpeta: str, indices: Vec<u64>, total: u64, cortes: Vec<u64>) -> Vec<Datos> needs { std.sys.Fs, std.tasks.Tasks } {
-    let s = Secuencia { filas: std.Vec.with_capacity<Datos>(total) }
-    let corte: u64 = 0
-    let inicio: u64 = 0
-    while inicio < indices.len() && indices[inicio] < total {
-        let grupo: Vec<Cuadro> = []
-        let fin = inicio
-        while fin < indices.len() && fin < inicio+4 && indices[fin] < total {
-            grupo.push(leer("$carpeta/${nombre(indices[fin])}"))
-            fin += 1
+priv fn inventario(ruta: str, mut presentes: Vec<u8>) -> u64 needs { std.sys.Fs } {
+    let .Ok(dir) = try std.sys.Fs.list_lossless(ruta) else { return 1000002 }
+    let n: u64 = 0
+    for e in dir.entries {
+        let i = numero(e.name)
+        if i <= 1000000 {
+            n = std.num.max(n, i + 1)
+            if i < 1000000 { presentes[i] = if e.kind == std.sys.FileKind.File { 1 } else { 2 } }
         }
-        std.tasks.par_for_chunks_mut<Cuadro>(mut grupo.view_of_mut(), 1, |_: u64, mut parte: [Cuadro]| -> () {
-            abrir(mut parte[0])
-        })
-        for j in inicio..fin {
-            let i = indices[j]
-            while s.filas.len() < i { s.filas.push(Datos { estado: .Falta }) }
-            while corte < cortes.len() && cortes[corte] < i { corte += 1 }
-            let nueva = corte < cortes.len() && cortes[corte] == i
-            let f = std.mem.replace(mut grupo[j-inicio], Cuadro {})
-            agregar(mut s, move f, nueva)
-        }
-        inicio = fin
     }
-    while s.filas.len() < total { s.filas.push(Datos { estado: .Falta }) }
-    move s.filas
+    n
+}
+
+priv struct Cuadro { w: u64, h: u64, datos: Vec<u8> }
+
+priv fn bloques_validos(d: [u8]) -> bool {
+    let i: u64 = 8
+    while i + 12 <= d.len() {
+        let n = std.bytes.load_u32_be(d, i).to_u64()
+        let tipo = std.bytes.load_u32_be(d, i + 4)
+        let fin = i + 8 + n
+        if fin + 4 > d.len() { return false }
+        if i == 8 && (tipo != 0x49484452u32 || n != 13) { return false }
+        if std.hash.crc32(d[(i + 4)..fin]) != std.bytes.load_u32_be(d, fin) { return false }
+        if tipo == 0x49454E44u32 { return n == 0 && fin + 4 == d.len() }
+        i = fin + 4
+    }
+    false
+}
+
+priv fn leer(ruta: str) -> Option<Cuadro> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow(ruta, 67108864) else { return .None }
+    let d = std.bytes.Bytes.into_vec(move b)
+    if d.len() < 33 || d[0] != 137 || d[1] != 80 || d[2] != 78 || d[3] != 71 ||
+        d[4] != 13 || d[5] != 10 || d[6] != 26 || d[7] != 10 { return .None }
+    let ancho = std.bytes.load_u32_be(d.view_of(), 16).to_u64()
+    let alto = std.bytes.load_u32_be(d.view_of(), 20).to_u64()
+    if ancho == 0 || alto == 0 || ancho > 16777216 / alto || !bloques_validos(d.view_of()) { return .None }
+    let .Ok(im) = try image.decode(d, image.Caps { max_pixels: 16777216 }) else { return .None }
+    let w = im.w.to_i64().to_u64()
+    let h = im.h.to_i64().to_u64()
+    if w != ancho || h != alto || im.pixels.len() != 4 * w * h { return .None }
+    let datos = std.mem.take(mut im.pixels)
+    .Some(Cuadro { w, h, datos })
+}
+
+priv fn porcentaje(x: u64, n: u64) -> u64 {
+    (100 * x + n - 1) / n
+}
+
+priv fn distancia(a: u8, b: u8) -> u64 {
+    (a.to_i32() - b.to_i32()).abs().to_u64()
+}
+
+@derive(Copy)
+priv struct Paso {
+    fuerza: u64 = 0,
+    area: u64 = 0,
+    cambiados: u64 = 0,
+    especial: bool = false,
+}
+
+priv struct Toma {
+    antes: Vec<u8> = [],
+    ultimo: Vec<u8> = [],
+    previo: Paso = Paso {},
+    paso: Paso = Paso {},
+    marcas: [u64; 11] = [0; 11],
+    indice: u64 = 0,
+    brillos: u64 = 0,
+    anteriores: u64 = 0,
+}
+
+priv fn cerca(d: [u8], x: u64, y: u64, w: u64, h: u64, radio: u64, nivel: u8) -> bool {
+    let x0 = x - std.num.min(x, radio)
+    let y0 = y - std.num.min(y, radio)
+    for fila in y0..std.num.min(h, y + radio + 1) {
+        for col in x0..std.num.min(w, x + radio + 1) {
+            if d[4 * (fila * w + col) + 3] >= nivel { return true }
+        }
+    }
+    false
+}
+
+priv fn chispa(a: [u8], b: [u8], c: [u8], i: u64, w: u64, h: u64) -> bool {
+    let x = i % w
+    let y = i / w
+    if cerca(a, x, y, w, h, 5, 190) || cerca(c, x, y, w, h, 5, 190) { return false }
+    for fila in (y - std.num.min(y, 1u64))..std.num.min(h, y + 2) {
+        for col in (x - std.num.min(x, 1u64))..std.num.min(w, x + 2) {
+            let j = fila * w + col
+            if i != j && b[4 * j + 3] >= 175 { return false }
+        }
+    }
+    true
+}
+
+// La cuarta componente guarda la luz una vez aplicada la transparencia.
+priv fn preparar(mut c: Vec<u8>, b: [u8], mut marcas: [u64; 11]) -> u64 {
+    let n = c.len() / 4
+    let luces: u64 = 0
+    let negros: u64 = 0
+    let topes: u64 = 0
+    let igual = b.len() == c.len()
+    for i in 0u64..n {
+        let j = 4 * i
+        let alfa = c[j + 3].to_u32()
+        let r = c[j].to_u32()
+        let g = c[j + 1].to_u32()
+        let z = c[j + 2].to_u32()
+        if alfa != 255 {
+            r = (r * alfa + 127) / 255
+            g = (g * alfa + 127) / 255
+            z = (z * alfa + 127) / 255
+            c[j] = r.to_u8()
+            c[j + 1] = g.to_u8()
+            c[j + 2] = z.to_u8()
+        }
+        c[j + 3] = ((54 * r + 183 * g + 19 * z + 128) / 256).to_u8()
+        if c[j + 3] >= 220 { luces += 1 }
+        if r <= 4 && g <= 4 && z <= 4 { negros += 1 }
+        if r == 255 || g == 255 || z == 255 { topes += 1 }
+        if igual && (b[j] != c[j] || b[j + 1] != c[j + 1] || b[j + 2] != c[j + 2]) { igual = false }
+    }
+    if igual { marcas[REPETIDO] = 1 }
+    if negros * 5 >= n * 2 { marcas[NEGRO] = porcentaje(negros, n) }
+    if topes * 10 >= n { marcas[TOPE] = porcentaje(topes, n) }
+    luces
+}
+
+// Un extremo entre vecinos próximos, sin borde fuerte ni patrón de dos píxeles.
+priv fn irregular(d: [u8], k: u64, fila: u64) -> bool {
+    let v = d[k]
+    let izq = d[k - 4]
+    let der = d[k + 4]
+    let arriba = d[k - fila]
+    let abajo = d[k + fila]
+    let lo = std.num.min(std.num.min(izq, der), std.num.min(arriba, abajo))
+    let hi = std.num.max(std.num.max(izq, der), std.num.max(arriba, abajo))
+    if v >= lo && v <= hi { return false }
+    if distancia(v, lo) > 52 || distancia(v, hi) > 52 { return false }
+    let suma = izq.to_i32() + der.to_i32() + arriba.to_i32() + abajo.to_i32()
+    (4 * v.to_i32() - suma).abs() >= 32 && distancia(v, d[k + 8]) >= 4 &&
+        distancia(v, d[k + fila * 2]) >= 4
+}
+
+priv fn medir(mut toma: Toma, c: [u8], w: u64, h: u64, luces: u64, mut marcas: [u64; 11]) -> Paso {
+    let a = toma.antes.view_of()
+    let b = toma.ultimo.view_of()
+    let n = w * h
+    let paso: u64 = if n <= 262144 { 1 } else if w % 7 == 0 { 5 } else { 7 }
+    let muestras: u64 = 0
+    let ruido: u64 = 0
+    let energia: u64 = 0
+    let cambios: u64 = 0
+    let vuelve: u64 = 0
+    let claros: u64 = 0
+    let oscuros: u64 = 0
+    let puntos: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let k = i * 4 + 3
+        muestras += 1
+        if i >= w && i + 2 * w < n && i % w > 0 && i % w + 2 < w && irregular(c, k, 4 * w) {
+            ruido += 1
+        }
+        if b.len() > 0 {
+            let dif = distancia(b[k], c[k])
+            let color = std.num.max(distancia(b[k - 3], c[k - 3]), std.num.max(distancia(b[k - 2], c[k - 2]), distancia(b[k - 1], c[k - 1])))
+            energia += color
+            if color >= 32 { cambios += 1 }
+            if a.len() > 0 {
+                let fondo = distancia(a[k], c[k])
+                if fondo <= 4 && distancia(a[k - 3], c[k - 3]) <= 6 &&
+                    distancia(a[k - 2], c[k - 2]) <= 6 && distancia(a[k - 1], c[k - 1]) <= 6 {
+                    if color >= 32 { vuelve += 1 }
+                    if dif >= 5 && dif <= 31 && distancia(b[k], a[k]) >= 5 {
+                        if b[k] > c[k] { claros += 1 } else { oscuros += 1 }
+                    }
+                }
+            }
+        }
+        i += paso
+    }
+    if ruido * 100 >= muestras * 9 { marcas[GRANO] = porcentaje(ruido, muestras) }
+    let p = Paso { fuerza: energia * 10000 / muestras, area: porcentaje(cambios, muestras), cambiados: cambios }
+    if a.len() > 0 && !toma.paso.especial {
+        let luz = std.num.max(claros, oscuros)
+        if toma.brillos > toma.anteriores && toma.brillos > luces && cambios * 10 <= muestras {
+            for j in 0u64..n {
+                let k = j * 4 + 3
+                if b[k] >= 220 && c[k] <= 150 && a[k] <= 150 && chispa(a, b, c, j, w, h) { puntos += 1 }
+            }
+        }
+        if luz * 12 >= muestras && luz >= 3 * std.num.min(claros, oscuros) {
+            toma.marcas[DESTELLO] = porcentaje(luz, muestras)
+            p.especial = true
+        } else if puntos > 0 {
+            toma.marcas[CHISPAS] = puntos
+            p.especial = true
+        } else if vuelve >= 2 && vuelve * 500 >= muestras &&
+            vuelve * 4 >= cambios * 3 && vuelve * 4 >= 3 * toma.paso.cambiados {
+            toma.marcas[SALTO] = porcentaje(vuelve, muestras)
+            p.especial = true
+        }
+        if p.especial { toma.paso.especial = true }
+    }
+    p
+}
+
+priv fn cerrar_paso(mut t: Toma, siguiente: Paso, hay_siguiente: bool, mut lista: Lista) {
+    if t.ultimo.is_empty() { return }
+    let p = t.paso
+    let izq = t.previo.fuerza
+    let der = siguiente.fuerza
+    let grande = std.num.max(izq, der)
+    let chico = std.num.min(izq, der)
+    if !p.especial && !t.antes.is_empty() {
+        if p.area >= 55 && p.fuerza >= 250000 && p.fuerza > 2 * grande {
+            t.marcas[SALTO] = p.area
+        } else if hay_siguiente && !t.previo.especial && !siguiente.especial &&
+            chico >= 500 && grande * 10 <= chico * 13 && p.fuerza * 10 >= grande * 16 {
+            t.marcas[RITMO] = 200 * p.fuerza / (izq + der)
+        }
+    }
+    registrar(mut lista, t.indice, t.marcas)
+}
+
+priv fn agregar(mut t: Toma, move entrada: Cuadro, i: u64, mut lista: Lista) {
+    let im = move entrada
+    let marcas: [u64; 11] = [0; 11]
+    let luces = preparar(mut im.datos, t.ultimo.view_of(), mut marcas)
+    let p = medir(mut t, im.datos.view_of(), im.w, im.h, luces, mut marcas)
+    cerrar_paso(mut t, p, true, mut lista)
+    let datos = std.mem.take(mut im.datos)
+    let anterior = std.mem.replace(mut t.ultimo, move datos)
+    t.antes = move anterior
+    t.anteriores = t.brillos
+    t.brillos = luces
+    t.previo = t.paso
+    t.paso = p
+    t.indice = i
+    t.marcas = marcas
+    lista.leidos += 1
+}
+
+priv fn interrumpir(mut t: Toma, mut lista: Lista) {
+    cerrar_paso(mut t, Paso {}, false, mut lista)
+    t = Toma {}
+}
+
+priv fn fallo(codigo: u8, motivo: str) -> Informe {
+    Informe { codigo, texto: "$motivo\nCuadros revisados: 0. Avisos: 1." }
 }
 
 pub fn revisar(carpeta: str, o: Opciones) -> Informe needs { std.sys.Fs, std.tasks.Tasks } {
-    if !std.f64.is_finite(o.cps) || o.cps < 0.01 || o.cps > 1000.0 {
-        return Informe { codigo: 2, texto: "--cps debe estar entre 0.01 y 1000" }
+    if !(o.cps >= 0.01f64 && o.cps <= 1000.0f64) || o.cuadros > 1000000 {
+        return fallo(2, "Velocidad o cantidad de cuadros inválida.")
     }
-    if o.cuadros > MAX_CUADROS { return Informe { codigo: 2, texto: "--cuadros admite hasta $MAX_CUADROS cuadros" } }
-    let anterior: u64 = 0
-    for i in o.cortes {
-        if i <= anterior || (o.cuadros > 0 && i >= o.cuadros) {
-            return Informe { codigo: 2, texto: "Los cortes deben ir en orden creciente, después del cuadro 0 y dentro del video" }
+    let ultimo: u64 = 0
+    for corte in o.cortes {
+        if corte <= ultimo || corte >= 1000000 || (o.cuadros != 0 && corte >= o.cuadros) {
+            return fallo(2, "Corte inválido en el cuadro $corte.")
         }
-        anterior = i
+        ultimo = corte
     }
-    let indices = buscar(carpeta) ?? return Informe { codigo: 1, texto: "$carpeta: no se puede leer la carpeta" }
-    if indices.len() == 0 { return Informe { codigo: 1, texto: "$carpeta: no hay cuadros como cuadro-0000.png" } }
-    let total = o.cuadros
-    if total == 0 {
-        let ultimo = indices[indices.len()-1]
-        if ultimo >= MAX_CUADROS { return Informe { codigo: 1, texto: "$carpeta: el video supera los $MAX_CUADROS cuadros" } }
-        total = ultimo+1
+    if !directorio(carpeta) { return fallo(1, "No se pudo abrir la carpeta.") }
+    let presentes = Vec.filled<u8>(1000000, 0)
+    let encontrados = inventario(carpeta, mut presentes)
+    if encontrados == 1000002 { return fallo(1, "No se pudo leer la carpeta.") }
+    let n = if o.cuadros == 0 { encontrados } else { o.cuadros }
+    if ultimo > 0 && ultimo >= n { return fallo(2, "Corte fuera de la secuencia.") }
+    if n == 0 { return fallo(1, "No hay cuadros.") }
+    if n > 1000000 { return fallo(1, "La secuencia supera un millón de cuadros.") }
+    let lista = Lista {}
+    let toma = Toma {}
+    let corte: u64 = 0
+    let ancho: u64 = 0
+    let alto: u64 = 0
+    for i in 0u64..n {
+        if corte < o.cortes.len() && o.cortes[corte] == i {
+            interrumpir(mut toma, mut lista)
+            lista.activos = [0; 11]
+            corte += 1
+        }
+        let marcas: [u64; 11] = [0; 11]
+        if presentes[i] == 0 {
+            marcas[FALTA] = 1
+        } else if presentes[i] != 1 {
+            marcas[ERROR_LECTURA] = 1
+        } else if leer(std.path.join(carpeta, nombre(i))) is .Some(im) {
+            if ancho == 0 { ancho = im.w; alto = im.h }
+            if ancho == im.w && alto == im.h {
+                agregar(mut toma, move im, i, mut lista)
+                continue
+            }
+            marcas[TAMANO] = im.w * 100000000 + im.h
+        } else {
+            marcas[ERROR_LECTURA] = 1
+        }
+        interrumpir(mut toma, mut lista)
+        registrar(mut lista, i, marcas)
     }
-    if anterior >= total { return Informe { codigo: 2, texto: "El corte $anterior queda fuera del video" } }
-    let filas = recorrer(carpeta, indices, total, o.cortes)
-    informar(filas, o.cps)
+    interrumpir(mut toma, mut lista)
+    informe(lista, o.cps)
 }
