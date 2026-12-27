@@ -106,7 +106,7 @@ func responder(texto: String) -> Dictionary:
 	var dada := str(pedido.get("clave", ""))
 	if not Crypto.new().constant_time_compare(clave.to_utf8_buffer(), dada.to_utf8_buffer()):
 		return {"bien": false, "texto": "la clave no es la de esta sesión"}
-	if pedido.get("puente") != VERSION or not pedido.get("ordenes") is Array:
+	if pedido.get("puente") != VERSION or not pedido.get("ordenes") is Array or not pedido.ordenes.all(completa):
 		return {"bien": false, "texto": "el complemento es de otra versión"}
 	var dicho := PackedStringArray()
 	var falla: String = await cumplir(pedido.ordenes, dicho)
@@ -115,12 +115,20 @@ func responder(texto: String) -> Dictionary:
 	return {"bien": falla == "", "texto": "\n".join(dicho).left(TEXTO_MAX)}
 
 
+func completa(o: Variant) -> bool:
+	return o is Dictionary and o.get("que") is String and o.get("nombre") is String and o.get("dato") is String and o.get("valores") is Array \
+		and o.valores.all(func(v): return v is Dictionary and v.get("nombre") is String and v.get("valor") is String)
+
+
+## Un error de GDScript corta la función y devuelve «», como si hubiera salido bien. Por eso cada orden debe además dejar su resultado.
 ## Los cambios seguidos son un solo paso; lo demás se hace en su orden. Devuelve qué falló, o nada.
 func cumplir(ordenes: Array, dicho: PackedStringArray) -> String:
 	# Importar tarda varios cuadros: se hace antes de tocar la escena.
 	for o in ordenes:
 		if o.que == "pieza":
 			var falla: String = await obra.traer(o)
+			if falla == "" and not ResourceLoader.exists(o.get("escena", "")):
+				falla = fallo_propio(o)
 			if falla != "":
 				return falla
 	var i := 0
@@ -131,14 +139,24 @@ func cumplir(ordenes: Array, dicho: PackedStringArray) -> String:
 				grupo.append(ordenes[i])
 				i += 1
 			var falla := obra.cambiar(grupo, dicho)
+			if obra.a_medias:
+				obra.revertir()
+				falla = fallo_propio(grupo[0])
 			if falla != "":
 				return falla + ". No entró ninguno de esos cambios"
 			continue
+		var antes := dicho.size()
 		var falla: String = await hacer(ordenes[i], dicho)
+		if falla == "" and dicho.size() == antes:
+			falla = fallo_propio(ordenes[i])
 		if falla != "":
 			return falla
 		i += 1
 	return ""
+
+
+func fallo_propio(o: Dictionary) -> String:
+	return "el complemento falló al cumplir «%s»; la salida de Godot dice por qué" % o.que
 
 
 func hacer(o: Dictionary, dicho: PackedStringArray) -> String:
