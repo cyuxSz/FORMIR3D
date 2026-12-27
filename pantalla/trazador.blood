@@ -1,0 +1,461 @@
+/// La luz de una toma terminada: caminos que salen de la cámara, rebotan en la escena y llegan a las lámparas o al entorno.
+/// De ahí salen las sombras suaves, el color que rebota, la oscuridad de los contactos y los reflejos. No hay un truco para cada cosa.
+namespace pantalla
+
+/// Dónde quedó una pieza: sus ejes y su origen.
+@derive(Copy)
+struct Marco { x: motor.V3, y: motor.V3, z: motor.V3, o: motor.V3 }
+fn Marco.de(l: escena.Lugar) -> Marco { Marco { x: l.girar(motor.v3(1.0, 0.0, 0.0)), y: l.girar(motor.v3(0.0, 1.0, 0.0)), z: l.girar(motor.v3(0.0, 0.0, 1.0)), o: l.punto(motor.v3(0.0, 0.0, 0.0)) } }
+@inline
+fn Marco.gira(m: Marco, v: motor.V3) -> motor.V3 { m.x.mul(v.x).add(m.y.mul(v.y)).add(m.z.mul(v.z)) }
+@inline
+fn Marco.vuelve(m: Marco, v: motor.V3) -> motor.V3 { motor.v3(v.dot(m.x), v.dot(m.y), v.dot(m.z)) }
+
+/// Una lámpara con tamaño: mientras más grande, más suave su sombra. Con `cono` solo alumbra hacia `hacia`.
+@derive(Copy)
+struct Bombilla { sol: bool, lugar: motor.V3, hacia: motor.V3, tono: motor.V3, radio: f64, dentro: f64 = -2.0, fuera: f64 = -3.0 }
+
+/// Un astro con aire: su borde brilla del lado del sol.
+@derive(Copy)
+struct Aire { pieza: u64, centro: motor.V3, radio: f64, grueso: f64 }
+
+@derive(Copy)
+struct Pintada { base: Toque, luz: motor.V3, materia: Hecha }
+
+@derive(Copy)
+struct Claro { hacia: motor.V3, lejos: f64, cerca: f64, tono: motor.V3 }
+
+/// El entorno ya en números.
+struct Cielo { arriba: motor.V3, horizonte: motor.V3, abajo: motor.V3, estrellas: f64, nebulosa: f64, claros: Vec<Claro> = [] }
+
+/// La escena lista para trazarse y dónde está cada cosa en este instante.
+pub struct Plato {
+    imagen: Imagen = Imagen {}
+    solido: trazo.dibujo.Solid
+    puntos: Vec<trazo.dibujo.F3> = []
+    normales: Vec<trazo.dibujo.F3> = []
+    hasta_punto: Vec<u64> = []
+    hasta_normal: Vec<u64> = []
+    pieza: Vec<u32> = []
+    tinta: Vec<u32> = []
+    pintadas: Vec<Pintada> = []
+    /// El centro de cada pieza, para lo que se mide desde ahí.
+    centros: Vec<motor.V3> = []
+    marcos: Vec<Marco> = []
+    aires: Vec<Aire> = []
+    puestas: Vec<escena.Lugar> = []
+    arbol: trazo.arbol.Arbol = trazo.arbol.Arbol {}
+    luces: Vec<Bombilla> = []
+    cielo: Cielo
+    niebla: motor.V3
+    /// Lo que mide un punto de la imagen a un milímetro de la cámara.
+    punto: f64 = 0.001
+}
+
+fn Plato.de(e: Escena, m: Imagen, relieve: bool) -> Plato fails { Falla } {
+    let x = m.entorno
+    let cielo = Cielo { arriba: rgb(color(x.arriba)?).mul(x.fuerza), horizonte: rgb(color(x.horizonte)?).mul(x.fuerza), abajo: rgb(color(x.abajo)?).mul(x.fuerza), estrellas: x.estrellas, nebulosa: x.nebulosa }
+    for v in x.ventanas {
+        let g = v.ancho * PI / 360.0
+        cielo.claros.push(Claro { hacia: motor.v3(v.direccion[0], v.direccion[1], v.direccion[2]).unit(), lejos: std.f64.cos(g), cerca: std.f64.cos(g * 0.75), tono: rgb(color(v.color)?).mul(v.fuerza) })
+    }
+    let s = Plato { solido: trazo.dibujo.Solid {}, cielo: move cielo, niebla: rgb(color(m.niebla.color)?), imagen: m.clone() }
+    for t in e.tintas {
+        let base = Toque { color: rgb(t.color), metal: t.acabado.metal, aspereza: t.acabado.aspereza }
+        let hecha = lisa()
+        let brillo: f64 = 1.0
+        if t.materia is .Some(k) { hecha = e.materias[k.to_u64()].hacer("materiales")?; brillo = e.materias[k.to_u64()].brillo }
+        if !relieve { hecha.relieve = 0.0 }
+        s.pintadas.push(Pintada { base, luz: base.color.mul(t.acabado.luz * brillo), materia: hecha })
+    }
+    for i in 0..e.cosas.len() {
+        let c = e.cosas[i]
+        let l = if c.lista is .Some(ya) { ya.clone() } else { Ligera.de(c.malla, c.tintas, 0u32) }
+        let p = s.puntos.len().to_u32()
+        let n = s.normales.len().to_u32()
+        for q in l.puntos { s.puntos.push(trazo.dibujo.narrow(q.add(c.lugar))) }
+        for q in l.normales { s.normales.push(trazo.dibujo.narrow(q)) }
+        for k in 0..l.esquinas.len() { s.solido.corners.push(trazo.dibujo.Corner { p: p + l.esquinas[k], n: n + l.luces[k] }) }
+        for t in l.tintas { s.tinta.push(t); s.pieza.push(i.to_u32()) }
+        s.hasta_punto.push(s.puntos.len())
+        s.hasta_normal.push(s.normales.len())
+        let (lo, hi) = c.malla.bounds()
+        let centro = lo.add(hi).mul(0.5).add(c.lugar)
+        s.centros.push(centro)
+        s.marcos.push(Marco.de(escena.Lugar {}))
+        for t in c.tintas {
+            let h = s.pintadas[t.to_u64()].materia
+            if h.clase == .Planeta && h.atmosfera > 0.0 { let r = (hi.x - lo.x) * 0.5; s.aires.push(Aire { pieza: i, centro, radio: r, grueso: r * 0.016 * h.atmosfera }); break }
+        }
+    }
+    s.solido.pts = s.puntos.clone()
+    s.solido.normals = s.normales.clone()
+    s
+}
+
+/// Lleva cada pieza a su lugar y rehace el árbol si algo se movió.
+fn Plato.poner(mut s: Plato, lugares: Vec<escena.Lugar>) {
+    if s.puestas == lugares { return }
+    let p0: u64 = 0
+    let n0: u64 = 0
+    for i in 0..lugares.len() {
+        let l = lugares[i]
+        let quieta = if i < s.puestas.len() { s.puestas[i] == l } else { false }
+        if !quieta {
+            s.marcos[i] = Marco.de(l)
+            for k in p0..s.hasta_punto[i] { let q = mover(l, s.puntos[k]); s.solido.pts[k] = q }
+            for k in n0..s.hasta_normal[i] { let q = girado(l, s.normales[k]); s.solido.normals[k] = q }
+        }
+        p0 = s.hasta_punto[i]
+        n0 = s.hasta_normal[i]
+    }
+    s.puestas = lugares.clone()
+    s.arbol = trazo.arbol.Arbol.nuevo(s.solido)
+}
+
+fn Plato.alumbrar(mut s: Plato, luces: Vec<escena.Luz>) {
+    s.luces = []
+    for l in luces {
+        if l.fuerza <= 0.0 { continue }
+        let b = Bombilla { sol: l.tipo == .Sol, lugar: l.lugar, hacia: l.direccion, tono: rgb(l.color).mul(l.fuerza * DIRECTA), radio: if l.tipo == .Sol { std.f64.tan(std.f64.min(l.tamano, 60.0) * PI / 360.0) } else { l.tamano } }
+        if l.cono > 0.0 { b.fuera = std.f64.cos(l.cono * PI / 360.0); b.dentro = std.f64.cos(l.cono * PI / 360.0 * 0.7) }
+        s.luces.push(b)
+    }
+}
+
+/// Números al azar que no dependen de quién dibuja ni en qué orden.
+@derive(Copy)
+struct Azar { h: u64 }
+@inline
+fn Azar.va(mut a: Azar) -> f64 { a.h = a.h.wrapping_add(0x9e3779b97f4a7c15u64); fraccion(revolver(a.h)) }
+
+/// Dos ejes perpendiculares a `n`.
+priv fn ejes(n: motor.V3) -> (motor.V3, motor.V3) {
+    let a = (if std.f64.abs(n.x) > 0.7 { motor.v3(0.0, 1.0, 0.0) } else { motor.v3(1.0, 0.0, 0.0) }).cross(n).unit()
+    (a, n.cross(a))
+}
+/// Un punto parejo dentro de un disco de radio 1.
+priv fn disco(u: f64, v: f64) -> (f64, f64) { let r = std.f64.sqrt(u); let g = 2.0 * PI * v; (r * std.f64.cos(g), r * std.f64.sin(g)) }
+
+/// Hacia dónde queda la lámpara desde `p`, a qué distancia y cuánta luz manda.
+priv fn Bombilla.desde(b: Bombilla, p: motor.V3, u: f64, v: f64) -> (motor.V3, f64, motor.V3) {
+    let (x, y) = disco(u, v)
+    if b.sol {
+        let (a, c) = ejes(b.hacia)
+        return (b.hacia.add(a.mul(x * b.radio)).add(c.mul(y * b.radio)).unit(), 1.0e30, b.tono)
+    }
+    let va = b.lugar.sub(p)
+    let (a, c) = ejes(va.unit())
+    let d = va.add(a.mul(x * b.radio)).add(c.mul(y * b.radio))
+    let largo = std.f64.max(d.len(), 0.001)
+    let mira = d.mul(1.0 / largo)
+    let cerca = std.f64.max(largo, 1.0)
+    let cae = CERCA * CERCA / (cerca * cerca)
+    if b.dentro > -1.5 { cae *= escalar(b.fuera, b.dentro, 0.0 - mira.dot(b.hacia)) }
+    (mira, largo, b.tono.mul(cae))
+}
+
+/// Lo que se separa un rayo de donde sale para no chocar con su propia cara.
+@inline
+priv fn margen(p: motor.V3) -> f64 { 0.0004 + 0.000002 * (std.f64.abs(p.x) + std.f64.abs(p.y) + std.f64.abs(p.z)) }
+
+priv fn Plato.libre(s: Plato, p: motor.V3, hacia: motor.V3, largo: f64) -> bool {
+    let e = margen(p)
+    !s.arbol.tapa(trazo.arbol.Rayo { o: trazo.dibujo.narrow(p), d: trazo.dibujo.narrow(hacia), near: e.to_f32(), far: std.f64.min(largo - e, 1.0e30).to_f32() }, s.solido)
+}
+
+/// Una estrella por celda, en pocas celdas; casi todas débiles.
+priv fn estrellas(d: motor.V3) -> motor.V3 {
+    let q = d.mul(70.0)
+    let out = parejo(0.0)
+    for i in 0..27u64 {
+        let c = motor.v3(std.f64.floor(q.x) + (i % 3).to_f64() - 1.0, std.f64.floor(q.y) + (i / 3 % 3).to_f64() - 1.0, std.f64.floor(q.z) + (i / 9).to_f64() - 1.0)
+        if dado(c.x, c.y, c.z, 900) > 0.05 { continue }
+        let en = c.add(motor.v3(dado(c.x, c.y, c.z, 901), dado(c.x, c.y, c.z, 902), dado(c.x, c.y, c.z, 903)))
+        // Solo las que caen cerca de la esfera: así ninguna sale repetida.
+        if std.f64.abs(en.len() - 70.0) > 0.5 { continue }
+        let lejos = d.sub(en.unit())
+        let r = dado(c.x, c.y, c.z, 904)
+        let ancho = 0.00042 + 0.0004 * r * r * r * r
+        let a = lejos.dot(lejos) / (ancho * ancho)
+        if a > 9.0 { continue }
+        let calor = dado(c.x, c.y, c.z, 905)
+        let tono = motor.v3(0.75 + 0.35 * calor, 0.88 + 0.05 * calor, 1.2 - 0.5 * calor)
+        out = out.add(tono.mul(std.f64.exp(0.0 - a) * (0.12 + 4.5 * r * r * r * r * r * r * r)))
+    }
+    out
+}
+
+/// Lo que se ve del entorno hacia `d`. Las estrellas solo las ve la cámara: su luz no alcanza para alumbrar nada.
+fn Plato.fondo(s: Plato, d: motor.V3, camara: bool) -> motor.V3 {
+    let c = s.cielo
+    let t = std.f64.sqrt(std.f64.abs(d.z))
+    let out = c.horizonte.add((if d.z > 0.0 { c.arriba } else { c.abajo }).sub(c.horizonte).mul(t))
+    for x in c.claros { out = out.add(x.tono.mul(escalar(x.lejos, x.cerca, d.dot(x.hacia)))) }
+    if !camara { return out }
+    if c.nebulosa > 0.0 {
+        let banda = d.dot(motor.v3(0.25, -0.45, 0.86))
+        let gas = nubes(d.mul(2.3), 6, 700) + 0.35 - 2.2 * banda * banda
+        let polvo = escalar(-0.05, 0.4, nubes(d.mul(5.2), 6, 720) + 0.12)
+        let g = std.f64.max(gas, 0.0)
+        out = out.add(motor.v3(0.05, 0.045, 0.085).mul(g * polvo * c.nebulosa)).add(motor.v3(0.1, 0.04, 0.035).mul(g * g * g * polvo * c.nebulosa))
+    }
+    if c.estrellas > 0.0 { out = out.add(estrellas(d).mul(c.estrellas)) }
+    out
+}
+
+/// El aire de los planetas que cruza un rayo de la cámara antes de llegar a `t`.
+priv fn Plato.aire(s: Plato, o: motor.V3, d: motor.V3, t: f64) -> motor.V3 {
+    let out = parejo(0.0)
+    for a in s.aires {
+        let m = s.marcos[a.pieza]
+        let centro = m.o.add(m.gira(a.centro))
+        let va = centro.sub(o).dot(d)
+        if va <= 0.0 { continue }
+        let cerca = o.add(d.mul(va))
+        let alto = cerca.sub(centro).len() - a.radio
+        // Lo que tapa al planeta también tapa su aire.
+        if t < va - a.radio * 1.05 { continue }
+        let (espesor, donde) = if alto > 0.0 { (std.f64.exp(0.0 - alto / a.grueso), cerca.sub(centro).unit()) } else {
+            let entra = va - std.f64.sqrt(std.f64.max(a.radio * a.radio - (alto + a.radio) * (alto + a.radio), 0.0))
+            let n = o.add(d.mul(entra)).sub(centro).unit()
+            let nv = std.f64.clamp(0.0 - n.dot(d), 0.0, 1.0)
+            (std.f64.min(1.0, 0.06 + std.f64.pow(1.0 - nv, 3.2)), n)
+        }
+        if espesor < 0.0005 || s.luces.len() == 0 { continue }
+        let (sol, _, tono) = s.luces[0].desde(centro.add(donde.mul(a.radio)), 0.0, 0.0)
+        let dia = escalar(-0.22, 0.5, donde.dot(sol))
+        // Cerca de la noche la luz cruza más aire y llega rojiza.
+        let tarde = escalar(0.25, -0.1, donde.dot(sol))
+        out = out.add(por_canal(motor.v3(0.16 + 0.35 * tarde, 0.4 + 0.05 * tarde, 1.0 - 0.45 * tarde), tono).mul(espesor * dia * 0.42))
+    }
+    out
+}
+
+/// Lo que ve un camino. `color`, `mira` y `lejos` son de lo primero que toca y sirven para quitar el grano sin borrar bordes.
+@derive(Copy)
+struct Camino { luz: motor.V3, color: motor.V3, mira: motor.V3, lejos: f64 }
+
+@inline
+priv fn brillo(c: motor.V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+/// Un solo camino con muchísima luz dejaría un punto blanco que no se borra.
+priv fn topar(c: motor.V3, tope: f64) -> motor.V3 { let m = std.f64.max(c.x, std.f64.max(c.y, c.z)); if m > tope { c.mul(tope / m) } else { c } }
+
+/// La superficie donde cayó el rayo: punto, dirección de la cara, dirección de la luz y material.
+@derive(Copy)
+priv struct Choque { p: motor.V3, cara: motor.V3, n: motor.V3, t: Toque, luz: motor.V3 }
+
+priv fn Plato.chocar(s: Plato, tri: u64, o: motor.V3, d: motor.V3, lejos: f64, fino: bool, recorrido: f64) -> Choque {
+    let (fa, fb, fc) = s.solido.triangle(tri)
+    let a = amplio(fa)
+    let ab = amplio(fb).sub(a)
+    let ac = amplio(fc).sub(a)
+    let g = ab.cross(ac)
+    let cara = g.unit()
+    let p = o.add(d.mul(lejos))
+    // De vuelta al plano de la cara: el rayo se midió con menos cifras.
+    p = p.sub(cara.mul(p.sub(a).dot(cara)))
+    let ap = p.sub(a)
+    let gg = g.dot(g)
+    let wb = std.f64.clamp(ap.cross(ac).dot(g) / gg, 0.0, 1.0)
+    let wc = std.f64.clamp(ab.cross(ap).dot(g) / gg, 0.0, 1.0)
+    let na = amplio(s.solido.normal(tri * 3))
+    let nb = amplio(s.solido.normal(tri * 3 + 1))
+    let nc = amplio(s.solido.normal(tri * 3 + 2))
+    let n = na.mul(1.0 - wb - wc).add(nb.mul(wb)).add(nc.mul(wc)).unit()
+    let pintada = s.pintadas[s.tinta[tri].to_u64()]
+    let t = pintada.base
+    let m = pintada.materia
+    if m.clase != .Lisa {
+        let quien = s.pieza[tri].to_u64()
+        let marco = s.marcos[quien]
+        let q = marco.vuelve(p.sub(marco.o))
+        let centro = s.centros[quien]
+        // En medio de un filo matado la luz no mira como ninguna de sus esquinas.
+        let canto = std.f64.clamp((1.0 - std.f64.max(n.dot(na), std.f64.max(n.dot(nb), n.dot(nc)))) * 9.0, 0.0, 1.0)
+        let bola = m.clase == .Planeta
+        let local = marco.vuelve(n)
+        if m.clase == .Roca || m.clase == .Plano { q = q.sub(centro) }
+        let mira = if bola { q.sub(centro).unit() } else { local }
+        t = m.en(pintada.base, q, mira, n.z, canto)
+        if fino && m.relieve > 0.0 {
+            let paso = std.f64.max(recorrido * s.punto * 0.8, 0.015)
+            let (u, v) = ejes(local)
+            let qu = q.add(u.mul(paso))
+            let qv = q.add(v.mul(paso))
+            let hu = m.en(pintada.base, qu, if bola { qu.sub(centro).unit() } else { mira }, n.z, canto).alto
+            let hv = m.en(pintada.base, qv, if bola { qv.sub(centro).unit() } else { mira }, n.z, canto).alto
+            let du = std.f64.clamp((hu - t.alto) / paso, -1.5, 1.5)
+            let dv = std.f64.clamp((hv - t.alto) / paso, -1.5, 1.5)
+            n = marco.gira(local.sub(u.mul(du)).sub(v.mul(dv)).unit())
+        }
+    }
+    // Una dirección de luz que da la espalda a quien mira dejaría manchas negras.
+    let de_frente = 0.0 - n.dot(d)
+    if de_frente < 0.02 { n = n.sub(d.mul(0.02 - de_frente)).unit() }
+    Choque { p, cara, n, t, luz: pintada.luz }
+}
+
+fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, u: [f64; 8], mut az: Azar) -> Camino {
+    let o = desde
+    let d = hacia
+    let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 1.0e6 }
+    let paso = parejo(1.0)
+    let espejo = true
+    for b in 0..s.imagen.rebotes + 1 {
+        let golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: if b == 0 { 0.001f32 } else { margen(o).to_f32() } }, s.solido)
+        let lejos: f64 = if golpe is .Some((_, t)) { t.to_f64() } else { 1.0e30 }
+        if b == 0 {
+            if s.aires.len() > 0 { out.luz = out.luz.add(s.aire(o, d, lejos)) }
+            let densidad = s.imagen.niebla.densidad * 0.001
+            if densidad > 0.0 {
+                // Un punto al azar del aire que cruza la mirada: la luz que le llega sin sombra se ve como un haz.
+                let largo = std.f64.min(lejos, 3000.0)
+                let k = u[7] * largo
+                let p = o.add(d.mul(k))
+                let motas = 1.0 + 0.8 * nubes(p.mul(0.035), 3, 400)
+                for l in s.luces {
+                    let (mira, hasta, tono) = l.desde(p, az.va(), az.va())
+                    if brillo(tono) > 0.0001 && s.libre(p, mira, hasta) { out.luz = out.luz.add(por_canal(s.niebla, tono).mul(densidad * largo * motas * std.f64.exp(0.0 - densidad * k) * 0.3)) }
+                }
+                paso = paso.mul(std.f64.exp(0.0 - densidad * largo))
+            }
+        }
+        let .Some((tri, _)) = golpe else {
+            let f = por_canal(paso, s.fondo(d, b == 0))
+            out.luz = out.luz.add(if b == 0 { f } else { topar(f, 8.0) })
+            break
+        }
+        let c = s.chocar(tri, o, d, lejos, b == 0, lejos)
+        let brilla = brillo(c.luz) > 0.0
+        // El foco de una lámpara ya alumbra como lámpara: solo se cuenta si se ve o se refleja.
+        if brilla && espejo { let f = por_canal(paso, c.luz); out.luz = out.luz.add(if b == 0 { f } else { topar(f, 8.0) }) }
+        let v = d.mul(-1.0)
+        let nv = std.f64.max(c.n.dot(v), 0.0001)
+        let r = std.f64.max(0.045, c.t.aspereza)
+        let alfa2 = r * r * r * r
+        let f0 = parejo(0.04 * (1.0 - c.t.metal)).add(c.t.color.mul(c.t.metal))
+        let sup = Superficie { n: c.n, v, nv, difusa: c.t.color.mul(1.0 - c.t.metal), f0, alfa2, sale: smith(nv, alfa2) }
+        if b == 0 { out.color = if brilla { parejo(1.0) } else { sup.difusa.add(f0) }; out.mira = c.n; out.lejos = lejos }
+        let p = c.p
+        // Después del primer rebote basta una lámpara al azar.
+        let n = s.luces.len()
+        let una = if b > 0 && n > 1 { std.num.min((az.va() * n.to_f64()).to_u64(), n - 1) } else { 0u64 }
+        for i in 0..n {
+            if b > 0 && i != una { continue }
+            let (x, y) = if b == 0 && i == 0 { (u[4], u[5]) } else { (az.va(), az.va()) }
+            let (mira, hasta, tono) = s.luces[i].desde(p, x, y)
+            if c.n.dot(mira) <= 0.0 || c.cara.dot(mira) <= 0.0 || brillo(tono) < 0.00001 { continue }
+            let f = por_canal(paso, sup.directa(mira, tono)).mul(if b > 0 { n.to_f64() } else { 1.0 })
+            if brillo(f) < 0.00001 || !s.libre(p, mira, hasta) { continue }
+            out.luz = out.luz.add(if b == 0 { f } else { topar(f, 8.0) })
+        }
+        if b == s.imagen.rebotes { break }
+        // Se refleja o se dispersa, según cuánto pesa cada cosa.
+        let lado = 1.0 - std.f64.min(nv, 1.0)
+        let borde = f0.add(parejo(1.0).sub(f0).mul(lado * lado * lado * lado * lado * (1.0 - r * 0.7)))
+        let mate = brillo(sup.difusa)
+        let parte = if mate <= 0.0001 { 1.0 } else { std.f64.clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9) }
+        let (x, y) = if b == 0 { (u[6], u[3]) } else { (az.va(), az.va()) }
+        let (tx, ty) = ejes(c.n)
+        espejo = az.va() < parte
+        if espejo {
+            let cos2 = (1.0 - x) / (1.0 + (alfa2 - 1.0) * x)
+            let nh = std.f64.sqrt(std.f64.clamp(cos2, 0.0, 1.0))
+            let sen = std.f64.sqrt(std.f64.max(1.0 - nh * nh, 0.0))
+            let h = tx.mul(sen * std.f64.cos(2.0 * PI * y)).add(ty.mul(sen * std.f64.sin(2.0 * PI * y))).add(c.n.mul(nh))
+            let vh = v.dot(h)
+            let va = h.mul(2.0 * vh).sub(v).unit()
+            let nl = c.n.dot(va)
+            if vh <= 0.0 || nl <= 0.0 || c.cara.dot(va) <= 0.0 { break }
+            let q = 1.0 - vh
+            let fresnel = f0.add(parejo(1.0).sub(f0).mul(q * q * q * q * q))
+            paso = por_canal(paso, fresnel).mul(sup.sale * smith(nl, alfa2) * vh / (nh * nv) / parte)
+            // Un reflejo borroso ya no deja ver el foco como en un espejo.
+            espejo = r < 0.6
+            d = va
+        } else {
+            let (a, c2) = disco(x, y)
+            d = tx.mul(a).add(ty.mul(c2)).add(c.n.mul(std.f64.sqrt(std.f64.max(1.0 - x, 0.0)))).unit()
+            if c.cara.dot(d) <= 0.0 { break }
+            paso = por_canal(paso, por_canal(sup.difusa, parejo(1.0).sub(borde))).mul(1.0 / (1.0 - parte))
+        }
+        o = p
+        // Los caminos que ya casi no llevan luz se cortan, y los que siguen cuentan por ellos.
+        let queda = std.f64.max(paso.x, std.f64.max(paso.y, paso.z))
+        if b >= 1 && queda < 0.25 {
+            let sigue = std.f64.max(queda * 4.0, 0.05)
+            if az.va() > sigue { break }
+            paso = paso.mul(1.0 / sigue)
+        }
+        if !(queda > 0.0) { break }
+    }
+    out
+}
+
+/// Lo que se guarda de cada punto mientras se suman caminos: luz, color, dirección, distancia y qué tanto varía la luz.
+const CAMPOS: u64 = 11
+
+/// Suma `cuantas` muestras por punto a las que ya hay en `suma`.
+fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cuantas: u64, semilla: u64, mut suma: Vec<f32>) needs { std.tasks.Tasks } {
+    let frente = c.frente()
+    let arriba = c.arriba()
+    let alza = c.pendiente()
+    let aspecto = ancho.to_f64() / alto.to_f64()
+    let foco = if s.imagen.lente.distancia > 0.0 { s.imagen.lente.distancia } else { c.hacia.sub(c.desde).len() }
+    let boca = s.imagen.lente.apertura * 0.5
+    // Pasos que llenan parejo ocho dimensiones a la vez.
+    let alfas = [0.0f64; 8]
+    let raiz: f64 = 1.0
+    for i in 0..8u64 { raiz /= 1.0850702; alfas[i] = raiz }
+    std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * CAMPOS, |fila: u64, mut out: [f32]| -> () {
+        for x in 0..ancho {
+            let h = revolver((fila * ancho + x).wrapping_mul(0x9e3779b97f4a7c15u64) ^ semilla.wrapping_mul(0xd1342543de82ef95u64))
+            let corre = [0.0f64; 8]
+            for i in 0..8u64 { corre[i] = fraccion(revolver(h + i + 1)) }
+            for k in van..van + cuantas {
+                let u = [0.0f64; 8]
+                for i in 0..8u64 { let w = corre[i] + (k + 1).to_f64() * alfas[i]; u[i] = w - std.f64.floor(w) }
+                let az = Azar { h: revolver(h ^ (k + 1).wrapping_mul(0xa0761d6478bd642fu64)) }
+                // Cada punto toma algo de sus vecinos: los bordes salen lisos.
+                let jx = if u[0] < 0.5 { std.f64.sqrt(2.0 * u[0]) - 1.0 } else { 1.0 - std.f64.sqrt(2.0 - 2.0 * u[0]) }
+                let jy = if u[1] < 0.5 { std.f64.sqrt(2.0 * u[1]) - 1.0 } else { 1.0 - std.f64.sqrt(2.0 - 2.0 * u[1]) }
+                let px = ((x.to_f64() + 0.5 + jx * 0.85) / ancho.to_f64() * 2.0 - 1.0) * aspecto * alza
+                let py = (1.0 - (fila.to_f64() + 0.5 + jy * 0.85) / alto.to_f64() * 2.0) * alza
+                let d = frente.add(c.derecha.mul(px)).add(arriba.mul(py))
+                let o = c.desde
+                if boca > 0.0 {
+                    let (a, b) = disco(u[2], az.va())
+                    let sale = c.derecha.mul(a * boca).add(arriba.mul(b * boca))
+                    o = o.add(sale)
+                    d = d.sub(sale.mul(1.0 / foco))
+                }
+                let r = s.camino(o, d.unit(), u, mut az)
+                let bien = brillo(r.luz)
+                if !std.f64.is_finite(bien) { continue }
+                let y = bien / std.f64.max(brillo(r.color), 0.02)
+                let en = x * CAMPOS
+                let datos = [r.luz.x, r.luz.y, r.luz.z, r.color.x, r.color.y, r.color.z, r.mira.x, r.mira.y, r.mira.z, std.f64.min(r.lejos, 1.0e6), y * y]
+                for i in 0..CAMPOS { out[en + i] += datos[i].to_f32() }
+            }
+        }
+    })
+}
+
+/// La imagen terminada de un segundo de la toma. Si la cámara queda abierta, el tiempo se reparte en varios instantes.
+fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let m = s.imagen.clone()
+    let tandas: u64 = if m.obturador > 0.0 { std.num.min(m.muestras, 8u64) } else { 1 }
+    let cada = (m.muestras + tandas - 1) / tandas
+    let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
+    let semilla = segundo.to_bits()
+    for j in 0..tandas {
+        let i = toma.en(segundo + m.obturador * j.to_f64() / tandas.to_f64())
+        s.poner(i.piezas)
+        s.alumbrar(i.luces)
+        s.punto = 2.0 * i.camara.pendiente() / alto.to_f64()
+        s.exponer(i.camara, ancho, alto, j * cada, cada, semilla, mut suma)
+    }
+    let luz = limpiar(suma, ancho, alto, (cada * tandas).to_f64(), m.limpiar)
+    revelar(mut luz, m, ancho, alto, semilla)
+}
