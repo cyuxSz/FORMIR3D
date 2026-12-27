@@ -136,6 +136,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   terminal permiten agregar o quitar pasos y piezas y cambiar sus medidas. Al borrar se quitan también sus colores,
   acabados y texturas. Los datos de módulos como la electrónica se conservan sin interpretarlos. El formato está en
   [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
+- `biblioteca/` tiene piezas y materiales listos para poner en un proyecto. [Cómo funciona](biblioteca/COMO-FUNCIONA.md).
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
   detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
@@ -155,6 +156,7 @@ Python, con el comando `python` disponible.
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
 ./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
 ./construir.sh pantalla   # crea ./salida/formir-pantalla, para juegos y video
+./salida/formir biblioteca poner perilla mi.formir --con diametro=30   # una pieza lista, a la medida
 ./salida/formir-pantalla ejemplos/etiqueta.formir etiqueta.glb --triangulos 2000
 ./salida/formir-pantalla ejemplos/soporte.formir soporte.glb --lejos 2 --choque   # además, soporte-lejos1.glb y soporte-lejos2.glb
 ./salida/formir-pantalla ejemplos/torre.formir torre.glb   # con textura de ladrillo

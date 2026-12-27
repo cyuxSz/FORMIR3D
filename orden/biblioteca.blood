@@ -1,0 +1,180 @@
+/// `formir biblioteca …`: buscar, ver, poner, guardar y probar piezas y materiales.
+namespace orden
+
+const USO_BIBLIOTECA: str = "Uso: formir biblioteca buscar texto [--tipo pieza|material] [--cuantas 5]\n     formir biblioteca ver nombre\n     formir biblioteca poner pieza proyecto.formir [--en x,y,z] [--con medida=valor ...]\n     formir biblioteca poner material proyecto.formir --pieza Placa | --paso Placa/agujero\n     formir biblioteca guardar proyecto.formir --nombre \"…\" --para \"…\" [--pieza Placa] [--licencia propia]\n     formir biblioteca probar [nombre]\n     formir biblioteca vistas   crea la imagen de cada entrada\n     Con --biblioteca carpeta se usa otra; de fábrica es la que está junto al programa."
+
+/// Lo que va suelto y lo que va con `--`.
+priv struct Pedido { sueltos: Vec<str> = [], opciones: Vec<(str, str)> = [] }
+
+/// La última vale. Nada si no se pidió.
+priv fn Pedido.opcion(p: Pedido, cual: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (n, v) in p.opciones { if n == cual { out = .Some(v.clone()) } }
+    out
+}
+
+priv fn separar(args: Vec<str>, valen: Vec<str>) -> Pedido fails { Sintaxis } {
+    let p = Pedido {}
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if std.text.starts_with(a, "--") {
+            let vale = a == "--biblioteca"
+            for x in valen { if x == a { vale = true } }
+            if !vale { fail Sintaxis { por: "«$a» no va aquí" } }
+            if i + 1 >= args.len() { fail Sintaxis { por: "falta el valor de $a" } }
+            p.opciones.push((a.clone(), args[i + 1].clone()))
+            i += 2
+            continue
+        }
+        p.sueltos.push(a.clone())
+        i += 1
+    }
+    p
+}
+
+priv fn leer_letra(letras: str) -> motor.Letter needs { std.sys.Fs } {
+    try { motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => motor.Letter {} }
+}
+
+/// El proyecto y sus bytes. Si no existe, uno nuevo y nada.
+priv fn traer(ruta: str) -> (proyecto.Proyecto, Option<Vec<u8>>) needs { std.sys.Fs } fails { biblioteca.Falla } {
+    try {
+        if !std.sys.Fs.exists(ruta)? { return (proyecto.Proyecto.nuevo(), .None) }
+        if std.sys.Fs.stat(ruta)?.len > TOPE { fail biblioteca.Falla { por: "$ruta: proyecto demasiado grande" } }
+        let datos = std.sys.Fs.read(ruta)?
+        let p = proyecto.historia.leer(datos)?
+        (p, .Some(datos))
+    } catch {
+        std.sys.IoError { kind, .. } => fail biblioteca.Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+        biblioteca.Falla { por } => fail biblioteca.Falla { por },
+        f => fail biblioteca.Falla { por: "$ruta: ${f.texto()}" },
+    }
+}
+
+/// Una sola versión en el historial: se deshace de una vez.
+priv fn dejar(ruta: str, p: proyecto.Proyecto, leido: Option<Vec<u8>>, ahora: i64) needs { std.sys.Fs } fails { biblioteca.Falla } {
+    if p.a_texto().len > TOPE { fail biblioteca.Falla { por: "$ruta: proyecto demasiado grande" } }
+    let bien = try { proyecto.historia.editar(ruta, p, leido, ahora)? } catch {
+        std.sys.IoError { kind, .. } => fail biblioteca.Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+        _ => fail biblioteca.Falla { por: "$ruta: no se pudo guardar el proyecto con su historial" },
+    }
+    if !bien { fail biblioteca.Falla { por: "$ruta: el archivo cambió mientras se construía; no se guardó nada, repite la orden" } }
+}
+
+priv fn renglon(e: biblioteca.Entrada, letra: motor.Letter) -> str {
+    let mide = "-"
+    if e.tipo == .Pieza {
+        try {
+            let (lo, hi) = e.datos.malla(letra)?.bounds()
+            let s = hi.sub(lo)
+            mide = "${fmt(s.x)} × ${fmt(s.y)} × ${fmt(s.z)} mm"
+        } catch { _ => {} }
+    }
+    "${e.clave}\t${e.tipo.nombre()}\t$mide\t${e.ficha.licencia}\t${e.ficha.nombre}\n"
+}
+
+/// `carpeta` es la biblioteca que se usa si no se pide otra.
+pub fn libreria(args: Vec<str>, letras: str, carpeta: str, ahora: i64 = 0) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
+    if args.len() < 2 { return Salida { codigo: 2, texto: USO_BIBLIOTECA.clone() } }
+    if args[1] == "--ayuda" { return Salida { codigo: 0, texto: "$USO_BIBLIOTECA\n" } }
+    try { hacer(args, letras, carpeta, ahora)? } catch {
+        Sintaxis { por } => Salida { codigo: 2, texto: "$por.\n$USO_BIBLIOTECA" },
+        biblioteca.Falla { por } => mal(por),
+    }
+}
+
+priv fn hacer(args: Vec<str>, letras: str, fabrica: str, ahora: i64) -> Salida needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, biblioteca.Falla } {
+    let que = args[1]
+    let valen: Vec<str> = []
+    if que == "buscar" { valen = ["--tipo", "--cuantas"] } else if que == "poner" { valen = ["--en", "--con", "--pieza", "--paso"] } else if que == "guardar" { valen = ["--nombre", "--para", "--pieza", "--licencia"] } else if que != "ver" && que != "probar" && que != "vistas" { fail Sintaxis { por: "no conozco «$que»" } }
+    let d = separar(args, valen)?
+    let n = d.sueltos.len()
+    let carpeta = d.opcion("--biblioteca") ?? fabrica.clone()
+    let letra = leer_letra(letras)
+    let out = ""
+    if que == "buscar" {
+        if n == 0 { fail Sintaxis { por: "di qué buscar" } }
+        let tipo: Option<biblioteca.Tipo> = .None
+        if d.opcion("--tipo") is .Some(t) { if t == "pieza" { tipo = .Some(.Pieza) } else if t == "material" { tipo = .Some(.Material) } else { fail Sintaxis { por: "--tipo es pieza o material" } } }
+        let cuantas: u64 = 5
+        if d.opcion("--cuantas") is .Some(t) { cuantas = try { std.text.parse_u64(t)? } catch { _ => 0u64 }; if cuantas == 0 { fail Sintaxis { por: "--cuantas es un número desde 1" } } }
+        let (todas, _) = biblioteca.todas(carpeta)?
+        let texto = std.text.join(d.sueltos, " ")
+        for e in biblioteca.buscar(todas, texto, tipo, cuantas) { out.push(renglon(e, letra)) }
+        if out.len == 0 { out.push("Nada se parece a «$texto»\n") }
+        return Salida { codigo: 0, texto: out }
+    }
+    if que == "ver" {
+        if n != 1 { fail Sintaxis { por: "di cuál" } }
+        let e = biblioteca.hallar(carpeta, d.sueltos[0])?
+        out.push(renglon(e, letra))
+        out.push("${e.ficha.sirve_para}\n")
+        for (nombre, m) in e.ficha.medidas.entries() { out.push("$nombre: ${proyecto.cifra(m.de)} ${m.unidad}, de ${proyecto.cifra(m.min)} a ${proyecto.cifra(m.max)}\n") }
+        if e.material is .Some(m) { out.push("color ${m.color}, metal ${proyecto.cifra(m.acabado.metal)}, aspereza ${proyecto.cifra(m.acabado.aspereza)}, transparencia ${proyecto.cifra(m.acabado.transparencia)}, luz ${proyecto.cifra(m.acabado.luz)}\n") }
+        let foto = e.ruta_vista(carpeta)
+        let hay = try { std.sys.Fs.exists(foto)? } catch { _ => false }
+        out.push(if hay { "$foto\n" } else { "Sin imagen; créala con: formir biblioteca vistas\n" })
+        return Salida { codigo: 0, texto: out }
+    }
+    if que == "poner" {
+        if n != 2 || !std.text.ends_with(std.text.ascii_lower_str(d.sueltos[1]), ".formir") { fail Sintaxis { por: "di qué poner y en qué proyecto .formir" } }
+        let ruta = d.sueltos[1]
+        let e = biblioteca.hallar(carpeta, d.sueltos[0])?
+        let pares: Vec<(str, f64)> = []
+        for (o, v) in d.opciones {
+            if o != "--con" { continue }
+            let k = try { std.text.rfind(v, "=")? } catch { _ => fail Sintaxis { por: "--con lleva medida=valor" } }
+            let medida = v[0..k].clone()
+            for (otra, _) in pares { if otra == medida { fail Sintaxis { por: "se repite «$medida»" } } }
+            pares.push((medida, real(v[k + 1..v.len].clone())?))
+        }
+        let en = d.opcion("--en")
+        let a = d.opcion("--pieza")
+        let b = d.opcion("--paso")
+        let (p, leido) = traer(ruta)?
+        if e.tipo == .Material {
+            if a.is_none() == b.is_none() || !en.is_none() || pares.len() > 0 { fail Sintaxis { por: "un material se pone con --pieza Placa o con --paso Placa/agujero" } }
+            let quien = a ?? b ?? ""
+            if b.is_some() && !std.text.contains(quien, "/") { fail Sintaxis { por: "--paso lleva la pieza y el paso: Placa/agujero" } }
+            e.pintar(mut p, quien)?
+            out.push("«${e.ficha.nombre}» en $quien\n")
+        } else {
+            if a.is_some() || b.is_some() { fail Sintaxis { por: "--pieza y --paso son para materiales" } }
+            let at = if en is .Some(t) { lugar(t, false)? } else { motor.v3(0.0, 0.0, 0.0) }
+            for x in e.poner(mut p, at, pares, letra)? { out.push("Pieza nueva: $x\n") }
+        }
+        dejar(ruta, p, leido, ahora)?
+        out.push("Guardado $ruta\n")
+        return Salida { codigo: 0, texto: out }
+    }
+    if que == "guardar" {
+        if n != 1 { fail Sintaxis { por: "di de qué proyecto" } }
+        let .Some(nombre) = d.opcion("--nombre") else { fail Sintaxis { por: "falta --nombre" } }
+        let .Some(para) = d.opcion("--para") else { fail Sintaxis { por: "falta --para: en una frase, para qué sirve" } }
+        let (p, leido) = traer(d.sueltos[0])?
+        if leido.is_none() { fail biblioteca.Falla { por: "${d.sueltos[0]}: ese archivo no existe" } }
+        let clave = biblioteca.guardar(carpeta, p, d.opcion("--pieza") ?? "", nombre, para, d.opcion("--licencia") ?? "propia", letra)?
+        return Salida { codigo: 0, texto: "Guardada «$clave» en $carpeta/piezas/$clave\n" }
+    }
+    if n > 1 || (que == "vistas" && n > 0) { fail Sintaxis { por: "sobra «${d.sueltos[n - 1]}»" } }
+    let lista: Vec<biblioteca.Entrada> = []
+    let rotas: Vec<biblioteca.Rota> = []
+    if n == 1 { lista.push(biblioteca.hallar(carpeta, d.sueltos[0])?) } else {
+        let (bien, mal) = biblioteca.todas(carpeta)?
+        lista = bien
+        rotas = mal
+    }
+    let fallos = ""
+    for r in rotas { fallos.push("${r.clave}: ${r.por}\n") }
+    for e in lista {
+        if que == "probar" { for x in e.probar(letra) { fallos.push("${e.clave}: $x\n") }; continue }
+        let foto = e.ruta_vista(carpeta)
+        try { std.sys.Fs.write_atomic(foto, e.vista(letra)?.view_of())? } catch {
+            std.sys.IoError { kind, .. } => fallos.push("$foto: ${proyecto.reason(kind)}\n"),
+            biblioteca.Falla { por } => fallos.push("${e.clave}: $por\n"),
+        }
+    }
+    if fallos.len > 0 { return mal(fallos[0..fallos.len - 1].clone()) }
+    Salida { codigo: 0, texto: if que == "probar" { "Bien: ${lista.len()}\n" } else { "Imágenes: ${lista.len()}\n" } }
+}
