@@ -38,7 +38,7 @@ for _ in $(seq 60); do puente ver > "$T/ver.txt" 2>&1 || true; grep -q "no hay u
 echo "== Solo local y con clave"
 P="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["puerto"])' "$S")"
 ss -ltnH "sport = :$P" | grep -q "127.0.0.1:$P"
-python3 - "$P" <<'PY'
+python3 - "$P" "$S" <<'PY'
 import json, socket, sys
 def di(datos):
     s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5); s.settimeout(15); s.sendall(datos)
@@ -51,6 +51,11 @@ for clave in ("", "0" * 64):
     assert not r["bien"] and "clave" in r["texto"], r
 assert not json.loads(di(b"POST / HTTP/1.1\r\n\r\n"))["bien"]
 assert di(b"sin terminar") == ""
+clave = json.load(open(sys.argv[2]))["clave"]
+for mala in ("ver", {"que": "ver"}, {"que": "poner", "nombre": "X", "dato": "luz", "valores": [1]}):
+    for _ in range(2):
+        r = json.loads(di(json.dumps({"puente": 1, "clave": clave, "ordenes": [mala]}).encode() + b"\n"))
+        assert not r["bien"] and "otra versión" in r["texto"], r
 PY
 test ! -e "$J/robada.tscn"
 
@@ -64,6 +69,7 @@ echo "== Todo o nada"
 no "No entró ninguno" "poner Extra luz" "cambiar Caja posicion=9,9,9" "cambiar Nadie visible=no"
 falta Extra; tiene "Caja pieza 0,0.02,0"
 no "no sirve para position" "cambiar Caja posicion=arriba"
+no "se cambia completo: position=" "poner Extra luz" "cambiar Caja position:x=3"; falta Extra
 no "no tiene una propiedad" "cambiar Caja nada=1"
 no "ya hay un" "poner Sol sol"
 no "no conozco el tipo" "poner X Inventado"

@@ -23,6 +23,8 @@ var cuenta := 0
 var marca := ["", 0]
 ## Lo aplicado del grupo en curso: cada paso es [objeto, método, datos] para hacerlo y para deshacerlo.
 var pasos := []
+## Sigue en sí si un error cortó el grupo.
+var a_medias := false
 
 
 func _init(h: EditorUndoRedoManager) -> void:
@@ -82,15 +84,12 @@ func cambiar(grupo: Array, dicho: PackedStringArray) -> String:
 	if raiz() == null:
 		return "no hay una escena abierta"
 	pasos = []
+	a_medias = true
 	var nuevo := PackedStringArray()
 	for o in grupo:
 		var falla := uno(o, nuevo)
 		if falla != "":
-			for i in range(pasos.size() - 1, -1, -1):
-				dar(pasos[i].deshacer)
-				if pasos[i].hacer[1] == "_colgar":
-					pasos[i].nodo.queue_free()
-			pasos = []
+			revertir()
 			return falla
 	var titulo: String = nuevo[0] if nuevo.size() == 1 else "%d cambios" % nuevo.size()
 	anotar({"pasos": pasos, "raiz": raiz(), "titulo": titulo})
@@ -99,8 +98,18 @@ func cambiar(grupo: Array, dicho: PackedStringArray) -> String:
 		hechos.pop_front()
 	deshechos.clear()
 	pasos = []
+	a_medias = false
 	dicho.append_array(nuevo)
 	return ""
+
+
+func revertir() -> void:
+	for i in range(pasos.size() - 1, -1, -1):
+		dar(pasos[i].deshacer)
+		if pasos[i].hacer[1] == "_colgar":
+			pasos[i].nodo.queue_free()
+	pasos = []
+	a_medias = false
 
 
 func uno(o: Dictionary, nuevo: PackedStringArray) -> String:
@@ -292,7 +301,10 @@ func propiedades(nodo: Node, valores: Dictionary) -> String:
 		var partes := ruta.split(":")
 		var dueno: Object = nodo
 		for i in partes.size() - 1:
-			dueno = dueno.get(partes[i]) as Object if dueno else null
+			var dentro: Variant = dueno.get(partes[i]) if dueno else null
+			if dentro != null and not dentro is Object:
+				return "«%s» se cambia completo: %s=…" % [partes[i], ":".join(partes.slice(0, i + 1))]
+			dueno = dentro
 		if dueno == null:
 			return "%s no tiene «%s»" % [nodo.name, ruta.get_slice(":", 0)]
 		var final := partes[partes.size() - 1]
