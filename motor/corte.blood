@@ -221,8 +221,67 @@ priv fn superficie(m: Mesh) -> Superficie fails { CutError } {
         s.planos.push(PlanoCorte { origen: p, n: n.unit() })
         s.cajas.push(caja)
     }
+    compartir_planos(m, mut s)
     s.ar = indexar_cajas(s.cajas)
     s
+}
+
+// Una cara muy delgada mide mal su dirección. Las vecinas que caen en el
+// mismo plano usan todas el de la mayor.
+priv fn compartir_planos(m: Mesh, mut s: Superficie) {
+    let n = m.ends.len()
+    if n == 0 { return }
+    let e = precision_corte(limites_malla(m))
+    let duenas = duenas_aristas(m)
+    let orden: Vec<u64> = []
+    let areas: Vec<f64> = []
+    for f in 0..n {
+        orden.push(f)
+        areas.push(vector_cara(m, f).len())
+    }
+    orden.sort_by { a, b => comparar_real(areas[b], areas[a]).then(a.cmp(b)) }
+    let listas = Vec.filled(n, false)
+    for f in orden {
+        if listas[f] { continue }
+        listas[f] = true
+        let pl = s.planos[f]
+        let cola: Vec<u64> = [f]
+        let i = 0u64
+        while i < cola.len() {
+            let h = cola[i]
+            i += 1
+            let a = m.idx[m.ends[h].to_u64() - 1]
+            for j in inicio_cara(m, h)..m.ends[h].to_u64() {
+                let b = m.idx[j]
+                let g = duenas.get(llave_arista(b, a)) ?? n
+                a = b
+                if g == n || listas[g] || !(s.planos[g].n.dot(pl.n) > 0.5) || !cara_en_plano(m, g, pl, e) { continue }
+                s.planos[g] = pl
+                listas[g] = true
+                cola.push(g)
+            }
+        }
+    }
+}
+
+priv fn duenas_aristas(m: Mesh) -> Map<u64, u64> {
+    let duenas: Map<u64, u64> = Map.new()
+    for f in 0..m.ends.len() {
+        let a = m.idx[m.ends[f].to_u64() - 1]
+        for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+            let b = m.idx[j]
+            duenas.insert(llave_arista(a, b), f)
+            a = b
+        }
+    }
+    duenas
+}
+
+priv fn cara_en_plano(m: Mesh, f: u64, pl: PlanoCorte, e: f64) -> bool {
+    for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+        if distancia_plano(pl, punto_cara(m, j)).abs() > e { return false }
+    }
+    true
 }
 
 priv fn distancia_plano(pl: PlanoCorte, p: V3) -> f64 {
@@ -742,6 +801,189 @@ priv fn coser(sopa: Soup, paso: f64, e: f64) -> Mesh fails { CutError } {
     m
 }
 
+@derive(Copy, std.Eq, std.Hash)
+priv struct LlavePunto { x: u64, y: u64, z: u64 }
+
+priv fn llave_punto(p: V3) -> LlavePunto { LlavePunto { x: p.x.to_bits(), y: p.y.to_bits(), z: p.z.to_bits() } }
+
+@derive(Copy)
+priv struct Salida { grupo: u64, hacia: u64, previo: u64 }
+
+priv struct Parche { caras: Vec<u64> = [], n: V3, borde: Vec<(u64, u64)> = [], lazos: Vec<Vec<u64>> = [], simple: bool = true }
+
+priv fn fuera_de_recta(p: V3, a: V3, d: V3, e: f64) -> bool { p.sub(a).cross(d).len() > 4.0f64 * e * d.len() }
+
+priv fn anotar(mut r: Mesh, m: Mesh, v: u64, mut lugar: Vec<u32>) {
+    if lugar[v] == 0 {
+        r.pts.push(m.pts[v])
+        lugar[v] = r.pts.len().to_u32()
+    }
+    r.idx.push(lugar[v] - 1)
+}
+
+// Junta las caras vecinas de un mismo plano que se partieron y quita los
+// puntos nuevos que sobran en una recta. Si algo no queda bien, no cambia nada.
+priv fn alisar(m: Mesh, a: Mesh, b: Mesh, e: f64) -> Mesh {
+    let n = m.ends.len()
+    if n == 0 { return m.clone() }
+    let viejos: Set<LlavePunto> = Set.new()
+    for p in a.pts { viejos.insert(llave_punto(p)) }
+    for p in b.pts { viejos.insert(llave_punto(p)) }
+    let nuevo: Vec<bool> = []
+    for p in m.pts { nuevo.push(!viejos.contains(llave_punto(p))) }
+    let duenas = duenas_aristas(m)
+    let grupo = Vec.filled(n, n)
+    let parches: Vec<Parche> = []
+    for f in 0..n {
+        if grupo[f] != n { continue }
+        let g = parches.len()
+        let pl = PlanoCorte { origen: punto_cara(m, inicio_cara(m, f)), n: vector_cara(m, f).unit() }
+        let cola: Vec<u64> = [f]
+        grupo[f] = g
+        let i = 0u64
+        while i < cola.len() {
+            let h = cola[i]
+            i += 1
+            let u = m.idx[m.ends[h].to_u64() - 1]
+            for j in inicio_cara(m, h)..m.ends[h].to_u64() {
+                let v = m.idx[j]
+                let k = duenas.get(llave_arista(v, u)) ?? n
+                u = v
+                if k == n || grupo[k] != n || m.tags[k] != m.tags[f] { continue }
+                if !(vector_cara(m, k).dot(pl.n) > 0.0) || !cara_en_plano(m, k, pl, 4.0f64 * e) { continue }
+                grupo[k] = g
+                cola.push(k)
+            }
+        }
+        parches.push(Parche { caras: move cola, n: pl.n })
+    }
+    // Por cada punto, los bordes entre parches que salen de él.
+    let total = m.pts.len()
+    let salidas: Vec<Salida> = []
+    let primera = Vec.filled(total, 0u64)
+    for g in 0..parches.len() {
+        let borde: Vec<(u64, u64)> = []
+        for f in parches[g].caras {
+            let u = m.idx[m.ends[f].to_u64() - 1]
+            for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+                let v = m.idx[j]
+                let k = duenas.get(llave_arista(v, u)) ?? n
+                if k == n { return m.clone() }
+                if grupo[k] != g {
+                    let i = u.to_u64()
+                    borde.push((i, v.to_u64()))
+                    salidas.push(Salida { grupo: g, hacia: v.to_u64(), previo: primera[i] })
+                    primera[i] = salidas.len()
+                }
+                u = v
+            }
+        }
+        parches[g].borde = move borde
+    }
+    let queda = Vec.filled(total, true)
+    for i in 0..total {
+        if !nuevo[i] || primera[i] == 0 { continue }
+        let x = salidas[primera[i] - 1]
+        if x.previo == 0 { continue }
+        let y = salidas[x.previo - 1]
+        if y.previo != 0 || x.hacia == y.hacia { continue }
+        let p = m.pts[std.num.min(x.hacia, y.hacia)]
+        let r = m.pts[std.num.max(x.hacia, y.hacia)]
+        let q = m.pts[i]
+        let d = r.sub(p)
+        queda[i] = fuera_de_recta(q, p, d, e) || q.sub(p).dot(d) <= 0.0 || r.sub(q).dot(d) <= 0.0
+    }
+    for g in 0..parches.len() {
+        let sigue: Map<u64, u64> = Map.new()
+        let simple = true
+        for (u, v) in parches[g].borde {
+            if sigue.contains(u) { simple = false; break }
+            sigue.insert(u, v)
+        }
+        parches[g].simple = simple
+        if !simple {
+            for (u, _) in parches[g].borde { queda[u] = true }
+            continue
+        }
+        let visto: Set<u64> = Set.new()
+        let lazos: Vec<Vec<u64>> = []
+        for (u, _) in parches[g].borde {
+            let lazo: Vec<u64> = []
+            let v = u
+            while visto.insert(v) {
+                lazo.push(v)
+                v = sigue.get(v) ?? u
+            }
+            if lazo.len() > 0 { lazos.push(move lazo) }
+        }
+        parches[g].lazos = move lazos
+    }
+    // Una fila larga de puntos quitados también debe quedar sobre su recta.
+    for g in 0..parches.len() {
+        for lazo in parches[g].lazos {
+            let l = lazo.len()
+            let fijos: Vec<u64> = []
+            for i in 0..l { if queda[lazo[i]] { fijos.push(i) } }
+            if fijos.len() < 3 {
+                for v in lazo { queda[v] = true }
+                continue
+            }
+            for t in 0..fijos.len() {
+                let i = fijos[t]
+                let j = if t + 1 < fijos.len() { fijos[t + 1] } else { fijos[0] + l }
+                let p = m.pts[lazo[i]]
+                let d = m.pts[lazo[j % l]].sub(p)
+                let mal = false
+                for k in (i + 1)..j { if fuera_de_recta(m.pts[lazo[k % l]], p, d, e) { mal = true } }
+                if mal { for k in (i + 1)..j { queda[lazo[k % l]] = true } }
+            }
+        }
+    }
+    let r = Mesh {}
+    let lugar = Vec.filled(total, 0u32)
+    for g in 0..parches.len() {
+        let tag = m.tags[parches[g].caras[0]]
+        let cambia = false
+        if parches[g].simple {
+            for lazo in parches[g].lazos { for v in lazo { if !queda[v] { cambia = true } } }
+            if parches[g].caras.len() > 1 {
+                for f in parches[g].caras { for j in inicio_cara(m, f)..m.ends[f].to_u64() { if nuevo[m.idx[j].to_u64()] { cambia = true } } }
+            }
+        }
+        if !cambia {
+            for f in parches[g].caras {
+                for j in inicio_cara(m, f)..m.ends[f].to_u64() { anotar(mut r, m, m.idx[j].to_u64(), mut lugar) }
+                r.ends.push(r.idx.len().to_u32())
+                r.tags.push(tag)
+            }
+            continue
+        }
+        let quien: Map<LlavePunto, u64> = Map.new()
+        let regiones: Vec<Vec<V3>> = []
+        for lazo in parches[g].lazos {
+            let c: Vec<V3> = []
+            for v in lazo {
+                if !queda[v] { continue }
+                quien.insert(llave_punto(m.pts[v]), v)
+                c.push(m.pts[v])
+            }
+            regiones.push(move c)
+        }
+        let sopa = Soup {}
+        if !rellenar_regiones(regiones, parches[g].n, false, false, mut sopa) { return m.clone() }
+        let k = 0u64
+        for fin in sopa.ends {
+            while k < fin.to_u64() {
+                anotar(mut r, m, quien.get(llave_punto(sopa.pts[k])) ?? 0u64, mut lugar)
+                k += 1
+            }
+            r.ends.push(r.idx.len().to_u32())
+            r.tags.push(tag)
+        }
+    }
+    if cerrada(r) { r } else { m.clone() }
+}
+
 priv fn volumen_sextuple(m: Mesh) -> f64 {
     if m.idx.is_empty() { return 0.0 }
     let o = punto_cara(m, 0)
@@ -892,7 +1134,7 @@ priv fn operar(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
     let cr = Cruces { nodos: Soldadura { paso, cabeza: Map.new() }, e }
     for f in 0..a.ends.len() { procesar_cara(a, sa, f, b, sb, e, op, false, mut cr, mut sopa)? }
     for f in 0..b.ends.len() { procesar_cara(b, sb, f, a, sa, e, op, true, mut cr, mut sopa)? }
-    let r = coser(sopa, paso, e)?
+    let r = alisar(coser(sopa, paso, e)?, a, b, e)
     let va = volumen_sextuple(a)
     let vb = volumen_sextuple(b)
     let v = volumen_sextuple(r)
