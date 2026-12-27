@@ -91,6 +91,17 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - El mismo proyecto da siempre los mismos cuadros.
 - El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
 
+**Ambientes.** `"ambiente": "espacio"` dice dónde pasa la toma, y el motor aplica sus reglas al filmar. Hay `espacio`, `interior` y
+`exterior`; sin ambiente no hay reglas.
+
+- En el espacio: el cielo es fondo y nada le hace luz ni sombra; hay un sol de rayos paralelos y sombras duras; nada más aclara el lado
+  oscuro, salvo lo que rebota de un planeta o las luces que salen de una pieza; una pieza no le hace sombra a un planeta; las estrellas
+  son tenues, y una toma con niebla no se filma. El aire solo se ve en el borde del planeta.
+- En interior no hay estrellas y el entorno no pasa a las lámparas. En exterior hay un solo sol y el cielo también alumbra.
+- `--toma abrir --ambiente espacio` pone los valores de ese ambiente. `--revisar` dice en una frase qué no cuadra y `--arreglar` lo corrige.
+- Para romper una regla a propósito, `--toma abrir --licencia estrellas`, que queda en `licencias`. Las reglas son `fondo`, `sol`,
+  `relleno`, `sombras`, `niebla` y `estrellas`.
+
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
 

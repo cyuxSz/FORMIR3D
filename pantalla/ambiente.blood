@@ -1,0 +1,225 @@
+/// Dónde pasa una toma. Cada ambiente trae reglas de cómo se porta ahí la luz: el motor las aplica al filmar y dice qué no cuadra.
+/// Una regla se puede romper a propósito con una licencia, que se guarda en el proyecto.
+namespace pantalla
+
+const AMBIENTES: [str; 3] = ["espacio", "interior", "exterior"]
+const REGLAS: [str; 6] = ["fondo", "sol", "relleno", "sombras", "niebla", "estrellas"]
+
+/// Con la cámara ajustada a algo que está al sol, las estrellas casi no se ven.
+const TENUES: f64 = 0.35
+/// Lo que mide el sol en el cielo, en grados.
+const DISCO: f64 = 0.53
+
+/// Algo que no cuadra con el ambiente. `arreglo` dice cómo queda.
+@derive(Eq, Show)
+pub struct Aviso { pub regla: str, pub que: str, pub arreglo: str }
+
+/// Lo que hay que cambiar para que la toma cumpla: las luces que sobran y las piezas que hacen de cielo, por su sitio.
+struct Dictamen { avisos: Vec<Aviso> = [], sobran: Vec<u64> = [], cielos: Vec<u64> = [], borrosos: Vec<u64> = [], sin_sol: bool = false }
+
+/// Si ahí manda esa regla.
+fn Imagen.manda(m: Imagen, regla: str) -> bool { m.ambiente.len() > 0 && !m.licencias.contains(regla) }
+
+/// Si la pieza es un planeta: está lejos aunque en la escena quede cerca.
+fn Escena.astro(e: Escena, i: u64) -> bool {
+    for t in e.cosas[i].tintas { if e.tintas[t.to_u64()].materia is .Some(k) { if e.materias[k.to_u64()].tipo == "planeta" { return true } } }
+    false
+}
+
+/// Lo que falta para llegar de `p` a la caja.
+priv fn hueco(p: motor.V3, lo: motor.V3, hi: motor.V3) -> f64 {
+    motor.v3(std.f64.max(std.f64.max(lo.x - p.x, p.x - hi.x), 0.0), std.f64.max(std.f64.max(lo.y - p.y, p.y - hi.y), 0.0), std.f64.max(std.f64.max(lo.z - p.z, p.z - hi.z), 0.0)).len()
+}
+
+/// Compara una toma con las reglas de su ambiente. No cambia nada.
+fn dictar(m: Imagen, e: Escena, t: escena.Toma) -> Dictamen {
+    let out = Dictamen {}
+    if m.ambiente.len() == 0 { return out }
+    let espacio = m.ambiente == "espacio"
+    let inicio = t.en(0.0)
+    let soles: u64 = 0
+    for i in 0..inicio.luces.len() {
+        if inicio.luces[i].tipo != .Sol { continue }
+        soles += 1
+        if soles > 1 { if m.manda("sol") && m.ambiente != "interior" { out.sobran.push(i) } } else if espacio && inicio.luces[i].tamano > DISCO * 1.5 && m.manda("sombras") { out.borrosos.push(i) }
+    }
+    if m.manda("sol") && m.ambiente != "interior" && soles > 1 { out.avisos.push(Aviso { regla: "sol", que: "Hay $soles soles", arreglo: "queda el primero" }) }
+    if espacio && m.manda("sol") && soles == 0 { out.sin_sol = true; out.avisos.push(Aviso { regla: "sol", que: "Falta el sol: en el espacio casi toda la luz viene de él", arreglo: "se agrega uno" }) }
+    let e_luz = m.entorno.fuerza > 0.0
+    if espacio {
+        let cajas = e.cajas()
+        if m.manda("niebla") && m.niebla.densidad > 0.0 { out.avisos.push(Aviso { regla: "niebla", que: "Hay niebla, y en el vacío no hay aire que deje ver la luz", arreglo: "la densidad queda en 0" }) }
+        if m.manda("relleno") && (e_luz || m.entorno.ventanas.len() > 0) { out.avisos.push(Aviso { regla: "relleno", que: "El entorno está aclarando el lado oscuro", arreglo: "el entorno deja de alumbrar" }) }
+        if out.borrosos.len() > 0 { out.avisos.push(Aviso { regla: "sombras", que: "Las sombras del sol salen borrosas", arreglo: "el sol queda de ${proyecto.cifra(DISCO)} grados" }) }
+        if m.manda("fondo") && cajas.len() > 1 {
+            for i in 0..cajas.len() {
+                // Un cielo de mentira rodea a la cámara y a lo demás, y es muchísimo más grande.
+                let c = cajas[i]
+                let mayor: f64 = 0.0
+                let dentro = hueco(inicio.camara.desde, c.bajo, c.alto) == 0.0
+                for j in 0..cajas.len() {
+                    if j == i { continue }
+                    dentro = dentro && hueco(cajas[j].bajo, c.bajo, c.alto) == 0.0 && hueco(cajas[j].alto, c.bajo, c.alto) == 0.0
+                    mayor = std.f64.max(mayor, cajas[j].alto.sub(cajas[j].bajo).len())
+                }
+                if dentro && c.alto.sub(c.bajo).len() > mayor * 1.5 && c.alto.sub(c.bajo).len() > inicio.camara.hacia.sub(inicio.camara.desde).len() * 4.0 {
+                    out.cielos.push(i)
+                    out.avisos.push(Aviso { regla: "fondo", que: "El cielo está recibiendo luz y sombra: «${c.nombre}» envuelve la escena", arreglo: "esa pieza no sale en la toma y se ve el cielo del entorno" })
+                }
+            }
+        }
+        if m.manda("relleno") {
+            // Una luz del espacio sale de algo: tiene que quedar junto a una pieza en algún momento.
+            let momentos = [inicio.clone(), t.en(t.segundos * 0.5), t.en(t.segundos)]
+            for i in 0..inicio.luces.len() {
+                if inicio.luces[i].tipo != .Punto { continue }
+                let suelta = true
+                for k in momentos {
+                    for j in 0..cajas.len() {
+                        if out.cielos.contains(j) || e.astro(j) { continue }
+                        // Se lleva la luz al sitio original de la pieza, en vez de mover la pieza.
+                        let l = k.piezas[j]
+                        let g = Marco.de(l)
+                        let p = g.vuelve(k.luces[i].lugar.sub(g.o))
+                        if hueco(p, cajas[j].bajo, cajas[j].alto) <= 0.15 * cajas[j].alto.sub(cajas[j].bajo).len() { suelta = false }
+                    }
+                }
+                if suelta { out.sobran.push(i); out.avisos.push(Aviso { regla: "relleno", que: "La luz ${i + 1} no sale de ninguna pieza", arreglo: "se quita" }) }
+            }
+        }
+        if m.manda("estrellas") && m.entorno.estrellas > TENUES { out.avisos.push(Aviso { regla: "estrellas", que: "Las estrellas brillan de más para una cámara ajustada a algo que está al sol", arreglo: "quedan en ${proyecto.cifra(TENUES)}" }) }
+        return out
+    }
+    if m.manda("estrellas") && m.entorno.estrellas + m.entorno.nebulosa > 0.0 && (m.ambiente == "interior" || soles > 0) {
+        out.avisos.push(Aviso { regla: "estrellas", que: if soles > 0 { "Hay estrellas de día" } else { "Hay estrellas dentro del cuarto" }, arreglo: "se apagan" })
+    }
+    if m.ambiente == "exterior" && m.manda("relleno") && !e_luz { out.avisos.push(Aviso { regla: "relleno", que: "El cielo no alumbra, y al aire libre siempre aclara las sombras", arreglo: "el entorno queda en 0.6" }) }
+    if m.ambiente == "interior" && m.manda("relleno") && m.entorno.fuerza > 1.0 { out.avisos.push(Aviso { regla: "relleno", que: "El entorno alumbra más que las lámparas del cuarto", arreglo: "el entorno queda en 0.3" }) }
+    out
+}
+
+/// Deja los valores de la imagen como los pide su ambiente.
+fn Imagen.cumplir(mut m: Imagen) {
+    if m.ambiente == "espacio" {
+        if m.manda("niebla") { m.niebla.densidad = 0.0 }
+        if m.manda("relleno") { m.entorno.fuerza = 0.0; m.entorno.ventanas = [] }
+        if m.manda("estrellas") { m.entorno.estrellas = std.f64.min(m.entorno.estrellas, TENUES) }
+        return
+    }
+    if m.manda("relleno") {
+        if m.ambiente == "exterior" && m.entorno.fuerza <= 0.0 { m.entorno.fuerza = 0.6 }
+        if m.ambiente == "interior" && m.entorno.fuerza > 1.0 { m.entorno.fuerza = 0.3 }
+    }
+}
+
+/// Lo que se pone al elegir un ambiente.
+fn Imagen.elegir(mut m: Imagen, ambiente: str) {
+    m.ambiente = ambiente.clone()
+    m.licencias = []
+    if ambiente == "espacio" { m.entorno = Entorno { arriba: "#000000", horizonte: "#000000", abajo: "#000000", fuerza: 0.0, estrellas: TENUES } }
+    if ambiente == "interior" { m.entorno.estrellas = 0.0; m.entorno.nebulosa = 0.0 }
+    if ambiente == "exterior" { m.entorno = Entorno { arriba: "#5f8fd0", horizonte: "#c9d6e4", abajo: "#6b6358", fuerza: 0.6 } }
+    m.cumplir()
+}
+
+priv fn anotados(avisos: Vec<Aviso>, hecho: bool) -> str {
+    let out = ""
+    for a in avisos { out.push("  ${a.regla}: ${a.que}. ${if hecho { "Arreglado" } else { "Arreglo" }}: ${a.arreglo}.\n") }
+    out
+}
+
+/// Elige el ambiente de una toma, lo revisa o lo arregla. `--licencia` permite romper reglas y `--licencia ninguna` las devuelve.
+priv fn ambientes(args: Vec<str>, letras: str, ahora: i64) -> Salida needs { std.sys.Fs } {
+    let entrada = ""
+    let toma = ""
+    let ambiente = ""
+    let licencias: Option<Vec<str>> = .None
+    let arreglar = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--revisar" { continue }
+        if a == "--arreglar" { arreglar = true; continue }
+        if !a.starts_with("--") { if entrada.len() > 0 { return duda("Sobra $a.") }; entrada = a; continue }
+        if a != "--toma" && a != "--ambiente" && a != "--licencia" { return duda("$a no va con los ambientes.") }
+        if i >= args.len() { return duda("Falta el valor de $a.") }
+        let v = args[i].clone()
+        i += 1
+        if a == "--toma" { toma = v } else if a == "--ambiente" {
+            if v != "ninguno" && !AMBIENTES.to_vec().contains(v) { return duda("--ambiente lleva ${std.text.join(AMBIENTES.to_vec(), ", ")} o ninguno.") }
+            ambiente = v
+        } else {
+            let lista: Vec<str> = []
+            if v != "ninguna" {
+                for x in std.text.split(v, ",") {
+                    if !REGLAS.to_vec().contains(x) { return duda("--licencia lleva reglas separadas por comas: ${std.text.join(REGLAS.to_vec(), ", ")}, o ninguna.") }
+                    if !lista.contains(x) { lista.push(x.clone()) }
+                }
+            }
+            licencias = .Some(move lista)
+        }
+    }
+    let cambia = ambiente.len() > 0 || licencias.is_some()
+    if entrada.len() == 0 { return duda("Falta el proyecto.") }
+    if cambia && toma.len() == 0 { return duda("Di de qué toma con --toma.") }
+    let p = proyecto.Proyecto.nuevo()
+    let leido: Vec<u8> = []
+    try {
+        if std.sys.Fs.stat(entrada)?.len > TOPE { return mal("$entrada: es demasiado grande para ser un proyecto") }
+        leido = std.sys.Fs.read(entrada)?
+        p = proyecto.historia.leer(leido)?
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$entrada: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
+        f => return mal("$entrada: ${f.texto()}"),
+    }
+    let letra = motor.Letter {}
+    if p.lleva_texto() { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+    let e = try { Escena.de(p, letra)? } catch { f => return mal("$entrada: ${f.por}") }
+    let tomas = try { escena.leer(p, e.cajas(), 16.0 / 9.0)? } catch { f => return mal("$entrada: ${f.por}") }
+    let g = try { escena.Guion.de(p)? } catch { f => return mal("$entrada: ${f.por}") }
+    let datos = try { datos_de(p)? } catch { f => return mal("$entrada: ${f.por}") }
+    let out = ""
+    let malas: u64 = 0
+    let vista = false
+    for t in tomas {
+        if toma.len() > 0 && t.nombre != toma { continue }
+        vista = true
+        let m = datos.imagen.lookup(t.nombre) ?? Imagen {}
+        if ambiente == "ninguno" { m.ambiente = ""; m.licencias = [] } else if ambiente.len() > 0 { m.elegir(ambiente) }
+        if licencias is .Some(l) {
+            if m.ambiente.len() == 0 { return mal("la toma «${t.nombre}» no tiene ambiente: elige uno con --ambiente") }
+            m.licencias = l.clone()
+        }
+        out.push("${t.nombre}: ${if m.ambiente.len() == 0 { "sin ambiente" } else { m.ambiente.clone() }}${if m.licencias.len() > 0 { ", con licencia en ${std.text.join(m.licencias, ", ")}" } else { "" }}\n")
+        let d = dictar(m, e, t)
+        let corrige = arreglar || (ambiente.len() > 0 && ambiente != "ninguno")
+        out.push(anotados(d.avisos, corrige))
+        if corrige {
+            m.cumplir()
+            if m.ambiente != "espacio" && m.manda("estrellas") { for a in d.avisos { if a.regla == "estrellas" { m.entorno.estrellas = 0.0; m.entorno.nebulosa = 0.0 } } }
+            let luces: Vec<u64> = []
+            try {
+                for q in g.pistas(t.id)? { if q is .Luz(id) { luces.push(id) } }
+                for k in d.borrosos { let l = g.ver_luz(luces[k])?; l.tamano = DISCO; g.cambiar_luz(luces[k], l)? }
+                if d.sin_sol { let _ = g.alumbrar(t.id, escena.Luz { tipo: .Sol, direccion: motor.v3(0.5, -0.7, 0.5), fuerza: 4.0, tamano: DISCO })? }
+                for k in d.sobran { g.quitar(luces[k])? }
+            } catch { f => return mal("${t.nombre}: ${f.por}") }
+        } else { malas += d.avisos.len() }
+        if cambia || arreglar { let _ = datos.imagen.insert(t.nombre.clone(), move m) }
+    }
+    if !vista { return mal(if toma.len() > 0 { "$entrada: no hay una toma «$toma»" } else { "$entrada: el proyecto no tiene tomas" }) }
+    if cambia || arreglar {
+        try { g.en(mut p)?; p.poner(MODULO, std.json.encode<Datos>(datos))?; let _ = Escena.de(p, letra)? } catch {
+            Falla { por } => return mal("$entrada: $por"),
+            escena.Falla { por } => return mal("$entrada: $por"),
+            _ => return mal("$entrada: no se pudo guardar el ambiente"),
+        }
+        try { if !proyecto.historia.editar(entrada, p, .Some(leido), ahora)? { return mal("$entrada: el archivo cambió mientras tanto; no se guardó nada, repite la orden") } } catch {
+            std.sys.IoError { kind, .. } => return mal("$entrada: ${proyecto.reason(kind)}"),
+            _ => return mal("$entrada: no se pudo guardar el proyecto con su historial"),
+        }
+    }
+    if malas == 0 { return Salida { codigo: 0, texto: out } }
+    Salida { codigo: 1, texto: "${out}$malas ${if malas == 1 { "aviso" } else { "avisos" }}. Con --arreglar se corrigen; con --licencia se permiten." }
+}
