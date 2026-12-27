@@ -116,11 +116,12 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 ```
 
 - `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
-- `visor/` muestra la malla y la dibuja solo cuando algo cambia. Los colores, letras y luces están en
-  `visor/tema.blood`; las piezas y los archivos exportados no dependen de ellos.
+- `trazo/` comparte el dibujo entre la ventana, `orden` y `pantalla`. Solo depende de `motor` y de la biblioteca estándar.
+  `trazo/arbol.blood` busca qué triángulo toca un rayo. Los colores y las luces están en `trazo/tema.blood`.
+- `visor/` muestra la malla y la dibuja solo cuando algo cambia. Las letras de la ventana están en `visor/tinta.blood`.
 - `visor/gpu/` dibuja la vista en Windows con Direct3D 12, sin copiar la imagen por la RAM. Los shaders van ya compilados;
   si cambias `vista.hlsl`, corre `sh visor/gpu/generar.sh`.
-- `visor/dibujo.blood` dibuja la misma vista con el procesador. Se usa en Linux, cuando la tarjeta gráfica falla o con
+- `trazo/dibujo.blood` dibuja la misma vista con el procesador. Se usa en Linux, cuando la tarjeta gráfica falla o con
   `--procesador`. Con `--medir`, la app escribe quién dibujó cada imagen y cuánto tardó.
 - `visor/elegir.blood` encuentra la cara bajo el ratón y mide con la malla exacta: un clic da su área o su diámetro; otro,
   la distancia, el ángulo o la separación entre ejes. Cerca de una esquina se toma la esquina. Esc suelta lo elegido.
@@ -131,9 +132,10 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 - Lo transparente se junta por píxel, se ordena de cerca a lejos y se mezcla sobre lo opaco: el orden de las piezas no cambia la
   imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
 - `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
-  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana los
-  abre, les agrega o quita pasos y piezas, cambia sus medidas y los guarda. Los datos de módulos como la electrónica se conservan sin interpretarlos: abrir un proyecto no carga el módulo. El
-  formato está en [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
+  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana y la
+  terminal permiten agregar o quitar pasos y piezas y cambiar sus medidas. Al borrar se quitan también sus colores,
+  acabados y texturas. Los datos de módulos como la electrónica se conservan sin interpretarlos. El formato está en
+  [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
   detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
@@ -145,8 +147,8 @@ Necesitas Git, `curl` y Clang (LLVM). En Windows usa Git Bash y ten también las
 Python, con el comando `python` disponible.
 
 ```sh
-./construir.sh revisar    # revisa el código
-./construir.sh probar     # pruebas del motor
+./construir.sh revisar    # revisa el código y las dependencias de la ventana
+./construir.sh probar     # pruebas del motor, el dibujo, la ventana, los proyectos y la terminal
 ./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
 ./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
