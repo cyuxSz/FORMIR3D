@@ -12,6 +12,8 @@ const TIPOS := {
 	"cuerpo": "RigidBody3D", "fijo": "StaticBody3D", "choque": "CollisionShape3D", "malla": "MeshInstance3D", "texto": "Label3D",
 }
 const PROPIEDADES := {"posicion": "position", "giro": "rotation_degrees", "escala": "scale"}
+## Godot no las guarda porque salen de otra, pero sí se pueden poner.
+const DERIVADAS := ["rotation_degrees", "global_position", "global_rotation_degrees"]
 
 var historial: EditorUndoRedoManager
 var hechos := []
@@ -296,7 +298,7 @@ func propiedades(nodo: Node, valores: Dictionary) -> String:
 		var final := partes[partes.size() - 1]
 		var info := {}
 		for p in dueno.get_property_list():
-			if p.name == final and p.usage & (PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE):
+			if p.name == final and (p.usage & (PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE) or final in DERIVADAS):
 				info = p
 		if info.is_empty() or final == "script":
 			return "%s no tiene una propiedad «%s»" % [nodo.name, ruta]
