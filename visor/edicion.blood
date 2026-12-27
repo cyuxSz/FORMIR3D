@@ -6,6 +6,9 @@ const TOPE: u64 = 200
 /// Lo más lejos que puede ir una pieza, en milímetros.
 const LEJOS: f64 = 1000000.0
 
+/// Un proyecto para volver a él, con lo que estaba elegido.
+priv struct Estado { p: proyecto.Proyecto, pieza: u64, paso: Option<u64> }
+
 pub struct Abierto {
     /// Vacía si no hay un proyecto abierto.
     pub ruta: str = ""
@@ -20,8 +23,8 @@ pub struct Abierto {
     /// Ya se guardó para deshacer cómo estaba antes de escribir en `en`.
     priv anotado: bool = false
     priv guardado: proyecto.Proyecto = proyecto.Proyecto { formato: 1 }
-    priv atras: Vec<proyecto.Proyecto> = []
-    priv adelante: Vec<proyecto.Proyecto> = []
+    priv atras: Vec<Estado> = []
+    priv adelante: Vec<Estado> = []
 }
 
 /// Sin proyecto: se ven las piezas de muestra.
@@ -67,18 +70,38 @@ priv fn medidas(figura: u64, lado: f64, alto: f64) -> Vec<f64> {
     if figura == 2 { [lado, alto] } else if figura == 1 { [lado, lado, alto, redondo(std.f64.min(lado, alto) / 4.0)] } else { [lado, lado, alto] }
 }
 
-/// Lo más alto que se unió en una pieza: el centro de su cara de arriba, su lado menor y su alto.
-priv struct Cima { x: f64, y: f64, z: f64, ancho: f64, alto: f64 }
+/// Lo más alto que se unió en una pieza: el centro de su cara de arriba, su lado menor y su alto. Si después se le quitó de arriba
+/// justo donde caería lo siguiente, cuenta el fondo de ese hueco.
+priv struct Cima { paso: u64, x: f64, y: f64, z: f64, ancho: f64, alto: f64 }
+/// Hasta dónde baja la cima si `s` le quita de arriba todo el lugar de una figura nueva, que mide la mitad de ancho.
+priv fn Cima.fondo(c: Cima, s: proyecto.Paso) -> f64 {
+    let m = s.medidas
+    let r = c.ancho / 4.0
+    if s.tipo == ACABADOS[2] {
+        for k in s.caras { if k.paso == c.paso && k.lado == .Arriba && m[0].valor <= r { return c.z - c.alto + m[0].valor } }
+        return c.z
+    }
+    if s.modo != "quitar" || !es_figura(s.tipo) { return c.z }
+    let x = std.f64.abs(s.x - c.x) + r
+    let y = std.f64.abs(s.y - c.y) + r
+    let cabe = if s.tipo == FIGURAS[2] { std.f64.sqrt(x * x + y * y) <= m[0].valor / 2.0 } else { x <= m[0].valor / 2.0 && y <= m[1].valor / 2.0 }
+    let alto = if s.tipo == FIGURAS[2] { m[1].valor } else { m[2].valor }
+    // Si lo atraviesa no hay fondo: lo nuevo va arriba, como si no hubiera hueco.
+    if cabe && s.z + alto >= c.z && s.z < c.z && s.z > c.z - c.alto { s.z } else { c.z }
+}
 priv fn cima(a: proyecto.Pieza) -> Cima {
-    let c = Cima { x: 0.0, y: 0.0, z: 0.0, ancho: NUEVA * 2.0, alto: NUEVA }
+    let c = Cima { paso: 0, x: 0.0, y: 0.0, z: 0.0, ancho: NUEVA * 2.0, alto: NUEVA }
     let hay = false
     for s in a.pasos {
-        if s.modo != "unir" || !es_figura(s.tipo) { continue }
+        if s.modo != "unir" || !es_figura(s.tipo) {
+            if hay { let z = c.fondo(s); c.alto -= c.z - z; c.z = z }
+            continue
+        }
         let m = s.medidas
         let alto = if s.tipo == FIGURAS[2] { m[1].valor } else { m[2].valor }
         if hay && s.z + alto <= c.z { continue }
         hay = true
-        c = Cima { x: s.x, y: s.y, z: s.z + alto, alto, ancho: if s.tipo == FIGURAS[2] { m[0].valor } else { std.f64.min(m[0].valor, m[1].valor) } }
+        c = Cima { paso: s.id, x: s.x, y: s.y, z: s.z + alto, alto, ancho: if s.tipo == FIGURAS[2] { m[0].valor } else { std.f64.min(m[0].valor, m[1].valor) } }
     }
     c
 }
@@ -118,9 +141,9 @@ priv fn decima(v: f64, fijo: f64) -> f64 { if std.f64.abs(fijo) > 0.5 { v } else
 
 /// Agrega un agujero para tornillo M3 en ese punto o, sin punto, en medio de la cara de arriba.
 pub fn Abierto.taladrar(mut d: Abierto, donde: Option<Punto>) -> str {
-    if donde is .Some(q) { d.pieza = q.pieza }
-    if d.pieza >= d.p.piezas.len() { return "primero agrega una pieza" }
-    let a = d.p.piezas[d.pieza].clone()
+    let pieza = if donde is .Some(q) { q.pieza } else { d.pieza }
+    if pieza >= d.p.piezas.len() { return "primero agrega una pieza" }
+    let a = d.p.piezas[pieza].clone()
     if a.pasos.len() == 0 { return "la pieza todavía no tiene de dónde quitar" }
     let c = cima(a)
     let at = motor.v3(c.x, c.y, c.z)
@@ -133,6 +156,7 @@ pub fn Abierto.taladrar(mut d: Abierto, donde: Option<Punto>) -> str {
     let next = d.p.clone()
     try { let _ = next.agujero(a.id, proyecto.TORNILLOS[2], proyecto.BOCAS[0], HONDO, hacia, at)? } catch { f => return f.texto() }
     d.cambiar(next)
+    d.pieza = pieza
     d.paso = .Some(a.pasos.len())
     ""
 }
@@ -141,9 +165,10 @@ const HONDO: f64 = 10.0
 /// Agrega un texto de 1 mm de grueso encima de la pieza o, si quita, grabado medio milímetro.
 pub fn Abierto.rotular(mut d: Abierto, donde: Option<Punto>, quita: bool) -> str {
     // El texto siempre se lee desde arriba.
-    if donde is .Some(q) { if q.cara.lado != .Arriba { return "un texto va en una cara que mire hacia arriba" }; d.pieza = q.pieza }
-    if d.pieza >= d.p.piezas.len() { return "primero agrega una pieza" }
-    let a = d.p.piezas[d.pieza].clone()
+    if donde is .Some(q) { if q.cara.lado != .Arriba { return "un texto va en una cara que mire hacia arriba" } }
+    let pieza = if donde is .Some(q) { q.pieza } else { d.pieza }
+    if pieza >= d.p.piezas.len() { return "primero agrega una pieza" }
+    let a = d.p.piezas[pieza].clone()
     let c = cima(a)
     let at = motor.v3(c.x, c.y, c.z)
     if donde is .Some(q) { at = motor.v3(decima(q.at.x, 0.0), decima(q.at.y, 0.0), q.at.z) }
@@ -152,6 +177,7 @@ pub fn Abierto.rotular(mut d: Abierto, donde: Option<Punto>, quita: bool) -> str
     let next = d.p.clone()
     try { let _ = next.escribir(a.id, "Texto", if cava { proyecto.Modo.Quitar } else { proyecto.Modo.Unir }, 6.0, 1.0, at)? } catch { f => return f.texto() }
     d.cambiar(next)
+    d.pieza = pieza
     d.paso = .Some(a.pasos.len())
     ""
 }
@@ -213,6 +239,7 @@ pub fn Abierto.atornillar(mut d: Abierto, tornillo: Option<u64>, boca: Option<u6
 
 /// Agrega una pieza con una caja, centrada en `x`, y la elige.
 pub fn Abierto.nueva(mut d: Abierto, x: f64) -> str {
+    if std.f64.abs(x) > LEJOS { return "ya no hay lugar a la derecha; acerca antes las piezas" }
     let next = d.p.clone()
     let n = next.piezas.len() + 1
     while nombrada(next, "Pieza $n") { n += 1 }
@@ -234,14 +261,47 @@ pub fn Abierto.borrar(mut d: Abierto) -> str {
     if d.paso is .Some(k) {
         let a = next.piezas[d.pieza].clone()
         try { next.quitar_paso(a.id, a.pasos[k].id)? } catch { f => return f.texto() }
+        olvidar(d.p, mut next)
         d.cambiar(next)
         d.paso = .Some(if k > 0 { k - 1 } else { 0 })
     } else {
         let _ = try next.piezas.remove(d.pieza)
+        olvidar(d.p, mut next)
         d.cambiar(next)
     }
     d.encajar()
     ""
+}
+
+/// Si un color o una textura puede llamarse así: por la pieza, `Placa`, o por uno de sus pasos, `Placa/agujero` o `Placa/#4`.
+priv fn nombra(p: proyecto.Proyecto, quien: str) -> bool {
+    for a in p.piezas {
+        if quien == a.nombre { return true }
+        for s in a.pasos { if quien == "${a.nombre}/#${s.id}" || (s.nombre.len > 0 && quien == "${a.nombre}/${s.nombre}") { return true } }
+    }
+    false
+}
+
+/// Quita los colores, acabados y texturas de lo que se borró: sin dueño, ya no dejarían exportar. Lo demás de «pantalla» no cambia.
+priv fn olvidar(antes: proyecto.Proyecto, mut p: proyecto.Proyecto) {
+    let .Some(texto) = p.modulo("pantalla") else { return }
+    let quito = false
+    // Si los datos no se entienden, se dejan como están.
+    try {
+        let datos = std.json.decode<std.Map<str, std.json.Value>>(texto)?
+        for cual in ["colores", "acabados", "texturas"] {
+            let .Some(v) = datos.lookup(cual) else { continue }
+            let lista = std.json.decode<std.Map<str, std.json.Value>>(std.json.encode<std.json.Value>(v))?
+            let sobra = false
+            for (quien, _) in lista.entries() {
+                if nombra(antes, quien) && !nombra(p, quien) { let _ = lista.shift_remove(quien); sobra = true }
+            }
+            if !sobra { continue }
+            datos.insert(cual.clone(), std.json.decode<std.json.Value>(std.json.encode<std.Map<str, std.json.Value>>(lista))?)
+            quito = true
+        }
+        if quito { p.poner("pantalla", std.json.encode<std.Map<str, std.json.Value>>(datos))? }
+    } catch { _ => {} }
 }
 
 /// Pone el proyecto cambiado; el de antes queda para deshacer.
@@ -310,13 +370,23 @@ pub fn Abierto.escribir(mut d: Abierto, nombre: str, texto: str) -> str {
     ""
 }
 
+priv fn Abierto.estado(d: Abierto) -> Estado { Estado { p: d.p.clone(), pieza: d.pieza, paso: d.paso } }
+priv fn Abierto.volver(mut d: Abierto, e: Estado) {
+    d.p = e.p.clone()
+    d.pieza = e.pieza
+    d.paso = e.paso
+    d.soltar()
+    d.encajar()
+    d.cambiado = d.p != d.guardado
+}
+
 priv fn Abierto.anotar(mut d: Abierto) {
     if d.atras.len() == TOPE {
-        let rest: Vec<proyecto.Proyecto> = []
+        let rest: Vec<Estado> = []
         for i in 1..TOPE { rest.push(d.atras[i].clone()) }
         d.atras = rest
     }
-    d.atras.push(d.p.clone())
+    d.atras.push(d.estado())
     d.adelante.truncate(0)
 }
 
@@ -334,24 +404,18 @@ pub fn Abierto.elegir(mut d: Abierto, pieza: u64, paso: Option<u64>) {
 pub fn Abierto.deshacer(mut d: Abierto) -> bool {
     let n = d.atras.len()
     if n == 0 { return false }
-    d.adelante.push(d.p.clone())
-    d.p = d.atras[n - 1].clone()
+    d.adelante.push(d.estado())
+    d.volver(d.atras[n - 1].clone())
     d.atras.truncate(n - 1)
-    d.soltar()
-    d.encajar()
-    d.cambiado = d.p != d.guardado
     true
 }
 
 pub fn Abierto.rehacer(mut d: Abierto) -> bool {
     let n = d.adelante.len()
     if n == 0 { return false }
-    d.atras.push(d.p.clone())
-    d.p = d.adelante[n - 1].clone()
+    d.atras.push(d.estado())
+    d.volver(d.adelante[n - 1].clone())
     d.adelante.truncate(n - 1)
-    d.soltar()
-    d.encajar()
-    d.cambiado = d.p != d.guardado
     true
 }
 
