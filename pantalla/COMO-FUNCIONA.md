@@ -40,6 +40,27 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
    imágenes del giro llevan solo los colores.
    **Texturas**. Una imagen de color y otra de relieve, por pieza o por paso, dentro del `.glb`.
 
+## Tomas
+
+Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en el módulo `escena`; `ejemplos/caja-abre.formir` trae una.
+
+```json
+{ "nombre": "escena", "datos": { "tomas": [{
+  "nombre": "abrir", "segundos": 4,
+  "camara": [{ "segundo": 0, "desde": [-130, -150, 90], "hacia": [0, 0, 20], "abertura": 35 }],
+  "piezas": { "Tapa": [{ "segundo": 1 }, { "segundo": 3, "mueve": [0, 0, 40], "gira": 90, "eje": [0, 0, 1], "centro": [80, 0, 0] }] },
+  "luces": [{ "tipo": "sol", "direccion": [-1, -1, 2], "color": "#ffffff", "fuerza": 1 }]
+}] } }
+```
+
+- Los lugares van en milímetros y los ángulos en grados. `mueve` y `gira` parten de donde está la pieza en el proyecto: primero gira
+  alrededor de `centro` y después se mueve. 720 grados son dos vueltas.
+- El tiempo no depende de los cuadros: a 24, 30 o 60 por segundo la toma pasa por los mismos puntos.
+- Todo arranca y frena suave en su primera y última clave, no se detiene en las de en medio y nunca se pasa de los valores escritos.
+- El horizonte siempre queda nivelado. Si la cámara pasa justo por encima, la imagen sigue su giro y termina de cabeza, sin voltearse de golpe.
+- Sin `camara`, una vista fija encuadra todo el movimiento. La orden avisa si una pieza sale de cuadro y qué tan rápido va la cámara.
+- **Las luces se guardan, pero todavía no cambian la imagen:** el dibujo usa siempre su luz de taller.
+
 ## Cómo se apoya una textura
 
 - `mide` dice cuántos milímetros cubre la imagen de lado a lado; de ahí se repite. Un ladrillo mide lo mismo en una pieza chica, en
