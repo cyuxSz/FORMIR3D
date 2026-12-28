@@ -4,24 +4,27 @@ namespace pantalla
 
 /// Pesos de un vecino a 0, 1 y 2 pasos.
 const PESOS: [f64; 3] = [0.375, 0.25, 0.0625]
+/// Lo que se sabe de cada punto para limpiarlo: color, cara, distancia, lo borroso y cuánto varían dentro de él distancia y cara.
+const GUIA: u64 = 10
 
 /// Promedia cada punto con vecinos cada vez más lejanos que miran al mismo lado, están a la misma distancia y tienen luz parecida.
 /// Trabaja sobre la luz sin el color de la pieza: así la textura no se borra. Lo desenfocado no tiene textura que cuidar y ahí se
-/// quita el grano de todo. `borroso` es cuántos puntos mide la mancha de algo muy lejano. Devuelve tres números por punto.
-fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64, foco: f64) -> Vec<f32> needs { std.tasks.Tasks } {
+/// quita el grano de todo. Un punto en la orilla mezcla dos superficies: al final se rehace con las de sus lados. `borroso` es cuántos puntos mide la mancha de algo muy lejano. Devuelve tres números por punto.
+fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64) -> Vec<f32> needs { std.tasks.Tasks } {
     let total = ancho * alto
     // Luz y cuánto se puede equivocar.
     let a = std.Vec.filled<f32>(total * 4, 0.0f32)
-    let guia = std.Vec.filled<f32>(total * 8, 0.0f32)
+    let guia = std.Vec.filled<f32>(total * GUIA, 0.0f32)
     for i in 0..total {
         let k = i * CAMPOS
         let z = std.f64.max(suma[k + 9].to_f64() / n, 0.001)
-        let mancha = borroso * std.f64.abs(z - foco) / z
+        // Qué tan borrosa sale cada muestra, y no la distancia media: entre algo cercano y su fondo, la media parecería enfocada.
+        let mancha = borroso * suma[k + 12].to_f64() / n
         let nitido = 1.0 - escalar(1.0, 4.0, mancha)
         let media: f64 = 0.0
         for c in 0..3u64 {
             let tinte = std.f64.max(suma[k + 3 + c].to_f64() / n, 0.02) * nitido + 1.0 - nitido
-            guia[i * 8 + c] = tinte.to_f32()
+            guia[i * GUIA + c] = tinte.to_f32()
             let v = suma[k + c].to_f64() / n / tinte
             a[i * 4 + c] = v.to_f32()
             media += v * [0.2126f64, 0.7152, 0.0722][c]
@@ -31,49 +34,112 @@ fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: 
         let escala = suya / (suya * nitido + 1.0 - nitido)
         let segundo = suma[k + 10].to_f64() / n * escala * escala
         a[i * 4 + 3] = (std.f64.max(segundo - media * media, 0.0) / n).to_f32()
-        for c in 0..3u64 { guia[i * 8 + 3 + c] = (suma[k + 6 + c].to_f64() / n * nitido).to_f32() }
-        guia[i * 8 + 6] = z.to_f32()
-        guia[i * 8 + 7] = (mancha * (1.0 - nitido)).to_f32()
+        for c in 0..3u64 { guia[i * GUIA + 3 + c] = (suma[k + 6 + c].to_f64() / n * nitido).to_f32() }
+        guia[i * GUIA + 6] = z.to_f32()
+        guia[i * GUIA + 7] = (mancha * (1.0 - nitido)).to_f32()
+        // Cuánto varían la distancia y la cara dentro del punto. Lo muy chico es redondeo.
+        let varia = std.f64.sqrt(std.f64.max(suma[k + 11].to_f64() / n - z * z, 0.0))
+        guia[i * GUIA + 8] = (if varia < 0.004 * z { 0.0 } else { varia }).to_f32()
+        let mira = motor.v3(suma[k + 6].to_f64(), suma[k + 7].to_f64(), suma[k + 8].to_f64()).mul(1.0 / n)
+        guia[i * GUIA + 9] = (std.f64.max(1.0 - mira.dot(mira), 0.0) * nitido).to_f32()
     }
     if fuerza > 0.0 {
-        let b = a.clone()
         for vuelta in 0..5u64 {
             let paso = 1u64 << vuelta
-            let lee = if vuelta % 2 == 0 { a.clone() } else { b.clone() }
             let escribe = std.Vec.filled<f32>(total * 4, 0.0f32)
             std.tasks.par_for_chunks_mut<f32>(mut escribe.view_of_mut(), ancho * 4, |y: u64, mut out: [f32]| -> () {
-                for x in 0..ancho { vecinos_de(lee, guia, x, y, ancho, alto, paso, fuerza, mut out) }
+                for x in 0..ancho { vecinos_de(a, guia, x, y, ancho, alto, paso, fuerza, mut out) }
             })
-            if vuelta % 2 == 0 { b = move escribe } else { a = move escribe }
+            a = move escribe
         }
-        a = move b
     }
     let out = std.Vec.filled<f32>(total * 3, 0.0f32)
-    for i in 0..total { for c in 0..3u64 { out[i * 3 + c] = a[i * 4 + c] * guia[i * 8 + c] } }
-    out
+    for i in 0..total { for c in 0..3u64 { out[i * 3 + c] = a[i * 4 + c] * guia[i * GUIA + c] } }
+    if fuerza <= 0.0 { return out }
+    let lista = std.Vec.filled<f32>(total * 3, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut lista.view_of_mut(), ancho * 3, |y: u64, mut fila: [f32]| -> () {
+        for x in 0..ancho {
+            let c = orilla_en(out, guia, x, y, ancho, alto)
+            fila[x * 3] = c.x.to_f32()
+            fila[x * 3 + 1] = c.y.to_f32()
+            fila[x * 3 + 2] = c.z.to_f32()
+        }
+    })
+    lista
+}
+
+/// La luz de un punto donde se juntan dos superficies. Los de sus lados ya salen limpios: se ajusta la recta que va de unos a otros
+/// según su distancia y su cara, y se lee en este. La orilla conserva su mezcla y pierde el grano. Los demás puntos no cambian.
+priv fn orilla_en(luz: Vec<f32>, guia: Vec<f32>, x: u64, y: u64, ancho: u64, alto: u64) -> motor.V3 {
+    let i = y * ancho + x
+    let g = i * GUIA
+    let suya = motor.v3(luz[i * 3].to_f64(), luz[i * 3 + 1].to_f64(), luz[i * 3 + 2].to_f64())
+    let z = guia[g + 6].to_f64()
+    let honda = guia[g + 8].to_f64() > 0.02 * z
+    if guia[g + 7].to_f64() > 2.0 || !(honda || guia[g + 9].to_f64() > 0.05) { return suya }
+    // En una sola superficie se ajusta la luz sin su color: así la textura queda.
+    let tinte = motor.v3(guia[g].to_f64(), guia[g + 1].to_f64(), guia[g + 2].to_f64())
+    let cerca = z
+    let lejos = z
+    for yy in (if y < 2 { 0u64 } else { y - 2 })..std.num.min(y + 3, alto) { for xx in (if x < 2 { 0u64 } else { x - 2 })..std.num.min(x + 3, ancho) {
+        let h = guia[(yy * ancho + xx) * GUIA + 6].to_f64()
+        cerca = std.f64.min(cerca, h)
+        lejos = std.f64.max(lejos, h)
+    } }
+    let mide = 1.0 / std.f64.max(lejos - cerca, 0.02 * z)
+    let m = [0.0f64; 40]
+    let pesos: f64 = 0.0
+    let menor = parejo(1.0e30)
+    let mayor = parejo(0.0)
+    for yy in (if y < 2 { 0u64 } else { y - 2 })..std.num.min(y + 3, alto) { for xx in (if x < 2 { 0u64 } else { x - 2 })..std.num.min(x + 3, ancho) {
+        let j = yy * ancho + xx
+        let h = j * GUIA
+        let hz = guia[h + 6].to_f64()
+        let q = motor.v3(luz[j * 3].to_f64(), luz[j * 3 + 1].to_f64(), luz[j * 3 + 2].to_f64())
+        if !honda { q = motor.v3(q.x / guia[h].to_f64(), q.y / guia[h + 1].to_f64(), q.z / guia[h + 2].to_f64()) }
+        // Otro punto de la orilla también trae grano: cuenta poco.
+        let w = if guia[h + 8].to_f64() > 0.02 * hz || guia[h + 9].to_f64() > 0.05 { 0.15f64 } else { 1.0f64 }
+        let f = [1.0f64, (hz - z) * mide, guia[h + 3].to_f64() - guia[g + 3].to_f64(), guia[h + 4].to_f64() - guia[g + 4].to_f64(), guia[h + 5].to_f64() - guia[g + 5].to_f64(), q.x, q.y, q.z]
+        for a in 0..5u64 { for b in a..8u64 { m[a * 8 + b] += w * f[a] * f[b] } }
+        pesos += w
+        menor = menor.low(q)
+        mayor = mayor.high(q)
+    } }
+    for a in 1..5u64 { m[a * 9] += 0.001 * pesos }
+    for a in 1..5u64 { for b in 0..a { m[a * 8 + b] = m[b * 8 + a] } }
+    // Solo hace falta la primera incógnita: se quitan las otras cuatro, de la última a la segunda.
+    for v in 0..4u64 {
+        let p = 4 - v
+        for a in 0..p {
+            let k = m[a * 8 + p] / m[p * 9]
+            for b in 0..8u64 { m[a * 8 + b] -= k * m[p * 8 + b] }
+        }
+    }
+    let r = motor.v3(m[5] / m[0], m[6] / m[0], m[7] / m[0]).high(menor).low(mayor)
+    if honda { r } else { por_canal(r, tinte) }
 }
 
 priv fn vecinos_de(lee: Vec<f32>, guia: Vec<f32>, x: u64, y: u64, ancho: u64, alto: u64, paso: u64, fuerza: f64, mut out: [f32]) {
     let i = y * ancho + x
     let c = [lee[i * 4].to_f64(), lee[i * 4 + 1].to_f64(), lee[i * 4 + 2].to_f64()]
-    let g = i * 8
+    let g = i * GUIA
     let n = motor.v3(guia[g + 3].to_f64(), guia[g + 4].to_f64(), guia[g + 5].to_f64())
     let z = guia[g + 6].to_f64()
     let suya = brillo(motor.v3(c[0], c[1], c[2]))
     // La duda de un solo punto también es ruidosa: se mira la de alrededor. La de otra superficie no cuenta: junto a un planeta,
     // la orilla haría que el cielo se mezclara con cielo más oscuro.
-    let igual = z * (if z > 10000.0 { 0.0001 } else { 0.1 })
+    let igual = if z > 10000.0 { 0.0001 * z } else { 0.1 * z + guia[g + 8].to_f64() }
     let duda: f64 = 0.0
     let cuantos: f64 = 0.0
     for dy in 0..3u64 { for dx in 0..3u64 {
         if (y + dy < 1) || (x + dx < 1) || y + dy > alto || x + dx > ancho { continue }
         let j = (y + dy - 1) * ancho + x + dx - 1
-        if std.f64.abs(guia[j * 8 + 6].to_f64() - z) > igual { continue }
+        if std.f64.abs(guia[j * GUIA + 6].to_f64() - z) > igual { continue }
         duda += lee[j * 4 + 3].to_f64()
         cuantos += 1.0
     } }
     let banda = 1.0 / (3.0 * fuerza * std.f64.sqrt(duda / cuantos) + 0.0001 + 0.002 * suya)
-    let fondo = 1.0 / ((0.012 + 0.03 * guia[g + 7].to_f64()) * z * paso.to_f64() + 0.05)
+    let holgura = (0.012 + 0.03 * guia[g + 7].to_f64()) * z * paso.to_f64() + 0.05
     let suma = [0.0f64, 0.0, 0.0]
     let pesos: f64 = 0.0
     let cuadrados: f64 = 0.0
@@ -86,10 +152,12 @@ priv fn vecinos_de(lee: Vec<f32>, guia: Vec<f32>, x: u64, y: u64, ancho: u64, al
             let q = motor.v3(lee[j * 4].to_f64(), lee[j * 4 + 1].to_f64(), lee[j * 4 + 2].to_f64())
             let w = PESOS[if dx > 2 { dx - 2 } else { 2 - dx }] * PESOS[if dy > 2 { dy - 2 } else { 2 - dy }]
             if j != i {
-                let h = j * 8
+                let h = j * GUIA
                 let otra = motor.v3(guia[h + 3].to_f64(), guia[h + 4].to_f64(), guia[h + 5].to_f64())
                 let e = otra.sub(n)
-                let k = 14.0 * e.dot(e) + std.f64.abs(guia[h + 6].to_f64() - z) * fondo + std.f64.abs(brillo(q) - suya) * banda
+                // Si dentro de los dos puntos hay mucha mezcla, su diferencia dice poco.
+                let caras = 14.0 * e.dot(e) / (1.0 + 30.0 * std.f64.min(guia[g + 9].to_f64(), guia[h + 9].to_f64()))
+                let k = caras + std.f64.abs(guia[h + 6].to_f64() - z) / (holgura + std.f64.min(guia[g + 8].to_f64(), guia[h + 8].to_f64())) + std.f64.abs(brillo(q) - suya) * banda
                 if k > 12.0 { continue }
                 w *= std.f64.exp(0.0 - k)
             }
