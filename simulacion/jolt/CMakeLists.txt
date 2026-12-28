@@ -19,3 +19,8 @@ else()
   target_compile_options(jolt PRIVATE -O2 -msse4.2 -ffp-model=precise -ffp-contract=off -fvisibility=hidden -fno-exceptions -fno-rtti)
   target_link_options(jolt PRIVATE -s)
 endif()
+# `-DPROBAR=ON` agrega el medidor de telas.
+if(PROBAR)
+  add_executable(probar probar.cpp)
+  target_link_libraries(probar PRIVATE jolt)
+endif()

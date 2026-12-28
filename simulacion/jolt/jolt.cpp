@@ -85,7 +85,9 @@ struct Pliegue {
         for (int k = 0; k < 3; k++) if ((reposo[i] - reposo[c.mVertex[k]]).Length() < celda * 1.01f) return true;
         return false;
     }
-    void separar(SoftBodyMotionProperties *t) {
+    void separar(SoftBodyMotionProperties *t, float dt) {
+        // Empujar de golpe estira los hilos, y al regresar la tela estalla: se aparta poco a poco, salvo lo que ya cruzó.
+        const float tope = 0.2f * dt;
         auto &v = t->GetVertices();
         repartir(v);
         const Vec3 aire = Vec3::sReplicate(hueco);
@@ -103,8 +105,9 @@ struct Pliegue {
                 if (u < -0.02f || w < -0.02f || u + w > 1.02f) return;
                 n /= std::sqrt(nn);
                 const float lado = (antes[i] - a0).Dot(n0) >= 0 ? 1.0f : -1.0f;
-                const float falta = hueco - lado * p.Dot(n);
-                if (falta <= 0 || falta > hueco + celda) return;
+                const float libre = lado * p.Dot(n);
+                if (libre >= hueco || libre < -celda) return;
+                const float falta = libre < 0 ? tope - libre : std::min(hueco - libre, tope);
                 const float b[3] = {1.0f - u - w, u, w};
                 const uint32_t q[3] = {ia, ib, ic};
                 float peso = v[i].mInvMass;
@@ -440,7 +443,7 @@ SALE int32_t jf_paso(void *h) {
     const int32_t r = int32_t(m->sistema.Update(m->dt, 1, &m->memoria, &m->trabajos));
     for (auto &p : m->pliegues) {
         const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[p.cuerpo]);
-        if (l.Succeeded()) p.separar(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()));
+        if (l.Succeeded()) p.separar(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()), m->dt);
     }
     return r;
 }

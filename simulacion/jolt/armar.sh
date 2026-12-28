@@ -10,6 +10,6 @@ mkdir -p "$OBRA"
 [ -d "$OBRA/fuente" ] || git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$VERSION" https://github.com/jrouwe/JoltPhysics "$OBRA/fuente"
 [ "$(git -C "$OBRA/fuente" rev-parse HEAD)" = "$HUELLA" ] || { echo "Jolt $VERSION no es la versión esperada" >&2; exit 1; }
 [ -z "$(git -C "$OBRA/fuente" status --porcelain)" ] || { echo "La copia de Jolt tiene cambios" >&2; exit 1; }
-cmake -S "$(ruta "$AQUI")" -B "$(ruta "$OBRA/salida")" -DJOLT="$(ruta "$OBRA/fuente")" -DCMAKE_BUILD_TYPE=Release
+cmake -S "$(ruta "$AQUI")" -B "$(ruta "$OBRA/salida")" -DJOLT="$(ruta "$OBRA/fuente")" -DCMAKE_BUILD_TYPE=Release -DPROBAR="${PROBAR:-OFF}"
 cmake --build "$(ruta "$OBRA/salida")" --config Release --parallel "${TRABAJOS:-4}"
 for f in "$OBRA/salida/Release/jolt.dll" "$OBRA/salida/libjolt.so"; do if [ -f "$f" ]; then cp "$f" "$AQUI/../terceros/"; fi; done
