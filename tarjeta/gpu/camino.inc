@@ -245,7 +245,7 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
   if (x >= aj.ancho || fila >= aj.alto || id.y >= aj.filas) { return; }
   let lugar = fila * aj.ancho + x;
   let h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
-  var va: array<f32, 11>;
+  var va: array<f32, 13>;
   for (var k = aj.van; k < aj.van + aj.cuantas; k++) {
     let corre_borde = par(h, k, 0u);
     let px = ((f32(x) + 0.5 + borde_de(corre_borde.x) * 0.85) / f32(aj.ancho) * 2.0 - 1.0) * aj.aspecto * aj.alza;
@@ -257,12 +257,12 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
     let bien = brillo(r.luz);
     // Un infinito o algo que no es número no se suma, como en el procesador.
     if ((bitcast<u32>(bien) & 0x7fffffffu) >= 0x7149f2cau) { continue; }
-    let y = bien / max(brillo(r.color), 0.02);
+    let cerca = 1.0 / clamp(r.lejos, 0.001, 1.0e6);
     va[0] += r.luz.x; va[1] += r.luz.y; va[2] += r.luz.z;
     va[3] += r.color.x; va[4] += r.color.y; va[5] += r.color.z;
     va[6] += r.mira.x; va[7] += r.mira.y; va[8] += r.mira.z;
-    va[9] += min(r.lejos, 1.0e6); va[10] += y * y;
+    va[9] += cerca; va[10] += bien * bien / max(brillo(r.color), 0.02); va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
   }
-  for (var i = 0u; i < 11u; i++) { suma[lugar * 11u + i] += va[i]; }
+  for (var i = 0u; i < 13u; i++) { suma[lugar * 13u + i] += va[i]; }
 }
 );

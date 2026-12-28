@@ -28,7 +28,7 @@ uint32_t ft_luz_abrir(void) {
 }
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
-    uint64_t bytes = (uint64_t)ancho * alto * 44;
+    uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
     L.subir_us = L.trazar_us = L.bajar_us = L.envios = 0;
     if (bytes != L.suma.bytes) { g_soltar(&L.suma); if (!g_caja(&L.suma, bytes)) return 0; }
     return g_borrar(&L.suma);
