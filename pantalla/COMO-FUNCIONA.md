@@ -86,6 +86,9 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
+- `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
+  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (planetas, roca, paneles, estrellas, capas,
+  ruido por zonas o más de 8 lámparas), lo hace el procesador y el mensaje final dice por qué.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
