@@ -158,7 +158,7 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     var es_foco = false;
     for (var i = 0u; i < cuantas_cruza; i++) {
       let x = cruzadas[i];
-      if (lejos <= x.hasta - margen(o)) { continue; }
+      if (hay && lejos <= x.hasta - margen(o)) { continue; }
       luz += aporta(x.tono, b - 1u);
       if (lejos - x.hasta < x.peso) { es_foco = true; }
     }
