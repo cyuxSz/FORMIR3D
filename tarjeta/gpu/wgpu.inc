@@ -9,8 +9,24 @@ static uint64_t g_baja_bytes;
 static WGPUTexture g_tex;
 static WGPUTextureView g_vista;
 static WGPUSampler g_lee;
+static WGPUQuerySet consultas;
+static Caja marcas;
+static void g_reloj(void) {
+    if (!reloj.pedir) return;
+    WGPUQuerySetDescriptor d = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+    d.type = WGPUQueryType_Timestamp;
+    d.count = 2;
+    consultas = p_wgpuDeviceCreateQuerySet(G->disp, &d);
+    marcas.bytes = MAX_MARCAS * PASO_MARCA;
+    marcas.r = caja(G, marcas.bytes, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
+    if (!consultas || !marcas.r || fallo) reloj.pedir = false;
+}
 
 static void g_cerrar(void) {
+    if (consultas) p_wgpuQuerySetRelease(consultas);
+    consultas = NULL;
+    if (marcas.r) wgpuBufferRelease((WGPUBuffer)marcas.r);
+    marcas.r = NULL;
     if (g_ajustes) wgpuBufferRelease(g_ajustes);
     if (g_baja) wgpuBufferRelease(g_baja);
     if (g_vista) wgpuTextureViewRelease(g_vista);
@@ -35,6 +51,7 @@ static bool g_caja(Caja *c, uint64_t bytes) {
 static bool g_poner(Caja *c, uint64_t desde, const void *datos, uint64_t bytes) { fallo = false; wgpuQueueWriteBuffer(G->cola, (WGPUBuffer)c->r, desde, datos, bytes); return !fallo; }
 static bool g_envia(WGPUCommandEncoder enc) {
     WGPUCommandBuffer orden = wgpuCommandEncoderFinish(enc, NULL);
+    al_enviar();
     if (orden && !fallo) wgpuQueueSubmit(G->cola, 1, &orden);
     wgpuDevicePoll(G->disp, true, NULL);
     if (orden) wgpuCommandBufferRelease(orden);
@@ -73,6 +90,13 @@ static bool g_paso(Paso *p, const char *nombre, Codigo c) {
     wgpuDevicePoll(G->disp, true, NULL);
     return p->paso && !fallo;
 }
+static void g_tiempos(void) {
+    size_t bytes = reloj.n * PASO_MARCA;
+    uint64_t *p = malloc(bytes);
+    if (!p) return;
+    if (g_leer(&marcas, p, bytes)) sumar_marcas(p, p_wgpuQueueGetTimestampPeriod(G->cola) / 1000.0);
+    free(p);
+}
 // Una imagen cuadrada para los pasos con `mapa`.
 static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -104,12 +128,20 @@ static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_
     gd.layout = forma; gd.entryCount = k; gd.entries = e;
     WGPUBindGroup grupo = wgpuDeviceCreateBindGroup(G->disp, &gd);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(G->disp, NULL);
-    WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(enc, NULL);
+    bool medir = reloj.pedir && envios.medir && reloj.n < MAX_MARCAS;
+    WGPUPassTimestampWrites tiempos = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    tiempos.querySet = consultas;
+    tiempos.beginningOfPassWriteIndex = 0;
+    tiempos.endOfPassWriteIndex = 1;
+    WGPUComputePassDescriptor desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    desc.timestampWrites = &tiempos;
+    WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(enc, medir ? &desc : NULL);
     wgpuComputePassEncoderSetPipeline(c, p->paso);
     wgpuComputePassEncoderSetBindGroup(c, 0, grupo, 0, NULL);
     wgpuComputePassEncoderDispatchWorkgroups(c, x, y, 1);
     wgpuComputePassEncoderEnd(c);
     wgpuComputePassEncoderRelease(c);
+    if (medir) p_wgpuCommandEncoderResolveQuerySet(enc, consultas, 0, 2, (WGPUBuffer)marcas.r, reloj.n++ * PASO_MARCA);
     bool bien = g_envia(enc);
     wgpuBindGroupRelease(grupo); wgpuBindGroupLayoutRelease(forma);
     return bien;

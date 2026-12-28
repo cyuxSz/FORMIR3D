@@ -23,8 +23,10 @@
     X(wgpuDeviceGetQueue) X(wgpuDevicePoll) X(wgpuDeviceRelease) X(wgpuInstanceProcessEvents) \
     X(wgpuInstanceRelease) X(wgpuInstanceRequestAdapter) X(wgpuQueueRelease) X(wgpuQueueSubmit) \
     X(wgpuQueueWriteBuffer) X(wgpuQueueWriteTexture) X(wgpuShaderModuleRelease) X(wgpuTextureCreateView)
+#define OPCIONALES(X) X(wgpuAdapterHasFeature) X(wgpuDeviceCreateQuerySet) X(wgpuQuerySetRelease) X(wgpuCommandEncoderResolveQuerySet) X(wgpuQueueGetTimestampPeriod)
 #define X(f) static __typeof__(&f) p_##f;
 FUNCIONES(X)
+OPCIONALES(X)
 #undef X
 static bool cargar(void) {
     static void *l;
@@ -33,6 +35,9 @@ static bool cargar(void) {
     if (!l) return false;
 #define X(f) if (!(p_##f = (__typeof__(&f))dlsym(l, #f))) { dlclose(l); l = NULL; return false; }
     FUNCIONES(X)
+#undef X
+#define X(f) p_##f = (__typeof__(&f))dlsym(l, #f);
+    OPCIONALES(X)
 #undef X
     return true;
 }

@@ -1,6 +1,6 @@
 // El camino de la luz completo en la tarjeta: rayo, material, lámpara, sombra y rebote, sin volver a la RAM entre pasos.
 // Las mismas cuentas y los mismos números al azar que `Plato.exponer` y `Plato.camino` en `pantalla/trazador.blood`.
-static const char *const CAMINO = TEXTO(
+TEXTO(
 struct Pintada { m: Hecha, color: vec3f, metal: f32, luz: vec3f, aspereza: f32 }
 struct Marco { x: vec3f, n0: u32, y: vec3f, n1: u32, z: vec3f, n2: u32, o: vec3f, n3: u32, centro: vec3f, n4: u32 }
 struct Lampara { lugar: vec3f, radio: f32, hacia: vec3f, dentro: f32, tono: vec3f, fuera: f32, sol: u32, n0: u32, n1: u32, n2: u32 }
@@ -87,7 +87,30 @@ fn fondo(d: vec3f) -> vec3f {
   for (var i = 0u; i < aj.claros; i++) { let x = claros[i]; c += x.tono * escalar(x.lejos, x.cerca, dot(d, x.hacia)); }
   return c;
 }
-fn libre(p: vec3f, hacia: vec3f, largo: f32) -> bool { let e = margen(p); return !tapa(Rayo(p, e, hacia, min(largo - e, 1.0e30))); }
+)
+#ifdef CONTAR
+TEXTO(
+var<private> conteo: array<u32, 8>;
+)
+#endif
+TEXTO(
+fn libre(p: vec3f, hacia: vec3f, largo: f32) -> bool {
+  let e = margen(p);
+)
+#ifdef CONTAR
+TEXTO(
+  let libre_de_sombra = !tapa(Rayo(p, e, hacia, min(largo - e, 1.0e30)));
+  conteo[2]++;
+  if (!libre_de_sombra) { conteo[7]++; }
+  return libre_de_sombra;
+)
+#else
+TEXTO(
+  return !tapa(Rayo(p, e, hacia, min(largo - e, 1.0e30)));
+)
+#endif
+TEXTO(
+}
 
 struct Choque { p: vec3f, cara: vec3f, n: vec3f, t: Toca, luz: vec3f }
 fn gira(m: Marco, v: vec3f) -> vec3f { return m.x * v.x + m.y * v.y + m.z * v.z; }
@@ -103,6 +126,9 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> 
   let na = normales[f.id * 3u].xyz; let nb = normales[f.id * 3u + 1u].xyz; let nc = normales[f.id * 3u + 2u].xyz;
   var n = normalize(na * (1.0 - wb - wc) + nb * wb + nc * wc);
   let p = f.p + ap;
+)
+#if ESCENA < 3
+TEXTO(
   let pinta = pintadas[f.x];
   let base = Toca(pinta.color, pinta.metal, pinta.aspereza, 0.0);
   var t = base;
@@ -113,6 +139,9 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> 
     let local = vuelve(marco, n);
     if (pinta.m.clase == 9u) { q -= marco.centro; }
     t = en(pinta.m, base, q, local, n.z, canto, false);
+)
+#if ESCENA < 2
+TEXTO(
     if (relieve && pinta.m.relieve > 0.0) {
       let paso = max(lejos * aj.punto * 0.8, 0.015);
       let e = ejes(local);
@@ -121,28 +150,124 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> 
       let du = clamp((hu - t.alto) / paso, -1.5, 1.5); let dv = clamp((hv - t.alto) / paso, -1.5, 1.5);
       n = gira(marco, normalize(local - e.a * du - e.b * dv));
     }
+)
+#endif
+TEXTO(
   }
+)
+#else
+TEXTO(
+  // Sólo los últimos 32 bytes de Pintada. La tabla conserva su paso de 112.
+  let t = Toca(pintadas[f.x].color, pintadas[f.x].metal, pintadas[f.x].aspereza, 0.0);
+)
+#endif
+TEXTO(
   let de_frente = -dot(n, d);
   if (de_frente < 0.02) { n = normalize(n - d * (0.02 - de_frente)); }
+)
+#if ESCENA < 3
+TEXTO(
   return Choque(p, cara, n, t, pinta.luz);
+)
+#else
+TEXTO(
+  return Choque(p, cara, n, t, pintadas[f.x].luz);
+)
+#endif
+TEXTO(
 }
 
 struct Prueba { mira: vec3f, hasta: f32, tono: vec3f, peso: f32 }
 struct Camino { luz: vec3f, lejos: f32, color: vec3f, mira: vec3f }
+)
+#ifdef BREVE
+TEXTO(
+// aj.n0 se activa sólo para la ruleta. La compensación va después del tope
+// y antes de sumar. Los múltiplos de 1/256 son exactos en los 24 bits de par.
+fn sombra(p: vec3f, x: Prueba, aporte: vec3f, h: vec2u, k: u32, indice: u32, principal: bool) -> vec3f {
+  var prob = 1.0;
+  if (aj.n0 > 0.0) {
+    let pico = max(abs(aporte.x), max(abs(aporte.y), abs(aporte.z)));
+    if (pico == 0.0) { return vec3f(0.0); }
+    if (pico < aj.n0) {
+      prob = max(1.0, ceil(256.0 * pico / aj.n0)) / 256.0;
+      let azar = par(h, k, indice + 4u);
+      // La principal sólo se prueba en b=0, donde no se usa azar.x para terminar.
+      if (select(azar.y, azar.x, principal) >= prob) {
+)
+#ifdef CONTAR
+TEXTO(
+        conteo[3]++;
+)
+#endif
+TEXTO(
+        return vec3f(0.0);
+      }
+    }
+  }
+  if (!libre(p, x.mira, x.hasta)) { return vec3f(0.0); }
+  return aporte / prob;
+}
+// Recalcular sólo si sale otra que la última candidata. El orden de las restas importa.
+fn probar(i: u32, p: vec3f, azar: vec2f, c: Choque, sup: Superficie, parte: f32, paso: vec3f, mezcla: bool) -> Prueba {
+)
+#ifdef CONTAR
+TEXTO(
+  conteo[4]++;
+)
+#endif
+TEXTO(
+  let l = lamparas[i];
+  let x = desde_luz(l, p, azar);
+  if (dot(c.n, x.mira) <= 0.0 || dot(c.cara, x.mira) <= 0.0 || brillo(x.tono) < 0.00001) {
+    return Prueba(x.mira, x.largo, vec3f(0.0), 0.0);
+  }
+  let sale = manda(sup, x.mira, parte);
+  var llega = paso * (sale.mate + sale.reflejo) * x.tono;
+  if (mezcla) { llega *= peso_lampara(densidad_luz(l, p, x.mira), sale.seguido); }
+  return Prueba(x.mira, x.largo, llega, brillo(llega));
+}
+)
+#else
+TEXTO(
 var<private> pruebas: array<Prueba, 8>;
 var<private> cruzadas: array<Prueba, 8>;
+)
+#endif
+TEXTO(
 fn topar(c: vec3f) -> vec3f { let m = max(c.x, max(c.y, c.z)); if (m > aj.tope) { return c * (aj.tope / m); } return c; }
 fn aporta(c: vec3f, b: u32) -> vec3f { if (b == 0u) { return c; } return topar(c); }
 
 fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
   var o = desde; var d = hacia; var luz = vec3f(0.0);
   var s = Camino(vec3f(0.0), 1.0e6, vec3f(1.0), -hacia);
+)
+#ifdef BREVE
+TEXTO(
+  var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true;
+  var factor = vec3f(0.0); var dens = 0.0; var compensa = 1.0;
+)
+#else
+TEXTO(
   var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true; var cuantas_cruza = 0u;
+)
+#endif
+TEXTO(
   let n = aj.luces;
   for (var b = 0u; b <= aj.rebotes; b++) {
+)
+#ifdef CONTAR
+TEXTO(
+    conteo[0]++;
+)
+#endif
+TEXTO(
     let golpe = elegir(Rayo(o, select(margen(o), 0.001, b == 0u), d, LEJOS));
     let hay = golpe.id != NADA;
     let lejos = select(1.0e30, golpe.t, hay);
+)
+#if ESCENA < 1
+TEXTO(
     if (b == 0u && aj.densidad > 0.0) {
       let largo = min(lejos, 3000.0); let azar = par(h, k, 2u); let va = azar.x * largo; let p = o + d * va;
       if (n > 0u) {
@@ -155,7 +280,35 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       }
       paso *= exp(-aj.densidad * largo);
     }
+)
+#endif
+TEXTO(
     var es_foco = false;
+)
+#ifdef BREVE
+TEXTO(
+    // Sólo los caminos que sobrevivieron necesitan probar los cruces.
+    if (dens > 0.0) {
+      for (var i = 0u; i < n; i++) {
+)
+#ifdef CONTAR
+TEXTO(
+        conteo[5]++;
+)
+#endif
+TEXTO(
+        let l = lamparas[i]; let hasta = cruza(l, o, d);
+        if (hasta < 0.0 || (hay && lejos <= hasta - margen(o))) { continue; }
+        let tono = factor * manda_luz(l, d, hasta) * peso_lampara(densidad_luz(l, o, d), dens);
+        if (brillo(tono) > 0.0) {
+          luz += aporta(tono / compensa, b - 1u);
+          if (lejos - hasta < l.radio * 2.0) { es_foco = true; }
+        }
+      }
+    }
+)
+#else
+TEXTO(
     for (var i = 0u; i < cuantas_cruza; i++) {
       let x = cruzadas[i];
       if (hay && lejos <= x.hasta - margen(o)) { continue; }
@@ -163,7 +316,17 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       if (lejos - x.hasta < x.peso) { es_foco = true; }
     }
     cuantas_cruza = 0u;
+)
+#endif
+TEXTO(
     if (!hay) { luz += aporta(paso * fondo(d), b); break; }
+)
+#ifdef CONTAR
+TEXTO(
+    conteo[1]++;
+)
+#endif
+TEXTO(
     let c = chocar(golpe.k, o, d, lejos, b == 0u || espejo, b == 0u);
     let brilla = brillo(c.luz) > 0.0;
     if (brilla && !es_foco) { luz += aporta(select(luce, paso, b == 0u) * c.luz, b); }
@@ -179,10 +342,46 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     let parte = select(clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9), 1.0, mate <= 0.0001);
     let mezcla = b < aj.rebotes && aj.sin_mezcla == 0u;
     let primera_otra = select(0u, 1u, b == 0u);
+)
+#ifdef BREVE
+TEXTO(
+    if (b == 0u && n > 0u) {
+      let x = probar(0u, p, par(h, k, toca_par), c, sup, parte, paso, mezcla);
+      if (x.peso > 0.00001) { luz += sombra(p, x, x.tono, h, k, toca_par, true); }
+    }
+    var pesos: array<f32, 8>;
+    var total = 0.0; var ultima = n;
+    var elegida = Prueba(vec3f(0.0), 0.0, vec3f(0.0), 0.0);
+    for (var i = primera_otra; i < n; i++) {
+      let x = probar(i, p, otras, c, sup, parte, paso, mezcla);
+      pesos[i] = x.peso;
+      total += x.peso;
+      if (x.peso > 0.0) { ultima = i; elegida = x; }
+    }
+    if (total > 0.00001 && ultima < n) {
+      var cae = decide.x * total;
+      for (var i = primera_otra; i < ultima; i++) {
+        if (pesos[i] > 0.0) {
+          cae -= pesos[i];
+          if (cae <= 0.0) { elegida = probar(i, p, otras, c, sup, parte, paso, mezcla); break; }
+        }
+      }
+      luz += sombra(p, elegida, aporta(elegida.tono * (total / elegida.peso), b), h, k, toca_par, false);
+    }
+)
+#else
+TEXTO(
     var total = 0.0;
     for (var i = 0u; i < n; i++) {
       var azar = otras;
       if (b == 0u && i == 0u) { azar = par(h, k, toca_par); }
+)
+#ifdef CONTAR
+TEXTO(
+      conteo[4]++;
+)
+#endif
+TEXTO(
       let x = desde_luz(lamparas[i], p, azar);
       pruebas[i].peso = 0.0;
       if (dot(c.n, x.mira) <= 0.0 || dot(c.cara, x.mira) <= 0.0 || brillo(x.tono) < 0.00001) { continue; }
@@ -201,6 +400,9 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       for (var i = primera_otra; i < n; i++) { let peso = pruebas[i].peso; if (peso > 0.0) { cual = i; cae -= peso; if (cae <= 0.0) { break; } } }
       if (cual < n) { let x = pruebas[cual]; if (libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
     }
+)
+#endif
+TEXTO(
     if (b == aj.rebotes) { break; }
     let azar = par(h, k, toca_par + 2u); let e = ejes(c.n);
     espejo = decide.y < parte;
@@ -213,14 +415,33 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     if (dot(c.n, rumbo) <= 0.0 || dot(c.cara, rumbo) <= 0.0) { break; }
     let sale = manda(sup, rumbo, parte);
     if (!(sale.seguido > 0.0)) { break; }
+)
+#ifdef BREVE
+TEXTO(
+    factor = paso * (sale.mate + sale.reflejo);
+    dens = select(0.0, sale.seguido, mezcla);
+    compensa = 1.0;
+)
+#else
+TEXTO(
     if (mezcla) {
       for (var i = 0u; i < n; i++) {
+)
+#ifdef CONTAR
+TEXTO(
+        conteo[5]++;
+)
+#endif
+TEXTO(
         let l = lamparas[i]; let hasta = cruza(l, p, rumbo);
         if (hasta < 0.0) { continue; }
         let tono = paso * (sale.mate + sale.reflejo) * manda_luz(l, rumbo, hasta) * peso_lampara(densidad_luz(l, p, rumbo), sale.seguido);
         if (brillo(tono) > 0.0) { cruzadas[cuantas_cruza] = Prueba(rumbo, hasta, tono, l.radio * 2.0); cuantas_cruza++; }
       }
     }
+)
+#endif
+TEXTO(
     luce = select(vec3f(0.0), paso * sale.reflejo / sale.seguido, r < 0.6);
     espejo = espejo && r < 0.6;
     paso = paso * (sale.mate + sale.reflejo) / sale.seguido;
@@ -228,9 +449,28 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     let queda = max(paso.x, max(paso.y, paso.z));
     if (b >= 1u && queda < 0.25) {
       let sigue = max(queda * 4.0, 0.05);
-      if (par(h, k, toca_par + 4u).x > sigue) { break; }
+      if (par(h, k, toca_par + 4u).x > sigue) {
+)
+#ifdef CONTAR
+TEXTO(
+        conteo[6]++;
+)
+#endif
+TEXTO(
+        break;
+      }
       paso /= sigue; luce /= sigue;
+)
+#ifdef BREVE
+TEXTO(
+      compensa = sigue;
+)
+#else
+TEXTO(
       for (var i = 0u; i < cuantas_cruza; i++) { cruzadas[i].tono /= sigue; }
+)
+#endif
+TEXTO(
     }
     if (!(queda > 0.0)) { break; }
   }
@@ -244,10 +484,39 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
   let x = id.x; let fila = id.y + aj.fila;
   if (x >= aj.ancho || fila >= aj.alto || id.y >= aj.filas) { return; }
   let lugar = fila * aj.ancho + x;
+)
+#ifdef CONTAR
+TEXTO(
+  for (var j = 0u; j < 8u; j++) { conteo[j] = 0u; }
+)
+#endif
+TEXTO(
   let h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
   // Se sigue la suma que ya había: así el redondeo no depende de en cuántos envíos se repartan las muestras.
+)
+#ifdef BREVE
+TEXTO(
+  var v0 = suma[lugar * 13u + 0u];
+  var v1 = suma[lugar * 13u + 1u];
+  var v2 = suma[lugar * 13u + 2u];
+  var v3 = suma[lugar * 13u + 3u];
+  var v4 = suma[lugar * 13u + 4u];
+  var v5 = suma[lugar * 13u + 5u];
+  var v6 = suma[lugar * 13u + 6u];
+  var v7 = suma[lugar * 13u + 7u];
+  var v8 = suma[lugar * 13u + 8u];
+  var v9 = suma[lugar * 13u + 9u];
+  var v10 = suma[lugar * 13u + 10u];
+  var v11 = suma[lugar * 13u + 11u];
+  var v12 = suma[lugar * 13u + 12u];
+)
+#else
+TEXTO(
   var va: array<f32, 13>;
   for (var i = 0u; i < 13u; i++) { va[i] = suma[lugar * 13u + i]; }
+)
+#endif
+TEXTO(
   for (var k = aj.van; k < aj.van + aj.cuantas; k++) {
     let corre_borde = par(h, k, 0u);
     let px = ((f32(x) + 0.5 + borde_de(corre_borde.x) * 0.85) / f32(aj.ancho) * 2.0 - 1.0) * aj.aspecto * aj.alza;
@@ -260,11 +529,44 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
     // Un infinito o algo que no es número no se suma, como en el procesador.
     if ((bitcast<u32>(bien) & 0x7fffffffu) >= 0x7149f2cau) { continue; }
     let cerca = 1.0 / clamp(r.lejos, 0.001, 1.0e6);
+)
+#ifdef BREVE
+TEXTO(
+    v0 += r.luz.x; v1 += r.luz.y; v2 += r.luz.z;
+    v3 += r.color.x; v4 += r.color.y; v5 += r.color.z;
+    v6 += r.mira.x; v7 += r.mira.y; v8 += r.mira.z;
+    v9 += cerca; v10 += bien * bien / max(brillo(r.color), 0.02); v11 += cerca * cerca; v12 += abs(1.0 - aj.foco * cerca);
+  }
+  suma[lugar * 13u + 0u] = v0;
+  suma[lugar * 13u + 1u] = v1;
+  suma[lugar * 13u + 2u] = v2;
+  suma[lugar * 13u + 3u] = v3;
+  suma[lugar * 13u + 4u] = v4;
+  suma[lugar * 13u + 5u] = v5;
+  suma[lugar * 13u + 6u] = v6;
+  suma[lugar * 13u + 7u] = v7;
+  suma[lugar * 13u + 8u] = v8;
+  suma[lugar * 13u + 9u] = v9;
+  suma[lugar * 13u + 10u] = v10;
+  suma[lugar * 13u + 11u] = v11;
+  suma[lugar * 13u + 12u] = v12;
+)
+#else
+TEXTO(
     va[0] += r.luz.x; va[1] += r.luz.y; va[2] += r.luz.z;
     va[3] += r.color.x; va[4] += r.color.y; va[5] += r.color.z;
     va[6] += r.mira.x; va[7] += r.mira.y; va[8] += r.mira.z;
     va[9] += cerca; va[10] += bien * bien / max(brillo(r.color), 0.02); va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
   }
   for (var i = 0u; i < 13u; i++) { suma[lugar * 13u + i] = va[i]; }
+)
+#endif
+#ifdef CONTAR
+TEXTO(
+  let inicio = aj.ancho * aj.alto * 13u + lugar * 8u;
+  for (var j = 0u; j < 8u; j++) { suma[inicio + j] += f32(conteo[j]); }
+)
+#endif
+TEXTO(
 }
-);
+)

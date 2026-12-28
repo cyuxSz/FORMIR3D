@@ -6,12 +6,62 @@
 #include <string.h>
 #include <time.h>
 #include "abrir.h"
+#if HAY_TARJETA || defined(_WIN32)
+// De la valla observada en CPU al siguiente submit dentro de la misma tanda.
+static struct {
+    bool medir;
+    uint64_t fin, hueco, pausas, pausa, entre, puntos, llamadas;
+} envios;
+// Dos marcas por envío. Un bloque por tanda, con la alineación de WebGPU.
+#define MAX_MARCAS 4096u
+#define PASO_MARCA 256u
+static struct {
+    bool pedir;
+    unsigned n;
+    double activo, huecos;
+    uint64_t medidos;
+} reloj;
+static void sumar_marcas(const uint64_t *p, double us) {
+    uint64_t fin = 0;
+    for (unsigned i = 0; i < reloj.n; i++, p += PASO_MARCA / 8) {
+        if (p[1] < p[0] || p[0] < fin) break;
+        if (i) reloj.huecos += (p[0] - fin) * us;
+        reloj.activo += (p[1] - p[0]) * us;
+        reloj.medidos++;
+        fin = p[1];
+    }
+}
+static uint64_t ahora(void);
+static void al_enviar(void) {
+    if (!envios.medir) return;
+    if (envios.fin) {
+        envios.hueco += ahora() - envios.fin;
+        envios.pausas += envios.pausa;
+        envios.entre++;
+    }
+    envios.fin = 0;
+}
+#endif
 #if HAY_TARJETA
 
 #define TEXTO(...) #__VA_ARGS__
 #include "rayos.inc"
 #include "materia.inc"
+static const char *const caminos[] = {
+#include "escenas.inc"
+#define BREVE
+#include "escenas.inc"
+#undef BREVE
+#define CONTAR
+#define ESCENA 0
 #include "camino.inc"
+,
+#define BREVE
+#include "camino.inc"
+#undef BREVE
+#undef ESCENA
+#undef CONTAR
+};
 
 typedef struct {
     WGPUInstance instancia; WGPUAdapter adaptador; WGPUDevice disp; WGPUQueue cola;
@@ -77,6 +127,12 @@ static Tarjeta *abrir(void) {
     WGPULimits quiere = WGPU_LIMITS_INIT;
     quiere.maxStorageBufferBindingSize = lim.maxStorageBufferBindingSize; quiere.maxBufferSize = lim.maxBufferSize;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+    WGPUFeatureName marcas = WGPUFeatureName_TimestampQuery;
+    if (reloj.pedir && p_wgpuAdapterHasFeature && p_wgpuDeviceCreateQuerySet && p_wgpuQuerySetRelease &&
+        p_wgpuCommandEncoderResolveQuerySet && p_wgpuQueueGetTimestampPeriod && p_wgpuAdapterHasFeature(t->adaptador, marcas)) {
+        dd.requiredFeatureCount = 1;
+        dd.requiredFeatures = &marcas;
+    } else reloj.pedir = false;
     dd.requiredLimits = &quiere; dd.uncapturedErrorCallbackInfo.callback = al_error;
     WGPURequestDeviceCallbackInfo cd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     cd.mode = WGPUCallbackMode_AllowSpontaneous; cd.callback = al_dispositivo; cd.userdata1 = &t->disp;
@@ -209,6 +265,13 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 #elif defined(_WIN32)
 #include "d3d12.inc"
 #include "dxr.inc"
+#if __has_include("ordenar.inc")
+#define HAY_SER 1
+#include "ser.inc"
+#endif
+#if __has_include("variantes.inc")
+#include "variantes.inc"
+#endif
 #include "luz.inc"
 #else
 #include "sin.inc"

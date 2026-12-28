@@ -35,3 +35,78 @@ La lista incluye los límites del segmento, donde a mano se admite la igualdad y
 Para pasar a una malla por pieza habría que guardar vértices locales y una instancia por pieza, asociar a cada instancia su índice inicial para recuperar `k` y actualizar las transformaciones del nivel superior en cada movimiento rígido. Solo una deformación o un cambio de geometría exigiría rehacer la malla de esa pieza.
 
 Para regenerar solo los programas de luz y contraste se usa `sh tarjeta/gpu/generar.sh luz`.
+
+## Experimentos de orden y trabajo
+
+Se leen al abrir. Todos apagados conservan el programa de partida, los 80 ms, el número de muestras y el orden de acumulación. Para alternar, abrir un proceso por caso. No se cambia el árbol a mano, el reparto de luces ni el generador aleatorio.
+
+| Variable | Efecto al poner 1 |
+| --- | --- |
+| `FORMIR_BREVE` | B. Guarda ocho pesos y la última candidata. Si gana otra, la evalúa una vez más. Procesa los cruces al saber dónde termina el siguiente segmento. |
+| `FORMIR_ESCENA` | C. Escoge por cuadro y tanda. General con niebla, 1 sin niebla, 2 también sin relieve, 3 lisa. Si falla la preparación conserva el general. |
+| `FORMIR_SER` | Pide reagrupación en Windows. Verificar que `envios_ser` coincida con `envios`. Cero indica que se usó la ruta anterior. |
+| `FORMIR_SOMBRAS` | Activa B y la ruleta de sombras. Puede cambiar el PNG y la varianza. |
+| `FORMIR_MEDIR` | Cuenta puntos, caminos y huecos observados en CPU. |
+| `FORMIR_RELOJ` | Añade a la medición marcas de GPU de inicio y fin por envío, si el dispositivo las admite. |
+| `FORMIR_CONTAR` | Variante de diagnóstico de la base o B. Desactiva C y SER, admite sombras. Añade ocho contadores por píxel. |
+
+Para D, `FORMIR_ENVIO=100` o `400` indica el objetivo en ms. Crece como máximo al doble, con los mismos descansos térmicos. Reservar 400 para una tarjeta dedicada sin pantalla. El valor general conserva el límite de crecimiento anterior al triple.
+
+### Qué admite D3D12
+
+[Microsoft, publicación de SM 6.9](https://devblogs.microsoft.com/directx/shader-model-6-9-retail-and-more/) sitúa la versión comercial en Agility 1.619 y DXC 1.9.2602.16. Indica controlador NVIDIA 595 o posterior. [NVIDIA, SER y estado vivo](https://developer.nvidia.com/blog/path-tracing-optimization-in-indiana-jones-shader-execution-reordering-and-live-state-reductions/) describe aceleración desde GeForce RTX 40 y explica por qué importa lo que sigue vivo en la reordenación. La T4 sirve para B, C y D. No inferir SER por nombre de tarjeta.
+
+[Microsoft, detección de SER](https://devblogs.microsoft.com/directx/shader-execution-reordering/) distingue aceptar la instrucción de reordenar en hardware. Basta SM 6.9 y el nivel DXR necesario para el recorrido, 1.1 aquí por RayQuery. Exigir todo DXR 1.2 pediría también micromapas. Se consulta además `ShaderExecutionReorderingActuallyReorders` de [OPTIONS22](https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/d3d12.h). Si falla esa consulta, la preparación del estado o la reserva de la tabla, se conserva el paso de cómputo DXR. Si falta DXR queda la ruta a mano.
+
+La [especificación de DXR](https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#maybereorderthread) limita `dx::MaybeReorderThread` a generación de rayos. La biblioteca `lib_6_9` usa `DispatchRays` con una entrada, la misma firma global y consultas en línea. Desde el segundo segmento, entre intersección y sombreado, da una pista de 12 bits. El superior señala fallo o último rebote permitido, los ocho siguientes son los bits bajos del índice de material y los tres inferiores son el octante. Una colisión sólo afecta a la agrupación. La ruleta posterior aún se desconoce. La ejecución puede ignorar bits bajos.
+
+### Estado y tráfico
+
+Cuentas del programa fuente, por hilo, sin atribuir registros ni tráfico físico. Para eso hacen falta el código del controlador y el perfil de GPU.
+
+| Elemento | Base | B |
+| --- | ---: | ---: |
+| Candidatas con índice variable | 8 × 32 B | 8 × 4 B |
+| Cruces pendientes con índice variable | 8 × 32 B | 0 B |
+| Acumuladores indexados | 13 × 4 B | 0 B |
+| Total indexado en camino y acumulación | 564 B | 32 B |
+| Datos alternativos sin índice, valores útiles | 0 B | 32 B candidata, 20 B factor, densidad y compensación, 52 B acumuladores |
+
+En este subconjunto son 564 frente a 136 B de valores declarados, sin contar índices, temporales ni alineación. No todos viven a la vez. Entre rebotes los cruces pasan de 256 B más contador a cinco números de 4 B. La pila de búsqueda a mano sigue aparte. Con ocho candidatas válidas después del primer punto se escribían 8 × (4 + 32) = 288 B en la lista y ahora 32 B. Por cruce guardado se evita una escritura y lectura de 32 B y la actualización de su tono. Al cortar un camino se evitan hasta ocho pruebas de cruce. La variante lisa sólo pide los 32 B finales de la ficha de 112 B. El compilador ya podía eliminar parte de las cargas.
+
+Se conserva la selección por restas en el orden original. Una elección incremental con otra distribución de intervalos rompería la igualdad por muestra. El coste de repetir la evaluación de una candidata se ve en `evaluadas`. Cada punto de cada envío lee y escribe 52 B de suma una vez, independientemente de las muestras agrupadas. A 1080p son 215 654 400 B por pasada completa y 37,96 / 110,42 / 220,83 GB para 176 / 512 / 1024 pasadas. Usar `104 × puntos` para saber cuánto se pidió realmente.
+
+### Sombras y cortes
+
+El recorrido manual ya termina con el primer triángulo válido. RayQuery ya lleva opacidad forzada y `ACCEPT_FIRST_HIT_AND_END_SEARCH`, sin programa de sombreado. Se conservan los descartes por orientación y los límites existentes, la niebla y la ruleta de continuación. La opción nueva sólo actúa sobre la contribución directa de superficie ya ponderada y limitada. Si es cero se omite. Si su máximo absoluto M es menor que 1/1024, se usa p = ceil(256 × 1024 × M) / 256, con mínimo 1/256. En los demás casos p = 1. Los supervivientes aportan el valor limitado dividido entre p, de modo que la esperanza condicional sigue siendo el mismo valor visible. Volver a limitarlo después de dividir sesgaría el resultado. Se aprovecha la segunda coordenada libre del par de continuación y para la principal la primera, libre en el primer punto. El umbral es experimental. Comparar error contra referencia antes de adoptarlo.
+
+### Alternativa por etapas, sólo diseño
+
+Una muestra en vuelo por píxel. Lanzar desde una lista de índices compacta, generar registros de choque y sombrear sólo los aciertos. Los fallos suman fondo y cierran su camino. Emitir hasta dos segmentos de sombra de superficie, resolverlos en orden fijo por píxel antes de reutilizar el estado y compactar supervivientes en la segunda lista. La sombra de niebla necesita una pasada previa que reutilice los mismos huecos. Mantener el orden de las sumas y la compensación de los cruces.
+
+Por píxel, 144 B de estado (nueve grupos de 16 B para origen, dirección, paso, luz, reflejo, factor de cruce, color, normal y control, usando los cuartos componentes para escalares), dos índices de 4 B, choque de 16 B, dos sombras de 48 B (rayo y aporte con índice) y suma de 52 B. A 1920 × 1080, 316 × 2 073 600 + 4096 B de contadores = **655 261 696 B**. Cabe en 1 GB decimal para estas listas y suma. Quedan fuera escena, estructuras, páginas, copias y temporales del controlador. Se mantiene el camino entero en un programa.
+
+### Cómo reproducir
+
+En GitHub, el flujo **Programas de trazado** prepara el artefacto Windows `pantalla-orden`. Extraerlo en `salida` manteniendo `D3D12/D3D12Core.dll` junto al ejecutable en esa subcarpeta. Con SER pedido se intenta crear el dispositivo con Agility 619. Si no está disponible se prueba el sistema. El flujo usa DXC de NuGet 1.9.2602.24 y ejecuta lo siguiente antes de construir pantalla.
+
+```sh
+sh tarjeta/gpu/generar.sh variantes
+sh tarjeta/gpu/generar.sh ser
+```
+
+Generan `variantes.inc` y `ordenar.inc`. El modo `luz` regenera además `programas.inc`, `unidad.inc` y `contraste.inc`. No hace falta reemplazar esos tres para este cambio. Un ejecutable Windows construido sin los dos archivos opcionales sólo incluye los programas anteriores. Linux usa el WGSL de los fuentes con wgpu-native 29.
+
+Desde la raíz, con carpetas de salida nuevas y ajustando el archivo y nombre de toma a los reales, usar por ejemplo
+
+```sh
+python -B tarjeta/probar-orden.py
+python -B tarjeta/medir-orden.py salida/regresion --prueba --rayos mano
+python -B tarjeta/medir-orden.py salida/rtx176 --archivo taller.formir --toma taller --rayos tarjeta --muestras 176
+python -B tarjeta/medir-orden.py salida/rtx512 --archivo taller.formir --toma taller --rayos tarjeta --muestras 512
+python -B tarjeta/medir-orden.py salida/t4simple --archivo simple.formir --toma simple --rayos mano --muestras 1024 --envio 400
+```
+
+Repetir con piezas e interior y sus tamaños originales mediante `--tamano`. No comparar recorridos distintos. El guion alterna el orden, comprueba PNG y número de caminos y guarda notas y JSON por caso. La ruleta de sombras se compara en tiempo contra B y SER contra BC. Con `--prueba` crea una escena de luz tenue en la carpeta de resultados y exige que se omitan sombras sin perder caminos.
+
+Los huecos se miden dentro de cada tanda, sin contar el armado entre tandas. `hueco_us - pausa_us` mide la parte de CPU desde el regreso de la valla hasta el siguiente envío sin descanso térmico. La pasada aparte con `FORMIR_RELOJ` mide inicio y fin en la cola, hasta 4096 envíos por tanda. Si `medidos_gpu == envios`, `hueco_gpu_us` incluye esperas, pausas y resolución de consultas. Comparar también `activo_gpu_us`. Los contadores de trabajo usan otra pasada de 84 B por píxel. `segmentos - caminos` da rayos secundarios, `choques` da sombreados, `cortados` cuenta salidas por ruleta, `cruces` cuenta pruebas, `sombras` las consultas efectivas y `tapadas` el subconjunto bloqueado. Los diagnósticos no sirven como tiempos principales.

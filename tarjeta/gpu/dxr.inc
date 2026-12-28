@@ -44,7 +44,7 @@ static bool dxr_reintentar(void) {
         !mal(ID3D12Device_CreateCommandList(G.disp, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE, G.mem, NULL,
             &IID_ID3D12GraphicsCommandList, (void **)&G.lista), "no se pudo crear la lista de órdenes");
 }
-static bool dxr_abrir(void) {
+static bool dxr_abrir(Codigo programa_luz) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 opciones = {0};
     D3D12_FEATURE_DATA_SHADER_MODEL modelo = {D3D_SHADER_MODEL_6_5};
     if (FAILED(ID3D12Device_CheckFeatureSupport(G.disp, D3D12_FEATURE_D3D12_OPTIONS5, &opciones, sizeof opciones)) ||
@@ -53,7 +53,7 @@ static bool dxr_abrir(void) {
         modelo.HighestShaderModel < D3D_SHADER_MODEL_6_5) return dxr_mano(SIN_MODELO);
     if (FAILED(ID3D12Device_QueryInterface(G.disp, &IID_ID3D12Device5, (void **)&R.disp)) ||
         FAILED(ID3D12GraphicsCommandList_QueryInterface(G.lista, &IID_ID3D12GraphicsCommandList4, (void **)&R.lista)) ||
-        !g_paso(&R.paso, "exponer_tarjeta", CODIGO(exponer_tarjeta))) return dxr_mano(SIN_PROGRAMA);
+        !g_paso(&R.paso, "exponer_tarjeta", programa_luz)) return dxr_mano(SIN_PROGRAMA);
     return true;
 }
 
