@@ -87,6 +87,14 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
+- `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
+  luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
+  muestra en claro dónde se calculó más.
+- Las muestras de cada punto se reparten: cada una cae donde las anteriores dejaron hueco, en la lámpara, el rebote, el borde y la
+  lente. Rinden más si `muestras` es una potencia de 2, como 64 o 128. `--sin reparto` usa números sueltos, para comparar.
+- El reflejo de una lámpara se busca desde la lámpara y desde la superficie, y cada camino pesa según qué tan bien la encuentra. Un
+  foco dibujado justo detrás de su lámpara ya no se suma otra vez en los reflejos. `--sin reflejos` lo busca solo desde la lámpara y
+  `--sin tope` deja pasar los rebotes con muchísima luz; los dos son para comparar.
 - `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
 - El mismo proyecto da siempre los mismos cuadros.
 - El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
@@ -130,7 +138,7 @@ formir-pantalla proyecto.formir --toma abrir salida --capas todas
 ```
 
 La primera orden escribe `cuadro-0012.png`, `cuadro-0012-directa.png` y `cuadro-0012-rebotes.png`.
-La segunda guarda las once capas de cada cuadro.
+La segunda guarda las doce capas de cada cuadro.
 
 - `directa` es la luz de las lámparas en la primera superficie. `rebotes` recoge lo que llega después, incluidos los reflejos.
 - `niebla` incluye el aire de los planetas. `emision` es la luz propia que ve la cámara y `fondo`, el entorno que ve directamente.
@@ -140,7 +148,7 @@ La segunda guarda las once capas de cada cuadro.
 - `color` es el color del material sin iluminación.
 - `profundidad` va del blanco en la superficie más cercana del cuadro al negro en la más lejana. `normales` guarda
   las direcciones X, Y y Z en rojo, verde y azul, con cada componente en `0.5 + 0.5 n`.
-- `objeto` da un color fijo a cada pieza. Las tres últimas capas usan la primera muestra de cada punto y dejan el fondo negro.
+- `objeto` da un color fijo a cada pieza. `profundidad`, `normales` y `objeto` usan la primera muestra de cada punto y dejan el fondo negro.
 
 ## Cómo se apoya una textura
 
