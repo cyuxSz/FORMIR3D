@@ -6,7 +6,7 @@ AYUDAS = """
 template<typename T> T val(T x) { return x; }
 float2 vec2f_(float a, float b) { return float2(a, b); } float2 vec2f_(float a) { return float2(a, a); } float2 vec2f_(uint2 a) { return float2(a); }
 float3 vec3f_(float a) { return float3(a, a, a); } float3 vec3f_(float a, float b, float c) { return float3(a, b, c); } float3 vec3f_(float2 a, float b) { return float3(a, b); }
-float4 vec4f_(float a) { return float4(a, a, a, a); }
+float4 vec4f_(float a) { return float4(a, a, a, a); } float4 vec4f_(float a, float b, float c, float d) { return float4(a, b, c, d); }
 uint2 vec2u_(uint a) { return uint2(a, a); } uint2 vec2u_(uint a, uint b) { return uint2(a, b); }
 uint4 vec4u_(uint2 a, uint2 b) { return uint4(a, b); }
 float elige(float f, float t, bool c) { return c ? t : f; } uint elige(uint f, uint t, bool c) { return c ? t : f; }
@@ -27,11 +27,17 @@ def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
 
 def traduce(s):
     s = re.sub(r"//[^\n]*", "", s)
+    # Ver `modo.inc`: qué partes son del programa completo y cuáles del sencillo.
+    parte = 1 if "const COMPLETO" in s else 2
+    s = re.sub(r"@si\b(.*?)(?:@no\b(.*?))?@fin\b", lambda m: m[parte] or "", s, flags=re.S)
+    capas = 1 if "const CON_CAPAS" in s else 2
+    s = re.sub(r"@cap\b(.*?)(?:@csin\b(.*?))?@cfin\b", lambda m: m[capas] or "", s, flags=re.S)
+    s = s.replace("var<private> partes: Partes;", "static Partes partes;")
     estructuras = re.findall(r"struct (\w+) \{", s)
     for n in estructuras: s = re.sub(rf"(?<!struct )(?<!\w)\b{n}\(", f"hace_{n}(", s)
     s = re.sub(r"\b(vec[234][fu])\(", r"\1_(", s)
     s = re.sub(r"(?<![\w.])(\d+\.\d+(?:e-?\d+)?)", r"\1f", s)
-    s = s.replace("(o >= lo) & (o <= hi)", "and(o >= lo, o <= hi)").replace("bitcast<u32>(", "asuint(")
+    s = s.replace("(o >= lo) & (o <= hi)", "and(o >= lo, o <= hi)").replace("bitcast<u32>(", "asuint(").replace("bitcast<f32>(", "asfloat(")
     s = re.sub(r"\bselect\(", "elige(", s); s = re.sub(r"\bmix\(", "lerp(", s); s = s.replace("reverseBits(", "reversebits(")
     s = re.sub(r"arrayLength\(&\w+\)", "cuantos_hay", s)
     s = re.sub(r"textureSampleLevel\((\w+), (\w+), ", r"\1.SampleLevel(\2, ", s)
@@ -53,6 +59,8 @@ def traduce(s):
         return f"[RootSignature({FIRMA})]\n[numthreads({', '.join(lados[:3])})]\nvoid {m[2]}(uint3 {m[3]} : SV_DispatchThreadID) {{"
     s = re.sub(r"@compute @workgroup_size\(([\d, ]+)\)\s*fn (\w+)\(@builtin\(global_invocation_id\) (\w+): vec3u\) \{", entrada, s)
     s = re.sub(r"\bfn (\w+)\(([^)]*)\)(?: -> (\w+))? \{", lambda m: f"{tipo(m[3] or 'void')} {m[1]}(" + ", ".join(f"{tipo(t)} {a.strip()}" for a, t in campos(m[2])) + ") {", s)
+    # Lo que se cuenta con `vuelta` no se copia una vez por vuelta: con cuerpos grandes el programa crecería sin fin.
+    s = s.replace("for (var vuelta =", "[loop] for (uint vuelta =")
     s = re.sub(r"for \(var (\w+) =", r"for (uint \1 =", s)
     s = re.sub(r"\bvar (\w+): (\w+)", lambda m: f"{tipo(m[2])} {m[1]}", s)
     s = re.sub(r"\b(let|var) (\w+) = ([^;]*);", lambda m: f"{'const ' if m[1] == 'let' else ''}__decltype(val({m[3]})) {m[2]} = {m[3]};", s)

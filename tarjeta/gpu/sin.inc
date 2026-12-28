@@ -10,6 +10,7 @@ uint64_t ft_medida(uint64_t h, uint32_t c) { (void)h; (void)c; return 0; }
 void ft_luz_cerrar(void) {}
 uint32_t ft_luz_abrir(void) { return 0; }
 uint32_t ft_luz_empezar(uint32_t a, uint32_t b) { (void)a; (void)b; return 0; }
+uint32_t ft_luz_capas(uint32_t a, uint32_t b, uint32_t n) { (void)n; return ft_luz_empezar(a, b); }
 #define NADA_QUE_LLENAR(f) uint32_t f(const void *d, size_t n) { (void)d; (void)n; return 0; }
 NADA_QUE_LLENAR(ft_luz_ramas) NADA_QUE_LLENAR(ft_luz_triangulos) NADA_QUE_LLENAR(ft_luz_normales) NADA_QUE_LLENAR(ft_luz_pintadas)
 NADA_QUE_LLENAR(ft_luz_marcos) NADA_QUE_LLENAR(ft_luz_lamparas) NADA_QUE_LLENAR(ft_luz_claros) NADA_QUE_LLENAR(ft_luz_trazar)

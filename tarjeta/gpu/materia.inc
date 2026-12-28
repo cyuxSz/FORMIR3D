@@ -93,7 +93,27 @@ fn rayones(ab: vec2f, gira: f32, e: f32, s: u32) -> f32 {
   return (1.0 - escalar(0.03, 0.11, abs(y - floor(y) - 0.5))) * punta * (r - 0.86) * 7.0;
 }
 
-// Con `solo` basta la altura. Planeta, roca y paneles no están: esas escenas van al procesador.
+@si
+// Cráteres en una celda: hondo al centro y con borde levantado.
+fn crateres(p: vec3f, s: u32) -> f32 {
+  let celda_p = vec3f(entera(p.x), entera(p.y), entera(p.z));
+  let antes = p - celda_p; let despues = celda_p + 1.0 - p;
+  var suma = 0.0;
+  for (var i = 0u; i < 27u; i++) {
+    let ix = i % 3u; let iy = (i / 3u) % 3u; let iz = i / 9u;
+    let falta = vec3f(select(select(despues.x, 0.0, ix == 1u), antes.x, ix == 0u), select(select(despues.y, 0.0, iy == 1u), antes.y, iy == 0u), select(select(despues.z, 0.0, iz == 1u), antes.z, iz == 0u));
+    if (dot(falta, falta) > 0.4) { continue; }
+    let c = celda_p + vec3f(f32(ix), f32(iy), f32(iz)) - 1.0;
+    let r = 0.15 + 0.3 * dado(c.x, c.y, c.z, s + 3u);
+    let medio = c + vec3f(dado(c.x, c.y, c.z, s), dado(c.x, c.y, c.z, s + 1u), dado(c.x, c.y, c.z, s + 2u));
+    let d = length(p - medio) / r;
+    if (d < 1.0) { suma += r * (d * d * 1.2 - 1.0); } else if (d < 1.4) { suma += r * 0.2 * (1.0 - (d - 1.0) / 0.4); }
+  }
+  return suma;
+}
+@fin
+
+// Con `solo` basta la altura. Roca y paneles van solo en el programa completo. Planeta no está: esas escenas van al procesador.
 fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
   var t = base;
   let s = m.semilla; let e = m.escala;
@@ -237,6 +257,44 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
         t.aspereza = clamp(t.aspereza + 0.12 * huella + 0.3 * barro, 0.04, 1.0);
       }
     }
+    @si
+    case 7u: {
+      let d = q / e;
+      let hoyo = crateres(d * 1.3, s) + 0.45 * crateres(d * 3.7, s + 10u) + 0.2 * crateres(d * 9.1, s + 20u);
+      let fino = nubes(d * 6.0, 5u, s + 40u);
+      t.alto = e * (0.16 * hoyo + 0.03 * fino);
+      t.aspereza = 1.0;
+      if (!solo) {
+        let mar = escalar(-0.05, 0.2, nubes(d * 0.8, 4u, s + 30u));
+        t.color = mix(t.color, m.otro, 0.7 * mar) * clamp(1.0 + 0.5 * fino + 0.5 * hoyo, 0.2, 1.6);
+      }
+    }
+    case 8u: {
+      let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
+      var pa = e; var pb = e * 0.62;
+      var ca = entera(a / pa); var cb = entera(b / pb);
+      let corte = dado(ca, cb, 3.0, s + 20u);
+      if (corte > 0.45) { pa *= 0.5; ca = entera(a / pa) + 5000.0; }
+      if (corte > 0.72) { pb *= 0.5; cb = entera(b / pb) + 5000.0; }
+      let r = dado(ca, cb, 1.0, s + 21u);
+      let grueso = e * 0.012;
+      let oa = orilla(a, pa); let ob = orilla(b, pb);
+      let junta = 1.0 - escalar(grueso * 0.4, grueso, min(oa, ob));
+      let remache = 1.0 - escalar(grueso * 0.7, grueso * 1.1, length(vec2f(oa - grueso * 4.0, ob - grueso * 4.0)));
+      let salta = escalar(0.3, 0.75, canto * (1.0 + 1.6 * nubes(q * (30.0 / e), 3u, s + 11u))) * m.desgaste;
+      t.alto = 0.006 * ruido(q * 2.2, s + 7u) + grueso * (0.5 * remache - 1.3 * junta + 0.25 * r) - 0.02 * salta;
+      if (!solo) {
+        let tono = nubes(q * (6.0 / e), 3u, s + 1u);
+        let huella = nubes(q * (17.0 / e), 3u, s + 4u);
+        let mugre = escalar(0.0, 0.42, nubes(vec3f(u * 1.3 / e, v * 9.0 / e, w * 9.0 / e), 4u, s + 23u)) * m.desgaste;
+        t.color *= (1.0 + 0.1 * tono) * (0.84 + 0.24 * r);
+        if (r > 0.9) { t.color = mix(t.color, m.otro, 0.75); }
+        t.color *= (1.0 - 0.75 * junta) * (1.0 - 0.5 * mugre) * (1.0 - 0.25 * remache);
+        t.color = mix(t.color, m.otro, salta) * (1.0 - 0.6 * clamp(-canto, 0.0, 1.0));
+        t.aspereza = clamp(t.aspereza + 0.2 * huella * (0.35 + m.desgaste) + 0.22 * (r - 0.5) + 0.3 * mugre + 0.15 * salta, 0.08, 1.0);
+      }
+    }
+    @fin
     default: { return t; }
   }
   if (m.polvo > 0.0 && sube > 0.0 && !solo) {

@@ -39,8 +39,8 @@ static int grados(void) {
 }
 
 static struct {
-    bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
-    bool pide_unidad;
+    bool abierta; Paso paso, completo; bool pide_completo, pide_cielo, pide_lejos, iba_completo; Caja lista[LISTAS], suma; uint64_t por_envio;
+    bool pide_unidad, capas; Paso con_capas, unidad_capas;
     uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
 
@@ -52,6 +52,9 @@ void ft_luz_cerrar(void) {
     for (int i = 0; i < LISTAS; i++) g_soltar(&L.lista[i]);
     g_soltar(&L.suma);
     g_soltar_paso(&L.paso);
+    g_soltar_paso(&L.completo);
+    g_soltar_paso(&L.con_capas);
+    g_soltar_paso(&L.unidad_capas);
     g_cerrar();
     memset(&L, 0, sizeof L);
 }
@@ -70,8 +73,12 @@ uint32_t ft_luz_abrir(void) {
     return 1;
 }
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
-uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
-    uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
+uint32_t ft_luz_capas(uint32_t ancho, uint32_t alto, uint32_t n) {
+    if (n > 16) return 0;
+    L.capas = n != 0;
+    uint32_t paso = n ? 25 + 3 * n : 13;
+    if ((uint64_t)ancho * alto > UINT32_MAX / paso) return 0;
+    uint64_t bytes = (uint64_t)ancho * alto * paso * 4;
     L.subir_us = L.trazar_us = L.bajar_us = L.envios = L.descanso_us = 0; L.tope = 0;
 #ifdef _WIN32
     R.armar_us = 0;
@@ -80,6 +87,7 @@ uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     if (bytes != L.suma.bytes) { g_soltar(&L.suma); if (!g_caja(&L.suma, bytes)) return 0; }
     return g_borrar(&L.suma);
 }
+uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) { return ft_luz_capas(ancho, alto, 0); }
 static uint32_t llenar(uint32_t cual, const void *datos, size_t n) {
     uint64_t t0 = ahora(), bytes = n * MIDE[cual], pide = bytes ? bytes : MIDE[cual];
     if (pide > L.lista[cual].bytes) { g_soltar(&L.lista[cual]); if (!g_caja(&L.lista[cual], pide)) return 0; }
@@ -115,8 +123,24 @@ uint32_t ft_luz_triangulos(const void *d, size_t n) {
 #endif
 }
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
-uint32_t ft_luz_pintadas(const void *d, size_t n) { return llenar(3, d, n); }
-uint32_t ft_luz_marcos(const void *d, size_t n) { return llenar(4, d, n); }
+// Cada material dice si basta el programa sencillo: las clases 6 y 15 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, y `n0` lleva a su brillo.
+uint32_t ft_luz_pintadas(const void *d, size_t n) {
+    L.pide_completo = false;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t clase, brillo;
+        memcpy(&clase, (const uint8_t *)d + i * MIDE[3] + 12, sizeof clase);
+        memcpy(&brillo, (const uint8_t *)d + i * MIDE[3] + 72, sizeof brillo);
+        if (clase == 6 || clase == 15 || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
+    }
+    return llenar(3, d, n);
+}
+// El `n2` de una pieza no es cero si lleva relieve lejano, y eso solo lo sabe el programa completo.
+uint32_t ft_luz_marcos(const void *d, size_t n) {
+    uint32_t lejos = 0;
+    if (n) memcpy(&lejos, (const uint8_t *)d + 44, sizeof lejos);
+    L.pide_lejos = lejos != 0;
+    return llenar(4, d, n);
+}
 uint32_t ft_luz_lamparas(const void *d, size_t n) { return llenar(5, d, n); }
 uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 
@@ -136,20 +160,49 @@ static void enfriar(uint64_t us) {
     L.descanso_us += ahora() - t0;
 }
 
+// Las estrellas y la nebulosa no dependen de una pieza: las piden los ajustes de cada cuadro.
+static bool va_completo(void) { return L.capas || L.pide_completo || L.pide_cielo || L.pide_lejos; }
+static Paso *paso_a_mano(void) {
+    if (L.capas) {
+        if (!L.con_capas.paso && !g_paso(&L.con_capas, "exponer", CODIGO(exponer_capas, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CIELO, PLANETA, CAPAS, CAMINO))) return NULL;
+        return &L.con_capas;
+    }
+    if (!va_completo()) return &L.paso;
+    if (!L.completo.paso && !g_paso(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CIELO, PLANETA, CAMINO))) return NULL;
+    return &L.completo;
+}
+#ifdef _WIN32
+static Paso *con_unidad(void) {
+    if (L.capas) {
+        if (!L.unidad_capas.paso && !g_paso(&L.unidad_capas, "exponer_tarjeta", CODIGO(exponer_tarjeta_capas))) return NULL;
+        return &L.unidad_capas;
+    }
+    if (!va_completo()) return &R.paso;
+    if (!R.completo.paso && !g_paso(&R.completo, "exponer_tarjeta", CODIGO(exponer_tarjeta_completo))) return NULL;
+    return &R.completo;
+}
+#endif
+
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     if (n != 1 || !L.abierta || !L.suma.bytes) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
+    L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
     cajas[LISTAS] = &L.suma;
-    Paso *paso = &L.paso;
+    Paso *paso = NULL;
 #ifdef _WIN32
     if (R.disp && (!g_subida(256) || !g_bajada(L.suma.bytes) || !dxr_preparar())) return 0;
-    if (R.mundo.r) { paso = &R.paso; cajas[0] = &R.mundo; }
+    if (R.mundo.r && !(paso = con_unidad()) && !dxr_mano(SIN_PROGRAMA)) return 0;
+    bool unidad = paso != NULL;
+    if (unidad) cajas[0] = &R.mundo;
 #endif
+    if (!paso && !(paso = paso_a_mano())) return 0;
+    // El otro programa tarda distinto: se vuelve a tantear desde envíos cortos.
+    if (va_completo() != L.iba_completo) { L.iba_completo = va_completo(); L.por_envio = 1u << 16; }
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = 0, fila = 0;
     bool bien = true;
@@ -161,12 +214,13 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         uint64_t t1 = ahora();
         bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
 #ifdef _WIN32
-        if (!bien && paso == &R.paso && dxr_reintentar()) {
-            paso = &L.paso;
+        if (!bien && unidad && dxr_reintentar()) {
+            unidad = false;
+            if (!(paso = paso_a_mano())) return 0;
             cajas[0] = &L.lista[0];
             bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
         }
-        if (bien && paso == &R.paso) R.uso_unidad = true;
+        if (bien && unidad) R.uso_unidad = true;
 #endif
         uint64_t us = ahora() - t1, hecho = (uint64_t)ancho * filas * muestras;
         // El siguiente envío se ajusta a lo que tardó este, sin crecer de golpe.

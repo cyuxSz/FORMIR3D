@@ -21,12 +21,39 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/salida.inc"
   mv "$obra/salida.inc" "$salida"
 }
-"$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
-hacer programas.inc luz.hlsl cs_6_0 exponer
-"$PY" a_hlsl.py "$obra/unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
-hacer unidad.inc unidad.hlsl cs_6_5 exponer_tarjeta
+# De cada programa de luz salen dos: el sencillo y el completo.
+dos() { # salida modelo entrada
+  { hacer "$obra/a.inc" sencillo.hlsl "$2" "$3"; hacer "$obra/b.inc" completo.hlsl "$2" "$3_completo"; }
+  { cat "$obra/a.inc"; sed 1d "$obra/b.inc"; } > "$1"
+}
+"$PY" a_hlsl.py "$obra/sencillo.hlsl" rayos.inc:RAYOS materia.inc camino.inc
+"$PY" a_hlsl.py "$obra/completo.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc
+sed -i 's/\bvoid exponer(/void exponer_completo(/' "$obra/completo.hlsl"
+dos programas.inc cs_6_0 exponer
+extra() { # sufijo fuentes...
+  sufijo="$1"; shift
+  for modo in mano unidad; do
+    opcion=
+    if [ "$modo" = unidad ]; then opcion=--rayquery; fi
+    "$PY" a_hlsl.py "$obra/extra.hlsl" $opcion rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cielo.inc planeta.inc "$@" camino.inc
+    if [ "$modo" = unidad ]; then
+      sed -i "s/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_$sufijo/" "$obra/extra.hlsl"
+      hacer "$obra/mas.inc" extra.hlsl cs_6_5 "exponer_tarjeta_$sufijo"
+      sed 1d "$obra/mas.inc" >> unidad.inc
+    else
+      sed -i "s/void exponer(/void exponer_$sufijo(/" "$obra/extra.hlsl"
+      hacer "$obra/mas.inc" extra.hlsl cs_6_0 "exponer_$sufijo"
+      sed 1d "$obra/mas.inc" >> programas.inc
+    fi
+  done
+}
+"$PY" a_hlsl.py "$obra/sencillo.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
+"$PY" a_hlsl.py "$obra/completo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc
+sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_completo/' "$obra/completo.hlsl"
+dos unidad.inc cs_6_5 exponer_tarjeta
+extra capas capas.inc
 "$PY" a_hlsl.py "$obra/contraste.hlsl" --contrastar rayos.inc:RAYOS
 hacer contraste.inc contraste.hlsl cs_6_5 contrastar
 [ "$1" != luz ] || exit 0
-"$PY" a_hlsl.py "$obra/materia.hlsl" materia.inc ../../materiales/gpu.c:PRUEBA
+"$PY" a_hlsl.py "$obra/materia.hlsl" modo.inc:COMPLETO materia.inc ../../materiales/gpu.c:PRUEBA
 hacer ../../materiales/programas-materia.inc materia.hlsl cs_6_0 comparar completo sencillo de_mapa numeros
