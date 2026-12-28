@@ -1,0 +1,51 @@
+namespace pantalla
+
+@derive(Copy)
+struct Rapidez { arranque: bool = false, revelar: bool = false, png: bool = false }
+
+struct PendientePNG {
+    ruta: str
+    rgba: Vec<u8>
+    png: Vec<u8> = []
+    compresion: u64 = 0
+}
+
+priv fn comprimir_cuadro(mut p: PendientePNG, ancho: u32, alto: u32) {
+    let inicio = std.perf.now_ns()
+    let pixels = std.mem.replace(mut p.rgba, [])
+    p.png = try { image.png_encode(image.Image { w: ancho, h: alto, pixels: move pixels })? } catch { _ => [] }
+    p.compresion = std.perf.now_ns() - inicio
+}
+
+// Cada hilo comprime una imagen independiente. La cola se vacía en orden y también
+// al final de un intervalo corto. Solo el hilo del rodaje escribe en el sistema.
+fn Rodaje.vaciar(mut r: Rodaje, g: Giro) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs } {
+    if r.pendientes.len() == 0 { return .None }
+    let lote = std.mem.replace(mut r.pendientes, [])
+    let w = g.ancho.to_u32()
+    let h = g.alto.to_u32()
+    let inicio = std.perf.now_ns()
+    if lote.len() == 1 {
+        comprimir_cuadro(mut lote[0], w, h)
+    } else {
+        std.tasks.par_for_chunks_mut<PendientePNG>(mut lote.view_of_mut(), 1, |_: u64, mut parte: [PendientePNG]| -> () {
+            comprimir_cuadro(mut parte[0], w, h)
+        })
+    }
+    let fin = std.perf.now_ns()
+    for p in lote {
+        if p.png.len() == 0 { return .Some("${p.ruta}: no se pudo crear la imagen") }
+        let antes = std.perf.now_ns()
+        try { std.sys.Fs.write_atomic(p.ruta, p.png.view_of())? } catch { f => return .Some("${p.ruta}: ${proyecto.reason(f.kind)}") }
+        let escritura = std.perf.now_ns() - antes
+        r.notas.push("guardar: ${p.ruta} png_us=${p.compresion / 1000} escritura_us=${escritura / 1000} png_bytes=${p.png.len()}")
+    }
+    r.notas.push("lote: cuadros=${lote.len()} compresion_us=${(fin - inicio) / 1000}")
+    .None
+}
+
+fn Rodaje.entregar(mut r: Rodaje, carpeta: str, k: u64, g: Giro, move rgba: Vec<u8>) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs } {
+    r.pendientes.push(PendientePNG { ruta: "$carpeta/${nombre_de(k)}", rgba: move rgba })
+    if !r.rapidez.png || r.pendientes.len() >= 4 || r.pendientes.len() * g.ancho * g.alto * 4 >= 33554432 { return r.vaciar(g) }
+    .None
+}

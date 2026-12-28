@@ -12,6 +12,7 @@ hacer() { # salida programa.hlsl modelo entradas...
   for f in "$@"; do wait; done
   {
     echo "// Generado por tarjeta/gpu/generar.sh. No editar."
+    if [ "$salida" = unidad.inc ]; then echo "#define DXR_INDICE_POR_INSTANCIA 1"; fi
     for f in "$@"; do
       [ -s "$obra/$f" ]
       echo "static const uint8_t dx_$f[] = {"

@@ -90,8 +90,59 @@ static void sin_unidad(unsigned causa) {
     ft_luz_cerrar();
 }
 
+static void probar_piezas(void) {
+    EXIGE(!_putenv_s("FORMIR_PIEZAS", "1"));
+    EXIGE(ft_luz_abrir() && ft_luz_empezar(1, 1));
+    EXIGE(ft_luz_medida(19)); // generar.sh luz debe haber incluido el índice de instancia
+    Local v[] = {{{{0,0,-1},{1,0,-1},{0,1,-1}},0}, {{{0,0,0},{1,0,0},{0,1,0}},1}};
+    float m[2][20] = {0};
+    for (int i = 0; i < 2; i++) m[i][0] = m[i][5] = m[i][10] = 1;
+    EXIGE(ft_luz_locales(v, 2) && ft_luz_marcos(m, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(20) == 2 && ft_luz_medida(24) >= ft_luz_medida(14) && ft_luz_medida(14));
+    EXIGE(ft_luz_empezar(1, 1) && ft_luz_marcos(m, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(12) == 1 && !ft_luz_medida(25));
+    for (int i = 1; i <= 8; i++) {
+        m[1][12] = (float)i;
+        EXIGE(ft_luz_marcos(m, 2) && dxr_preparar());
+    }
+    EXIGE(ft_luz_medida(20) == 2 && !ft_luz_medida(21) && ft_luz_medida(22) == 8);
+    EXIGE(ft_luz_medida(25) == 8 * 2 * sizeof(Instancia));
+    TrianguloPlano caras[] = {cara(0,-1,0), cara(8,0,1)};
+    Hijo rama[] = {{{0,0,-1},0,{1,1,-1},1}, {{8,0,0},1,{9,1,0},1}};
+    Rayo rayos[] = {{{0.25f,0.25f,1},0,{0,0,-1},3}, {{8.25f,0.25f,1},0,{0,0,-1},3}};
+    Par pares[2];
+    EXIGE(llenar(0, rama, 1) && ft_luz_triangulos(caras, 2));
+    comparar(rayos, 2, pares);
+    EXIGE(pares[0].tarjeta == 0 && pares[1].tarjeta == 1);
+    v[1].v.b[0] += 0.01f;
+    EXIGE(ft_luz_locales(v, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(20) == 2 && ft_luz_medida(21) == 1);
+    v[1].v.b[0] += 1;
+    EXIGE(ft_luz_locales(v, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(20) == 3 && ft_luz_medida(21) == 1);
+    ft_luz_cerrar();
+}
+
+static void probar_residencia(void) {
+    EXIGE(!_putenv_s("FORMIR_RESIDENTE", "1"));
+    EXIGE(ft_luz_abrir() && ft_luz_empezar(1, 1));
+    escena(0);
+    EXIGE(ft_luz_medida(28) == 5 * 48 && ft_luz_medida(30) == 112);
+    EXIGE(ft_luz_empezar(1, 1));
+    escena(0);
+    for (unsigned i = 27; i <= 33; i++) EXIGE(!ft_luz_medida(i));
+    TrianguloPlano otra = cara(2,0,3);
+    EXIGE(ft_luz_cambia_triangulos(1, &otra, 1) && ft_luz_cambia_triangulos(1, &otra, 1));
+    EXIGE(ft_luz_medida(28) == 48);
+    escena(0);
+    EXIGE(ft_luz_medida(28) == 96 && !ft_luz_medida(30));
+    ft_luz_cerrar();
+    EXIGE(!_putenv_s("FORMIR_RESIDENTE", ""));
+}
+
 int main(void) {
     EXIGE(!_putenv_s("FORMIR_RAYOS", "mano"));
+    probar_residencia();
     sin_unidad(0);
     EXIGE(!_putenv_s("FORMIR_RAYOS", "tarjeta"));
     simula = NIVEL;
@@ -154,6 +205,11 @@ int main(void) {
     EXIGE(ft_luz_medida(18) == 1);
     EXIGE(!ft_luz_medida(9) && !ft_luz_medida(11) && ft_luz_medida(12) == 3 && ft_luz_medida(13) == SIN_MEMORIA);
     ft_luz_cerrar();
+#ifdef DXR_INDICE_POR_INSTANCIA
+    probar_piezas();
+#else
+    puts("Falta generar.sh luz para probar instancias.");
+#endif
     puts("Pruebas de rayos correctas.");
     return 0;
 }

@@ -214,15 +214,19 @@ priv fn vecinos_de(lee: Vec<f32>, guia: Vec<f32>, x: u64, y: u64, ancho: u64, al
 /// Una imagen de luz más chica. Cada punto promedia cuatro.
 struct Capa3 { w: u64, h: u64, v: Vec<f32> }
 
-priv fn Capa3.mitad(c: Capa3) -> Capa3 {
+priv fn Capa3.mitad(c: Capa3, paralelo: bool) -> Capa3 needs { std.tasks.Tasks } {
     let w = std.num.max(c.w / 2, 1u64)
     let h = std.num.max(c.h / 2, 1u64)
-    let v = std.Vec.with_capacity<f32>(w * h * 3)
-    for y in 0..h { for x in 0..w { for k in 0..3u64 {
-        let x1 = std.num.min(x * 2 + 1, c.w - 1)
-        let y1 = std.num.min(y * 2 + 1, c.h - 1)
-        v.push((c.v[(y * 2 * c.w + x * 2) * 3 + k] + c.v[(y * 2 * c.w + x1) * 3 + k] + c.v[(y1 * c.w + x * 2) * 3 + k] + c.v[(y1 * c.w + x1) * 3 + k]) * 0.25f32)
-    } } }
+    let v = std.Vec.filled<f32>(w * h * 3, 0.0f32)
+    let filas = if paralelo && h >= 32 { 8u64 } else { h }
+    std.tasks.par_for_chunks_mut<f32>(mut v.view_of_mut(), filas * w * 3, |j: u64, mut out: [f32]| -> () {
+        for fila in 0..out.len() / (w * 3) { for x in 0..w { for k in 0..3u64 {
+            let y = j * filas + fila
+            let x1 = std.num.min(x * 2 + 1, c.w - 1)
+            let y1 = std.num.min(y * 2 + 1, c.h - 1)
+            out[(fila * w + x) * 3 + k] = (c.v[(y * 2 * c.w + x * 2) * 3 + k] + c.v[(y * 2 * c.w + x1) * 3 + k] + c.v[(y1 * c.w + x * 2) * 3 + k] + c.v[(y1 * c.w + x1) * 3 + k]) * 0.25f32
+        } } }
+    })
     Capa3 { w, h, v }
 }
 
@@ -242,32 +246,40 @@ fn Capa3.en(c: Capa3, u: f64, v: f64, k: u64) -> f64 {
 }
 
 /// Lo que se derrama de las luces fuertes: la suma de copias cada vez más chicas, que son cada vez más borrosas.
-fn derramar(luz: Vec<f32>, ancho: u64, alto: u64, umbral: f64) -> Capa3 {
+fn derramar(luz: Vec<f32>, ancho: u64, alto: u64, umbral: f64, paralelo: bool = false) -> Capa3 needs { std.tasks.Tasks } {
     let base = Capa3 { w: ancho, h: alto, v: std.Vec.filled<f32>(luz.len(), 0.0f32) }
-    for i in 0..ancho * alto {
-        let c = motor.v3(luz[i * 3].to_f64(), luz[i * 3 + 1].to_f64(), luz[i * 3 + 2].to_f64())
-        let l = brillo(c)
-        if l <= umbral { continue }
-        // Una luz enorme no debe llenar la imagen.
-        let pasa = std.f64.min(l - umbral, 12.0) / l
-        for k in 0..3u64 { base.v[i * 3 + k] = luz[i * 3 + k] * pasa.to_f32() }
-    }
-    let niveles: Vec<Capa3> = [base.mitad()]
-    while niveles.len() < 7 && niveles[niveles.len() - 1].w > 8 && niveles[niveles.len() - 1].h > 8 { let otra = niveles[niveles.len() - 1].mitad(); niveles.push(move otra) }
+    let paso = if paralelo { ancho * 3 * 8 } else { luz.len() }
+    std.tasks.par_for_chunks_mut<f32>(mut base.v.view_of_mut(), paso, |j: u64, mut out: [f32]| -> () {
+        for x in 0..out.len() / 3 {
+            let i = j * paso / 3 + x
+            let c = motor.v3(luz[i * 3].to_f64(), luz[i * 3 + 1].to_f64(), luz[i * 3 + 2].to_f64())
+            let l = brillo(c)
+            if l <= umbral { continue }
+            // Una luz enorme no debe llenar la imagen.
+            let pasa = std.f64.min(l - umbral, 12.0) / l
+            for k in 0..3u64 { out[x * 3 + k] = luz[i * 3 + k] * pasa.to_f32() }
+        }
+    })
+    let niveles: Vec<Capa3> = [base.mitad(paralelo)]
+    while niveles.len() < 7 && niveles[niveles.len() - 1].w > 8 && niveles[niveles.len() - 1].h > 8 { let otra = niveles[niveles.len() - 1].mitad(paralelo); niveles.push(move otra) }
     // De la más chica a la más grande, sumando.
     let i = niveles.len() - 1
     while i > 0 {
         i -= 1
         let (w, h) = (niveles[i].w, niveles[i].h)
-        let junta = std.Vec.with_capacity<f32>(w * h * 3)
-        for y in 0..h { for x in 0..w { for k in 0..3u64 {
-            let u = (x.to_f64() + 0.5) / w.to_f64()
-            let v = (y.to_f64() + 0.5) / h.to_f64()
-            let dx = 0.5 / niveles[i + 1].w.to_f64()
-            let dy = 0.5 / niveles[i + 1].h.to_f64()
-            let otra = (niveles[i + 1].en(u - dx, v - dy, k) + niveles[i + 1].en(u + dx, v - dy, k) + niveles[i + 1].en(u - dx, v + dy, k) + niveles[i + 1].en(u + dx, v + dy, k)) * 0.25
-            junta.push((niveles[i].v[(y * w + x) * 3 + k].to_f64() * 0.45 + otra * 0.75).to_f32())
-        } } }
+        let junta = std.Vec.filled<f32>(w * h * 3, 0.0f32)
+        let filas = if paralelo && h >= 32 { 8u64 } else { h }
+        std.tasks.par_for_chunks_mut<f32>(mut junta.view_of_mut(), filas * w * 3, |j: u64, mut out: [f32]| -> () {
+            for fila in 0..out.len() / (w * 3) { for x in 0..w { for k in 0..3u64 {
+                let y = j * filas + fila
+                let u = (x.to_f64() + 0.5) / w.to_f64()
+                let v = (y.to_f64() + 0.5) / h.to_f64()
+                let dx = 0.5 / niveles[i + 1].w.to_f64()
+                let dy = 0.5 / niveles[i + 1].h.to_f64()
+                let otra = (niveles[i + 1].en(u - dx, v - dy, k) + niveles[i + 1].en(u + dx, v - dy, k) + niveles[i + 1].en(u - dx, v + dy, k) + niveles[i + 1].en(u + dx, v + dy, k)) * 0.25
+                out[(fila * w + x) * 3 + k] = (niveles[i].v[(y * w + x) * 3 + k].to_f64() * 0.45 + otra * 0.75).to_f32()
+            } } }
+        })
         niveles[i].v = move junta
     }
     let .Some(out) = niveles.try_remove(0) else { return base }
@@ -288,9 +300,18 @@ priv fn tinte(s: str) -> motor.V3 {
     if l > 0.0 { c.mul(1.0 / l) } else { parejo(1.0) }
 }
 
-fn revelar(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+fn revelar(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64, paralelo: bool = false) -> Vec<u8> needs { std.tasks.Tasks } {
+    revelar_con_tabla(mut luz, m, ancho, alto, semilla, paralelo, tabla_bytes())
+}
+
+fn Plato.terminar_luz(s: Plato, mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    if !s.una_vez { return revelar(mut luz, m, ancho, alto, semilla, s.paralelo) }
+    revelar_con_tabla(mut luz, m, ancho, alto, semilla, s.paralelo, s.tabla)
+}
+
+priv fn revelar_con_tabla(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64, paralelo: bool, tabla: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks } {
     if m.resplandor.fuerza > 0.0 {
-        let halo = derramar(luz, ancho, alto, m.resplandor.umbral)
+        let halo = derramar(luz, ancho, alto, m.resplandor.umbral, paralelo)
         let f = m.resplandor.fuerza
         std.tasks.par_for_chunks_mut<f32>(mut luz.view_of_mut(), ancho * 3, |y: u64, mut out: [f32]| -> () {
             for x in 0..ancho { for k in 0..3u64 {
@@ -303,7 +324,6 @@ fn revelar(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64) ->
     let calor = motor.v3(g * (1.0 + 0.22 * t.temperatura), g, g * (1.0 - 0.28 * t.temperatura))
     let oscuro = tinte(t.sombras)
     let claro = tinte(t.luces)
-    let tabla = tabla_bytes()
     let bytes = std.Vec.filled<u8>(ancho * alto * 4, 255u8)
     std.tasks.par_for_chunks_mut<u8>(mut bytes.view_of_mut(), ancho * 4, |y: u64, mut out: [u8]| -> () {
         for x in 0..ancho {

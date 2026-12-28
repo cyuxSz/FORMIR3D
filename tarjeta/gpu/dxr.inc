@@ -15,7 +15,9 @@ static struct {
     unsigned nota;
 } R;
 
+static void piezas_soltar(void);
 static void dxr_soltar(void) {
+    piezas_soltar();
     g_soltar(&R.malla);
     g_soltar(&R.mundo);
     g_soltar_paso(&R.paso);
@@ -99,6 +101,8 @@ static void dxr_construir(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS e
         .DestAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)destino.r),
         .ScratchAccelerationStructureData = temporal ? ID3D12Resource_GetGPUVirtualAddress(temporal) : 0
     };
+    if (entrada.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
+        d.SourceAccelerationStructureData = d.DestAccelerationStructureData;
     ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(R.lista, &d, 0, NULL);
     // Ordena tanto el resultado como la reutilización del temporal.
     D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {NULL}};
@@ -155,12 +159,14 @@ static bool dxr_armar(void) {
     R.veces++;
     return true;
 }
+#include "piezas.inc"
+
 static bool dxr_preparar(void) {
     if (!R.disp) return true;
     if (!R.n) return dxr_mano(SIN_MALLA);
     if (!R.pendiente) return true;
     uint64_t inicio = ahora();
-    bool bien = dxr_armar();
+    bool bien = P.n ? piezas_armar() : dxr_armar();
     R.armar_us += ahora() - inicio;
     return bien;
 }
