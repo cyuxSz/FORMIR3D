@@ -22,7 +22,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación. Abre, cambia y guarda proyectos.
 - **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
-- **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+- **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Se simula una vez y queda como movimiento en el proyecto. Los resultados son estimados.
 - **Juegos y video:** un `.glb` con color, material y textura por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
   o la vuelta completa en imágenes. También figuras que se funden como barro, que solo se ven y no se imprimen.
 
@@ -145,6 +145,8 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
   detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
 - `escena/` guarda las tomas: qué hacen la cámara, las piezas y las luces en cada segundo. No depende de la ventana ni del dibujo.
 - `corto/` guarda los planos, las capas, las transiciones y los sonidos de un video. [Cómo funciona](corto/COMO-FUNCIONA.md).
+- `fisica/` guarda en el proyecto qué piezas se mueven, su movimiento cuadro a cuadro y lo que se tocó. No necesita ningún motor para
+  verse. [Cómo funciona](fisica/COMO-FUNCIONA.md).
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -170,6 +172,8 @@ Python, con el comando `python` disponible.
 ./salida/formir revisar vuelta --cps 30 --cuadros 120
 ./salida/formir funciones
 ./salida/formir funcion revisar
+./construir.sh fisica     # crea ./salida/formir-fisica, con MuJoCo a su lado
+./salida/formir-fisica ejemplos/tornillos-caen.formir --simular --revisar
 ./construir.sh paquetes   # arma ./salida/paquetes con los módulos ya compilados
 ./salida/formir modulos instalar pantalla
 ./salida/formir pantalla ejemplos/etiqueta.formir --giro vuelta

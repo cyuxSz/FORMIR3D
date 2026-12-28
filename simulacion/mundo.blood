@@ -1,0 +1,110 @@
+/// Lo que se le pide a cualquier motor: poner cuerpos, avanzar, decir dónde quedaron y qué se tocó.
+namespace simulacion
+
+/// Un cuerpo listo para simularse. Sus puntos van en metros y desde su centro de masa; cada parte es convexa.
+pub struct Solido {
+    pub nombre: str
+    pub partes: Vec<Vec<motor.V3>> = []
+    /// Una pieza fija con huecos choca con cada una de sus caras. Va en su sitio y en milímetros.
+    pub hueca: Option<motor.Mesh> = .None
+    pub masa: fisica.Masa
+    pub fijo: bool = false
+    pub roce: f64 = 0.5, pub rebote: f64 = 0.0
+    pub empieza: fisica.Estado = fisica.Estado {}
+    pub tamano: f64 = 0.0
+}
+
+pub struct Mundo {
+    escena: Scene
+    ids: Vec<i32> = []
+    /// Qué cuerpo es cada uno del motor, y cada malla con huecos.
+    quien: std.Map<i32, u32>
+    guarda: Vec<f64> = []
+}
+
+/// Un resorte que rebota lo pedido: `w` es qué tan rápido responde y el freno sale del rebote.
+priv fn muelle(rebote: f64, w: f64) -> str {
+    let e = std.f64.clamp(rebote, 0.001, 0.999)
+    let l = std.f64.ln(e)
+    let freno = 0.0 - l / std.f64.sqrt(9.869604401089358 + l * l)
+    "${1.0 / (freno * w)} $freno"
+}
+
+priv fn numeros(v: Vec<motor.V3>) -> str {
+    let out: Vec<str> = []
+    for p in v { out.push("${p.x} ${p.y} ${p.z}") }
+    join(out, " ")
+}
+
+/// Abre la escena en MuJoCo. `dt` va en segundos y la gravedad, en m/s².
+pub fn Mundo.abrir(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64) -> Mundo needs { Puente } fails { SimError } {
+    let mallas: Vec<str> = []
+    let cuerpos: Vec<str> = []
+    let extra: Vec<str> = []
+    let flota = gravedad.len() == 0.0
+    let puntos: u64 = 0
+    for i in 0..solidos.len() {
+        let s = solidos[i]
+        let trato = "friction='${s.roce} 0.002 0.0002' condim='${if flota { "3" } else { "6" }}' solref='${muelle(s.rebote, 0.35 / dt)}' solimp='0.95 0.99 0.0005'"
+        if s.hueca is .Some(m) { extra.push(hollow_fixed("s$i", m)); continue }
+        let geoms: Vec<str> = []
+        for k in 0..s.partes.len() {
+            puntos += s.partes[k].len()
+            mallas.push("<mesh name='s${i}p$k' maxhullvert='64' vertex='${numeros(s.partes[k])}'/>")
+            // MuJoCo cambia la malla a sus propios ejes; al ponerla en el cuerpo la regresa a su lugar.
+            geoms.push("<geom type='mesh' mesh='s${i}p$k' mass='0' $trato/>")
+        }
+        let e = s.empieza
+        let n = s.masa.inercia
+        let peso = if s.fijo { "" } else { "<freejoint/><inertial pos='0 0 0' mass='${s.masa.kg}' fullinertia='${n[0]} ${n[1]} ${n[2]} ${n[3]} ${n[4]} ${n[5]}'/>" }
+        cuerpos.push("<body name='s$i' pos='${e.p.x} ${e.p.y} ${e.p.z}' quat='${e.q.w} ${e.q.x} ${e.q.y} ${e.q.z}'>$peso${join(geoms, "")}</body>")
+    }
+    // La memoria crece con lo que se puede tocar.
+    let mb = std.num.min(1024u64, 16 + solidos.len() * 2)
+    let xml = "<mujoco><compiler boundmass='0' boundinertia='0'/><size memory='${mb}M'/><option timestep='$dt' integrator='implicitfast' cone='elliptic' impratio='10' gravity='${gravedad.x} ${gravedad.y} ${gravedad.z}'/><asset>${join(mallas, "")}</asset><worldbody>${join(cuerpos, "")}</worldbody>${join(extra, "")}</mujoco>"
+    let m = Mundo { escena: Scene.load(xml)?, quien: std.Map.new<i32, u32>() }
+    let flex: i32 = 0i32
+    for i in 0..solidos.len() {
+        if solidos[i].hueca.is_some() { m.quien.insert(-2i32 - flex, i.to_u32()); flex += 1i32; m.ids.push(-1i32); continue }
+        let id = m.escena.cuerpo("s$i")
+        m.ids.push(id)
+        m.quien.insert(id, i.to_u32())
+        if !solidos[i].fijo { m.poner(i, solidos[i].empieza) }
+    }
+    m
+}
+
+pub fn Mundo.cerrar(m: Mundo) needs { Puente } { m.escena.close() }
+
+pub fn Mundo.paso(m: Mundo) needs { Puente } fails { SimError } { m.escena.step(1u32)? }
+
+pub fn Mundo.estado(m: Mundo, i: u64) -> Option<fisica.Estado> needs { Puente } {
+    let v: [f64; 13] = [0.0; 13]
+    if !m.escena.estado(m.ids[i], mut v) { return .None }
+    let q = fisica.Giro { w: v[3], x: v[4], y: v[5], z: v[6] }.unidad()
+    .Some(fisica.Estado { p: motor.v3(v[0], v[1], v[2]), q, v: motor.v3(v[7], v[8], v[9]), w: q.gira(motor.v3(v[10], v[11], v[12])) })
+}
+
+pub fn Mundo.poner(m: Mundo, i: u64, e: fisica.Estado) needs { Puente } {
+    let w = e.q.inverso().gira(e.w)
+    let v: [f64; 13] = [e.p.x, e.p.y, e.p.z, e.q.w, e.q.x, e.q.y, e.q.z, e.v.x, e.v.y, e.v.z, w.x, w.y, w.z]
+    m.escena.poner(m.ids[i], v)
+}
+
+/// Lo que se tocó en el último paso.
+pub fn Mundo.toques(mut m: Mundo, mut out: Vec<fisica.Toque>) needs { Puente } {
+    out.clear()
+    if m.guarda.len() == 0 { m.guarda = std.Vec.filled<f64>(2560, 0.0) }
+    let n = m.escena.toques(mut m.guarda.view_of_mut()).to_u64()
+    if n * 10 > m.guarda.len() {
+        m.guarda = std.Vec.filled<f64>(n * 15, 0.0)
+        let _ = m.escena.toques(mut m.guarda.view_of_mut())
+    }
+    for k in 0..n {
+        let j = k * 10
+        let g = m.guarda
+        let .Some(a) = m.quien.lookup(g[j].to_i32()) else { continue }
+        let .Some(b) = m.quien.lookup(g[j + 1].to_i32()) else { continue }
+        out.push(fisica.Toque { a, b, punto: motor.v3(g[j + 2], g[j + 3], g[j + 4]), normal: motor.v3(g[j + 5], g[j + 6], g[j + 7]), fuerza: g[j + 8], hondo: g[j + 9] })
+    }
+}

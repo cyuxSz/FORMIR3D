@@ -36,6 +36,7 @@ static void (*p_forward)(const mjModel *, mjData *);
 static void (*p_del_data)(mjData *);
 static void (*p_del_model)(mjModel *);
 static int (*p_id)(const mjModel *, int, const char *);
+static void (*p_force)(const mjModel *, const mjData *, int, mjtNum *);
 static void (**p_on_error)(const char *);
 static void (**p_on_warning)(const char *);
 
@@ -86,6 +87,7 @@ int32_t bf_open(const uint8_t *path, size_t n, uint8_t *err, size_t errn) {
     GET(p_spec_error, "mjs_getError") GET(p_del_spec, "mj_deleteSpec") GET(p_make, "mj_makeData")
     GET(p_step, "mj_step") GET(p_forward, "mj_forward") GET(p_del_data, "mj_deleteData")
     GET(p_del_model, "mj_deleteModel") GET(p_id, "mj_name2id")
+    GET(p_force, "mj_contactForce")
     GET(p_on_error, "mju_user_error") GET(p_on_warning, "mju_user_warning")
 #undef GET
     // Los datos internos cambian de forma entre versiones: solo sirve la misma con la que se compiló.
@@ -176,6 +178,52 @@ int32_t bf_pose(uint64_t h, int32_t id, double *out, size_t n) {
     for (int i = 0; i < 3; i++) out[i] = s->d->xpos[3 * id + i];
     for (int i = 0; i < 4; i++) out[3 + i] = s->d->xquat[4 * id + i];
     return 1;
+}
+
+// Dónde está y cómo se mueve un cuerpo suelto: posición (3), giro (4), velocidad (3) y vueltas en sus propios ejes (3).
+// Sale de las coordenadas y no de lo calculado para dibujar, que va un paso atrás.
+static int joint(const Scene *s, int32_t id) {
+    if (id < 0 || id >= s->m->nbody || s->m->body_jntnum[id] != 1) return -1;
+    int j = s->m->body_jntadr[id];
+    return s->m->jnt_type[j] == mjJNT_FREE ? j : -1;
+}
+int32_t bf_estado(uint64_t h, int32_t id, double *out, size_t n) {
+    Scene *s = (Scene *)(uintptr_t)h;
+    int j = joint(s, id);
+    if (j < 0 || n < 13) return 0;
+    memcpy(out, s->d->qpos + s->m->jnt_qposadr[j], 7 * sizeof *out);
+    memcpy(out + 7, s->d->qvel + s->m->jnt_dofadr[j], 6 * sizeof *out);
+    return 1;
+}
+int32_t bf_poner(uint64_t h, int32_t id, const double *in, size_t n) {
+    Scene *s = (Scene *)(uintptr_t)h;
+    int j = joint(s, id);
+    if (j < 0 || n < 13) return 0;
+    memcpy(s->d->qpos + s->m->jnt_qposadr[j], in, 7 * sizeof *in);
+    memcpy(s->d->qvel + s->m->jnt_dofadr[j], in + 7, 6 * sizeof *in);
+    return 1;
+}
+
+// Los contactos del último paso, diez números cada uno: cuerpos a y b, punto, hacia dónde empuja a `a`, fuerza y cuánto se enciman.
+// Una malla fija con huecos no es un cuerpo: va como -2 - su número. Devuelve cuántos hay, quepan o no.
+uint32_t bf_toques(uint64_t h, double *out, size_t n) {
+    Scene *s = (Scene *)(uintptr_t)h;
+    uint32_t k = 0;
+    for (int i = 0; i < s->d->ncon; i++) {
+        const mjContact *c = s->d->contact + i;
+        if (c->efc_address < 0) continue;
+        if ((k + 1) * 10 <= n) {
+            mjtNum f[6];
+            p_force(s->m, s->d, i, f);
+            double *o = out + k * 10;
+            for (int e = 0; e < 2; e++) o[e] = c->geom[e] >= 0 ? s->m->geom_bodyid[c->geom[e]] : -2 - c->flex[e];
+            for (int e = 0; e < 3; e++) { o[2 + e] = c->pos[e]; o[5 + e] = -c->frame[e]; }
+            o[8] = f[0];
+            o[9] = c->dist < 0 ? -c->dist : 0;
+        }
+        k++;
+    }
+    return k;
 }
 
 double bf_mass(uint64_t h, int32_t id) {

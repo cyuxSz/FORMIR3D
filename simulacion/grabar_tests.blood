@@ -1,0 +1,118 @@
+namespace simulacion
+
+priv fn di(t: str) needs { std.os.Libc } { let _ = try std.os.print("$t\n") }
+
+priv fn caja_de(nombre: str, l: motor.V3, c: motor.V3) -> Armada { Armada { nombre: nombre.clone(), malla: motor.box(l.x, l.y, l.z, c) } }
+priv fn toma_de(armadas: Vec<Armada>, segundos: f64) -> escena.Toma {
+    let t = escena.Toma { nombre: "t", segundos }
+    for a in armadas { let (bajo, alto) = a.malla.bounds(); t.agregar_caja(a.nombre, bajo, alto) }
+    t
+}
+priv fn pista(g: fisica.Grabado, nombre: str) -> fisica.Pista { for p in g.pistas() { if p.nombre == nombre { return p.clone() } }; fisica.Pista {} }
+
+/// La mesa y seis tornillos, como en `ejemplos/tornillos-caen.formir`.
+priv fn tornillos() -> (Vec<Armada>, fisica.Simulacion) fails { proyecto.Falla, Falla } {
+    let p = proyecto.Proyecto.nuevo()
+    let mesa = p.pieza("Mesa")
+    let _ = p.paso(mesa, "caja", .Unir, [400.0, 300.0, 20.0], motor.v3(0.0, 0.0, -20.0))?
+    let s = fisica.Simulacion { toma: "t", grabado: .None, cuerpos: [fisica.Cuerpo { pieza: "Mesa", tipo: "fijo", roce: 0.4 }] }
+    for i in 0..6u64 {
+        let n = "Tornillo ${i + 1}"
+        let k = p.pieza(n)
+        p.piezas[i + 1].x = -60.0 + 24.0 * i.to_f64()
+        p.piezas[i + 1].y = if i % 2 == 0 { -20.0 } else { 18.0 }
+        p.piezas[i + 1].z = 70.0 + 17.0 * i.to_f64()
+        let _ = p.paso(k, "cilindro", .Unir, [4.0, 20.0], motor.v3(0.0, 0.0, 0.0))?
+        let _ = p.paso(k, "cilindro", .Unir, [8.0, 4.0], motor.v3(0.0, 0.0, 20.0))?
+        s.cuerpos.push(fisica.Cuerpo { pieza: n, materia: "acero", densidad: 7850.0, roce: 0.35, rebote: 0.35, giro: [150.0 - 60.0 * i.to_f64(), 90.0, 20.0 * i.to_f64()] })
+    }
+    (armar(p)?, move s)
+}
+
+test "seis tornillos caen en la mesa, quedan quietos y sale igual cada vez" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let (armadas, s) = tornillos()?
+        let toma = toma_de(armadas, 2.5)
+        let m = Medida {}
+        let g = grabar(armadas, s, toma, mut m)?
+        let otra = grabar(armadas, s, toma, mut m)?
+        assert g == otra
+        assert m.cuerpos == 6
+        let claves: u64 = 0
+        for i in 1..7u64 {
+            let p = pista(g, "Tornillo $i")
+            claves += p.claves.len()
+            // Quietos el último medio segundo, sobre la mesa.
+            let (fin, antes) = (p.en(2.5), p.en(2.0))
+            assert fin == antes
+            let z = p.centro.z + p.en(2.5).mueve.z
+            assert z > 1.5 && z < 8.0
+        }
+        for a in g.avisos { di(a.texto()) }
+        assert g.avisos.len() == 0
+        let golpes: u64 = 0
+        for c in g.contactos { if c.tipo == "golpe" { golpes += 1; assert c.impulso > 0.0 && c.b.starts_with("Tornillo") } }
+        assert golpes >= 6
+        di("tornillos: ${m.segundos} s, dt ${m.dt}, $claves claves, ${g.contactos.len()} contactos, encimado ${g.encimado} mm")
+    }
+}
+
+test "un cuadro fijado se cumple exacto y lo de después sigue desde ahí" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let (armadas, s) = tornillos()?
+        let toma = toma_de(armadas, 2.0)
+        let m = Medida {}
+        let sola = grabar(armadas, s, toma, mut m)?
+        let f = fisica.Fijada { id: 1, pieza: "Tornillo 2", segundo: 0.5, mueve: [40.0, 0.0, -30.0], gira: 90.0, eje: [1.0, 0.0, 0.0] }
+        s.fijadas = [f.clone()]
+        let g = grabar(armadas, s, toma, mut m)?
+        let p = pista(g, "Tornillo 2")
+        assert p.en(0.5).mueve.sub(motor.v3(40.0, 0.0, -30.0)).len() < 0.0002 && p.en(0.5).gira.lejos(f.postura().gira) < 0.00001
+        // Antes de acomodarse va como iba; después cae desde ahí.
+        assert p.en(0.2).mueve.sub(pista(sola, "Tornillo 2").en(0.2).mueve).len() < 0.05
+        assert p.en(0.7).mueve.z < -35.0 && p.en(2.0).mueve.x > 25.0
+        // Sin tirón: nada salta de un cuadro a otro.
+        for k in 1..240u64 { assert p.en(k.to_f64() / 120.0).mueve.sub(p.en((k - 1).to_f64() / 120.0).mueve).len() < 16.0 }
+        s.fijadas[0].pieza = "Nadie"
+        match (try grabar(armadas, s, toma, mut m)) { .Ok(_) => assert false, .Err(e) => assert e.por.contains("«Nadie»") }
+    }
+}
+
+test "sin gravedad ni aire, un choque conserva la masa, el impulso y las vueltas" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let armadas: Vec<Armada> = [caja_de("A", motor.v3(120.0, 80.0, 100.0), motor.v3(-150.0, 0.0, 0.0)), caja_de("B", motor.v3(60.0, 90.0, 70.0), motor.v3(150.0, 25.0, 12.0))]
+        let s = fisica.Simulacion { toma: "t", grabado: .None, gravedad: [0.0, 0.0, 0.0], cuerpos: [
+            fisica.Cuerpo { pieza: "A", densidad: 2700.0, velocidad: [500.0, 0.0, 0.0], giro: [20.0, 60.0, -30.0], rebote: 0.4 },
+            fisica.Cuerpo { pieza: "B", densidad: 2700.0, velocidad: [-900.0, 0.0, 0.0], giro: [-80.0, 10.0, 90.0], rebote: 0.4 },
+        ] }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 1.0), mut m)?
+        let medir: Vec<(f64, f64)> = [(0.0, 0.05), (0.8, 0.95)]
+        let impulso: Vec<motor.V3> = []
+        let vueltas: Vec<motor.V3> = []
+        for (a, b) in medir {
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            let gira = suma
+            for x in armadas {
+                let masa = fisica.Masa.de(x.malla, 2700.0)
+                let p = pista(g, x.nombre)
+                let u = p.en(a)
+                let v = p.en(b)
+                let vel = v.mueve.sub(u.mueve).mul(0.001 / (b - a))
+                let w = v.gira.por(u.gira.inverso()).vuelta().mul(1.0 / (b - a))
+                suma = suma.add(vel.mul(masa.kg))
+                gira = gira.add(masa.centro.add(u.mueve).mul(0.001).cross(vel).mul(masa.kg)).add(masa.momento(u.gira.hacia(v.gira, 0.5), w))
+            }
+            impulso.push(suma)
+            vueltas.push(gira)
+        }
+        assert g.contactos.len() > 0
+        let error = impulso[1].sub(impulso[0]).len() / 1.0
+        di("impulso antes ${impulso[0]} después ${impulso[1]}; vueltas ${vueltas[0]} y ${vueltas[1]}")
+        assert error < 0.001 * 3.0
+        assert vueltas[1].sub(vueltas[0]).len() < vueltas[0].len() * 0.02
+    }
+}

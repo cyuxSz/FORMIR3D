@@ -6,7 +6,7 @@ AQUI="$(cd "$(dirname "$0")" && pwd)"
 case "$1" in revisar | probar | compilar | orden | pantalla | puente | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
 if [ "$1" = revisar ]; then
   # Estos paquetes se usan sin ventana. Conserva las cadenas al quitar los comentarios.
-  (cd "$AQUI" && find biblioteca corto modulos orden escena pantalla proyecto puente revisor tarjeta trazo -name '*.blood' -type f -exec awk '
+  (cd "$AQUI" && find biblioteca corto fisica modulos orden escena pantalla proyecto puente revisor tarjeta trazo -name '*.blood' -type f -exec awk '
     /\/\// {
       pos = 1
       while (match(substr($0, pos), /"([^"\\]|\\.)*"|\/\//)) {
@@ -22,24 +22,24 @@ if [ "$1" = revisar ]; then
     END { if (fallo) exit 1 }
   ' {} +) >&2
 fi
-if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in motor trazo tarjeta visor simulacion versiones proyecto biblioteca revisor modulos orden escena corto pantalla puente; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
+if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in motor trazo tarjeta visor simulacion versiones proyecto biblioteca revisor modulos orden fisica escena corto pantalla puente; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
 BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 # Usa este compilador y no otro que haya instalado en la cuenta.
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
-for p in motor trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden escena corto pantalla puente; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+for p in motor trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto pantalla puente; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
 cp -r "$AQUI/visor/gpu" "$AQUI/visor/recursos/letras" "$BLOOD_DIR/apps/visor/"
 cp -r "$AQUI/tarjeta/gpu" "$BLOOD_DIR/apps/tarjeta/"
 # Los programas buscan las letras en una carpeta junto a ellos.
 letras() { mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$AQUI/salida/letras/"; }
 cd "$BLOOD_DIR"
 case "$1" in
-  revisar) "$BLOOD" check --all-errors apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
+  revisar) "$BLOOD" check --all-errors apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/fisica/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
   probar)
     cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
-    "$BLOOD" test apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
+    "$BLOOD" test apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/fisica/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   pantalla) letras; "$BLOOD" build --release pantalla.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
@@ -50,6 +50,12 @@ case "$1" in
     SISTEMA="$(case "$(uname -s)" in Darwin) echo macos ;; Linux) echo linux ;; *) echo windows ;; esac)"
     if [ -f "salida/formir-pantalla$EXE" ]; then
       "$PY" modulos/empacar.py pantalla/modulo.json "$SISTEMA" salida/paquetes "salida/formir-pantalla$EXE=formir-pantalla$EXE" \
+        visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
+    fi
+    if [ -f "salida/formir-fisica$EXE" ]; then
+      MOTOR=libmujoco.so; [ "$EXE" ] && MOTOR=mujoco.dll
+      "$PY" modulos/empacar.py simulacion/modulo.json "$SISTEMA" salida/paquetes "salida/formir-fisica$EXE=formir-fisica$EXE" \
+        "simulacion/terceros/$MOTOR=$MOTOR" simulacion/terceros/LICENSE=LICENSE-MuJoCo simulacion/terceros/LICENSES_THIRD_PARTY.md=LICENSES-MuJoCo.md \
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
     if [ -f "salida/formir-puente$EXE" ]; then
@@ -65,5 +71,8 @@ case "$1" in
   fisica)
     mkdir -p "$BLOOD_DIR/apps/simulacion"
     cp -r "$AQUI"/simulacion/*.blood "$AQUI/simulacion/c" "$AQUI/simulacion/terceros" "$BLOOD_DIR/apps/simulacion/"
-    "$BLOOD" test apps/simulacion/ ;;
+    "$BLOOD" test apps/simulacion/
+    letras; EXE="$(case "$BLOOD" in *.exe) echo .exe ;; esac)"
+    "$BLOOD" build --release simulacion.main -o "$(ruta "$AQUI")/salida/formir-fisica$EXE"
+    for f in mujoco.dll libmujoco.so; do if [ -f "$AQUI/simulacion/terceros/$f" ]; then cp "$AQUI/simulacion/terceros/$f" "$AQUI/salida/"; fi; done ;;
 esac
