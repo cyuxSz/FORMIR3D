@@ -666,17 +666,40 @@ SALE void jf_viento(void *h, int32_t i, const double *v, uint32_t n, double aire
     const Vec3 rumbo = medio.NormalizedOr(Vec3::sZero());
     const float corre = float(Vec3(l.GetBody().GetCenterOfMassPosition()).Dot(rumbo) - v[3]), cada = float(v[4]);
     const int ultima = int(n) - 6;
+    // La ráfaga en ese lugar de la tela, entre las dos medidas más cercanas.
+    const auto racha = [&](Vec3Arg lugar) {
+        const float x = std::clamp((corre + lugar.Dot(rumbo)) / cada, 0.0f, float(ultima));
+        const int k = std::min(int(x), std::max(ultima - 1, 0));
+        return medio * float(v[5 + k] + (v[5 + std::min(k + 1, ultima)] - v[5 + k]) * (x - float(k)));
+    };
+    // Una cuerda no tiene caras: cada tramo es un cilindro y solo lo empuja el aire que lo cruza.
+    if (t->GetFaces().empty()) {
+        for (const auto &b : m->blandos) {
+            if (int32_t(b.cuerpo) != i) continue;
+            for (const auto &h : b.hilos) {
+                auto &x = p[h.first], &y = p[h.second];
+                const float suma = x.mInvMass + y.mInvMass;
+                const Vec3 d = y.mPosition - x.mPosition;
+                const float largo = d.Length();
+                if (suma <= 0 || largo <= 0) continue;
+                const Vec3 e = d / largo;
+                Vec3 q = racha((x.mPosition + y.mPosition) * 0.5f) - (x.mVelocity + y.mVelocity) * 0.5f;
+                q -= e * q.Dot(e);
+                // Medio impulso a cada punta. Nunca le gana al aire: un hilo muy ligero se va con él y no más rápido.
+                const float k = 0.5f * float(aire) * 1.1f * 2.0f * t->GetVertexRadius() * largo * q.Length() * m->dt * 0.5f;
+                const Vec3 j = q * (k / (1.0f + k * suma * 0.5f));
+                x.mVelocity += j * x.mInvMass, y.mVelocity += j * y.mInvMass;
+            }
+        }
+        return;
+    }
     for (const auto &f : t->GetFaces()) {
         auto &a = p[f.mVertex[0]], &b = p[f.mVertex[1]], &c = p[f.mVertex[2]];
         const Vec3 n = (b.mPosition - a.mPosition).Cross(c.mPosition - a.mPosition); // dos áreas
         const float area2 = n.Length();
         if (area2 <= 0) continue;
         const Vec3 u = n / area2;
-        // La ráfaga en esta cara, entre las dos más cercanas.
-        const float x = std::clamp((corre + (a.mPosition + b.mPosition + c.mPosition).Dot(rumbo) / 3.0f) / cada, 0.0f, float(ultima));
-        const int k = std::min(int(x), std::max(ultima - 1, 0));
-        const float sopla = float(v[5 + k] + (v[5 + std::min(k + 1, ultima)] - v[5 + k]) * (x - float(k)));
-        const Vec3 w = medio * sopla;
+        const Vec3 w = racha((a.mPosition + b.mPosition + c.mPosition) / 3.0f);
         const float q = (w - (a.mVelocity + b.mVelocity + c.mVelocity) / 3.0f).Dot(u);
         const Vec3 j = u * (0.5f * float(aire) * 1.2f * q * std::abs(q) * area2 * 0.5f * m->dt / 3.0f);
         a.mVelocity += j * a.mInvMass, b.mVelocity += j * b.mInvMass, c.mVelocity += j * c.mInvMass;
