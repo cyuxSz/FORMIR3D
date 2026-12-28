@@ -3,11 +3,9 @@ static const char *const RAYOS = TEXTO(
 struct Rama { alo: vec3f, a: u32, ahi: vec3f, na: u32, blo: vec3f, b: u32, bhi: vec3f, nb: u32 }
 struct Triangulo { p: vec3f, id: u32, u: vec3f, x: u32, v: vec3f, y: u32 }
 struct Rayo { o: vec3f, near: f32, d: vec3f, far: f32 }
-struct Toque { id: u32, t: f32 }
+struct Golpe { id: u32, t: f32, k: u32 }
 @group(0) @binding(0) var<storage, read> ramas: array<Rama>;
 @group(0) @binding(1) var<storage, read> triangulos: array<Triangulo>;
-@group(0) @binding(2) var<storage, read> rayos: array<Rayo>;
-@group(0) @binding(3) var<storage, read_write> toques: array<Toque>;
 
 const LEJOS: f32 = 3.0e38;
 const NADA: u32 = 0xffffffffu;
@@ -45,12 +43,10 @@ fn toca(r: Rayo, k: u32) -> f32 {
   return select(t, LEJOS, t < r.near || t > r.far);
 }
 
-@compute @workgroup_size(64)
-fn cercano(@builtin(global_invocation_id) g: vec3u) {
-  if (g.x >= arrayLength(&rayos)) { return; }
-  let r = rayos[g.x];
+// Lo primero que toca un rayo. `k` es su lugar en `triangulos`.
+fn elegir(r: Rayo) -> Golpe {
   let inv = inverso(r.d);
-  var m = Toque(NADA, LEJOS);
+  var m = Golpe(NADA, LEJOS, 0u);
   var alto = 1u;
   pila[0] = vec2u(0u, 0u);
   lejos[0] = 0.0;
@@ -63,7 +59,7 @@ fn cercano(@builtin(global_invocation_id) g: vec3u) {
         let t = toca(r, i);
         if (t < LEJOS) {
           let id = triangulos[i].id;
-          if (t < m.t || (t == m.t && id < m.id)) { m = Toque(id, t); }
+          if (t < m.t || (t == m.t && id < m.id)) { m = Golpe(id, t, i); }
         }
       }
       continue;
@@ -79,28 +75,42 @@ fn cercano(@builtin(global_invocation_id) g: vec3u) {
     let cc = select(cb, ca, primero);
     if (cc < LEJOS) { pila[alto] = select(b, a, primero); lejos[alto] = cc; alto += 1u; }
   }
-  toques[g.x] = m;
+  return m;
 }
 
-@compute @workgroup_size(64)
-fn tapado(@builtin(global_invocation_id) g: vec3u) {
-  if (g.x >= arrayLength(&rayos)) { return; }
-  let r = rayos[g.x];
+fn tapa(r: Rayo) -> bool {
   let inv = inverso(r.d);
-  var hay = 0u;
   var alto = 1u;
   pila[0] = vec2u(0u, 0u);
-  while (alto > 0u && hay == 0u) {
+  while (alto > 0u) {
     alto -= 1u;
     let va = pila[alto];
     if (va.y > 0u) {
-      for (var i = va.x; i < va.x + va.y; i++) { if (toca(r, i) < LEJOS) { hay = 1u; break; } }
+      for (var i = va.x; i < va.x + va.y; i++) { if (toca(r, i) < LEJOS) { return true; } }
       continue;
     }
     let n = ramas[va.x];
     if (entra(n.alo, n.ahi, r.o, inv, r.far) < LEJOS) { pila[alto] = vec2u(n.a, n.na); alto += 1u; }
     if (entra(n.blo, n.bhi, r.o, inv, r.far) < LEJOS) { pila[alto] = vec2u(n.b, n.nb); alto += 1u; }
   }
-  toques[g.x] = Toque(hay, 0.0);
+  return false;
+}
+);
+
+// Los dos pasos de la prueba de rayos.
+static const char *const PASOS = TEXTO(
+struct Toque { id: u32, t: f32 }
+@group(0) @binding(2) var<storage, read> rayos: array<Rayo>;
+@group(0) @binding(3) var<storage, read_write> toques: array<Toque>;
+@compute @workgroup_size(64)
+fn cercano(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= arrayLength(&rayos)) { return; }
+  let m = elegir(rayos[g.x]);
+  toques[g.x] = Toque(m.id, m.t);
+}
+@compute @workgroup_size(64)
+fn tapado(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= arrayLength(&rayos)) { return; }
+  toques[g.x] = Toque(select(0u, 1u, tapa(rayos[g.x])), 0.0);
 }
 );

@@ -5,11 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <webgpu/webgpu.h>
-#include <webgpu/wgpu.h>
+#include "abrir.h"
+#if HAY_TARJETA
 
 #define TEXTO(...) #__VA_ARGS__
 #include "rayos.inc"
+#include "materia.inc"
+#include "camino.inc"
 
 typedef struct {
     WGPUInstance instancia; WGPUAdapter adaptador; WGPUDevice disp; WGPUQueue cola;
@@ -49,12 +51,14 @@ void ft_cerrar(uint64_t h) {
     free(t);
 }
 
-uint64_t ft_abrir(void) {
+// Solo el dispositivo; cada quien prepara su programa.
+static Tarjeta *abrir(void) {
     fallo = false;
+    if (!cargar()) { snprintf(motivo, sizeof motivo, "falta libwgpu_native.so"); return NULL; }
     Tarjeta *t = calloc(1, sizeof *t);
-    if (!t) return 0;
+    if (!t) return NULL;
     t->instancia = wgpuCreateInstance(NULL);
-    if (!t->instancia) { snprintf(motivo, sizeof motivo, "no abre la biblioteca"); ft_cerrar((uint64_t)(uintptr_t)t); return 0; }
+    if (!t->instancia) { snprintf(motivo, sizeof motivo, "no abre la biblioteca"); ft_cerrar((uint64_t)(uintptr_t)t); return NULL; }
     WGPURequestAdapterOptions pide = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     pide.powerPreference = WGPUPowerPreference_HighPerformance;
     pide.backendType = WGPUBackendType_Vulkan;
@@ -62,7 +66,7 @@ uint64_t ft_abrir(void) {
     ca.mode = WGPUCallbackMode_AllowSpontaneous; ca.callback = al_adaptador; ca.userdata1 = &t->adaptador;
     wgpuInstanceRequestAdapter(t->instancia, &pide, ca);
     for (int i = 0; i < 1000 && !t->adaptador && !fallo; i++) { wgpuInstanceProcessEvents(t->instancia); nanosleep(&(struct timespec){0, 1000000}, NULL); }
-    if (!t->adaptador) { ft_cerrar((uint64_t)(uintptr_t)t); return 0; }
+    if (!t->adaptador) { ft_cerrar((uint64_t)(uintptr_t)t); return NULL; }
     WGPUAdapterInfo dice = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(t->adaptador, &dice) == WGPUStatus_Success) {
         snprintf(t->nombre, sizeof t->nombre, "%.*s | %.*s | tipo %d", (int)dice.device.length, dice.device.data, (int)dice.description.length, dice.description.data, (int)dice.adapterType);
@@ -78,20 +82,38 @@ uint64_t ft_abrir(void) {
     cd.mode = WGPUCallbackMode_AllowSpontaneous; cd.callback = al_dispositivo; cd.userdata1 = &t->disp;
     wgpuAdapterRequestDevice(t->adaptador, &dd, cd);
     for (int i = 0; i < 1000 && !t->disp && !fallo; i++) { wgpuInstanceProcessEvents(t->instancia); nanosleep(&(struct timespec){0, 1000000}, NULL); }
-    if (!t->disp) { ft_cerrar((uint64_t)(uintptr_t)t); return 0; }
+    if (!t->disp) { ft_cerrar((uint64_t)(uintptr_t)t); return NULL; }
     t->cola = wgpuDeviceGetQueue(t->disp);
-    uint64_t t0 = ahora();
+    return t;
+}
+// Junta los textos en un programa.
+static WGPUShaderModule programa(Tarjeta *t, const char *const *textos, int n) {
+    size_t largo = 0, va = 0;
+    for (int i = 0; i < n; i++) largo += strlen(textos[i]) + 1;
+    char *todo = malloc(largo + 1);
+    if (!todo) return NULL;
+    for (int i = 0; i < n; i++) { size_t m = strlen(textos[i]); memcpy(todo + va, textos[i], m); va += m; todo[va++] = '\n'; }
     WGPUShaderSourceWGSL w = WGPU_SHADER_SOURCE_WGSL_INIT;
-    w.code = (WGPUStringView){RAYOS, strlen(RAYOS)};
+    w.code = (WGPUStringView){todo, va};
     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     md.nextInChain = &w.chain;
-    t->codigo = wgpuDeviceCreateShaderModule(t->disp, &md);
-    const char *cual[2] = {"cercano", "tapado"};
-    for (int i = 0; i < 2 && t->codigo && !fallo; i++) {
-        WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-        pd.compute.module = t->codigo; pd.compute.entryPoint = (WGPUStringView){cual[i], strlen(cual[i])};
-        t->paso[i] = wgpuDeviceCreateComputePipeline(t->disp, &pd);
-    }
+    WGPUShaderModule m = wgpuDeviceCreateShaderModule(t->disp, &md);
+    free(todo);
+    return m;
+}
+static WGPUComputePipeline paso_de(Tarjeta *t, WGPUShaderModule m, const char *cual) {
+    WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    pd.compute.module = m; pd.compute.entryPoint = (WGPUStringView){cual, strlen(cual)};
+    return wgpuDeviceCreateComputePipeline(t->disp, &pd);
+}
+
+uint64_t ft_abrir(void) {
+    Tarjeta *t = abrir();
+    if (!t) return 0;
+    uint64_t t0 = ahora();
+    t->codigo = programa(t, (const char *const[]){RAYOS, PASOS}, 2);
+    if (t->codigo && !fallo) t->paso[0] = paso_de(t, t->codigo, "cercano");
+    if (t->codigo && !fallo) t->paso[1] = paso_de(t, t->codigo, "tapado");
     wgpuDevicePoll(t->disp, true, NULL);
     t->tubo_us = ahora() - t0;
     if (fallo || !t->paso[0] || !t->paso[1]) { ft_cerrar((uint64_t)(uintptr_t)t); return 0; }
@@ -181,3 +203,8 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
     uint64_t v[6] = {t->bytes, t->tubo_us, t->subir_us, t->rayos_us, t->correr_us, t->bajar_us};
     return cual < 6 ? v[cual] : 0;
 }
+
+#include "luz.inc"
+#else
+#include "sin.inc"
+#endif

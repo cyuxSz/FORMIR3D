@@ -1,6 +1,5 @@
 // Prueba de los materiales en la tarjeta: abre igual que `tarjeta/gpu/tarjeta.c` y corre un programa aparte.
 #include "tarjeta.c"
-#include "materia.inc"
 
 static const char *const PRUEBA = TEXTO(
 struct Punto { q: vec3f, cual: u32, mira: vec3f, sube: f32, color: vec3f, canto: f32, metal: f32, aspereza: f32, n0: u32, n1: u32 }
