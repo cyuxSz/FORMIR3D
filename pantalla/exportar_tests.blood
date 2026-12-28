@@ -1,0 +1,518 @@
+/// Ida y vuelta por los archivos de piezas. Todas las medidas se comparan en mm.
+namespace pantalla
+
+@derive(Copy, Eq, Hash)
+priv struct PuntoLeido { x: u64, y: u64, z: u64 }
+
+priv struct MedidasLeidas { bajo: motor.V3, alto: motor.V3, volumen: f64 = 0.0 }
+
+/// En STL y en el GLB exacto cada cuerpo de la tabla es una pieza. Se cierra antes
+/// de empezar el siguiente, aunque los dos compartan una pared completa.
+priv struct Lectura3D {
+    ids: std.Map<PuntoLeido, u64>
+    saldo: std.Map<u64, i64>
+    pendientes: u64 = 0
+    piezas: Vec<MedidasLeidas> = []
+    empieza: bool = true
+    origen: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn Lectura3D.nueva() -> Lectura3D {
+    Lectura3D { ids: std.Map.new<PuntoLeido, u64>(), saldo: std.Map.new<u64, i64>() }
+}
+
+priv fn Lectura3D.tri(mut l: Lectura3D, a: motor.V3, b: motor.V3, c: motor.V3) {
+    if l.empieza {
+        l.piezas.push(MedidasLeidas { bajo: a, alto: a })
+        l.origen = a
+        l.empieza = false
+    }
+    let k = l.piezas.len() - 1
+    l.piezas[k].bajo = l.piezas[k].bajo.low(a).low(b).low(c)
+    l.piezas[k].alto = l.piezas[k].alto.high(a).high(b).high(c)
+    l.piezas[k].volumen += a.sub(l.origen).dot(b.sub(a).cross(c.sub(a))) / 6.0
+    let ids: [u64; 3] = [0, 0, 0]
+    let i: u64 = 0
+    for p in [a, b, c] {
+        let clave = PuntoLeido { x: std.f64.to_bits(p.x + 0.0), y: std.f64.to_bits(p.y + 0.0), z: std.f64.to_bits(p.z + 0.0) }
+        if l.ids.lookup(clave) is .Some(id) { ids[i] = id } else { ids[i] = l.ids.len(); l.ids.insert(clave, ids[i]) }
+        i += 1
+    }
+    for h in 0..3u64 {
+        let x = ids[h]
+        let y = ids[(h + 1) % 3]
+        if x == y { continue }
+        let clave = if x < y { (x << 32u64) | y } else { (y << 32u64) | x }
+        let antes = l.saldo.lookup(clave) ?? 0i64
+        let ahora = antes + (if x < y { 1i64 } else { -1i64 })
+        if antes == 0i64 { l.pendientes += 1 }
+        if ahora == 0i64 { l.pendientes -= 1 }
+        l.saldo.insert(clave, ahora)
+    }
+    l.empieza = l.pendientes == 0 && l.piezas[k].volumen > 0.0
+}
+
+priv fn palabra3d(b: [u8], i: u64) -> u64 { std.bytes.load_u32_le(b, i).to_u64() }
+priv fn real3d(b: [u8], i: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(b, i)).to_f64() }
+priv fn vector3d(b: [u8], i: u64) -> motor.V3 { motor.v3(real3d(b, i), real3d(b, i + 4), real3d(b, i + 8)) }
+
+priv fn leer_stl(b: [u8]) -> Lectura3D needs { std.r#test.Asserts } {
+    let n = palabra3d(b, 80)
+    assert b.len() == 84 + 50 * n
+    let l = Lectura3D.nueva()
+    for t in 0..n {
+        let i = 96 + 50 * t
+        l.tri(vector3d(b, i), vector3d(b, i + 12), vector3d(b, i + 24))
+    }
+    l
+}
+
+@derive(std.Json) priv struct Vista3D { @std.Json(rename: "byteOffset") inicio: u64 = 0 }
+@derive(std.Json) priv struct Acceso3D { @std.Json(rename: "bufferView") vista: u64, @std.Json(rename: "componentType") tipo: u64, count: u64 }
+@derive(std.Json) priv struct Campo3D { @std.Json(rename: "POSITION") punto: u64 }
+@derive(std.Json) priv struct Grupo3D { attributes: Campo3D, indices: u64 }
+@derive(std.Json) priv struct Objeto3D { primitives: Vec<Grupo3D> }
+@derive(std.Json) priv struct Nodo3D { mesh: u64, translation: Vec<f64> = [] }
+@derive(std.Json) priv struct Raiz3D { nodes: Vec<u64> }
+@derive(std.Json) priv struct Archivo3D {
+    @std.Json(rename: "bufferViews") vistas: Vec<Vista3D>
+    accessors: Vec<Acceso3D>, meshes: Vec<Objeto3D>, nodes: Vec<Nodo3D>, scenes: Vec<Raiz3D>, scene: u64
+}
+
+priv fn leer_glb(b: [u8], juego: bool, abierta: bool = false) -> Lectura3D needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert palabra3d(b, 0) == 0x46546c67 && palabra3d(b, 4) == 2 && palabra3d(b, 8) == b.len()
+    let fin = 20 + palabra3d(b, 12)
+    let bin = fin + 8
+    assert palabra3d(b, 16) == 0x4e4f534a && palabra3d(b, fin + 4) == 0x004e4942 && bin + palabra3d(b, fin) == b.len()
+    let doc = std.json.decode_bytes<Archivo3D>(b[20..fin])?
+    let l = Lectura3D.nueva()
+    for n in doc.scenes[doc.scene].nodes {
+        let nodo = doc.nodes[n]
+        let v = nodo.translation
+        let lugar = if v.len() == 0 { motor.v3(0.0, 0.0, 0.0) } else { motor.v3(v[0], v[1], v[2]) }
+        for g in doc.meshes[nodo.mesh].primitives {
+            let p = doc.accessors[g.attributes.punto]
+            let x = doc.accessors[g.indices]
+            let puntos = bin + doc.vistas[p.vista].inicio
+            let desde = bin + doc.vistas[x.vista].inicio
+            assert p.tipo == 5126 && (x.tipo == 5123 || x.tipo == 5125) && x.count % 3 == 0
+            for t in 0..x.count / 3 {
+                let q: [motor.V3; 3] = [lugar, lugar, lugar]
+                for k in 0..3u64 {
+                    let i = t * 3 + k
+                    let j = desde + 2 * i
+                    let id = if x.tipo == 5123 { b[j].to_u64() + 256 * b[j + 1].to_u64() } else { palabra3d(b, desde + 4 * i) }
+                    assert id < p.count
+                    let a = vector3d(b, puntos + 12 * id).add(lugar)
+                    q[k] = motor.v3(a.x, -a.z, a.y).mul(1000.0)
+                }
+                l.tri(q[0], q[1], q[2])
+            }
+        }
+        if !abierta { assert l.pendientes == 0 }
+    }
+    if juego { assert doc.scenes[doc.scene].nodes.len() == l.piezas.len() }
+    l
+}
+
+priv fn leer_3mf(b: Vec<u8>) -> Lectura3D needs { std.r#test.Asserts } fails { zip.Error, std.json.Bad } {
+    let z = zip.Archive.from_bytes(b.clone())?
+    let xml = std.text.from_utf8_lossy(z.bytes("3D/3dmodel.model", zip.Options.default())?)
+    assert xml.contains("unit=\"millimeter\"")
+    let l = Lectura3D.nueva()
+    let puntos: Vec<motor.V3> = []
+    let objetos: u64 = 0
+    let puestos: u64 = 0
+    for tag in std.text.split(xml, "<") {
+        if tag.starts_with("object ") {
+            puntos.clear()
+            objetos += 1
+            assert tag.starts_with("object id=\"$objetos\"")
+        } else if tag.starts_with("vertex ") {
+            let v = std.text.split(tag, "\"")
+            puntos.push(motor.v3(std.json.decode<f64>(v[1])?, std.json.decode<f64>(v[3])?, std.json.decode<f64>(v[5])?))
+        } else if tag.starts_with("triangle ") {
+            let v = std.text.split(tag, "\"")
+            let a = std.json.decode<u64>(v[1])?
+            let b1 = std.json.decode<u64>(v[3])?
+            let c = std.json.decode<u64>(v[5])?
+            l.tri(puntos[a], puntos[b1], puntos[c])
+        } else if tag.starts_with("/object>") {
+            assert l.pendientes == 0 && l.piezas.len() == objetos
+        } else if tag.starts_with("item ") {
+            puestos += 1
+            assert tag.starts_with("item objectid=\"$puestos\"")
+        }
+    }
+    assert puestos == objetos
+    l
+}
+
+priv fn comparar_archivo(l: Lectura3D, partes: Vec<motor.Part>, margen: f64) needs { std.r#test.Asserts } {
+    assert l.pendientes == 0 && l.piezas.len() == partes.len()
+    for i in 0..partes.len() {
+        let m = partes[i].m
+        let (a, b) = m.bounds()
+        let v = m.volume()
+        let p = l.piezas[i]
+        let mm = margen * b.sub(a).len()
+        assert v > 0.0 && std.f64.abs(p.volumen - v) <= margen * v
+        assert p.bajo.sub(a).len() <= mm && p.alto.sub(b).len() <= mm
+        assert p.alto.sub(p.bajo).sub(b.sub(a)).len() <= mm
+    }
+}
+
+priv fn cruzar(e: Escena) needs { std.sys.Fs, std.r#test.Asserts } fails { motor.FalloSalida, Falla, std.sys.IoError, std.json.Bad, zip.Error } {
+    let partes: Vec<motor.Part> = []
+    for c in e.cosas {
+        let m = c.malla.clone_flat()
+        m.move_by(c.lugar)
+        partes.push(motor.Part { name: c.nombre.clone(), m })
+    }
+    assert partes.len() > 0
+    for d in motor.FORMATOS {
+        let ruta = "pieza${d.extension()}"
+        std.sys.Fs.write(ruta, motor.exportar(partes, d, "Pieza")?)?
+        let b = std.sys.Fs.read(ruta)?
+        match d {
+            .Glb => comparar_archivo(leer_glb(b.view_of(), false)?, partes, 0.00001)
+            .Stl => comparar_archivo(leer_stl(b.view_of()), partes, 0.00001)
+            .TresMF => comparar_archivo(leer_3mf(b)?, partes, 1.0e-9)
+        }
+    }
+    for d in SALIDAS_3D {
+        if d != .Glb { continue }
+        let ruta = "juego${d.extension()}"
+        std.sys.Fs.write(ruta, e.glb(e.ligera()?)?)?
+        comparar_archivo(leer_glb(std.sys.Fs.read(ruta)?.view_of(), true)?, partes, 0.0001)
+    }
+}
+
+const BASE_TABLA: str = r#"{"tipo":"caja","nombre":"base","medidas":{"ancho":28,"fondo":20,"alto":12}}"#
+
+priv fn soporte_tabla(pasos: str) -> str {
+    "{\"formato\":1,\"piezas\":[{\"nombre\":\"Soporte\",\"pasos\":[$pasos]}]}"
+}
+
+/// Se agrupan por el trabajo que cuesta construirlas.
+priv fn filas() -> Vec<(u64, str)> {
+    let tabla: Vec<(u64, str)> = []
+    for lado in ["0.000001", "1000000"] {
+        tabla.push((0u64, soporte_tabla("{\"tipo\":\"caja\",\"medidas\":{\"ancho\":$lado,\"fondo\":$lado,\"alto\":$lado}}")))
+    }
+    tabla.push((0u64, soporte_tabla(r#"{"tipo":"cilindro","medidas":{"diametro":12,"alto":7}}"#)))
+    tabla.push((0u64, soporte_tabla(r#"{"tipo":"caja redondeada","medidas":{"ancho":16,"fondo":12,"alto":10,"radio":2}}"#)))
+    tabla.push((0u64, soporte_tabla(r#"{"tipo":"torneado","perfil":[[8,0],[8,3],[5,3],[5,10]]}"#)))
+    tabla.push((0u64, "{\"formato\":1,\"piezas\":[{\"nombre\":\"Caja\",\"pasos\":[$BASE_TABLA]},{\"nombre\":\"Copia\",\"x\":28,\"pasos\":[$BASE_TABLA]},{\"nombre\":\"Otra\",\"x\":70,\"pasos\":[$BASE_TABLA]}]}"))
+    for modo in proyecto.MODOS {
+        tabla.push((1u64, soporte_tabla("$BASE_TABLA,{\"tipo\":\"caja\",\"modo\":\"$modo\",\"x\":12,\"z\":4,\"medidas\":{\"ancho\":12,\"fondo\":10,\"alto\":12}}")))
+    }
+    for paso in [r#"{"tipo":"bisel","medidas":{"largo":1},"aristas":[["base.arriba","base.frente"]]}"#,
+                 r#"{"tipo":"redondeo","medidas":{"radio":1},"aristas":[["base.arriba","base.frente"]]}"#,
+                 r#"{"tipo":"vaciado","medidas":{"pared":2},"caras":["base.arriba"]}"#] {
+        tabla.push((1u64, soporte_tabla("$BASE_TABLA,$paso")))
+    }
+    tabla.push((2u64, soporte_tabla(r#"{"tipo":"barra","medidas":{"diametro":4,"curva":6},"puntos":[[0,0,0],[0,0,18],[24,0,18]]}"#)))
+    tabla.push((2u64, soporte_tabla(r#"{"tipo":"barra rectangular","medidas":{"ancho":4,"alto":3,"curva":6},"puntos":[[0,0,0],[0,0,18],[24,0,18]]}"#)))
+    for i in 0..proyecto.BOCAS.len {
+        let tornillo = proyecto.TORNILLOS[i % proyecto.TORNILLOS.len]
+        let boca = proyecto.BOCAS[i]
+        tabla.push((3u64, soporte_tabla("$BASE_TABLA,{\"tipo\":\"agujero\",\"tornillo\":\"$tornillo\",\"boca\":\"$boca\",\"z\":12,\"medidas\":{\"hondo\":13}}")))
+    }
+    tabla.push((4u64, soporte_tabla("$BASE_TABLA,{\"tipo\":\"texto\",\"texto\":\"F\",\"z\":11.5,\"medidas\":{\"alto\":6,\"grueso\":1}}")))
+    for b in ["0", "1"] {
+        let puntos = "[[0,0,0],[12,0,0],[0,8,0],[12,8,0],[0,0,6],[12,0,6],[0,8,6],[12,8,6]]"
+        tabla.push((5u64, "{\"formato\":1,\"piezas\":[],\"modulos\":[{\"nombre\":\"pantalla\",\"datos\":{\"tallas\":[{\"nombre\":\"Caja\",\"partes\":[{\"puntos\":$puntos,\"bisel\":$b}]}]}}]}"))
+    }
+    tabla.push((5u64, r#"{"formato":1,"piezas":[],"modulos":[{"nombre":"pantalla","datos":{"figuras":[{"nombre":"Soporte","detalle":2,"partes":[{"tipo":"caja","medidas":{"ancho":16,"fondo":12,"alto":8,"radio":2}},{"tipo":"barra","puntos":[[0,0,5],[0,0,13]],"medidas":{"diametro":7}},{"tipo":"bola","z":13,"medidas":{"diametro":8}}]}]}}]}"#))
+    tabla.push((6u64, r#"{"formato":1,"piezas":[],"modulos":[{"nombre":"pantalla","datos":{"tallas":[{"nombre":"Marco","x":5,"partes":[{"nombre":"borde","bisel":0.25,"perfil":{"contorno":[[0,0],[12,0],[12,8],[0,8]],"huecos":[[[2,2],[10,2],[10,6],[2,6]]],"grueso":3}}]}]}}]}"#))
+    tabla.push((7u64, r#"{"formato":1,"piezas":[],"modulos":[{"nombre":"pantalla","datos":{"tallas":[{"nombre":"Rueda","partes":[{"nombre":"aro","perfil":{"engrane":{"dientes":8,"radio":10,"agujero":2,"rayos":0},"grueso":4}}]}]}}]}"#))
+    tabla
+}
+
+test "cada paso, lista de piezas y formato tiene cruce y lector" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let tipos: Vec<str> = []
+        let modos: Vec<str> = []
+        let bocas: Vec<str> = []
+        let tornillos: Vec<str> = []
+        let listas: Vec<str> = []
+        for (grupo, texto) in filas() {
+            assert grupo <= 7
+            let p = proyecto.de_texto(texto)?
+            for pieza in p.piezas {
+                for s in pieza.pasos {
+                    tipos.push(s.tipo.clone())
+                    modos.push(s.modo.clone())
+                    bocas.push(s.boca.clone())
+                    tornillos.push(s.tornillo.clone())
+                }
+            }
+            if p.modulo(MODULO) is .Some(datos) {
+                let campos = std.json.decode<std.Map<str, std.json.Value>>(datos)?
+                for (k, v) in campos.entries() { if std.json.encode<std.json.Value>(v).starts_with("[{") { listas.push(k.clone()) } }
+            }
+        }
+        for t in proyecto.tipos_de_paso() { assert tipos.contains(t) }
+        for t in proyecto.MODOS { assert modos.contains(t) }
+        for t in proyecto.BOCAS { assert bocas.contains(t) }
+        for t in proyecto.TORNILLOS { assert tornillos.contains(t) }
+        // Al escribir Datos vacío aparecen también las listas que todavía no tienen ejemplos.
+        let campos = std.json.decode<std.Map<str, std.json.Value>>(std.json.encode<Datos>(std.json.decode<Datos>("{}")?))?
+        let grupos: Vec<str> = []
+        for (k, v) in campos.entries() {
+            if std.json.encode<std.json.Value>(v) == "[]" { grupos.push(k.clone()); assert listas.contains(k) }
+        }
+        assert grupos.len() > 0
+        for k in listas { assert grupos.contains(k) }
+        let salidas: Vec<str> = []
+        for d in motor.FORMATOS {
+            assert motor.destino("a${d.extension()}")? == d
+            salidas.push(d.extension())
+        }
+        for d in SALIDAS_3D { salidas.push("pantalla${d.extension()}") }
+        let esperadas: Vec<str> = [".glb", ".stl", ".3mf", "pantalla.glb", "pantalla.stl", "pantalla.3mf"]
+        assert salidas == esperadas
+        let aviso = try { let _ = motor.destino("a.obj")?; "" } catch { e => { assert e == .NoFormat; e.text() } }
+        for d in motor.FORMATOS { assert aviso.contains(d.extension()) }
+        assert aviso.split(".").len() == motor.FORMATOS.len + 1
+    }
+}
+
+priv fn tanda(grupo: u64, letra: motor.Letter = motor.Letter {}) needs { std.sys.Fs, std.r#test.Asserts } fails { proyecto.Falla, motor.FalloSalida, Falla, std.sys.IoError, std.json.Bad, zip.Error } {
+    let hay = false
+    for (n, texto) in filas() {
+        if n != grupo { continue }
+        hay = true
+        cruzar(Escena.de(proyecto.de_texto(texto)?, letra)?)?
+    }
+    assert hay
+}
+
+test "tabla de salidas, primitivas, torneado, extremos y copias en contacto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(0)? }
+}
+
+test "tabla de salidas, cortes, bisel, redondeo y vaciado" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(1)? }
+}
+
+test "tabla de salidas, barridos redondo y rectangular" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(2)? }
+}
+
+test "tabla de salidas, tornillos y sus bocas" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(3)? }
+}
+
+test "tabla de salidas, texto sobre una caja" {
+    let letra = motor.Letter {}
+    provide { std.sys.SystemFs } { letra = motor.Letter.read(std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(4, letra)? }
+}
+
+@derive(std.Json)
+priv struct BloqueAnterior { nombre: str, puntos: Vec<Vec<f64>>, bisel: f64 }
+
+test "al guardar un bloque se conservan sus campos y su orden" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let antes = r#"{"nombre":"base","puntos":[[0,0,0],[3,0,0],[0,3,0],[0,0,3]],"bisel":1}"#
+        let bloque = std.json.decode<BloqueEscrito>(antes)?
+        assert std.json.encode<BloqueEscrito>(bloque) == std.json.encode<BloqueAnterior>(std.json.decode<BloqueAnterior>(antes)?)
+    }
+}
+
+test "tabla de salidas, tallas y figura" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(5)? }
+}
+
+test "tabla de salidas, perfil con hueco y bisel en las dos caras" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(6)? }
+}
+
+test "tabla de salidas, talla de engrane" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { tanda(7)? }
+}
+
+test "la orden guarda solo los perfiles en su lugar dentro de una talla mixta" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let texto = r#"{"formato":1,"piezas":[],"modulos":[{"nombre":"pantalla","datos":{"tallas":[{"nombre":"Kit","x":20,"partes":[{"puntos":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]]},{"nombre":"placa","perfil":{"contorno":[[-2,-3],[2,-3],[2,3],[-2,3]],"centro":[5,0,1],"grueso":2}}]}]}}]}"#
+        std.sys.Fs.write("kit.formir", std.bytes.of_str(texto))?
+        let partes = Escena.de(proyecto.de_texto(texto)?)?.perfiles()
+        assert partes.len() == 1 && partes[0].name == "Kit/placa"
+        let (a, b) = partes[0].m.bounds()
+        assert a == motor.v3(23.0, -3.0, 0.0) && b == motor.v3(27.0, 3.0, 2.0)
+        for d in SALIDAS_3D {
+            if d == .Glb { continue }
+            let ruta = "kit${d.extension()}"
+            assert correr(["kit.formir", ruta.clone()], "").codigo == 0u8
+            let datos = std.sys.Fs.read(ruta)?
+            if d == .Stl {
+                comparar_archivo(leer_stl(datos.view_of()), partes, 0.00001)
+            } else { comparar_archivo(leer_3mf(datos)?, partes, 1.0e-9) }
+        }
+    }
+}
+
+test "tabla de salidas, engrane de perfil extruido" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let perfil = motor.Contour {}
+        for i in 0..40u64 {
+            let r: f64 = if i % 4 < 2 { 12.0 } else { 10.0 }
+            let a = i.to_f64() * 6.283185307179586 / 40.0
+            perfil.line(r * std.f64.cos(a), r * std.f64.sin(a))
+        }
+        let eje = motor.circle(3.0, motor.P2 { x: 0.0, y: 0.0 })
+        let m = motor.extrude_profile(perfil, [eje], 4.0, 32)?
+        cruzar(escena_tabla(m))?
+    }
+}
+
+/// Las entradas se leen de las mismas carpetas que usa la app. Las salidas quedan en memoria.
+const ENTRADAS_TABLA: str = "apps/biblioteca/entradas"
+
+priv fn cruzar_entrada(e: biblioteca.Entrada) needs { std.sys.Fs, std.r#test.Asserts } fails { biblioteca.Falla, proyecto.Falla, motor.FalloSalida, Falla, std.sys.IoError, std.json.Bad, zip.Error } {
+    if e.tipo == .Material {
+        let p = proyecto.de_texto(soporte_tabla(BASE_TABLA))?
+        e.pintar(mut p, "Soporte")?
+        cruzar(Escena.de(p)?)?
+        return
+    }
+    cruzar(Escena.de(e.con([])?)?)?
+    for (nombre, medida) in e.ficha.medidas.entries() {
+        for v in [medida.min, medida.max] {
+            cruzar(Escena.de(e.con([(nombre.clone(), v)])?)?)?
+        }
+    }
+}
+
+priv fn entradas_de(grupo: u64) -> Vec<biblioteca.Entrada> needs { std.sys.Fs, std.r#test.Asserts } fails { biblioteca.Falla } {
+    let (todas, rotas) = biblioteca.todas(ENTRADAS_TABLA)?
+    assert rotas.len() == 0 && todas.len() >= 6
+    let entradas: Vec<biblioteca.Entrada> = []
+    for i in 0..todas.len() { if i % 6 == grupo { entradas.push(todas[i].clone()) } }
+    entradas
+}
+
+test "tabla de salidas, biblioteca 1" {
+    let entradas: Vec<biblioteca.Entrada> = []
+    provide { std.sys.SystemFs } { entradas = entradas_de(0)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { for e in entradas { cruzar_entrada(e)? } }
+}
+
+test "tabla de salidas, biblioteca 2" {
+    let entradas: Vec<biblioteca.Entrada> = []
+    provide { std.sys.SystemFs } { entradas = entradas_de(1)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { for e in entradas { cruzar_entrada(e)? } }
+}
+
+test "tabla de salidas, biblioteca 3" {
+    let entradas: Vec<biblioteca.Entrada> = []
+    provide { std.sys.SystemFs } { entradas = entradas_de(2)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { for e in entradas { cruzar_entrada(e)? } }
+}
+
+test "tabla de salidas, biblioteca 4" {
+    let entradas: Vec<biblioteca.Entrada> = []
+    provide { std.sys.SystemFs } { entradas = entradas_de(3)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { for e in entradas { cruzar_entrada(e)? } }
+}
+
+test "tabla de salidas, biblioteca 5" {
+    let entradas: Vec<biblioteca.Entrada> = []
+    provide { std.sys.SystemFs } { entradas = entradas_de(4)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { for e in entradas { cruzar_entrada(e)? } }
+}
+
+test "tabla de salidas, biblioteca 6" {
+    let entradas: Vec<biblioteca.Entrada> = []
+    provide { std.sys.SystemFs } { entradas = entradas_de(5)? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { for e in entradas { cruzar_entrada(e)? } }
+}
+
+priv fn escena_tabla(m: motor.Mesh) -> Escena {
+    let c = Cosa { nombre: "Soporte", lugar: motor.v3(0.0, 0.0, 0.0), tintas: std.Vec.filled<u32>(m.faces(), 0u32), malla: m.clone_flat() }
+    Escena { cosas: [c], tintas: [Tinta { color: 0x445566u32 }] }
+}
+
+test "una pared abierta pasa a ambos GLB y al imprimir se localiza la orilla" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = motor.box(10.0, 8.0, 6.0, motor.v3(0.0, 0.0, 0.0))
+        m.ends.truncate(5)
+        m.idx.truncate(20)
+        m.tags.truncate(5)
+        let e = escena_tabla(m)
+        let g = e.ligera()?
+        assert g.triangulos() == 10
+        for datos in [m.to_glb()?, e.glb(g)?] {
+            std.sys.Fs.write("abierta.glb", datos)?
+            let leido = leer_glb(std.sys.Fs.read("abierta.glb")?.view_of(), false, true)?
+            assert leido.pendientes == 4
+        }
+        let (ver, bien) = m.informe(.Glb, "Soporte")
+        assert bien && ver.contains("superficie abierta")
+        for d in [motor.Destino.Stl, motor.Destino.TresMF] {
+            let (aviso, vale) = m.informe(d, "Soporte")
+            let por = try { let _ = motor.exportar([motor.Part { name: "Soporte", m: m.clone_flat() }], d)?; "" } catch { f => f.por.clone() }
+            assert !vale && aviso.contains(por) && por.contains("Soporte") && por.contains("4 orillas abiertas")
+            assert por.contains("La primera va de (") && por.contains(") mm") && por.contains("Propiedades")
+        }
+    }
+}
+
+test "un punto repetido y una cara sin área se reparan sin tocar la caja" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let caja = motor.box(10.0, 8.0, 6.0, motor.v3(0.0, 0.0, 0.0))
+        let m = caja.clone_flat()
+        let p = m.at(0)
+        m.pts.push(p)
+        m.idx[0] = 8u32
+        for i in [0u32, 0u32, 1u32] { m.idx.push(i) }
+        m.ends.push(m.idx.len().to_u32())
+        m.tags.push(motor.Tag {})
+        for d in motor.FORMATOS {
+            let r = caja.preparar(d)?
+            assert r.caras.len() == 0 && r.m.idx == caja.idx && r.m.pts == caja.pts && r.m.tags == caja.tags
+            assert motor.encode(m, d.extension())? == motor.encode(caja, d.extension())?
+        }
+        let e = escena_tabla(m)
+        let sana = escena_tabla(caja)
+        assert e.glb(e.ligera()?)? == sana.glb(sana.ligera()?)?
+        assert m.faces() == 7 && m.pts.len() == 9
+        m.pts[8].x += 1.0e-11
+        assert m.preparar(.Stl)?.abiertas == 0
+        m.pts[8].x += 0.00001
+        assert try { let _ = m.preparar(.TresMF)?; false } catch { f => f.error == .NotClosed }
+    }
+}
+
+test "al quitar un triángulo en línea se conserva el punto de la cara vecina" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let caja = motor.box(10.0, 8.0, 6.0, motor.v3(0.0, 0.0, 0.0))
+        let m = motor.Mesh { pts: caja.pts.clone(), tags: caja.tags.clone() }
+        m.pts.push(caja.at(0).add(caja.at(1)).mul(0.5))
+        for f in 0..caja.faces() {
+            for i in caja.from(f)..caja.to(f) {
+                m.idx.push(caja.idx[i])
+                if i == 0 { m.idx.push(8u32) }
+            }
+            m.ends.push(m.idx.len().to_u32())
+        }
+        for i in [caja.idx[0], caja.idx[1], 8u32] { m.idx.push(i) }
+        m.ends.push(m.idx.len().to_u32())
+        m.tags.push(motor.Tag {})
+        assert m.open_edges().len() == 0
+        let r = m.preparar(.Stl)?
+        assert r.m.faces() == 6 && r.abiertas == 0 && r.m.volume() == caja.volume()
+        cruzar(escena_tabla(m))?
+    }
+}
+
+test "revisar en pantalla funciona sin tomas" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("caja.formir", std.bytes.of_str(soporte_tabla(BASE_TABLA)))?
+        let r = correr(["caja.formir", "--revisar"], "")
+        assert r.codigo == 0u8 && r.texto.contains("Soporte")
+        for d in motor.FORMATOS { assert r.texto.contains(d.extension()) }
+    }
+}

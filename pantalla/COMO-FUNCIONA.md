@@ -27,6 +27,11 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   Un acabado lleva `metal`, `aspereza`, `transparencia` y `luz`, de 0 a 1; lo que no dice queda como plástico mate. El de un paso
   reemplaza completo al de su pieza.
 
+Con `--revisar`, tanto `formir` como `formir-pantalla` comprueban cada pieza por destino. GLB y video admiten superficies
+abiertas. STL y 3MF exigen que cierren. En una copia se unen puntos coincidentes y se quitan triángulos sin área. Si queda
+una abertura, el aviso indica la pieza, cuántas orillas quedan y la primera en milímetros. En tallas y figuras la revisión
+de impresión solo describe la malla. Siguen fuera de los archivos de impresión del proyecto.
+
 ## Qué hace
 
 1. **`.glb` para juegos**. Un nodo por pieza, color por pieza o por paso, normales suaves y meta de triángulos. Lo
@@ -122,8 +127,11 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 
 El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
 
-**Tallas.** `tallas` agrega figuras hechas de bloques de caras planas: cada bloque es lo que envuelve a sus `puntos`, con las aristas
-matadas a `bisel` milímetros. Sirven para la imagen y el juego, no para imprimir.
+**Tallas.** Cada parte de `tallas` lleva `puntos` para envolver un bloque o `perfil` para estirar un `contorno` de pares x, y con
+`huecos` opcionales. El `grueso` se reparte a ambos lados de `centro`, la cara mira hacia `eje` y `gira` va en grados.
+El `bisel` de la parte recorre las dos caras y los huecos. En lugar de las orillas puedes dar `engrane` con `dientes` (3 a 200),
+`radio` exterior, radios de `raiz` y `agujero`, y `rayos` (0 para disco). La raíz y los anchos `ancho_rayo`, `ancho_aro` y
+`ancho_cubo` se calculan si faltan. `formir-pantalla proyecto.formir perfiles.3mf` o `perfiles.stl` guarda solo las partes con perfil.
 
 ## Piezas que se mueven
 
