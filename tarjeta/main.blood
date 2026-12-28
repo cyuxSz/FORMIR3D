@@ -1,0 +1,216 @@
+/// Los mismos rayos en el procesador y en la tarjeta: cuánto tarda cada uno y si tocan lo mismo.
+namespace tarjeta
+
+@repr(C) @derive(Copy)
+struct RayoPlano { o: trazo.dibujo.F3, near: f32, d: trazo.dibujo.F3, far: f32 }
+/// `id` es el triángulo, o `NADA`. En los de sombra es 1 si algo tapa.
+@repr(C) @derive(Copy)
+struct Toque { id: u32, t: f32 }
+const NADA: u32 = 0xffffffffu32
+const LEJOS: f32 = 3.0e38
+const W: u64 = 1920
+const H: u64 = 1080
+
+extern service Puente {
+    priv fn abrir() -> u64 = "ft_abrir";
+    priv fn cerrar(h: u64) = "ft_cerrar";
+    priv fn motivo(mut out: [u8]) -> u64 = "ft_motivo";
+    priv fn nombre(h: u64, mut out: [u8]) -> u64 = "ft_nombre";
+    priv fn escena(h: u64, ramas: [trazo.arbol.RamaPlana], triangulos: [trazo.arbol.TrianguloPlano]) -> u32 = "ft_escena";
+    priv fn trazar(h: u64, rayos: [RayoPlano], mut out: [Toque], tapado: u32, veces: u32) -> u32 = "ft_trazar";
+    priv fn medida(h: u64, cual: u32) -> u64 = "ft_medida";
+}
+
+fn di(s: str) needs { std.os.Libc } { let _ = try std.os.print("$s\n") }
+fn motivo() -> str needs { Puente } { let b: [u8; 600] = [0u8; 600]; let n = Puente.motivo(mut b); std.text.from_utf8_lossy(b[0..n]) }
+
+fn punto(mut s: trazo.dibujo.Solid, x: f64, y: f64, z: f64) -> u32 { s.pts.push(trazo.dibujo.narrow(motor.v3(x, y, z))); (s.pts.len() - 1).to_u32() }
+fn cara(mut s: trazo.dibujo.Solid, a: u32, b: u32, c: u32) { for p in [a, b, c] { s.corners.push(trazo.dibujo.Corner { p, n: 0u32 }) } }
+fn plano4(mut s: trazo.dibujo.Solid, a: u32, b: u32, c: u32, d: u32) { cara(mut s, a, b, c); cara(mut s, a, c, d) }
+
+/// Una bola con bultos: con `bulto` en 0 es lisa.
+fn bola(mut s: trazo.dibujo.Solid, cx: f64, cy: f64, cz: f64, radio: f64, filas: u64, bulto: f64) {
+    let lados = filas * 2
+    let base = s.pts.len().to_u32()
+    for i in 0..filas + 1 { for j in 0..lados + 1 {
+        let a = 3.141592653589793 * i.to_f64() / filas.to_f64()
+        let g = 6.283185307179586 * (j % lados).to_f64() / lados.to_f64()
+        let r = radio * (1.0 + bulto * std.f64.sin(a * 9.0) * std.f64.sin(g * 8.0))
+        let _ = punto(mut s, cx + r * std.f64.sin(a) * std.f64.cos(g), cy + r * std.f64.sin(a) * std.f64.sin(g), cz + r * std.f64.cos(a))
+    } }
+    let paso = lados.to_u32() + 1
+    for i in 0..filas.to_u32() { for j in 0..lados.to_u32() {
+        let a = base + i * paso + j
+        plano4(mut s, a, a + paso, a + paso + 1, a + 1)
+    } }
+}
+fn cubo(mut s: trazo.dibujo.Solid, cx: f64, cy: f64, lado: f64) {
+    let b = s.pts.len().to_u32()
+    for i in 0..8u64 { let _ = punto(mut s, cx + (i % 2).to_f64() * lado, cy + (i / 2 % 2).to_f64() * lado, (i / 4).to_f64() * lado) }
+    let caras: [[u32; 4]; 6] = [[0u32, 2, 3, 1], [4u32, 5, 7, 6], [0u32, 1, 5, 4], [2u32, 6, 7, 3], [0u32, 4, 6, 2], [1u32, 3, 7, 5]]
+    for c in caras { plano4(mut s, b + c[0], b + c[1], b + c[2], b + c[3]) }
+}
+fn piso(mut s: trazo.dibujo.Solid) {
+    let b = s.pts.len().to_u32()
+    for (x, y) in [(-400.0f64, -400.0f64), (400.0, -400.0), (400.0, 400.0), (-400.0, 400.0)] { let _ = punto(mut s, x, y, 0.0) }
+    plano4(mut s, b, b + 1, b + 2, b + 3)
+}
+
+fn dado(k: u64) -> f64 {
+    let h = (k + 1).wrapping_mul(0x9e3779b97f4a7c15u64)
+    h = (h ^ (h >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    h = (h ^ (h >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    ((h ^ (h >> 31u64)) >> 11u64).to_f64() / 9007199254740992.0
+}
+fn amplio(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+fn camara() -> Vec<RayoPlano> {
+    let o = motor.v3(30.0, -190.0, 95.0)
+    let frente = motor.v3(0.0, 0.0, 12.0).sub(o).unit()
+    let derecha = frente.cross(motor.v3(0.0, 0.0, 1.0)).unit()
+    let arriba = derecha.cross(frente)
+    let out = std.Vec.with_capacity<RayoPlano>(W * H)
+    for y in 0..H { for x in 0..W {
+        let px = ((x.to_f64() + 0.5) / W.to_f64() * 2.0 - 1.0) * 0.42 * W.to_f64() / H.to_f64()
+        let py = (1.0 - (y.to_f64() + 0.5) / H.to_f64() * 2.0) * 0.42
+        out.push(RayoPlano { o: trazo.dibujo.narrow(o), near: 0.001, d: trazo.dibujo.narrow(frente.add(derecha.mul(px)).add(arriba.mul(py)).unit()), far: LEJOS })
+    } }
+    out
+}
+
+/// Los rayos que siguen a los de la cámara: hacia una lámpara grande y hacia cualquier lado, como la luz que rebota.
+fn siguientes(s: trazo.dibujo.Solid, rayos: Vec<RayoPlano>, toques: Vec<Toque>) -> (Vec<RayoPlano>, Vec<RayoPlano>) {
+    let sombra: Vec<RayoPlano> = []
+    let rebote: Vec<RayoPlano> = []
+    for i in 0..rayos.len() {
+        if toques[i].id == NADA { continue }
+        let (fa, fb, fc) = s.triangle(toques[i].id.to_u64())
+        let a = amplio(fa)
+        let n = amplio(fb).sub(a).cross(amplio(fc).sub(a)).unit()
+        let p = amplio(rayos[i].o).add(amplio(rayos[i].d).mul(toques[i].t.to_f64()))
+        p = p.sub(n.mul(p.sub(a).dot(n)))
+        let e = 0.0004 + 0.000002 * (std.f64.abs(p.x) + std.f64.abs(p.y) + std.f64.abs(p.z))
+        let va = motor.v3(110.0 + dado(i * 8) * 40.0, -120.0 + dado(i * 8 + 1) * 40.0, 180.0).sub(p)
+        let largo = va.len()
+        if va.dot(n) > 0.0 { sombra.push(RayoPlano { o: trazo.dibujo.narrow(p), near: e.to_f32(), d: trazo.dibujo.narrow(va.mul(1.0 / largo)), far: (largo - e).to_f32() }) }
+        let z = 2.0 * dado(i * 8 + 2) - 1.0
+        let g = 6.283185307179586 * dado(i * 8 + 3)
+        let r = std.f64.sqrt(1.0 - z * z)
+        let d = n.add(motor.v3(r * std.f64.cos(g), r * std.f64.sin(g), z)).unit()
+        rebote.push(RayoPlano { o: trazo.dibujo.narrow(p), near: e.to_f32(), d: trazo.dibujo.narrow(d), far: LEJOS })
+    }
+    (sombra, rebote)
+}
+
+/// Lo mismo que hace hoy el trazador: ocho cajas a la vez y todos los núcleos.
+fn procesador(s: trazo.arbol.Bosque, rayos: Vec<RayoPlano>, tapado: bool, parte_de: u64, mut out: Vec<Toque>) needs { std.tasks.Tasks } {
+    let todos: [RayoPlano] = rayos.view_of()
+    std.tasks.par_for_chunks_mut<Toque>(mut out.view_of_mut(), parte_de, |parte: u64, mut t: [Toque]| -> () {
+        let p = trazo.arbol.Paso.nuevo(1)
+        for k in 0..t.len {
+            let q = todos[parte * parte_de + k]
+            let r = trazo.arbol.Rayo { o: q.o, d: q.d, near: q.near, far: q.far }
+            if tapado { t[k] = Toque { id: if s.tapa(r, 0, mut p) { 1u32 } else { 0u32 }, t: 0.0 } } else {
+                t[k] = if s.elegir(r, mut p) is .Some((i, d)) { Toque { id: i.to_u32(), t: d } } else { Toque { id: NADA, t: LEJOS } }
+            }
+        }
+    })
+}
+
+fn comparar(que: str, a: Vec<Toque>, b: Vec<Toque>, tapado: bool) needs { std.os.Libc } {
+    let iguales: u64 = 0
+    let tocan: u64 = 0
+    let otra: u64 = 0
+    let hay: u64 = 0
+    let otra_lejos: u64 = 0
+    let peor: f64 = 0.0
+    let tramos: [u64; 5] = [0u64; 5]
+    for i in 0..a.len() {
+        let (x, y) = (a[i], b[i])
+        if (if tapado { x.id == 1u32 } else { x.id != NADA }) { tocan += 1 }
+        if tapado { if x.id == y.id { iguales += 1 } else { hay += 1 }; continue }
+        if (x.id == NADA) != (y.id == NADA) { hay += 1; continue }
+        if x.id == NADA { iguales += 1; continue }
+        let e = std.f64.abs(x.t.to_f64() - y.t.to_f64()) / x.t.to_f64()
+        if x.id != y.id { otra += 1; if e > 0.00001 { otra_lejos += 1 }; continue }
+        iguales += 1
+        peor = std.f64.max(peor, e)
+        tramos[if e == 0.0 { 0 } else if e <= 0.000001 { 1 } else if e <= 0.00001 { 2 } else if e <= 0.0001 { 3 } else { 4 }] += 1
+    }
+    di("  $que: rayos=${a.len()} tocan_algo=$tocan mismo_resultado=$iguales uno_toca_y_otro_no=$hay otra_cara=$otra otra_cara_a_otra_distancia=$otra_lejos")
+    if !tapado { di("  $que: distancia identica=${tramos[0]} hasta_1e-6=${tramos[1]} hasta_1e-5=${tramos[2]} hasta_1e-4=${tramos[3]} mas=${tramos[4]} peor_partes_por_mil_millones=${(peor * 1.0e9).to_u64()}") }
+}
+
+fn millones(rayos: u64, us: u64) -> str { let x = rayos * 10 / std.num.max(us, 1u64); "${x / 10}.${x % 10}" }
+
+fn medir(que: str, h: u64, s: trazo.arbol.Bosque, rayos: Vec<RayoPlano>, tapado: bool) -> Vec<Toque> needs { std.tasks.Tasks, std.os.Libc, Puente } {
+    let n = rayos.len()
+    let cpu = std.Vec.filled<Toque>(n, Toque { id: 0u32, t: 0.0 })
+    let gpu = std.Vec.filled<Toque>(n, Toque { id: 0u32, t: 0.0 })
+    let pc: Vec<u64> = []
+    let uno = std.perf.now_ns()
+    procesador(s, rayos, tapado, n, mut cpu)
+    uno = (std.perf.now_ns() - uno) / 1000
+    for _ in 0..5u64 { let t0 = std.perf.now_ns(); procesador(s, rayos, tapado, 4096, mut cpu); pc.push((std.perf.now_ns() - t0) / 1000) }
+    pc.sort()
+    let veces: u32 = 20
+    let corre: Vec<u64> = []
+    let sube: Vec<u64> = []
+    let baja: Vec<u64> = []
+    let todo: Vec<u64> = []
+    for _ in 0..5u64 {
+        if Puente.trazar(h, rayos.view_of(), mut gpu.view_of_mut(), if tapado { 1u32 } else { 0u32 }, veces) == 0 { di("FALLA $que: ${motivo()}"); return cpu }
+        corre.push(Puente.medida(h, 4) / veces.to_u64())
+        sube.push(Puente.medida(h, 3))
+        baja.push(Puente.medida(h, 5))
+        if Puente.trazar(h, rayos.view_of(), mut gpu.view_of_mut(), if tapado { 1u32 } else { 0u32 }, 1u32) == 0 { di("FALLA $que: ${motivo()}"); return cpu }
+        todo.push(Puente.medida(h, 3) + Puente.medida(h, 4) + Puente.medida(h, 5))
+    }
+    corre.sort(); sube.sort(); baja.sort(); todo.sort()
+    di("$que: rayos=$n procesador_us=${pc[2]} (${pc[0]} a ${pc[4]}) tarjeta_us=${corre[2]} (${corre[0]} a ${corre[4]}) subir_rayos_us=${sube[2]} bajar_us=${baja[2]} una_vez_con_copias_us=${todo[2]}")
+    di("$que: hilos=${std.tasks.Tasks.width()} un_hilo_us=$uno Mrayos/s procesador=${millones(n, pc[2])} tarjeta=${millones(n, corre[2])} tarjeta_con_copias=${millones(n, todo[2])}")
+    comparar(que, cpu, gpu, tapado)
+    cpu
+}
+
+fn escena_de(que: str, h: u64, s: trazo.dibujo.Solid) needs { std.tasks.Tasks, std.os.Libc, Puente } {
+    let t0 = std.perf.now_ns()
+    let a = trazo.arbol.Arbol.nuevo(s)
+    let t1 = std.perf.now_ns()
+    let p = a.plano(s)
+    let t2 = std.perf.now_ns()
+    let b = trazo.arbol.Bosque.nuevo(s, [s.triangles()])
+    let t3 = std.perf.now_ns()
+    if Puente.escena(h, p.ramas.view_of(), p.triangulos.view_of()) == 0 { di("FALLA subir $que: ${motivo()}"); return }
+    let u: Vec<u64> = []
+    for _ in 0..5u64 { let _ = Puente.escena(h, p.ramas.view_of(), p.triangulos.view_of()); u.push(Puente.medida(h, 2)) }
+    u.sort()
+    di("ESCENA $que: triangulos=${s.triangles()} ramas=${p.ramas.len()} bytes_en_tarjeta=${Puente.medida(h, 0)} subir_us=${u[2]} arbol_us=${(t1 - t0) / 1000} aplanar_us=${(t2 - t1) / 1000} arbol_de_ocho_us=${(t3 - t2) / 1000}")
+    let rayos = camara()
+    let toques = medir("$que camara", h, b, rayos, false)
+    let (sombra, rebote) = siguientes(s, rayos, toques)
+    let _ = medir("$que sombra", h, b, sombra, true)
+    let _ = medir("$que rebote", h, b, rebote, false)
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.os.Libc, Puente } {
+        let h = Puente.abrir()
+        if h == 0 { di("NO ABRE: ${motivo()}"); return 1u8 }
+        let b: [u8; 200] = [0u8; 200]
+        let n = Puente.nombre(h, mut b)
+        di("TARJETA ${std.text.from_utf8_lossy(b[0..n])} preparar_programa_us=${Puente.medida(h, 1)}")
+        let s = trazo.dibujo.Solid {}
+        piso(mut s)
+        cubo(mut s, 25.0, -10.0, 34.0)
+        bola(mut s, -28.0, 0.0, 26.0, 26.0, 64, 0.0)
+        escena_de("simple", h, s)
+        let g = trazo.dibujo.Solid {}
+        piso(mut g)
+        cubo(mut g, -9.0, -9.0, 18.0)
+        for i in 0..5u64 { for j in 0..5u64 { if i != 2 || j != 2 { bola(mut g, (i.to_f64() - 2.0) * 42.0, (j.to_f64() - 2.0) * 42.0, 16.0, 15.0, 56, 0.08) } } }
+        escena_de("grande", h, g)
+        Puente.cerrar(h)
+    }
+    0u8
+}
