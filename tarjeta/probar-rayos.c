@@ -16,6 +16,22 @@ static unsigned reservas;
     (simula == MEMORIA && (e) == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE && ++reservas == 2 ? E_OUTOFMEMORY : \
      (d)->lpVtbl->CreateCommittedResource(d,h,f,r,e,c,i,p))
 
+// Se cuentan las órdenes reales, independientemente de las notas del motor.
+static unsigned inferiores, superiores, caras, ajustes, compactas;
+static void contar(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *d) {
+    if (d->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) { superiores++; return; }
+    inferiores++;
+    caras += d->Inputs.pGeometryDescs->Triangles.VertexCount / 3;
+    if (d->Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) ajustes++;
+}
+#undef ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure
+#define ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(l,d,n,p) \
+    (contar(d), (l)->lpVtbl->BuildRaytracingAccelerationStructure(l,d,n,p))
+#undef ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure
+#define ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure(l,d,s,m) \
+    (compactas += (m) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT, \
+     (l)->lpVtbl->CopyRaytracingAccelerationStructure(l,d,s,m))
+
 #include "gpu/tarjeta.c"
 #include "gpu/contraste.inc"
 
@@ -90,6 +106,55 @@ static void sin_unidad(unsigned causa) {
     ft_luz_cerrar();
 }
 
+static void por_pieza(void) {
+    inferiores = superiores = caras = ajustes = compactas = 0;
+    EXIGE(ft_luz_abrir() && ft_luz_empezar(1, 1));
+    Rango rangos[] = {{0,1,0}, {1,1,1}};
+    float p[6][3] = {{0}, {1,0,0}, {0,1,0}, {0}, {1,0,0}, {0,1,0}};
+    float n[9][3] = {0};
+    for (unsigned i = 0; i < 9; i++) n[i][2] = 1;
+    for (unsigned i = 3; i < 6; i++) { n[i][0] = .6f; n[i][2] = .8f; }
+    uint32_t tintas[] = {0, 1, 0};
+    float pintura[2][28] = {0};
+    pintura[0][20] = pintura[1][21] = .5f;
+    EXIGE(ft_luz_pintadas(pintura, 2) && ft_luz_lamparas(NULL, 0) && ft_luz_claros(NULL, 0));
+    EXIGE(ft_luz_locales(rangos, 2, p, 6, n, 9, tintas, 3, 3));
+    EXIGE(compactas == 2 && inferiores == 2 && caras == 2);
+    EXIGE(!R.vertices && !L.lista[0].r && L.lista[1].bytes == 72 && L.lista[2].bytes == 120);
+    EXIGE(R.malla.bytes && R.malla.bytes <= D.sin_compactar);
+    MarcoLocal m[] = {
+        {.x={1}, .y={0,1}, .z={0,0,1}, .normal=3},
+        {.x={0,1}, .y={-1,0}, .z={0,0,1}, .id=1, .normal=12, .origen={.5f,0,0}},
+        {.x={1}, .y={0,1}, .z={0,0,1}, .malla=1, .id=2, .normal=21, .base=1, .origen={4}}
+    };
+    for (unsigned i = 0; i < 64; i++) {
+        EXIGE(ft_luz_empezar(1, 1));
+        m[0].origen[0] = i & 1 ? 3 : 0;
+        m[1].origen[2] = i & 1 ? 0 : -1;
+        EXIGE(ft_luz_instancias(m, 3));
+        comprobar_muestra(0, 1);
+        float suma[13];
+        EXIGE(ft_luz_bajar(suma, 13));
+        EXIGE(fabsf(suma[3 + (i & 1)] - .54f) < 1e-5f);
+        EXIGE(fabsf(suma[7] - (i & 1 ? .6f : 0)) < 1e-5f);
+        EXIGE(fabsf(suma[8] - (i & 1 ? .8f : 1)) < 1e-5f);
+    }
+    EXIGE(superiores == 64 && inferiores == 2 && caras == 2 && !ajustes);
+    EXIGE(!ft_luz_deformar(0, 3, p, 3, n, 3));
+    m[1].origen[0] = 3;
+    m[2].origen[0] = 0;
+    EXIGE(ft_luz_instancias(m, 3));
+    for (unsigned i = 1; i <= 2; i++) {
+        EXIGE(ft_luz_empezar(1, 1));
+        p[3][2] = -(float)i;
+        EXIGE(ft_luz_deformar(1, 21, p + 3, 3, n + 6, 3));
+        comprobar_muestra(0, 1.0f / (1 + .5f * i));
+    }
+    EXIGE(superiores == 66 && inferiores == 4 && caras == 4 && ajustes == 2);
+    EXIGE(ft_luz_medida(19) == 2 && ft_luz_medida(20) == 4 && ft_luz_medida(24) == 2);
+    ft_luz_cerrar();
+}
+
 int main(void) {
     EXIGE(!_putenv_s("FORMIR_RAYOS", "mano"));
     sin_unidad(0);
@@ -154,6 +219,7 @@ int main(void) {
     EXIGE(ft_luz_medida(18) == 1);
     EXIGE(!ft_luz_medida(9) && !ft_luz_medida(11) && ft_luz_medida(12) == 3 && ft_luz_medida(13) == SIN_MEMORIA);
     ft_luz_cerrar();
+    por_pieza();
     puts("Pruebas de rayos correctas.");
     return 0;
 }
