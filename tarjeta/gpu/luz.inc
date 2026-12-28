@@ -131,6 +131,7 @@ static void enfriar(uint64_t us) {
     uint64_t t0 = ahora();
     mirar_grados();
     if (L.ahora_va >= CALIENTE) {
+        if (en_vuelo) { detener(3); return; }
         while (L.ahora_va > FRESCA && ahora() - t0 < 30000000u) { dormir_us(100000); mirar_grados(); }
     } else if (L.ahora_va > TIBIA) dormir_us(us * (uint64_t)(L.ahora_va - TIBIA) / 10);
     L.descanso_us += ahora() - t0;
@@ -139,6 +140,7 @@ static void enfriar(uint64_t us) {
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     if (n != 1 || !L.abierta || !L.suma.bytes) return 0;
+    if (en_vuelo && !seguir()) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
@@ -154,6 +156,11 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     uint32_t k = 0, fila = 0;
     bool bien = true;
     while (k < cuantas && bien) {
+        if (en_vuelo) {
+            mirar_grados();
+            if (L.ahora_va >= CALIENTE) detener(3);
+            if (!seguir()) return 0;
+        }
         uint32_t filas = alto, muestras = 1;
         if (fila == 0 && L.por_envio >= imagen) { uint64_t m = L.por_envio / imagen; muestras = m < cuantas - k ? (uint32_t)m : cuantas - k; }
         else { uint64_t f = L.por_envio / ancho / 8 * 8; if (f < 8) f = 8; filas = f < alto - fila ? (uint32_t)f : alto - fila; }
@@ -175,6 +182,7 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         L.por_envio = otro < 4096 ? 4096 : otro;
         L.envios++;
         enfriar(us);
+        if (en_vuelo && !seguir()) return 0;
         fila += filas;
         if (fila >= alto) { fila = 0; k += muestras; }
     }

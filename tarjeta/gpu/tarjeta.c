@@ -6,6 +6,9 @@
 #include <string.h>
 #include <time.h>
 #include "abrir.h"
+#if HAY_TARJETA || defined(_WIN32)
+static bool en_vuelo;
+#endif
 #if HAY_TARJETA
 
 #define TEXTO(...) #__VA_ARGS__
@@ -205,20 +208,14 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 }
 
 #include "wgpu.inc"
+#include "vuelo.inc"
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "d3d12.inc"
 #include "dxr.inc"
+#include "vuelo.inc"
 #include "luz.inc"
 #else
 #include "sin.inc"
+#include "vuelo.inc"
 #endif
-
-// Presupuesto de los cuadros en vuelo. La malla y el dispositivo son comunes.
-uint32_t ft_vuelo(uint64_t puntos) {
-    const char *modo = getenv("FORMIR_SOLAPE");
-    if (!modo || strcmp(modo, "1")) return 0;
-    const uint64_t mib = 1u << 20;
-    if (puntos > (1024 * mib - 32 * mib) / 256 || puntos > 512 * mib / 104) return 1;
-    return 2;
-}
