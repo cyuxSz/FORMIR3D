@@ -51,6 +51,9 @@ struct ContraCuerpo final : ObjectLayerPairFilter { bool ShouldCollide(ObjectLay
 
 struct Toque { double v[10]; };
 
+// GCC no acepta una lambda con argumentos libres.
+void callar(const char *, ...) {}
+
 // Jolt no hace chocar una tela consigo misma. Aquí cada punto recuerda de qué lado de cada cara cercana iba y no la cruza.
 struct Pliegue {
     uint32_t cuerpo;
@@ -224,7 +227,7 @@ SALE const char *jf_version() { return "5.7.0"; }
 SALE void *jf_abrir(uint32_t cuerpos, const double *gravedad, double dt) {
     if (!vivos++) {
         RegisterDefaultAllocator();
-        Trace = [](const char *, ...) {};
+        Trace = callar;
         Factory::sInstance = new Factory();
         RegisterTypes();
     }
