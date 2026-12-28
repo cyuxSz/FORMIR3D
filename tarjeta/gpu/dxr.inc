@@ -15,7 +15,9 @@ static struct {
     unsigned nota;
 } R;
 
+static void dejar_grupos(void);
 static void dxr_soltar(void) {
+    dejar_grupos();
     g_soltar(&R.malla);
     g_soltar(&R.mundo);
     g_soltar_paso(&R.paso);

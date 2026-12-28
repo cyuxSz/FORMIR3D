@@ -40,9 +40,10 @@ static int grados(void) {
 
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
-    bool pide_unidad;
+    bool pide_unidad, local;
     uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
+#include "locales.inc"
 
 void ft_luz_cerrar(void) {
 #ifdef _WIN32
@@ -105,7 +106,19 @@ uint32_t ft_luz_cambia_triangulos(uint64_t desde, const void *d, size_t n) {
 #endif
 }
 uint32_t ft_luz_cambia_normales(uint64_t desde, const void *d, size_t n) { return cambiar(2, desde, d, n); }
-uint32_t ft_luz_ramas(const void *d, size_t n) { vuelta++; return llenar(0, d, n); }
+uint32_t ft_luz_ramas(const void *d, size_t n) {
+#ifdef _WIN32
+    if (L.local) {
+        dejar_grupos();
+        g_soltar(&R.malla);
+        g_soltar(&R.mundo);
+        R.n = 0;
+        L.local = false;
+    }
+#endif
+    vuelta++;
+    return llenar(0, d, n);
+}
 uint32_t ft_luz_triangulos(const void *d, size_t n) {
     if (!llenar(1, d, n)) return 0;
 #ifdef _WIN32
@@ -147,8 +160,14 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     cajas[LISTAS] = &L.suma;
     Paso *paso = &L.paso;
 #ifdef _WIN32
-    if (R.disp && (!g_subida(256) || !g_bajada(L.suma.bytes) || !dxr_preparar())) return 0;
-    if (R.mundo.r) { paso = &R.paso; cajas[0] = &R.mundo; }
+    if (L.local) {
+        if (!g_subida(256) || !g_bajada(L.suma.bytes) || !D.activa || !armar_instancias()) return 0;
+        paso = &D.paso;
+        cajas[0] = &R.mundo;
+    } else {
+        if (R.disp && (!g_subida(256) || !g_bajada(L.suma.bytes) || !dxr_preparar())) return 0;
+        if (R.mundo.r) { paso = &R.paso; cajas[0] = &R.mundo; }
+    }
 #endif
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = 0, fila = 0;
@@ -195,7 +214,9 @@ uint64_t ft_luz_medida(uint32_t cual) {
     uint64_t estructura = R.malla.bytes + R.mundo.bytes;
     bytes += estructura;
     uint64_t rayos[] = {R.disp != NULL, R.armar_us, estructura, R.veces, R.nota,
-                        R.malla.bytes, R.mundo.bytes, R.temporal, R.n, R.uso_unidad && !R.disp, R.blas, R.procesados};
+                        R.malla.bytes, R.mundo.bytes, R.temporal, R.n, R.uso_unidad && !R.disp, R.blas, R.procesados,
+                        D.n, D.piezas, D.sin_compactar, D.actualizadas, D.subidos, D.tintas, L.lista[0].bytes,
+                        L.lista[1].bytes + L.lista[2].bytes, G.sube_bytes, G.baja_bytes};
     if (cual >= 9 && cual - 9 < sizeof rayos / sizeof *rayos) return rayos[cual - 9];
 #else
     if (cual == 13 && L.pide_unidad) return 6;
