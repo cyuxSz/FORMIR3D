@@ -49,6 +49,10 @@ pub struct Plato {
     junto: bool = false
     /// Números sueltos en vez de repartidos. Solo sirve para comparar.
     suelto: bool = false
+    /// El reflejo de cada lámpara sale solo de elegir puntos en ella. Solo sirve para comparar.
+    sin_mezcla: bool = false
+    /// Lo más que suma un rebote.
+    tope: f64 = 8.0
     luces: Vec<Bombilla> = []
     cielo: Cielo
     niebla: motor.V3
@@ -166,10 +170,60 @@ priv fn Bombilla.desde(b: Bombilla, p: motor.V3, u: f64, v: f64) -> (motor.V3, f
     let d = va.add(a.mul(x * b.radio)).add(c.mul(y * b.radio))
     let largo = std.f64.max(d.len(), 0.001)
     let mira = d.mul(1.0 / largo)
+    (mira, largo, b.manda(mira, largo))
+}
+
+priv fn Bombilla.manda(b: Bombilla, mira: motor.V3, largo: f64) -> motor.V3 {
     let cerca = std.f64.max(largo, 1.0)
     let cae = CERCA * CERCA / (cerca * cerca)
     if b.dentro > -1.5 { cae *= escalar(b.fuera, b.dentro, 0.0 - mira.dot(b.hacia)) }
-    (mira, largo, b.tono.mul(cae))
+    b.tono.mul(cae)
+}
+
+/// A qué distancia cruza la lámpara un rayo que sale de `p`, si la cruza.
+fn Bombilla.cruza(b: Bombilla, p: motor.V3, d: motor.V3) -> Option<f64> {
+    if b.sol {
+        let k = d.dot(b.hacia)
+        if k <= 0.0 { return .None }
+        let q = d.mul(1.0 / k).sub(b.hacia)
+        return if q.dot(q) <= b.radio * b.radio { .Some(1.0e30) } else { .None }
+    }
+    let va = b.lugar.sub(p)
+    let k = d.dot(va)
+    if k <= 0.0 { return .None }
+    let largo = va.dot(va) / k
+    let q = d.mul(largo).sub(va)
+    if q.dot(q) <= b.radio * b.radio { .Some(largo) } else { .None }
+}
+
+/// Qué tan seguido `desde` elige la dirección `d`, por unidad de ángulo sólido. Una lámpara sin tamaño no tiene respuesta: da 0.
+fn Bombilla.densidad(b: Bombilla, p: motor.V3, d: motor.V3) -> f64 {
+    let area = PI * b.radio * b.radio
+    if !(area > 0.0) { return 0.0 }
+    if b.sol { let k = d.dot(b.hacia); return 1.0 / (area * k * k * k) }
+    let va = b.lugar.sub(p)
+    let lejos = va.len()
+    let k = std.f64.max(d.dot(va) / lejos, 0.000001)
+    lejos * lejos / (area * k * k * k)
+}
+
+/// El reflejo de una lámpara se encuentra de dos maneras: al elegir un punto de ella o al seguir el rayo reflejado. Cada una cuenta
+/// según qué tan seguido daría con esa dirección y los dos pesos suman 1. Una superficie lisa la encuentra mejor el rayo; una áspera
+/// o una lámpara chica, la lámpara. Devuelve lo mate y el reflejo ya con su peso; `parte` es qué tan seguido se sigue el reflejo, y en 0
+/// todo queda para la lámpara.
+fn Superficie.con_peso(s: Superficie, hacia: motor.V3, tono: motor.V3, de_lampara: f64, parte: f64) -> (motor.V3, motor.V3) {
+    let nl = s.n.dot(hacia)
+    if nl <= 0.0 { return (parejo(0.0), parejo(0.0)) }
+    let h = s.v.add(hacia).unit()
+    let nh = std.f64.clamp(s.n.dot(h), 0.0, 1.0)
+    let vh = std.f64.clamp(s.v.dot(h), 0.0001, 1.0)
+    let t = 1.0 - vh
+    let fresnel = s.f0.add(parejo(1.0).sub(s.f0).mul(t * t * t * t * t))
+    let d = 1.0 + (s.alfa2 - 1.0) * nh * nh
+    let grano = s.alfa2 / (d * d)
+    let de_rayo = parte * grano * nh / (4.0 * PI * vh)
+    let peso = if de_lampara > 0.0 { de_lampara / (de_lampara + de_rayo) } else { 1.0 }
+    (por_canal(por_canal(s.difusa, parejo(1.0).sub(fresnel)).mul(nl), tono), por_canal(fresnel, tono).mul(grano * s.sale * smith(nl, s.alfa2) / (4.0 * s.nv) * peso))
 }
 
 /// Lo que se separa un rayo de donde sale para no chocar con su propia cara.
@@ -269,7 +323,7 @@ fn atardecer(alto: f64) -> motor.V3 {
 
 /// Lo que ve un camino. `color`, `mira` y `lejos` son de lo primero que toca y sirven para quitar el grano sin borrar bordes.
 @derive(Copy)
-struct Camino { luz: motor.V3, color: motor.V3, mira: motor.V3, lejos: f64 }
+struct Camino { luz: motor.V3, color: motor.V3, mira: motor.V3, lejos: f64, tope: f64 = 8.0 }
 
 @inline
 priv fn brillo(c: motor.V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
@@ -337,14 +391,20 @@ priv fn Plato.chocar(s: Plato, tri: u64, o: motor.V3, d: motor.V3, lejos: f64, v
 priv struct Prueba { peso: f64 = 0.0, mira: motor.V3, hasta: f64 = 0.0, tono: motor.V3 }
 
 /// Lo que cada hilo reutiliza entre caminos.
-priv struct Mesa { paso: trazo.arbol.Paso, lamparas: Vec<Prueba> }
+priv struct Mesa {
+    paso: trazo.arbol.Paso
+    lamparas: Vec<Prueba>
+    /// Las lámparas que cruza el rayo reflejado, mientras se sabe si algo las tapa.
+    cruzadas: Vec<Prueba> = []
+}
 
 fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mesa: Mesa, mut partes: Vec<motor.V3>) -> Camino {
     let o = desde
     let d = hacia
-    let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 1.0e6 }
+    let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 1.0e6, tope: s.tope }
     let paso = parejo(1.0)
     let espejo = true
+    mesa.cruzadas.clear()
     for b in 0..s.imagen.rebotes + 1 {
         let golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: if b == 0 { 0.001f32 } else { margen(o).to_f32() } }, mut mesa.paso)
         let lejos: f64 = if golpe is .Some((_, t)) { t.to_f64() } else { 1.0e30 }
@@ -371,6 +431,14 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
             // Capas: hasta aquí solo llegó la luz del aire.
             if partes.len() > 0 { partes[NIEBLA] = out.luz }
         }
+        // Lo que está justo detrás de una lámpara es su foco dibujado: ese reflejo ya se contó.
+        let es_foco = false
+        for x in mesa.cruzadas {
+            if lejos <= x.hasta - margen(o) { continue }
+            out.aportar(x.tono, b - 1, LAMPARAS, mut partes)
+            if lejos - x.hasta < x.peso { es_foco = true }
+        }
+        mesa.cruzadas.clear()
         let .Some((tri, _)) = golpe else {
             let f = por_canal(paso, s.fondo(d, b == 0))
             out.aportar(f, b, FONDO, mut partes)
@@ -379,7 +447,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
         let c = s.chocar(tri, o, d, lejos, b == 0 || espejo, b == 0)
         let brilla = brillo(c.luz) > 0.0
         // El foco de una lámpara ya alumbra como lámpara: solo se cuenta si se ve o se refleja.
-        if brilla && espejo { out.aportar(por_canal(paso, c.luz), b, EMISION, mut partes) }
+        if brilla && espejo && !es_foco { out.aportar(por_canal(paso, c.luz), b, EMISION, mut partes) }
         let v = d.mul(-1.0)
         let nv = std.f64.max(c.n.dot(v), 0.0001)
         let r = std.f64.max(0.045, c.t.aspereza)
@@ -397,17 +465,25 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
         let toca = REBOTE + b * POR_REBOTE
         let otras = r0.par(toca + OTRAS)
         let (elige, tipo) = r0.par(toca + CUAL)
+        // Se refleja o se dispersa, según cuánto pesa cada cosa.
+        let lado = 1.0 - std.f64.min(nv, 1.0)
+        let borde = f0.add(parejo(1.0).sub(f0).mul(lado * lado * lado * lado * lado * (1.0 - r * 0.7)))
+        let mate = brillo(sup.difusa)
+        let parte = if mate <= 0.0001 { 1.0 } else { std.f64.clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9) }
+        let lejano = s.nitido && s.pintadas[s.tinta[tri].to_u64()].materia.clase == .Planeta
+        // En el último punto ya no sale otro rayo, y en un planeta la luz del sol lleva sus propias reglas.
+        let sigue_reflejo = if b == s.imagen.rebotes || con_aire || lejano || s.sin_mezcla { 0.0 } else { parte }
         for i in 0..n {
             let (x, y) = if b == 0 && i == 0 { r0.par(toca + PRIMERA) } else { otras }
             let (mira, hasta, tono) = s.luces[i].desde(p, x, y)
             if con_aire && s.luces[i].sol { tono = por_canal(tono, atardecer(alza.dot(mira))) }
             if c.n.dot(mira) <= 0.0 || c.cara.dot(mira) <= 0.0 || brillo(tono) < 0.00001 { mesa.lamparas[i].peso = 0.0; continue }
-            let llega = por_canal(paso, sup.directa(mira, tono))
+            let (difusa, refleja) = sup.con_peso(mira, tono, s.luces[i].densidad(p, mira), sigue_reflejo)
+            let llega = por_canal(paso, difusa.add(refleja))
             let peso = brillo(llega)
             mesa.lamparas[i] = Prueba { peso, mira, hasta, tono: llega }
             if i >= desde { suma += peso }
         }
-        let lejano = s.nitido && s.pintadas[s.tinta[tri].to_u64()].materia.clase == .Planeta
         if b == 0 && n > 0 && mesa.lamparas[0].peso > 0.00001 {
             let x = mesa.lamparas[0]
             if (lejano && s.luces[0].sol) || s.libre(p, x.mira, x.hasta, 0, mut mesa.paso) { out.aportar(x.tono, b, LAMPARAS, mut partes) } else if partes.len() > 0 { partes[SOMBRAS] = x.tono }
@@ -426,11 +502,6 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
             }
         }
         if b == s.imagen.rebotes { break }
-        // Se refleja o se dispersa, según cuánto pesa cada cosa.
-        let lado = 1.0 - std.f64.min(nv, 1.0)
-        let borde = f0.add(parejo(1.0).sub(f0).mul(lado * lado * lado * lado * lado * (1.0 - r * 0.7)))
-        let mate = brillo(sup.difusa)
-        let parte = if mate <= 0.0001 { 1.0 } else { std.f64.clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9) }
         let (x, y) = r0.par(toca + RUMBO)
         let (tx, ty) = ejes(c.n)
         espejo = tipo < parte
@@ -443,6 +514,14 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
             let va = h.mul(2.0 * vh).sub(v).unit()
             let nl = c.n.dot(va)
             if vh <= 0.0 || nl <= 0.0 || c.cara.dot(va) <= 0.0 { break }
+            if sigue_reflejo > 0.0 {
+                for l in s.luces {
+                    let .Some(hasta) = l.cruza(p, va) else { continue }
+                    let (_, refleja) = sup.con_peso(va, l.manda(va, hasta), l.densidad(p, va), parte)
+                    let tono = por_canal(paso, refleja)
+                    if brillo(tono) > 0.0 { mesa.cruzadas.push(Prueba { peso: l.radio * 2.0, mira: va, hasta, tono }) }
+                }
+            }
             let q = 1.0 - vh
             let fresnel = f0.add(parejo(1.0).sub(f0).mul(q * q * q * q * q))
             paso = por_canal(paso, fresnel).mul(sup.sale * smith(nl, alfa2) * vh / (nh * nv) / parte)
@@ -463,6 +542,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
             let (corta, _) = r0.par(toca + SEGUIR)
             if corta > sigue { break }
             paso = paso.mul(1.0 / sigue)
+            for i in 0..mesa.cruzadas.len() { mesa.cruzadas[i].tono = mesa.cruzadas[i].tono.mul(1.0 / sigue) }
         }
         if !(queda > 0.0) { break }
     }

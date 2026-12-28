@@ -92,6 +92,9 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   muestra en claro dónde se calculó más.
 - Las muestras de cada punto se reparten: cada una cae donde las anteriores dejaron hueco, en la lámpara, el rebote, el borde y la
   lente. Rinden más si `muestras` es una potencia de 2, como 64 o 128. `--sin reparto` usa números sueltos, para comparar.
+- El reflejo de una lámpara se busca desde la lámpara y desde la superficie, y cada camino pesa según qué tan bien la encuentra. Un
+  foco dibujado justo detrás de su lámpara ya no se suma otra vez en los reflejos. `--sin reflejos` lo busca solo desde la lámpara y
+  `--sin tope` deja pasar los rebotes con muchísima luz; los dos son para comparar.
 - `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
 - El mismo proyecto da siempre los mismos cuadros.
 - El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
