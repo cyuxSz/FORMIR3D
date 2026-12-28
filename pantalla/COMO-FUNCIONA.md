@@ -186,7 +186,7 @@ El ejemplo es `ejemplos/pato.formir`.
 | Parte | Medidas | Dónde va |
 |---|---|---|
 | `bola` | `diametro`, o `ancho`, `fondo` y `alto` si va estirada | `x`, `y`, `z` es su centro |
-| `roca` | como la bola que la envuelve | `{"tipo":"roca","semilla":19,"medidas":{"diametro":6}}` cambia de forma y de cráteres al cambiar `semilla` |
+| `roca` | como la bola que la envuelve | `{"tipo":"roca","semilla":19,"medidas":{"diametro":6}}` cambia de forma y de cráteres al cambiar `semilla`. `alargue` (1 a 3), `golpes`, `piedras` y `gasto` (0 recién rota, 1 muy gastada) |
 | `caja` | `ancho`, `fondo`, `alto` y, si se quiere, `radio` para redondearla | se apoya en `z`, como en las piezas |
 | `barra` | `diametro` y, si se quiere, `punta`: el diámetro al final | por sus `puntos`, con las puntas redondas |
 
@@ -196,6 +196,18 @@ El ejemplo es `ejemplos/pato.formir`.
   algo más delgado que eso puede no salir.
 - El color, el acabado y la textura se piden igual que en una pieza: `Pato` o `Pato/pico`. El cambio de color sigue la forma.
 - Con `--choque`, cada parte que une lleva su caja o sus cilindros. Lo que se quita se ignora.
+
+**Campos de rocas.** `campos` siembra hasta 2000 asteroides que no se enciman, con muchos chicos y pocos grandes:
+
+```json
+"campos": [{ "nombre": "Cinturon", "semilla": 7, "cuantos": 300, "menor": 2, "mayor": 30, "formas": 12, "giro": 6,
+  "region": { "tipo": "caja", "centro": [0, 400, 0], "mide": [600, 500, 200] }, "libre": [{ "centro": [0, 0, 0], "radio": 60 }] }]
+```
+
+`region` también puede ser un `anillo` con `radio`, `ancho` y `alto`. Nada entra en las zonas de `libre`. Cada roca lleva su postura, su eje y
+su giro, y se mueve sola con el tiempo de la toma. El color y el material se piden con el nombre del campo. Una roca chica lleva menos
+triángulos; `detalle` dice, en milímetros, qué tan finas van. En el material `roca`, los cráteres, grietas, piedras y grano que no caben en
+un punto de la imagen no se calculan, y aparecen poco a poco al acercarse.
 
 ## Cómo leen los juegos los cuerpos de choque
 
