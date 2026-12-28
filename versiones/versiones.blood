@@ -181,15 +181,29 @@ priv fn soltar(move t: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
     }
 }
 
-/// Aparta el primer número libre desde `id` creando su archivo vacío: si otra ventana lo tomó antes, crearlo falla.
+/// Lo que aparta un número mientras se escribe su versión. Va aparte: si se va la luz, no parece una versión dañada.
+priv fn reserva(carpeta: str, id: u64) -> str { "$carpeta/$id.reserva" }
+
+priv fn liberar_numero(carpeta: str, id: u64) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(reserva(carpeta, id))? } catch { _ => {} }
+}
+
+/// Aparta el primer número libre desde `id` creando su reserva: si otra ventana lo tomó antes, crearla falla.
 priv fn apartar(carpeta: str, id: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = id
     loop {
-        let mio = try { let fd = std.sys.Fs.open(ruta(carpeta, n), .CreateNew)?; std.sys.Fs.close(move fd)?; true } catch {
+        let mio = try { let fd = std.sys.Fs.open(reserva(carpeta, n), .CreateNew)?; std.sys.Fs.close(move fd)?; true } catch {
             std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => false,
             std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
         }
-        if mio { return n }
+        if mio {
+            // Otra ventana pudo publicar y soltar el número después de listar.
+            let existe = try { std.sys.Fs.exists(ruta(carpeta, n))? } catch {
+                std.sys.IoError { kind, path } => { liberar_numero(carpeta, n); fail std.sys.io(kind, path) }
+            }
+            if !existe { return n }
+            liberar_numero(carpeta, n)
+        }
         n += 1
     }
 }
@@ -220,14 +234,10 @@ pub fn guardar(carpeta: str, datos: [u8], nombre: str, resumen: str, fecha: i64,
     let fijo = l.disco
     for x in l.versiones { if x.nombre.len == 0 { fijo -= x.disco } }
     if fijo + v.disco > topes.bytes { fail Falla.Lleno }
-    if !solo { v.id = apartar(carpeta, v.id)? }
-    try { std.sys.Fs.write_durable(ruta(carpeta, v.id), archivo.view_of(), .Stable)? } catch {
-        std.sys.IoError { kind, path } => {
-            // El vacío que apartaba el número ya no sirve.
-            if !solo { try { std.sys.Fs.remove(ruta(carpeta, v.id))? } catch { _ => {} } }
-            fail std.sys.io(kind, path)
-        }
-    }
+    let id = if solo { v.id } else { apartar(carpeta, v.id)? }
+    defer { if !solo { liberar_numero(carpeta, id) } }
+    v.id = id
+    std.sys.Fs.write_durable(ruta(carpeta, id), archivo.view_of(), .Stable)?
     limpiar(carpeta, l, v, topes, solo)
     v
 }
@@ -254,7 +264,7 @@ priv fn limpiar(carpeta: str, l: Lista, nueva: Version, topes: Topes, solo: bool
     if !solo { return }
     try {
         for e in std.sys.Fs.list(carpeta)? {
-            if std.text.starts_with(e.name, ".") && std.text.contains(e.name, "$FIN.blood-tmp-") { try { std.sys.Fs.remove("$carpeta/${e.name}")? } catch { _ => {} } }
+            if std.text.ends_with(e.name, ".reserva") || (std.text.starts_with(e.name, ".") && std.text.contains(e.name, "$FIN.blood-tmp-")) { try { std.sys.Fs.remove("$carpeta/${e.name}")? } catch { _ => {} } }
         }
     } catch { _ => {} }
 }
