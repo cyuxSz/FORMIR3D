@@ -30,7 +30,6 @@ static void (*p_viento)(void *, int32_t, const double *, double);
 static int32_t (*p_roces)(void *, int32_t, double *, uint32_t);
 static int32_t (*p_cruces)(void *, int32_t);
 static double (*p_hondo)(void *, int32_t, int32_t *);
-static void (*p_ignora)(void *, int32_t, int32_t);
 static int32_t (*p_paso)(void *);
 static int32_t (*p_estado)(void *, int32_t, double *);
 static void (*p_poner)(void *, int32_t, const double *);
@@ -66,7 +65,7 @@ int32_t bf_jolt(const uint8_t *path, size_t n, uint8_t *err, size_t errn) {
 #define GET(v, name) if (!(*(void **)&v = SYM(lib, name))) { DROP(lib); lib = NULL; return di(err, errn, "falta " name); }
     GET(p_version, "jf_version") GET(p_abrir, "jf_abrir") GET(p_cerrar, "jf_cerrar") GET(p_cuerpo, "jf_cuerpo")
     GET(p_hueca, "jf_hueca") GET(p_tela, "jf_tela") GET(p_blando, "jf_blando") GET(p_puntos, "jf_puntos") GET(p_viento, "jf_viento") GET(p_hondo, "jf_hondo") GET(p_cruces, "jf_cruces") GET(p_roces, "jf_roces")
-    GET(p_ignora, "jf_ignora") GET(p_paso, "jf_paso") GET(p_estado, "jf_estado") GET(p_poner, "jf_poner") GET(p_toques, "jf_toques")
+    GET(p_paso, "jf_paso") GET(p_estado, "jf_estado") GET(p_poner, "jf_poner") GET(p_toques, "jf_toques")
 #undef GET
     if (strcmp(p_version(), JOLT_VERSION)) { DROP(lib); lib = NULL; return di(err, errn, "se esperaba Jolt " JOLT_VERSION); }
     return 0;
@@ -110,7 +109,6 @@ void bf_j_viento(uint64_t h, int32_t i, const double *v, size_t n, double aire) 
 int32_t bf_j_roces(uint64_t h, int32_t i, double *out, size_t n) { return p_roces(H(h), i, out, (uint32_t)(n / 11)); }
 int32_t bf_j_cruces(uint64_t h, int32_t i) { return p_cruces(H(h), i); }
 double bf_j_hondo(uint64_t h, int32_t i, int32_t *cual) { *cual = -1; return p_hondo(H(h), i, cual); }
-void bf_j_ignora(uint64_t h, int32_t a, int32_t b) { p_ignora(H(h), a, b); }
 int32_t bf_j_paso(uint64_t h) { return p_paso(H(h)); }
 int32_t bf_j_estado(uint64_t h, int32_t i, double *e, size_t n) { return n < 13 ? 0 : p_estado(H(h), i, e); }
 void bf_j_poner(uint64_t h, int32_t i, const double *e, size_t n) { if (n >= 13) p_poner(H(h), i, e); }

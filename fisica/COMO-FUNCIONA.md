@@ -47,9 +47,11 @@ formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 
   millones. Las caras de afuera conservan su forma; las de adentro son irregulares y pueden llevar otro material.
 - Cada trozo sigue como iba su lugar en la pieza. `estallido` es la parte de la energía del choque que se llevan los trocitos. La masa,
   el impulso y las vueltas quedan iguales antes y después, contando todo, y `--simular` escribe los dos valores.
-- La grieta sale del golpe y cruza la pieza en `grieta` segundos. Lo que todavía no alcanza sigue siendo una sola pieza: no se
-  ha enterado del golpe, avanza como venía y aplasta lo que ya se rompió. Si el choque es muy rápido la grieta se apura para ir adelante.
+- La grieta sale del golpe y cruza la pieza en `grieta` segundos. Lo que todavía no alcanza sigue siendo una sola pieza que choca y gira.
   En la roca de verdad va a uno o dos kilómetros por segundo y casi no se ve; `grieta=0` la rompe toda en un cuadro.
+- Si chocan dos piezas sueltas, se aplastan: cada una cede `aplasta` de su tamaño antes de frenarse. El golpe pasa de trozo en trozo, y el
+  que nadie ha empujado sigue como venía. Más `aplasta` es más lento y más hondo; en ese rato los trozos se enciman hasta esa parte de su
+  tamaño. Con `aplasta=0` manda `grieta`, igual que contra algo fijo.
 - En el proyecto no se guardan los trozos, solo dónde pegó y cuándo: salen iguales con la misma `semilla`. `entera` quita la rotura.
 - Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos ya no chocan.
 

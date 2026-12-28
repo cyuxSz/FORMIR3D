@@ -17,6 +17,7 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/SoftBody/SoftBodyContactListener.h>
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
 #include <Jolt/Physics/SoftBody/SoftBodyManifold.h>
 #include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
@@ -299,12 +300,6 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     std::vector<Blando> blandos;
     float dt = 0.001f;
     bool listo = false;
-    std::vector<uint64_t> ajenos; // en orden: los pares que no se tocan
-    static uint64_t par(uint64_t a, uint64_t b) { return a < b ? a << 32 | b : b << 32 | a; }
-
-    ValidateResult OnContactValidate(const Body &a, const Body &b, RVec3Arg, const CollideShapeResult &) override {
-        return !ajenos.empty() && std::binary_search(ajenos.begin(), ajenos.end(), par(a.GetUserData(), b.GetUserData())) ? ValidateResult::RejectAllContactsForThisBodyPair : ValidateResult::AcceptAllContactsForThisBodyPair;
-    }
 
     void anotar(const Body &a, const Body &b, const ContactManifold &m, const ContactSettings &s) {
         if (m.mRelativeContactPointsOn1.empty()) return;
@@ -402,7 +397,9 @@ SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const 
         forma = r.Get();
         junta.AddShape(Vec3::sZero(), Quat::sIdentity(), forma);
     }
-    if (partes == 0) return -1;
+    // Sin forma solo lleva el movimiento: nadie la toca.
+    const bool vacia = partes == 0;
+    if (vacia) forma = new EmptyShape();
     if (partes > 1) {
         auto r = junta.Create();
         if (r.HasError()) return -1;
@@ -418,7 +415,7 @@ SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const 
     b.mLinearDamping = b.mAngularDamping = 0.0f;
     b.mMaxLinearVelocity = b.mMaxAngularVelocity = 1.0e5f;
     b.mAllowSleeping = false;
-    b.mMotionQuality = EMotionQuality::LinearCast;
+    b.mMotionQuality = vacia ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
     if (kg > 0) {
         b.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
         b.mMassPropertiesOverride.mMass = float(kg);
@@ -667,14 +664,6 @@ SALE void jf_viento(void *h, int32_t i, const double *v, double aire) {
         const Vec3 j = u * (0.5f * float(aire) * 1.2f * q * std::abs(q) * area2 * 0.5f * m->dt / 3.0f);
         a.mVelocity += j * a.mInvMass, b.mVelocity += j * b.mInvMass, c.mVelocity += j * c.mInvMass;
     }
-}
-
-// Estos dos cuerpos se atraviesan sin tocarse.
-SALE void jf_ignora(void *h, int32_t a, int32_t b) {
-    auto *m = static_cast<Mundo *>(h);
-    if (a < 0 || b < 0) return;
-    const uint64_t k = Mundo::par(uint64_t(a), uint64_t(b));
-    m->ajenos.insert(std::upper_bound(m->ajenos.begin(), m->ajenos.end(), k), k);
 }
 
 // 0 si pudo; si no, qué se llenó.
