@@ -13,6 +13,7 @@ typedef struct { const void *datos; size_t bytes; } Codigo;
 #define CODIGO(nombre, ...) ((Codigo){dx_##nombre, sizeof dx_##nombre})
 
 static struct {
+    IDXGIAdapter3 *adaptador;
     ID3D12Device *disp; ID3D12CommandQueue *cola; ID3D12CommandAllocator *mem; ID3D12GraphicsCommandList *lista;
     ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma;
     ID3D12DescriptorHeap *vistas, *copia; // Lugar 0: la imagen de los pasos con `mapa`. Lugar 1: lo que se borra.
@@ -31,7 +32,7 @@ static bool mal(HRESULT hr, const char *que) {
 }
 static void g_cerrar(void) {
     SUELTA(G.sube); SUELTA(G.baja); SUELTA(G.tex); SUELTA(G.vistas); SUELTA(G.copia); SUELTA(G.firma); SUELTA(G.valla);
-    SUELTA(G.lista); SUELTA(G.mem); SUELTA(G.cola); SUELTA(G.disp);
+    SUELTA(G.lista); SUELTA(G.mem); SUELTA(G.cola); SUELTA(G.disp); SUELTA(G.adaptador);
     if (G.aviso) CloseHandle(G.aviso);
     memset(&G, 0, sizeof G);
 }
@@ -72,6 +73,7 @@ static bool g_abrir(void) {
         DXGI_ADAPTER_DESC1 d;
         if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(D3D12CreateDevice((IUnknown *)a, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&G.disp)))
             WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, G.nombre, sizeof G.nombre, NULL, NULL);
+        if (G.disp) IDXGIAdapter1_QueryInterface(a, &IID_IDXGIAdapter3, (void **)&G.adaptador);
         SUELTA(a);
     }
     SUELTA(f);

@@ -38,6 +38,14 @@ cd "$BLOOD_DIR"
 case "$1" in
   revisar) "$BLOOD" check --all-errors apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
   probar)
+    if [ "$(uname -s)" = Linux ]; then
+      (
+        prueba="$(mktemp)"
+        trap 'rm -f "$prueba"' EXIT
+        cc -std=gnu17 -Wall -Wextra -Werror -pthread "$AQUI/tarjeta/probar-calor.c" -o "$prueba"
+        timeout 10 "$prueba"
+      )
+    fi
     cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
     "$BLOOD" test apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;

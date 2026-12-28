@@ -5,43 +5,14 @@ static const uint64_t MIDE[LISTAS] = {64, 48, 48, 112, 80, 64, 32};
 #define AJUSTES 192u
 // Lo que dura un envío, para no congelar la tarjeta.
 #define ENVIO_US 80000u
-// Grados: desde `TIBIA` descansa entre envíos, cada vez más; en `CALIENTE` espera a bajar a `FRESCA`.
-#define TIBIA 70
-#define FRESCA 75
-#define CALIENTE 79
-#define MIRA_US 250000u
 // Cuántas veces se subió la escena completa: dice si lo que hay en la tarjeta sigue siendo de quien pregunta.
 static uint64_t vuelta;
-static void dormir_us(uint64_t us) {
-#ifdef _WIN32
-    Sleep((DWORD)(us / 1000));
-#else
-    struct timespec t = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000}; nanosleep(&t, NULL);
-#endif
-}
-
-// Los grados de la tarjeta, o 0 si no se pueden leer. Solo mira: no cambia nada del equipo.
-static int grados(void) {
-#ifdef _WIN32
-    static int (*lee)(void *, int, unsigned *); static void *cual; static bool busque;
-    if (!busque) {
-        busque = true;
-        HMODULE m = LoadLibraryExA("nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        int (*inicia)(void) = m ? (int (*)(void))(void *)GetProcAddress(m, "nvmlInit_v2") : NULL;
-        int (*toma)(unsigned, void **) = m ? (int (*)(unsigned, void **))(void *)GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2") : NULL;
-        if (inicia && toma && !inicia() && !toma(0, &cual)) lee = (int (*)(void *, int, unsigned *))(void *)GetProcAddress(m, "nvmlDeviceGetTemperature");
-    }
-    unsigned g = 0;
-    return lee && !lee(cual, 0, &g) ? (int)g : 0;
-#else
-    return 0;
-#endif
-}
 
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
     bool pide_unidad;
-    uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
+    uint64_t ocupado_us, simultaneos, solapado_us;
+    uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us; int tope;
 } L;
 
 void ft_luz_cerrar(void) {
@@ -61,6 +32,7 @@ uint32_t ft_luz_abrir(void) {
     uint64_t t0 = ahora();
     if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
     const char *modo = getenv("FORMIR_RAYOS");
+    (void)ft_tibia();
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
     bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;
 #ifdef _WIN32
@@ -69,10 +41,55 @@ uint32_t ft_luz_abrir(void) {
     L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;
     return 1;
 }
+// Solo el productor duerme. Ni la pausa ni el descanso toman el cerrojo del
+// laboratorio o publican una parada. El escritor y Ctrl+C pueden interrumpirlos.
+static bool descansar(uint64_t us) {
+    uint64_t inicio = ahora();
+    while (us && !atomic_load(&parada)) {
+        uint64_t tramo = us < 25000 ? us : 25000;
+        dormir_us(tramo);
+        us -= tramo;
+    }
+    L.descanso_us += ahora() - inicio;
+    return !atomic_load(&parada);
+}
+
+static int mirar_grados(void) {
+    int g = grados();
+    if (g > L.tope) L.tope = g;
+    return g;
+}
+
+static bool enfriar(uint64_t us) {
+    if (atomic_load(&parada)) return false;
+    int g = mirar_grados();
+    if (g > 0 && g < CALIENTE && us) {
+        uint64_t pausa = ft_descanso_calor((uint32_t)g, ft_tibia(), us);
+        if (pausa && !descansar(pausa)) return false;
+        if (pausa) g = mirar_grados();
+    }
+    if (g < CALIENTE) return true;
+
+    uint64_t inicio = ahora();
+    for (;;) {
+        if (g >= CRITICA) { detener(3); return false; }
+        // Perder el sensor durante la pausa no confirma que ya se enfrió.
+        if (g > 0 && g <= FRESCA) return true;
+        uint64_t espera = ahora() - inicio;
+        if (espera >= PLAZO_US) { detener(6); return false; }
+        uint64_t falta = PLAZO_US - espera;
+        if (!descansar(falta < 100000 ? falta : 100000)) return false;
+        g = mirar_grados();
+    }
+}
+
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
+    if (!en_vuelo) atomic_store(&parada, 0);
+    L.ocupado_us = L.simultaneos = L.solapado_us = 0;
     L.subir_us = L.trazar_us = L.bajar_us = L.envios = L.descanso_us = 0; L.tope = 0;
+    if (!enfriar(0)) return 0;
 #ifdef _WIN32
     R.armar_us = 0;
     R.uso_unidad = false;
@@ -120,25 +137,10 @@ uint32_t ft_luz_marcos(const void *d, size_t n) { return llenar(4, d, n); }
 uint32_t ft_luz_lamparas(const void *d, size_t n) { return llenar(5, d, n); }
 uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 
-static void mirar_grados(void) {
-    uint64_t t = ahora();
-    if (L.mira && t - L.mira < MIRA_US) return;
-    L.mira = t; L.ahora_va = grados();
-    if (L.ahora_va > L.tope) L.tope = L.ahora_va;
-}
-// Descansa según lo caliente que esté la tarjeta. El trabajo es el mismo: solo se reparte en más tiempo.
-static void enfriar(uint64_t us) {
-    uint64_t t0 = ahora();
-    mirar_grados();
-    if (L.ahora_va >= CALIENTE) {
-        while (L.ahora_va > FRESCA && ahora() - t0 < 30000000u) { dormir_us(100000); mirar_grados(); }
-    } else if (L.ahora_va > TIBIA) dormir_us(us * (uint64_t)(L.ahora_va - TIBIA) / 10);
-    L.descanso_us += ahora() - t0;
-}
-
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     if (n != 1 || !L.abierta || !L.suma.bytes) return 0;
+    if ((en_vuelo && !seguir()) || !enfriar(0)) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
@@ -152,14 +154,15 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
 #endif
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = 0, fila = 0;
-    bool bien = true;
-    while (k < cuantas && bien) {
+    while (k < cuantas) {
+        if (!enfriar(0) || (en_vuelo && !seguir())) return 0;
         uint32_t filas = alto, muestras = 1;
         if (fila == 0 && L.por_envio >= imagen) { uint64_t m = L.por_envio / imagen; muestras = m < cuantas - k ? (uint32_t)m : cuantas - k; }
         else { uint64_t f = L.por_envio / ancho / 8 * 8; if (f < 8) f = 8; filas = f < alto - fila ? (uint32_t)f : alto - fila; }
         a[18] = van + k; a[19] = muestras; a[20] = fila; a[21] = filas;
+        unsigned antes = en_vuelo ? atomic_load(&marca) : 0;
         uint64_t t1 = ahora();
-        bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
+        bool bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
 #ifdef _WIN32
         if (!bien && paso == &R.paso && dxr_reintentar()) {
             paso = &L.paso;
@@ -169,26 +172,38 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         if (bien && paso == &R.paso) R.uso_unidad = true;
 #endif
         uint64_t us = ahora() - t1, hecho = (uint64_t)ancho * filas * muestras;
+        L.ocupado_us += us;
+        if (en_vuelo && ((antes & 1) || antes != atomic_load(&marca))) {
+            L.simultaneos++;
+            L.solapado_us += us;
+        }
         // El siguiente envío se ajusta a lo que tardó este, sin crecer de golpe.
         uint64_t otro = hecho * ENVIO_US / (us ? us : 1);
         if (otro > L.por_envio * 3) otro = L.por_envio * 3;
         L.por_envio = otro < 4096 ? 4096 : otro;
         L.envios++;
-        enfriar(us);
+        if (!bien) return 0;
+        // g_correr ya esperó la valla. Avanzar una sola vez y conservar la
+        // siguiente franja, muestra y suma durante toda la pausa.
         fila += filas;
         if (fila >= alto) { fila = 0; k += muestras; }
+        if (!enfriar(us) || (en_vuelo && !seguir())) return 0;
     }
     L.trazar_us += ahora() - t0;
-    return bien;
+    return 1;
 }
 uint32_t ft_luz_bajar(float *out, size_t n) {
     uint64_t t0 = ahora();
+    if (en_vuelo && !seguir()) return 0;
     bool bien = n * 4 == L.suma.bytes && g_leer(&L.suma, out, L.suma.bytes);
     L.bajar_us += ahora() - t0;
     return bien;
 }
-// En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso (va dentro de trazar). 7 los grados más altos, 8 cuántas veces se subió la escena completa.
+// En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso del cuadro. 7 los grados más altos, 8 cuántas veces se subió la escena completa.
 uint64_t ft_luz_medida(uint32_t cual) {
+    if (cual == 19) return L.ocupado_us;
+    if (cual == 20) return L.simultaneos;
+    if (cual == 21) return L.solapado_us;
     uint64_t bytes = L.suma.bytes;
     for (int i = 0; i < LISTAS; i++) bytes += L.lista[i].bytes;
 #ifdef _WIN32

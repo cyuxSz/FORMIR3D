@@ -34,6 +34,7 @@ static bool dxr_mano(unsigned causa) {
     return true;
 }
 static bool dxr_memoria(void) {
+    if (en_vuelo) { snprintf(motivo, sizeof motivo, "sin memoria para los rayos"); return false; }
     return R.disp && dxr_mano(SIN_MEMORIA);
 }
 // Si falló Close, la orden nunca salió y la lista ya no se puede reusar.
