@@ -7,7 +7,7 @@ FORMIR_RAYOS=mano ./salida/formir-pantalla.exe tarjeta/medir.formir --toma medir
 FORMIR_RAYOS=tarjeta ./salida/formir-pantalla.exe tarjeta/medir.formir --toma medir salida/tarjeta --tarjeta --cps 10 --cuadro 0-3 --tamano 640x360 --muestras 8
 ```
 
-El interruptor se lee al abrir. Sin él se usa `mano`. Comprueba `rayos` en las notas. Si falta soporte o memoria para la unidad, se mantiene el programa a mano hasta cerrar. En Linux el recorrido siempre es `mano`.
+El interruptor se lee al abrir. Sin él se usa la unidad de rayos si la tarjeta la tiene; `mano` la apaga. Comprueba `rayos` en las notas. Si falta soporte o memoria para la unidad, se mantiene el programa a mano hasta cerrar. En Linux el recorrido siempre es `mano`.
 
 `construcciones` cuenta desde que se abrió la tarjeta e incluye la primera malla. Los cambios de varios trozos se juntan antes de trazar. En esta toma la pieza empieza a moverse después del segundo 0,2. Con la unidad activa se esperan 1, 1, 1 y 2 construcciones. La conversión a vértices y la comparación con la copia anterior entran en `armar_y_subir`. `armar_us` mide por cuadro las reservas, la copia y la construcción de ambas estructuras hasta la valla. Se excluye de `trazar`.
 

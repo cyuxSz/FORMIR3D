@@ -91,12 +91,13 @@ static void sin_unidad(unsigned causa) {
 }
 
 int main(void) {
-    EXIGE(!_putenv_s("FORMIR_RAYOS", ""));
-    sin_unidad(0);
     EXIGE(!_putenv_s("FORMIR_RAYOS", "mano"));
     sin_unidad(0);
     EXIGE(!_putenv_s("FORMIR_RAYOS", "tarjeta"));
     simula = NIVEL;
+    sin_unidad(SIN_NIVEL);
+    // Sin decir nada también se intenta con la unidad.
+    EXIGE(!_putenv_s("FORMIR_RAYOS", ""));
     sin_unidad(SIN_NIVEL);
     simula = NORMAL;
     EXIGE(ft_luz_abrir());

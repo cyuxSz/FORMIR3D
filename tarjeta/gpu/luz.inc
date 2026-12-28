@@ -62,8 +62,9 @@ uint32_t ft_luz_abrir(void) {
     if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
     const char *modo = getenv("FORMIR_RAYOS");
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
+    bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;
 #ifdef _WIN32
-    if (L.pide_unidad && !dxr_abrir()) { ft_luz_cerrar(); return 0; }
+    if (!a_mano && !dxr_abrir()) { ft_luz_cerrar(); return 0; }
 #endif
     L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;
     return 1;
