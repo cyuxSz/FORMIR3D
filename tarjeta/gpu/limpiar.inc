@@ -18,6 +18,7 @@ static struct {
     Caja poses, trabajo, rgb;
     AjustesVideo a;
     uint64_t bytes;
+    uint32_t siguiente;
     bool listo;
 } V;
 
@@ -47,8 +48,9 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza)
     a.medias = 2*a.b;
     a.filas = a.medias + 10*w*(h < 64 ? h : 64);
     uint64_t poses = 8*a.pose, trabajo = 4*(a.filas + 2*h), rgb = 16*w*h;
-    uint64_t subida = 4*a.b > 4*a.pose ? 4*a.b : 4*a.pose;
-    if (subida < 256) subida = 256;
+    // wgpu puede encolar las dos escrituras y el uniforme juntos. En
+    // Direct3D comparten la misma subida. Reservamos el mayor de los dos casos.
+    uint64_t subida = 4*a.b + 4*a.pose + 256;
     V.bytes = poses + trabajo + rgb + 12*w*h + subida + 256;
     if (V.bytes > 140000000) return error_video("más de 140 MB de video");
     if (poses != V.poses.bytes || trabajo != V.trabajo.bytes || rgb != V.rgb.bytes) {
@@ -56,6 +58,7 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza)
         if (!g_caja(&V.poses, poses) || !g_caja(&V.trabajo, trabajo) || !g_caja(&V.rgb, rgb)) return error_video(NULL);
     }
     V.a = a;
+    V.siguiente = 0;
     return 1;
 }
 static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
@@ -82,6 +85,7 @@ uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, 
         return error_video("franja fuera del cuadro");
     if (!central && !a->alto) return error_video("falta el centro de video");
     if (central) {
+        if (a->alto || desde != V.siguiente) return error_video("franja repetida o faltante");
         a->desde = desde; a->hasta = hasta; a->inicio = inicio; a->alto = alto;
     } else {
         a->otra = desde; a->fin = hasta; a->base = inicio; a->cantidad = alto;
@@ -95,11 +99,16 @@ uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, 
     return 1;
 }
 uint32_t ft_video_mezclar(void) {
-    if (!V.listo || !V.a.alto || !fase_video(8, V.a.w, V.a.hasta-V.a.desde)) return error_video(NULL);
+    if (!V.listo || !V.a.alto) return error_video("falta la franja que mezclar");
+    if (!fase_video(8, V.a.w, V.a.hasta-V.a.desde)) return error_video(NULL);
+    V.siguiente = V.a.hasta;
+    V.a.alto = 0;
     return 1;
 }
 uint64_t ft_video_bajar(float *out, size_t n) {
-    if (!V.listo || n != 3*V.a.w*V.a.h || !fase_video(9, 1, V.a.h) || !fase_video(10, 1, 1) ||
+    if (!V.listo || V.siguiente != V.a.h || n != 3*V.a.w*V.a.h) return error_video("cuadro de video incompleto");
+    V.siguiente = 0;
+    if (!fase_video(9, 1, V.a.h) || !fase_video(10, 1, 1) ||
         !fase_video(11, V.a.w, V.a.h) || !g_leer(&V.rgb, out, 4*n)) return error_video(NULL);
     return V.bytes;
 }

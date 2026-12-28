@@ -9,7 +9,7 @@ def presupuesto(w, h, piezas):
         "poses": poses,
         "trabajo": 2 * franja + w * min(64, h) * 10 * 4 + h * 2 * 4,
         "resultado": w * h * 4 * 4,
-        "subida": max(franja, poses // 2, 256),
+        "subida": franja + poses // 2 + 256,
         "bajada": w * h * 3 * 4,
         "uniforme": 256,
     }
