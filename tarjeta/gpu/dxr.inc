@@ -53,7 +53,7 @@ static bool dxr_abrir(void) {
         modelo.HighestShaderModel < D3D_SHADER_MODEL_6_5) return dxr_mano(SIN_MODELO);
     if (FAILED(ID3D12Device_QueryInterface(G.disp, &IID_ID3D12Device5, (void **)&R.disp)) ||
         FAILED(ID3D12GraphicsCommandList_QueryInterface(G.lista, &IID_ID3D12GraphicsCommandList4, (void **)&R.lista)) ||
-        !g_paso(&R.paso, "exponer_tarjeta", CODIGO(exponer_tarjeta))) return dxr_mano(SIN_PROGRAMA);
+        !g_paso(&R.paso, "exponer_tarjeta", PROGRAMA(exponer_tarjeta, variante_luz()))) return dxr_mano(SIN_PROGRAMA);
     return true;
 }
 

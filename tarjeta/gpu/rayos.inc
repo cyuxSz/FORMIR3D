@@ -43,6 +43,55 @@ fn toca(r: Rayo, k: u32) -> f32 {
   return select(t, LEJOS, t < r.near || t > r.far);
 }
 
+// Guardar solo hermanos pendientes. Tres bits para la longitud (hojas de 1 a 4),
+// 29 para el índice y la otra palabra para la distancia, sin redondearla.
+var<private> pendientes: array<vec2u, 32>;
+fn recorrer_corto(r: Rayo, sombra: bool, cantidad: u32) -> Golpe {
+  let inv = inverso(r.d);
+  var m = Golpe(NADA, LEJOS, 0u);
+  var alto = 0u;
+  var va = vec2u(0u);
+  while (true) {
+    while (va.y == 0u) {
+      let n = ramas[va.x];
+      let tope = select(m.t, r.far, sombra);
+      let ca = entra(n.alo, n.ahi, r.o, inv, tope);
+      let cb = entra(n.blo, n.bhi, r.o, inv, tope);
+      if (min(ca, cb) >= LEJOS) { break; }
+      let a = vec2u(n.a, n.na);
+      let b = vec2u(n.b, n.nb);
+      va = select(b, a, ca <= cb);
+      let distancia = max(ca, cb);
+      if (distancia < LEJOS) {
+        let otro = select(a, b, ca <= cb);
+        if (alto >= 32u || otro.x > 0x1fffffffu || otro.y > 7u) {
+          // Un árbol excepcionalmente hondo nunca pierde una rama.
+          alto = 0u; va = vec2u(0u, cantidad); break;
+        }
+        pendientes[alto] = vec2u(otro.x | (otro.y << 29u), bitcast<u32>(distancia));
+        alto += 1u;
+      }
+    }
+    for (var i = va.x; i < va.x + va.y; i++) {
+      let t = toca(r, i);
+      if (t < LEJOS) {
+        let id = triangulos[i].id;
+        if (sombra) { return Golpe(id, t, i); }
+        if (t < m.t || (t == m.t && id < m.id)) { m = Golpe(id, t, i); }
+      }
+    }
+    while (alto > 0u) {
+      if (sombra || bitcast<f32>(pendientes[alto - 1u].y) <= m.t * 1.00001 + 1.0e-6) { break; }
+      alto -= 1u;
+    }
+    if (alto == 0u) { break; }
+    alto -= 1u;
+    let guardado = pendientes[alto].x;
+    va = vec2u(guardado & 0x1fffffffu, guardado >> 29u);
+  }
+  return m;
+}
+
 // Lo primero que toca un rayo. `k` es su lugar en `triangulos`.
 fn elegir(r: Rayo) -> Golpe {
   let inv = inverso(r.d);

@@ -59,7 +59,19 @@ uint32_t ft_luz_abrir(void) {
     L.abrir_us = 0;
     if (L.abierta) return 1;
     uint64_t t0 = ahora();
-    if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
+#ifdef _WIN32
+#ifndef FORMIR_VARIANTES
+    if (variante_luz()) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
+#endif
+    Codigo programa_luz = MANUAL(exponer, variante_luz());
+#else
+    unsigned v = variante_luz();
+    char modo_luz[128];
+    snprintf(modo_luz, sizeof modo_luz, "const EXPERIMENTO: bool = %s; const AZAR32: bool = %s; const MANO_CORTA: bool = %s;",
+        v & 1 ? "true" : "false", v & 2 ? "true" : "false", v & 4 ? "true" : "false");
+    Codigo programa_luz = CODIGO(exponer, modo_luz, RAYOS, MATERIA, CAMINO);
+#endif
+    if (!g_abrir() || !g_paso(&L.paso, "exponer", programa_luz)) { ft_luz_cerrar(); return 0; }
     const char *modo = getenv("FORMIR_RAYOS");
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
     bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;

@@ -56,6 +56,11 @@ pub struct Plato {
     suelto: bool = false
     /// El reflejo de cada lámpara sale solo de elegir puntos en ella. Solo sirve para comparar.
     sin_mezcla: bool = false
+    repartir: bool = false
+    azar32: bool = false
+    mano_corta: bool = false
+    medir_luz: bool = false
+    referencia: bool = false
     /// Lo más que suma un rebote.
     tope: f64 = 8.0
     luces: Vec<Bombilla> = []
@@ -433,7 +438,32 @@ priv fn Plato.chocar(s: Plato, tri: u64, o: motor.V3, d: motor.V3, lejos: f64, v
 
 /// Lo que manda una lámpara a un punto, antes de ver si algo la tapa.
 @derive(Copy)
-priv struct Prueba { peso: f64 = 0.0, mira: motor.V3, hasta: f64 = 0.0, tono: motor.V3 }
+struct Prueba { peso: f64 = 0.0, mira: motor.V3, hasta: f64 = 0.0, tono: motor.V3 }
+
+// Muestreo sistemático sin reemplazo. Si una luz ocupa media rueda o más,
+// entra segura y la segunda marca se reparte entre las demás.
+struct Marcas { fija: u64, tramo: f64, cae: f64, faltan: u64 }
+
+fn marcas(luces: Vec<Prueba>, total: f64, elige: f64) -> Marcas {
+    for i in 0..luces.len() {
+        if luces[i].peso >= total * 0.5 {
+            let resto: f64 = 0.0
+            for j in 0..luces.len() { if i != j { resto += luces[j].peso } }
+            return Marcas { fija: i, tramo: resto, cae: elige * resto, faltan: 1 }
+        }
+    }
+    Marcas { fija: luces.len(), tramo: total * 0.5, cae: elige * (total * 0.5), faltan: 2 }
+}
+
+fn Marcas.factor(mut m: Marcas, i: u64, peso: f64) -> f64 {
+    if i == m.fija { return 1.0 }
+    if m.faltan == 0 { return 0.0 }
+    m.cae -= peso
+    if m.cae > 0.0 { return 0.0 }
+    m.cae += m.tramo
+    m.faltan -= 1
+    m.tramo / peso
+}
 
 /// Lo que cada hilo reutiliza entre caminos.
 priv struct Mesa {
@@ -508,6 +538,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
         // La primera lámpara se prueba siempre en lo que ve la cámara. De las demás se prueba una, y más seguido la que más alumbra.
         let n = s.luces.len()
         let suma: f64 = 0.0
+        let dos = s.repartir && b == 0 && n > 4
         let desde: u64 = if b == 0 { 1 } else { 0 }
         let (con_aire, alza) = s.bajo_aire(tri, p)
         let toca = REBOTE + b * POR_REBOTE
@@ -532,20 +563,44 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
             mesa.lamparas[i] = Prueba { peso, mira, hasta, tono: llega }
             if i >= desde { suma += peso }
         }
-        if b == 0 && n > 0 && mesa.lamparas[0].peso > 0.00001 {
-            let x = mesa.lamparas[0]
-            if (lejano && s.luces[0].sol) || s.libre(p, x.mira, x.hasta, 0, mut mesa.paso) { out.aportar(x.tono, b, LAMPARAS, mut partes) } else if partes.len() > 0 { partes[SOMBRAS] = x.tono }
-        }
-        if suma > 0.00001 {
-            let cae = elige * suma
-            let k = n
-            for i in desde..n { let peso = mesa.lamparas[i].peso; if peso > 0.0 { k = i; cae -= peso; if cae <= 0.0 { break } } }
-            if k < n {
-                let x = mesa.lamparas[k]
-                if (lejano && s.luces[k].sol) || s.libre(p, x.mira, x.hasta, k, mut mesa.paso) {
-                    out.aportar(x.tono.mul(suma / x.peso), b, LAMPARAS, mut partes)
-                } else if b == 0 && partes.len() > 0 {
-                    partes[SOMBRAS] = partes[SOMBRAS].add(x.tono.mul(suma / x.peso))
+        if s.repartir && (n <= 4 || dos) {
+            if dos {
+                // Conservar los dos umbrales del reparto de referencia.
+                if suma <= 0.00001 {
+                    for i in 1..n { mesa.lamparas[i].peso = 0.0 }
+                    suma = 0.0
+                }
+                if mesa.lamparas[0].peso <= 0.00001 { mesa.lamparas[0].peso = 0.0 }
+                suma += mesa.lamparas[0].peso
+            }
+            let rueda = if dos { marcas(mesa.lamparas, suma, elige) } else { Marcas { fija: n, tramo: 0.0, cae: 0.0, faltan: 0 } }
+            for i in 0..n {
+                let x = mesa.lamparas[i]
+                if x.peso <= 0.0 || (if i < desde { x.peso } else { suma }) <= 0.00001 { continue }
+                let factor = if dos { rueda.factor(i, x.peso) } else { 1.0 }
+                if factor == 0.0 { continue }
+                // Promediar DESPUÉS del tope conserva la media del sorteo anterior.
+                let tono = if b == 0 { x.tono.mul(factor) } else { topar(x.tono.mul(suma / x.peso), s.tope).mul(x.peso / suma) }
+                if (lejano && s.luces[i].sol) || s.libre(p, x.mira, x.hasta, i, mut mesa.paso) {
+                    out.aportar(tono, b, LAMPARAS, mut partes)
+                } else if b == 0 && partes.len() > 0 { partes[SOMBRAS] = partes[SOMBRAS].add(tono) }
+            }
+        } else {
+            if b == 0 && n > 0 && mesa.lamparas[0].peso > 0.00001 {
+                let x = mesa.lamparas[0]
+                if (lejano && s.luces[0].sol) || s.libre(p, x.mira, x.hasta, 0, mut mesa.paso) { out.aportar(x.tono, b, LAMPARAS, mut partes) } else if partes.len() > 0 { partes[SOMBRAS] = x.tono }
+            }
+            if suma > 0.00001 {
+                let cae = elige * suma
+                let k = n
+                for i in desde..n { let peso = mesa.lamparas[i].peso; if peso > 0.0 { k = i; cae -= peso; if cae <= 0.0 { break } } }
+                if k < n {
+                    let x = mesa.lamparas[k]
+                    if (lejano && s.luces[k].sol) || s.libre(p, x.mira, x.hasta, k, mut mesa.paso) {
+                        out.aportar(x.tono.mul(suma / x.peso), b, LAMPARAS, mut partes)
+                    } else if b == 0 && partes.len() > 0 {
+                        partes[SOMBRAS] = partes[SOMBRAS].add(x.tono.mul(suma / x.peso))
+                    }
                 }
             }
         }
@@ -608,13 +663,14 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
     let paso = CAMPOS + 3 * pedidas.len()
     std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * paso, |fila: u64, mut out: [f32]| -> () {
         let mesa = Mesa { paso: trazo.arbol.Paso.nuevo(s.luces.len()), lamparas: std.Vec.filled<Prueba>(s.luces.len(), Prueba { mira: parejo(0.0), tono: parejo(0.0) }) }
+        mesa.paso.corto = s.mano_corta
         let partes: Vec<motor.V3> = []
         if pedidas.len() > 0 { partes = std.Vec.filled<motor.V3>(CAPAS.len, parejo(0.0)) }
         for x in 0..ancho {
             if activos.len() > 0 && !activos[fila * ancho + x] { continue }
             let h = revolver((fila * ancho + x).wrapping_mul(0x9e3779b97f4a7c15u64) ^ semilla.wrapping_mul(0xd1342543de82ef95u64))
             for k in van..van + cuantas {
-                let r0 = Reparto { punto: h, muestra: k.to_u32(), suelto: s.suelto }
+                let r0 = Reparto { punto: h, muestra: k.to_u32(), suelto: s.suelto, corto: s.azar32 }
                 let (bx, by) = r0.par(BORDE)
                 // Cada punto toma algo de sus vecinos: los bordes salen lisos.
                 let jx = if bx < 0.5 { std.f64.sqrt(2.0 * bx) - 1.0 } else { 1.0 - std.f64.sqrt(2.0 - 2.0 * bx) }
@@ -647,6 +703,27 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
     })
 }
 
+/// Media lineal antes de limpiar, aplicar la curva o añadir grano.
+fn zonas_de_luz(suma: Vec<f32>, ancho: u64, alto: u64, n: f64) {
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let total: f64 = 0.0
+            let puntos: u64 = 0
+            for j in (y * alto / 4)..((y + 1) * alto / 4) {
+                for i in (x * ancho / 4)..((x + 1) * ancho / 4) {
+                    let k = (j * ancho + i) * CAMPOS
+                    total += brillo(motor.v3(suma[k].to_f64(), suma[k + 1].to_f64(), suma[k + 2].to_f64()))
+                    puntos += 1
+                }
+            }
+            if puntos > 0 {
+                let media = total / (puntos.to_f64() * n)
+                provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("zona $x $y $media") }
+            }
+        }
+    }
+}
+
 /// La imagen terminada de un segundo de la toma. Si la cámara queda abierta, el tiempo se reparte en varios instantes.
 fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, mut capas: Capas) -> Vec<u8> needs { std.tasks.Tasks } {
     let m = s.imagen.clone()
@@ -654,6 +731,7 @@ fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u
     let cada = (m.muestras + tandas - 1) / tandas
     let suma = std.Vec.filled<f32>(ancho * alto * capas.paso(), 0.0f32)
     let semilla = segundo.to_bits()
+    let serie = if s.referencia { semilla ^ 0x873126b9u64 } else { semilla }
     let foco: f64 = 0.0
     // Con `ruido`, se empieza con pocas y cada vuelta sigue solo donde hace falta. Cada una pasa por todos los instantes.
     let zonas = Zonas {}
@@ -667,7 +745,7 @@ fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u
             s.alumbrar(i.luces)
             s.punto = 2.0 * i.camara.pendiente() / alto.to_f64()
             foco = if m.lente.distancia > 0.0 { m.lente.distancia } else { i.camara.hacia.sub(i.camara.desde).len() }
-            s.exponer(i.camara, ancho, alto, van * tandas + j * toca, toca, semilla, mut suma, capas.pedidas, zonas.activos)
+            s.exponer(i.camara, ancho, alto, van * tandas + j * toca, toca, serie, mut suma, capas.pedidas, zonas.activos)
         }
         van += toca
         if m.ruido > 0.0 { zonas.contar(van * tandas) }
@@ -677,6 +755,7 @@ fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u
     let n = (cada * tandas).to_f64()
     zonas.igualar(mut suma, capas.paso(), capas.pedidas, cada * tandas)
     let base = capas.separar(move suma, n)
+    if s.medir_luz { zonas_de_luz(base, ancho, alto, n) }
     let luz = limpiar(base, ancho, alto, n, m.limpiar, m.lente.apertura / (foco * s.punto))
     capas.halo(luz, m.resplandor, ancho, alto)
     revelar(mut luz, m, ancho, alto, semilla)

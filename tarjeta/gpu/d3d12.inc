@@ -6,6 +6,15 @@
 #include <dxgi1_6.h>
 #include "programas.inc"
 
+#ifdef FORMIR_VARIANTES
+#define PROGRAMAS(f) CODIGO(f), CODIGO(f##_1), CODIGO(f##_2), CODIGO(f##_3)
+#define PROGRAMA(f, i) ((Codigo[]) {PROGRAMAS(f)})[(i) & 3u]
+#define MANUAL(f, i) ((Codigo[]) {PROGRAMAS(f), CODIGO(f##_4), CODIGO(f##_5), CODIGO(f##_6), CODIGO(f##_7)})[i]
+#else
+#define PROGRAMA(f, i) CODIGO(f)
+#define MANUAL(f, i) CODIGO(f)
+#endif
+
 #define SUELTA(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 typedef struct { void *r; uint64_t bytes; } Caja;
 typedef struct { ID3D12PipelineState *paso; bool mapa; } Paso;
