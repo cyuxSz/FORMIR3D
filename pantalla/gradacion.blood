@@ -1,0 +1,320 @@
+/// Color después de la película y antes del grano.
+namespace pantalla
+
+/// Tono en grados desde el rojo, cantidad de 0 a 1 y nivel de -1 a 1.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rueda { pub tono: f64 = 0.0, pub cantidad: f64 = 0.0, pub nivel: f64 = 0.0 }
+
+/// Cada punto lleva [entrada, salida]. Una curva omitida deja pasar el canal.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Curvas {
+    pub general: Option<Vec<Vec<f64>>> = .None
+    pub roja: Option<Vec<Vec<f64>>> = .None
+    pub verde: Option<Vec<Vec<f64>>> = .None
+    pub azul: Option<Vec<Vec<f64>>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LutEscrita { pub archivo: str, pub mezcla: f64 = 1.0 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GradacionEscrita {
+    pub sombras: Rueda = Rueda {}, pub medios: Rueda = Rueda {}, pub luces: Rueda = Rueda {}
+    /// Suma lo mismo a los tres canales.
+    pub desfase: f64 = 0.0
+    pub curvas: Curvas = Curvas {}
+    pub lut: Option<LutEscrita> = .None
+}
+
+/// La vuelta de la rueda pasa por rojo, amarillo, verde, cian, azul y magenta.
+priv fn Rueda.cambio(r: Rueda, donde: str) -> motor.V3 fails { Falla } {
+    dentro_de(r.tono, 0.0, 360.0, "$donde.tono")?
+    dentro_de(r.cantidad, 0.0, 1.0, "$donde.cantidad")?
+    dentro_de(r.nivel, -1.0, 1.0, "$donde.nivel")?
+    let h = r.tono / 60.0
+    let c = motor.v3(std.f64.clamp(std.f64.abs(h - 3.0) - 1.0, 0.0, 1.0),
+                     std.f64.clamp(2.0 - std.f64.abs(h - 2.0), 0.0, 1.0),
+                     std.f64.clamp(2.0 - std.f64.abs(h - 4.0), 0.0, 1.0))
+    parejo(r.nivel).add(c.sub(parejo(brillo(c))).mul(r.cantidad))
+}
+
+@derive(Copy)
+priv struct TramoColor { x: f64, fin: f64, a: f64, b: f64, sale: f64, entra: f64 }
+
+/// Pendiente más suave de los dos lados, medida en el ancho del tramo. En un giro se hace cero.
+priv fn pendiente_color(dx: f64, dy: f64, ancho: f64, alto: f64) -> f64 {
+    if dy > 0.0 && alto > 0.0 { return std.f64.min(dy, alto * (dx / ancho)) }
+    if dy < 0.0 && alto < 0.0 { return std.f64.max(dy, alto * (dx / ancho)) }
+    0.0
+}
+
+priv fn tramos_color(curva: Option<Vec<Vec<f64>>>, donde: str) -> Vec<TramoColor> fails { Falla } {
+    let .Some(p) = curva else { return [] }
+    let n = p.len()
+    if n < 2 || n > 16 { fail Falla { por: "$donde lleva de 2 a 16 puntos" } }
+    let identidad = true
+    for i in 0..n {
+        if p[i].len() != 2 { fail Falla { por: "$donde, punto ${i + 1}: escribe [x, y]" } }
+        dentro_de(p[i][0], 0.0, 1.0, "$donde, punto ${i + 1}, x")?
+        dentro_de(p[i][1], 0.0, 1.0, "$donde, punto ${i + 1}, y")?
+        if i > 0 && p[i][0] <= p[i - 1][0] { fail Falla { por: "$donde: x debe crecer en el punto ${i + 1}" } }
+        if p[i][0] != p[i][1] { identidad = false }
+    }
+    if identidad && p[0][0] == 0.0 && p[n - 1][0] == 1.0 { return [] }
+    let out: Vec<TramoColor> = []
+    for i in 1..n {
+        let j = i - 1
+        let dx = p[i][0] - p[j][0]
+        let dy = p[i][1] - p[j][1]
+        let tr = TramoColor { x: p[j][0], fin: p[i][0], a: p[j][1], b: p[i][1], sale: dy, entra: dy }
+        if j > 0 { tr.sale = pendiente_color(dx, dy, p[j][0] - p[j - 1][0], p[j][1] - p[j - 1][1]) }
+        if i + 1 < n { tr.entra = pendiente_color(dx, dy, p[i + 1][0] - p[i][0], p[i + 1][1] - p[i][1]) }
+        out.push(tr)
+    }
+    out
+}
+
+/// Cúbica de Hermite. Fuera de los puntos se conserva el extremo más cercano.
+priv fn por_curva(tramos: Vec<TramoColor>, x: f64) -> f64 {
+    if tramos.len() == 0 { return x }
+    for tr in tramos {
+        if x <= tr.x { return tr.a }
+        if x >= tr.fin { continue }
+        let t = (x - tr.x) / (tr.fin - tr.x)
+        let y = tr.a + (tr.b - tr.a) * suave01(t) + t * (1.0 - t) * ((1.0 - t) * tr.sale - t * tr.entra)
+        return std.f64.clamp(y, std.f64.min(tr.a, tr.b), std.f64.max(tr.a, tr.b))
+    }
+    tramos[tramos.len() - 1].b
+}
+
+const PESO_CUBE: u64 = 16777216
+
+/// En 3D avanza primero el rojo, luego el verde y al final el azul.
+pub struct Lut {
+    lado: u64 = 0, cubo: bool = false
+    minimo: motor.V3, maximo: motor.V3
+    filas: Vec<motor.V3> = []
+}
+
+priv struct RenglonCube { i: u64 = 0, numero: u64 }
+
+priv fn RenglonCube.error(r: RenglonCube, motivo: str) -> Falla {
+    Falla { por: ".cube, renglón ${r.numero}: $motivo" }
+}
+
+priv fn espacio_cube(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 13u8 }
+
+priv fn RenglonCube.espacios(mut r: RenglonCube, s: [u8]) {
+    while r.i < s.len && espacio_cube(s[r.i]) { r.i += 1 }
+}
+
+priv fn RenglonCube.campo(mut r: RenglonCube, s: [u8]) -> str {
+    r.espacios(s)
+    if r.i == s.len || s[r.i] == 35u8 { return "" }
+    let inicio = r.i
+    while r.i < s.len && !espacio_cube(s[r.i]) && s[r.i] != 35u8 { r.i += 1 }
+    std.text.from_utf8_lossy(s[inicio..r.i])
+}
+
+priv fn RenglonCube.titulo(mut r: RenglonCube, s: [u8]) fails { Falla } {
+    r.espacios(s)
+    if r.i == s.len || s[r.i] != 34u8 { fail r.error("TITLE lleva un título entre comillas") }
+    r.i += 1
+    while r.i < s.len && s[r.i] != 34u8 { r.i += 1 }
+    if r.i == s.len { fail r.error("faltan las comillas de cierre de TITLE") }
+    r.i += 1
+}
+
+priv fn numero_cube(s: str, n: u64) -> f64 fails { Falla } {
+    if s.len() == 0 { fail Falla { por: ".cube, renglón $n: faltan valores, se esperan tres" } }
+    let x = std.num.parse_f64(s) ?? { fail Falla { por: ".cube, renglón $n: se esperaba un número finito" } }
+    if !std.f64.is_finite(x) { fail Falla { por: ".cube, renglón $n: se esperaba un número finito" } }
+    x
+}
+
+priv fn RenglonCube.tres(mut r: RenglonCube, s: [u8], primero: str) -> motor.V3 fails { Falla } {
+    let n = r.numero
+    let x = numero_cube(primero, n)?
+    let y = numero_cube(r.campo(s), n)?
+    let z = numero_cube(r.campo(s), n)?
+    motor.v3(x, y, z)
+}
+
+priv fn entre_cero_y_uno(c: motor.V3) -> bool {
+    c.x >= 0.0 && c.x <= 1.0 && c.y >= 0.0 && c.y <= 1.0 && c.z >= 0.0 && c.z <= 1.0
+}
+
+/// Lee un renglón por vez. Los comentarios pueden seguir a los datos.
+pub fn Lut.leer(datos: [u8]) -> Lut fails { Falla } {
+    if datos.len > PESO_CUBE { fail Falla { por: "el archivo .cube pesa más de 16 MB" } }
+    let tabla = Lut { minimo: parejo(0.0), maximo: parejo(1.0) }
+    let titulo = false
+    let bajo: u64 = 0
+    let alto: u64 = 0
+    let total: u64 = 0
+    let desde: u64 = 0
+    let n: u64 = 0
+    while desde < datos.len {
+        n += 1
+        let hasta = std.num.min(std.bytes.find_byte(datos, desde, datos.len, 10u8), datos.len)
+        let s = datos[desde..hasta]
+        desde = hasta + 1
+        let r = RenglonCube { numero: n }
+        let clave = r.campo(s)
+        if clave.len() == 0 { continue }
+        let tamano = clave == "LUT_1D_SIZE" || clave == "LUT_3D_SIZE"
+        let dominio = clave == "DOMAIN_MIN" || clave == "DOMAIN_MAX"
+        if tabla.filas.len() > 0 && (tamano || dominio || clave == "TITLE") { fail r.error("la cabecera va antes de los colores") }
+        if clave == "TITLE" {
+            if titulo { fail r.error("se repite TITLE") }
+            r.titulo(s)?
+            titulo = true
+        } else if tamano {
+            if total != 0 { fail r.error("solo se admite un tamaño de LUT") }
+            let lado = try { std.num.parse_u64(r.campo(s))? } catch { _ => fail r.error("falta un tamaño entero de 2 a 65") }
+            if lado < 2 || lado > 65 { fail r.error("el tamaño va de 2 a 65") }
+            tabla.lado = lado
+            tabla.cubo = clave == "LUT_3D_SIZE"
+            total = if tabla.cubo { lado * lado * lado } else { lado }
+            tabla.filas = std.Vec.with_capacity<motor.V3>(total)
+        } else if dominio {
+            let primero = r.campo(s)
+            let v = r.tres(s, primero)?
+            if clave == "DOMAIN_MIN" {
+                if bajo != 0 { fail r.error("se repite DOMAIN_MIN") }
+                tabla.minimo = v
+                bajo = n
+            } else {
+                if alto != 0 { fail r.error("se repite DOMAIN_MAX") }
+                tabla.maximo = v
+                alto = n
+            }
+        } else {
+            if total == 0 { fail r.error("falta LUT_1D_SIZE o LUT_3D_SIZE antes de los colores") }
+            if tabla.filas.len() == total { fail r.error("sobran colores") }
+            let v = r.tres(s, clave)?
+            if !entre_cero_y_uno(v) { fail r.error("cada canal de la LUT va de 0 a 1") }
+            tabla.filas.push(v)
+        }
+        r.espacios(s)
+        if r.i < s.len && s[r.i] != 35u8 { fail r.error("sobran datos") }
+    }
+    if total == 0 { fail Falla { por: ".cube, renglón ${n + 1}: falta LUT_1D_SIZE o LUT_3D_SIZE" } }
+    let d = tabla.maximo.sub(tabla.minimo)
+    for ancho in [d.x, d.y, d.z] {
+        if !(ancho > 0.0 && std.f64.is_finite(ancho)) {
+            let linea = if bajo > alto { bajo } else { alto }
+            fail Falla { por: ".cube, renglón $linea: DOMAIN_MAX debe superar a DOMAIN_MIN en cada canal con distancia finita" }
+        }
+    }
+    if tabla.filas.len() != total { fail Falla { por: ".cube, renglón ${n + 1}: faltan colores, hay ${tabla.filas.len()} de $total" } }
+    tabla
+}
+
+@derive(Copy)
+priv struct PasoLut { base: u64, salto: u64, parte: f64 }
+
+priv fn paso_lut(x: f64, a: f64, b: f64, lado: u64, salto: u64) -> PasoLut {
+    let u = (std.f64.clamp(x, a, b) - a) / (b - a) * (lado - 1).to_f64()
+    let i = std.num.min(u.to_u64(), lado - 2)
+    PasoLut { base: i * salto, salto, parte: u - i.to_f64() }
+}
+
+priv fn Lut.en(l: Lut, c: motor.V3) -> motor.V3 {
+    let n = l.lado
+    let x = paso_lut(c.x, l.minimo.x, l.maximo.x, n, 1)
+    let y = paso_lut(c.y, l.minimo.y, l.maximo.y, n, if l.cubo { n } else { 1 })
+    let z = paso_lut(c.z, l.minimo.z, l.maximo.z, n, if l.cubo { n * n } else { 1 })
+    if !l.cubo {
+        return motor.v3(mezclado(l.filas[x.base].x, l.filas[x.base + 1].x, x.parte),
+                        mezclado(l.filas[y.base].y, l.filas[y.base + 1].y, y.parte),
+                        mezclado(l.filas[z.base].z, l.filas[z.base + 1].z, z.parte))
+    }
+    // De la esquina baja a la alta, el mayor resto elige la primera arista del tetraedro.
+    if x.parte < y.parte { let t = x; x = y; y = t }
+    if y.parte < z.parte { let t = y; y = z; z = t }
+    if x.parte < y.parte { let t = x; x = y; y = t }
+    let i = x.base + y.base + z.base
+    let j = i + x.salto
+    let k = j + y.salto
+    let a = l.filas[i]
+    let b = l.filas[j]
+    let d = l.filas[k]
+    let e = l.filas[k + z.salto]
+    a.mul(1.0 - x.parte).add(b.mul(x.parte - y.parte)).add(d.mul(y.parte - z.parte)).add(e.mul(z.parte))
+}
+
+/// Una sola preparación para todos los puntos de la imagen.
+pub struct Gradacion {
+    sombras: motor.V3, medios: motor.V3, luces: motor.V3
+    desfase: f64, ruedas: bool
+    general: Vec<TramoColor>, roja: Vec<TramoColor>, verde: Vec<TramoColor>, azul: Vec<TramoColor>
+    lut: Option<Lut> = .None, mezcla: f64 = 0.0
+}
+
+/// La carpeta del proyecto va vacía o con / al final.
+pub fn Gradacion.de(g: GradacionEscrita, carpeta: str) -> Gradacion needs { std.sys.Fs } fails { Falla } {
+    dentro_de(g.desfase, -1.0, 1.0, "gradacion.desfase")?
+    let sombras = g.sombras.cambio("gradacion.sombras")?
+    let medios = g.medios.cambio("gradacion.medios")?
+    let luces = g.luces.cambio("gradacion.luces")?
+    let ruedas = sombras != parejo(0.0) || medios != parejo(0.0) || luces != parejo(0.0) || g.desfase != 0.0
+    let out = Gradacion {
+        sombras, medios, luces, ruedas, desfase: g.desfase,
+        general: tramos_color(g.curvas.general, "curvas.general")?,
+        roja: tramos_color(g.curvas.roja, "curvas.roja")?,
+        verde: tramos_color(g.curvas.verde, "curvas.verde")?,
+        azul: tramos_color(g.curvas.azul, "curvas.azul")?
+    }
+    if g.lut is .Some(p) {
+        dentro_de(p.mezcla, 0.0, 1.0, "lut.mezcla")?
+        let ruta = p.archivo.clone()
+        if !adentro(ruta) || !std.text.ascii_lower_str(ruta).ends_with(".cube") {
+            fail Falla { por: "lut.archivo debe ser un .cube de la carpeta del proyecto" }
+        }
+        propio(carpeta, ruta, PESO_CUBE)?
+        let bytes = try { std.sys.Fs.read_regular_bounded("$carpeta$ruta", PESO_CUBE)? } catch {
+            std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" }
+        }
+        let tabla = try { Lut.leer(bytes.view_of())? } catch { Falla { por } => fail Falla { por: "$ruta: $por" } }
+        out.lut = .Some(move tabla)
+        out.mezcla = p.mezcla
+    }
+    out
+}
+
+priv fn limitar_color(c: motor.V3) -> motor.V3 {
+    motor.v3(std.f64.clamp(c.x, 0.0, 1.0), std.f64.clamp(c.y, 0.0, 1.0), std.f64.clamp(c.z, 0.0, 1.0))
+}
+
+/// Rojo, verde y azul de 0 a 1. Las ruedas se reparten la luz original.
+pub fn Gradacion.aplicar(g: Gradacion, color: motor.V3) -> motor.V3 fails { Falla } {
+    if !entre_cero_y_uno(color) { fail Falla { por: "cada canal del color va de 0 a 1" } }
+    g.en_pelicula(color)
+}
+
+/// Dentro del revelado, la película ya entrega los tres canales en rango.
+fn Gradacion.en_pelicula(g: Gradacion, color: motor.V3) -> motor.V3 {
+    if !g.ruedas && g.mezcla == 0.0 && g.general.len() + g.roja.len() + g.verde.len() + g.azul.len() == 0 { return color }
+    let c = color
+    if g.ruedas {
+        let l = brillo(c)
+        let oscuro = 1.0 - escalar(0.0, 0.5, l)
+        let claro = escalar(0.5, 1.0, l)
+        c = limitar_color(c.add(parejo(g.desfase)).add(g.sombras.mul(oscuro)).add(g.medios.mul(1.0 - oscuro - claro)).add(g.luces.mul(claro)))
+    }
+    c = motor.v3(por_curva(g.roja, por_curva(g.general, c.x)),
+                 por_curva(g.verde, por_curva(g.general, c.y)),
+                 por_curva(g.azul, por_curva(g.general, c.z)))
+    if g.mezcla > 0.0 {
+        if g.lut is .Some(tabla) {
+            let v = tabla.en(c)
+            return limitar_color(c.mul(1.0 - g.mezcla).add(v.mul(g.mezcla)))
+        }
+    }
+    c
+}
