@@ -17,6 +17,12 @@ static struct {
     ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma;
     ID3D12DescriptorHeap *vistas, *copia; // Lugar 0: la imagen de los pasos con `mapa`. Lugar 1: lo que se borra.
     ID3D12Resource *sube, *baja, *tex; uint64_t sube_bytes, baja_bytes;
+    ID3D12QueryHeap *reloj;
+    ID3D12Resource *marcas;
+    UINT64 frecuencia;
+    bool regular;
+    unsigned turno;
+    uint64_t anterior, maximo;
     HRESULT cierre;
     char nombre[200];
 } G;
@@ -29,25 +35,16 @@ static bool mal(HRESULT hr, const char *que) {
     snprintf(motivo, sizeof motivo, "%s (0x%08lx)", que, (unsigned long)hr);
     return true;
 }
+static void soltar_vuelo(void);
+static void soltar_copia(void);
 static void g_cerrar(void) {
+    soltar_copia();
+    soltar_vuelo();
+    SUELTA(G.reloj); SUELTA(G.marcas);
     SUELTA(G.sube); SUELTA(G.baja); SUELTA(G.tex); SUELTA(G.vistas); SUELTA(G.copia); SUELTA(G.firma); SUELTA(G.valla);
     SUELTA(G.lista); SUELTA(G.mem); SUELTA(G.cola); SUELTA(G.disp);
     if (G.aviso) CloseHandle(G.aviso);
     memset(&G, 0, sizeof G);
-}
-// Manda lo que hay en la lista, espera a que acabe y la deja lista para lo que sigue.
-static bool g_envia(void) {
-    G.cierre = ID3D12GraphicsCommandList_Close(G.lista);
-    if (mal(G.cierre, "la orden quedó mal armada")) return false;
-    ID3D12CommandList *una = (ID3D12CommandList *)G.lista;
-    ID3D12CommandQueue_ExecuteCommandLists(G.cola, 1, &una);
-    if (mal(ID3D12CommandQueue_Signal(G.cola, G.valla, ++G.van), "la tarjeta no recibió la orden")) return false;
-    if (ID3D12Fence_GetCompletedValue(G.valla) < G.van) {
-        if (mal(ID3D12Fence_SetEventOnCompletion(G.valla, G.van, G.aviso), "no se pudo esperar a la tarjeta")) return false;
-        if (WaitForSingleObject(G.aviso, 20000) != WAIT_OBJECT_0) { snprintf(motivo, sizeof motivo, "la tarjeta tardó demasiado"); return false; }
-    }
-    if (mal(ID3D12Device_GetDeviceRemovedReason(G.disp), "la tarjeta dejó de responder")) return false;
-    return !mal(ID3D12CommandAllocator_Reset(G.mem), "no se pudo reusar la orden") && !mal(ID3D12GraphicsCommandList_Reset(G.lista, G.mem, NULL), "no se pudo reusar la orden");
 }
 static ID3D12Resource *reservar(uint64_t bytes, D3D12_HEAP_TYPE donde, D3D12_RESOURCE_STATES e) {
     D3D12_HEAP_PROPERTIES h = {.Type = donde, .CreationNodeMask = 1, .VisibleNodeMask = 1};
@@ -56,12 +53,58 @@ static ID3D12Resource *reservar(uint64_t bytes, D3D12_HEAP_TYPE donde, D3D12_RES
     if (mal(ID3D12Device_CreateCommittedResource(G.disp, &h, D3D12_HEAP_FLAG_NONE, &d, e, NULL, &IID_ID3D12Resource, (void **)&r), "no cabe en la memoria de la tarjeta")) return NULL;
     return r;
 }
+#include "vuelo.inc"
+#include "copia.inc"
+
+static void g_reloj(void) {
+    if (!reloj.pedir && !G.regular) return;
+    D3D12_QUERY_HEAP_DESC d = {.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = 2};
+    if (FAILED(ID3D12CommandQueue_GetTimestampFrequency(G.cola, &G.frecuencia)) || !G.frecuencia ||
+        FAILED(ID3D12Device_CreateQueryHeap(G.disp, &d, &IID_ID3D12QueryHeap, (void **)&G.reloj)) ||
+        !(G.marcas = reservar((G.regular ? TURNOS : MAX_MARCAS) * PASO_MARCA, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)))
+        G.regular = reloj.pedir = false;
+}
+static void marcar(UINT indice) {
+    if (!G.regular && (!reloj.pedir || !envios.medir || reloj.n >= MAX_MARCAS)) return;
+    ID3D12GraphicsCommandList_EndQuery(G.lista, G.reloj, D3D12_QUERY_TYPE_TIMESTAMP, indice);
+    if (indice) ID3D12GraphicsCommandList_ResolveQueryData(G.lista, G.reloj, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+        G.marcas, (G.regular ? G.turno : reloj.n++) * PASO_MARCA);
+}
+static void g_tiempos(void) {
+    D3D12_RANGE todo = {0, reloj.n * PASO_MARCA}, nada = {0, 0};
+    void *p = NULL;
+    if (FAILED(ID3D12Resource_Map(G.marcas, 0, &todo, &p))) return;
+    sumar_marcas(p, 1.0e6 / G.frecuencia);
+    ID3D12Resource_Unmap(G.marcas, 0, &nada);
+}
 static bool dxr_memoria(void);
 static ID3D12Resource *bloque(uint64_t bytes, D3D12_HEAP_TYPE donde) {
     D3D12_RESOURCE_STATES e = donde == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : donde == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource *r = reservar(bytes, donde, e);
     if (!r && dxr_memoria()) r = reservar(bytes, donde, e);
     return r;
+}
+// Sólo se intenta cargar Agility al pedir SER. Con el sistema antiguo se conserva D3D12CreateDevice.
+static bool pedir_ser;
+static HRESULT crear_dispositivo(IUnknown *a) {
+#if __has_include("ordenar.inc")
+    if (pedir_ser) {
+        typedef HRESULT (WINAPI *Obtener)(REFCLSID, REFIID, void **);
+        Obtener obtener = (Obtener)(void *)GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12GetInterface");
+        ID3D12SDKConfiguration1 *config = NULL;
+        ID3D12DeviceFactory *fabrica = NULL;
+        if (obtener && SUCCEEDED(obtener(&CLSID_D3D12SDKConfiguration, &IID_ID3D12SDKConfiguration1, (void **)&config))) {
+            HRESULT hr = ID3D12SDKConfiguration1_CreateDeviceFactory(config, 619, ".\\D3D12\\", &IID_ID3D12DeviceFactory, (void **)&fabrica);
+            SUELTA(config);
+            if (SUCCEEDED(hr)) {
+                hr = ID3D12DeviceFactory_CreateDevice(fabrica, a, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&G.disp);
+                SUELTA(fabrica);
+                if (SUCCEEDED(hr)) return hr;
+            }
+        }
+    }
+#endif
+    return D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&G.disp);
 }
 static bool g_abrir(void) {
     if (G.disp) return true;
@@ -70,7 +113,7 @@ static bool g_abrir(void) {
     IDXGIAdapter1 *a = NULL;
     for (UINT i = 0; !G.disp && SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(f, i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, &IID_IDXGIAdapter1, (void **)&a)); i++) {
         DXGI_ADAPTER_DESC1 d;
-        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(D3D12CreateDevice((IUnknown *)a, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&G.disp)))
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(crear_dispositivo((IUnknown *)a)))
             WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, G.nombre, sizeof G.nombre, NULL, NULL);
         SUELTA(a);
     }
@@ -89,8 +132,9 @@ static bool g_abrir(void) {
     return true;
 }
 static void g_soltar(Caja *c) { SUELTA(c->r); c->bytes = 0; }
-static bool g_caja(Caja *c, uint64_t bytes) { c->r = bloque(bytes, D3D12_HEAP_TYPE_DEFAULT); c->bytes = c->r ? bytes : 0; return c->r != NULL; }
+static bool g_caja(Caja *c, uint64_t bytes) { c->r = bloque(alinear_copia(bytes), D3D12_HEAP_TYPE_DEFAULT); c->bytes = c->r ? bytes : 0; return c->r != NULL; }
 static bool g_subida(uint64_t bytes) {
+    if (!recoger_copia()) return false;
     if (bytes <= G.sube_bytes) return true;
     SUELTA(G.sube); G.sube = bloque(bytes, D3D12_HEAP_TYPE_UPLOAD); G.sube_bytes = G.sube ? bytes : 0;
     return G.sube != NULL;
@@ -101,8 +145,7 @@ static bool g_poner(Caja *c, uint64_t desde, const void *datos, uint64_t bytes) 
     if (mal(ID3D12Resource_Map(G.sube, 0, &nada, &p), "no se pudo subir")) return false;
     memcpy(p, datos, bytes);
     ID3D12Resource_Unmap(G.sube, 0, &todo);
-    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, (ID3D12Resource *)c->r, desde, G.sube, 0, bytes);
-    return g_envia();
+    return transferir(c->r, desde, G.sube, bytes, true);
 }
 static bool g_borrar(Caja *c) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC u = {.Format = DXGI_FORMAT_R32_TYPELESS, .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.NumElements = (UINT)(c->bytes / 4), .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
@@ -120,13 +163,13 @@ static bool g_borrar(Caja *c) {
     return g_envia();
 }
 static bool g_bajada(uint64_t bytes) {
+    bytes = alinear_copia(bytes);
     if (bytes > G.baja_bytes) { SUELTA(G.baja); G.baja = bloque(bytes, D3D12_HEAP_TYPE_READBACK); G.baja_bytes = G.baja ? bytes : 0; if (!G.baja) return false; }
     return true;
 }
 static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     if (!g_bajada(bytes)) return false;
-    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, G.baja, 0, (ID3D12Resource *)c->r, 0, bytes);
-    if (!g_envia()) return false;
+    if (!transferir(G.baja, 0, c->r, alinear_copia(bytes), false)) return false;
     void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)bytes}, nada = {0, 0};
     if (mal(ID3D12Resource_Map(G.baja, 0, &todo, &p), "no se pudo bajar")) return false;
     memcpy(out, p, bytes);
@@ -160,16 +203,22 @@ static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {
     return true;
 }
 // La firma lleva las listas que se leen en 0 a 6, las que se escriben en 7 a 9, los ajustes en 10, cuántos son en 11 y la imagen en 12.
-static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
+static bool g_vincular(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n) {
     ID3D12GraphicsCommandList *l = G.lista;
-    if (ajustes) {
+    D3D12_GPU_VIRTUAL_ADDRESS cbv = 0;
+    if (ajustes && vuelo.trazando) {
+        size_t lugar = G.turno * PASO_AJUSTE;
+        memcpy((uint8_t *)vuelo.base + lugar, ajustes, 192);
+        cbv = ID3D12Resource_GetGPUVirtualAddress(vuelo.ajustes) + lugar;
+    } else if (ajustes) {
         void *m = NULL; D3D12_RANGE nada = {0, 0};
         if (!g_subida(256) || mal(ID3D12Resource_Map(G.sube, 0, &nada, &m), "no se pudo subir")) return false;
         memcpy(m, ajustes, 192);
         ID3D12Resource_Unmap(G.sube, 0, NULL);
+        cbv = ID3D12Resource_GetGPUVirtualAddress(G.sube);
     }
     ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &G.vistas);
-    ID3D12GraphicsCommandList_SetPipelineState(l, p->paso);
+    if (p) ID3D12GraphicsCommandList_SetPipelineState(l, p->paso);
     ID3D12GraphicsCommandList_SetComputeRootSignature(l, G.firma);
     for (UINT i = 0; i < 8; i++) {
         if (!cajas[i]) continue;
@@ -177,10 +226,16 @@ static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_
         if (i < 7) ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, i, d);
         if (i == 2 || i == 6 || i == 7) ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, i == 2 ? 7 : i == 6 ? 8 : 9, d);
     }
-    if (ajustes) ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(l, 10, ID3D12Resource_GetGPUVirtualAddress(G.sube));
+    if (ajustes) ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(l, 10, cbv);
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(l, 11, n, 0);
-    if (p->mapa) { D3D12_GPU_DESCRIPTOR_HANDLE g; ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(G.vistas, &g); ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 12, g); }
-    ID3D12GraphicsCommandList_Dispatch(l, x, y, 1);
+    if (p && p->mapa) { D3D12_GPU_DESCRIPTOR_HANDLE g; ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(G.vistas, &g); ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 12, g); }
+    return true;
+}
+static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
+    if (!g_vincular(p, cajas, ajustes, n)) return false;
+    marcar(0);
+    ID3D12GraphicsCommandList_Dispatch(G.lista, x, y, 1);
+    marcar(1);
     return g_envia();
 }
 static __attribute__((unused)) const char *g_nombre(void) { return G.nombre; }

@@ -18,9 +18,27 @@ FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2)
 TIPOS = {"f32": "float", "u32": "uint", "bool": "bool", "vec2f": "float2", "vec3f": "float3", "vec4f": "float4", "vec2u": "uint2", "vec3u": "uint3", "vec4u": "uint4"}
 tipo = lambda t: TIPOS.get(t.strip(), t.strip())
 
+def camino(s, variante):
+    # Las mismas secciones que selecciona el preprocesador de tarjeta.c.
+    contar = variante >= 8
+    if contar: variante = (variante - 8) * 4
+    pila = [True]
+    salida = []
+    for l in s.splitlines():
+        if l == "#ifdef BREVE": pila.append(bool(variante & 4))
+        elif l == "#ifdef CONTAR": pila.append(contar)
+        elif l.startswith("#if ESCENA < "): pila.append(variante % 4 < int(l.split()[-1]))
+        elif l == "#else": pila[-1] = not pila[-1]
+        elif l == "#endif": pila.pop()
+        elif l.startswith("#"): raise ValueError(l)
+        elif all(pila) and l not in ("TEXTO(", ")"): salida.append(l)
+    assert pila == [True]
+    return "\n".join(salida)
+
 def texto(ruta):
     ruta, _, nombre = ruta.partition(":")
     s = open(ruta, encoding="utf8").read()
+    if ruta == "camino.inc": return camino(s, int(nombre or 0))
     return "\n".join(m[2] for m in re.finditer(r"const (\w+) = TEXTO\(\n(.*?)\n\);", s, re.S) if not nombre or m[1] == nombre)
 
 def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
@@ -65,15 +83,31 @@ def traduce(s):
         out.append(l + (" break;" if dentro and l == "    }" else ""))
     return "\n".join(out)
 
+def raygen(s):
+    # DispatchRays toma las dimensiones exactas, incluida la última franja.
+    entrada = f"[RootSignature({FIRMA})]\n[numthreads(8, 8, 1)]\nvoid exponer(uint3 id : SV_DispatchThreadID) {{"
+    punto = "const __decltype(val(golpe.id != NADA)) hay = golpe.id != NADA;"
+    assert s.count(entrada) == s.count(punto) == 1
+    s = s.replace(entrada, '[shader("raygeneration")]\nvoid ordenar() {\n  uint3 id = DispatchRaysIndex();')
+    return s.replace(punto, punto + """
+    if (b != 0u) {
+      uint material = 0u;
+      if (hay) material = triangulos[golpe.k].x;
+      uint octante = uint(d.x < 0) | (uint(d.y < 0) << 1) | (uint(d.z < 0) << 2);
+      uint finaliza = uint(!hay || b == aj.rebotes);
+      dx::MaybeReorderThread((finaliza << 11) | ((material & 255u) << 3) | octante, 12u);
+    }""")
+
 if __name__ == "__main__":
     programa = "// Generado por a_hlsl.py. No editar." + AYUDAS
-    if sys.argv[2] in ("--rayquery", "--contrastar"):
+    if sys.argv[2] in ("--rayquery", "--contrastar", "--ser"):
         fuentes = [texto(r) for r in sys.argv[3:]]
         fuentes.insert(1, "#include_consulta")
         consulta = open("consulta.hlsl", encoding="utf8").read()
         if sys.argv[2] == "--contrastar":
             programa += f"#define FIRMA {FIRMA}\n#define COMPARAR\n"
-        programa += traduce("\n".join(fuentes)).replace("#include_consulta", consulta)
+        cuerpo = traduce("\n".join(fuentes)).replace("#include_consulta", consulta)
+        programa += raygen(cuerpo) if sys.argv[2] == "--ser" else cuerpo
     else:
         programa += traduce("\n".join(texto(r) for r in sys.argv[2:]))
     open(sys.argv[1], "w", encoding="utf8", newline="\n").write(programa + "\n")

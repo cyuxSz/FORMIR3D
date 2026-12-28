@@ -7,6 +7,16 @@
 
 static enum { NORMAL, NIVEL, MODELO, MEMORIA } simula;
 static unsigned reservas;
+static unsigned fallo_al_cerrar, para_al_cerrar;
+static BOOL WINAPI interrumpir(DWORD tipo);
+static HRESULT cerrar_prueba(ID3D12GraphicsCommandList *lista) {
+    HRESULT hr = lista->lpVtbl->Close(lista);
+    if (para_al_cerrar && !--para_al_cerrar) interrumpir(CTRL_BREAK_EVENT);
+    if (fallo_al_cerrar && !--fallo_al_cerrar) return E_OUTOFMEMORY;
+    return hr;
+}
+#undef ID3D12GraphicsCommandList_Close
+#define ID3D12GraphicsCommandList_Close(l) cerrar_prueba(l)
 #undef ID3D12Device_CheckFeatureSupport
 #define ID3D12Device_CheckFeatureSupport(d,f,p,n) \
     ((simula == NIVEL && (f) == D3D12_FEATURE_D3D12_OPTIONS5) || \
@@ -90,7 +100,51 @@ static void sin_unidad(unsigned causa) {
     ft_luz_cerrar();
 }
 
+static void probar_continua(bool dxr) {
+    enum { ANCHO = 65, ALTO = 137, N = ANCHO * ALTO, M = 19 };
+    struct { float camara[16]; uint32_t ancho, alto, van, cuantas, resto[28]; } a = {
+        .camara = {0.25f,0.25f,1,0, 0,0,-1}, .ancho = ANCHO, .alto = ALTO, .cuantas = M
+    };
+    static float suma[N * 13 + 1];
+    suma[N * 13] = -1;
+    EXIGE(!_putenv_s("FORMIR_RAYOS", dxr ? "tarjeta" : "mano"));
+    EXIGE(!_putenv_s("FORMIR_CONTINUA", "1") && !_putenv_s("FORMIR_RITMO", "1"));
+    EXIGE(!_putenv_s("FORMIR_COPIA", "1") && !_putenv_s("FORMIR_DIRECTA", "1"));
+    EXIGE(!_putenv_s("FORMIR_MEDIR", "1"));
+    EXIGE(ft_luz_abrir() && ft_luz_empezar(ANCHO, ALTO));
+    EXIGE(vuelo.base && copia.cola && ft_luz_medida(26) == 140000);
+    escena(0);
+    L.por_envio = 4096;
+    if (dxr) {
+        EXIGE(ft_luz_ramas(NULL, 0) && !ft_luz_medida(46) && dxr_preparar());
+        fallo_al_cerrar = 2;
+        EXIGE(!ft_luz_trazar(&a, 1) && ft_luz_medida(45));
+        EXIGE(!vuelo.pendientes && L.muestra == 0 && L.fila == 56);
+        escena(0);
+    }
+    EXIGE(ft_luz_trazar(&a, 1) && !vuelo.pendientes && !ft_luz_medida(45));
+    EXIGE(ft_luz_medida(25) == N * M && ft_luz_medida(5) > TURNOS);
+    if (ft_luz_medida(7) <= TIBIA) {
+        EXIGE(ft_luz_medida(42) == TURNOS && ft_luz_medida(49) == 1 + dxr);
+        EXIGE(ft_luz_medida(50) + TURNOS + dxr == ft_luz_medida(5));
+    }
+    EXIGE(ft_luz_bajar(suma, N * 13) && suma[N * 13] == -1);
+    EXIGE(ft_luz_medida(47) && ft_luz_medida(48) == 1);
+    for (unsigned i = 0; i < N; i++) EXIGE(suma[i * 13 + 9] == M);
+    EXIGE(ft_luz_empezar(ANCHO, ALTO));
+    fallo_al_cerrar = 1;
+    escena(0);
+    EXIGE(!copia.cola && !ft_luz_medida(47));
+    L.por_envio = 4096;
+    para_al_cerrar = 2;
+    EXIGE(!ft_luz_trazar(&a, 1) && ft_luz_medida(43));
+    EXIGE(ft_luz_medida(5) == 2 && !vuelo.pendientes);
+    ft_luz_cerrar();
+}
+
 int main(void) {
+    EXIGE(!_putenv_s("FORMIR_CONTINUA", "") && !_putenv_s("FORMIR_RITMO", ""));
+    EXIGE(!_putenv_s("FORMIR_COPIA", "") && !_putenv_s("FORMIR_DIRECTA", ""));
     EXIGE(!_putenv_s("FORMIR_RAYOS", "mano"));
     sin_unidad(0);
     EXIGE(!_putenv_s("FORMIR_RAYOS", "tarjeta"));
@@ -104,6 +158,7 @@ int main(void) {
     if (ft_luz_medida(13) == SIN_NIVEL || ft_luz_medida(13) == SIN_MODELO) {
         puts("Sin nivel 1.1 o modelo 6.5. Solo se comprobó la vuelta a mano.");
         sin_unidad((unsigned)ft_luz_medida(13));
+        probar_continua(false);
         return 0;
     }
     EXIGE(ft_luz_medida(9));
@@ -154,6 +209,9 @@ int main(void) {
     EXIGE(ft_luz_medida(18) == 1);
     EXIGE(!ft_luz_medida(9) && !ft_luz_medida(11) && ft_luz_medida(12) == 3 && ft_luz_medida(13) == SIN_MEMORIA);
     ft_luz_cerrar();
+    simula = NORMAL;
+    probar_continua(false);
+    probar_continua(true);
     puts("Pruebas de rayos correctas.");
     return 0;
 }
