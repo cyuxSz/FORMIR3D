@@ -496,7 +496,16 @@ const std::vector<Vec3> &acomodar(const Mundo &m, Blando &b, const Body &yo) {
     bola.SetEmbedded();
     const CollideShapeSettings como;
     std::vector<uint8_t> movido(v.size(), 1), sigue(v.size());
+    std::vector<Vec3> corre(v.size());
+    std::vector<float> cuantos(v.size());
     for (int vez = 0; vez < 24; vez++) {
+        // Cada punto se aparta distinto y el doblez quedaría con dientes: lo que se corrió uno lo comparte con sus vecinos.
+        if (vez == 6 || vez == 12) for (int k = 0; k < 4; k++) {
+            for (size_t i = 0; i < v.size(); i++) corre[i] = p[i] - v[i].mPosition, cuantos[i] = 1;
+            const auto era = corre;
+            for (const auto &[i, j] : b.hilos) corre[i] += era[j], corre[j] += era[i], cuantos[i]++, cuantos[j]++;
+            for (size_t i = 0; i < v.size(); i++) if (v[i].mInvMass > 0) p[i] = v[i].mPosition + corre[i] / cuantos[i], movido[i] |= corre[i].LengthSq() > 1.0e-12f;
+        }
         bool hubo = false;
         std::fill(sigue.begin(), sigue.end(), uint8_t(0));
         for (const auto &[i, j] : b.hilos) {
@@ -513,7 +522,7 @@ const std::vector<Vec3> &acomodar(const Mundo &m, Blando &b, const Body &yo) {
                 sigue[i] = sigue[j] = 1, hubo = true;
             }
         }
-        if (!hubo) break;
+        if (!hubo) { if (vez == 0 || vez >= 12) break; vez = vez < 6 ? 5 : 11; }
         movido.swap(sigue);
     }
     return p;
