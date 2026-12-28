@@ -6,9 +6,9 @@ cd "$(dirname "$0")"
 DXC="${DXC:-/c/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/dxc.exe}"
 PY=python; "$PY" -c "" 2>/dev/null || PY=python3
 obra="$(mktemp -d ./obra.XXXXXX)"; trap '[ -n "$GUARDA" ] || rm -rf "$obra"' EXIT
-hacer() { # salida programa.hlsl entradas...
-  salida="$1"; fuente="$2"; shift 2
-  for f in "$@"; do "$DXC" -nologo -HV 2021 -T cs_6_0 -E "$f" -O3 -Wno-conversion -Qstrip_debug -Qstrip_reflect -Fo "$obra/$f" "$obra/$fuente" >&2 & done
+hacer() { # salida programa.hlsl modelo entradas...
+  salida="$1"; fuente="$2"; modelo="$3"; shift 3
+  for f in "$@"; do "$DXC" -nologo -HV 2021 -T "$modelo" -E "$f" -O3 -Wno-conversion -Qstrip_debug -Qstrip_reflect -Fo "$obra/$f" "$obra/$fuente" >&2 & done
   for f in "$@"; do wait; done
   {
     echo "// Generado por tarjeta/gpu/generar.sh. No editar."
@@ -22,6 +22,11 @@ hacer() { # salida programa.hlsl entradas...
   mv "$obra/salida.inc" "$salida"
 }
 "$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
-hacer programas.inc luz.hlsl exponer
+hacer programas.inc luz.hlsl cs_6_0 exponer
+"$PY" a_hlsl.py "$obra/unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
+hacer unidad.inc unidad.hlsl cs_6_5 exponer_tarjeta
+"$PY" a_hlsl.py "$obra/contraste.hlsl" --contrastar rayos.inc:RAYOS
+hacer contraste.inc contraste.hlsl cs_6_5 contrastar
+[ "$1" != luz ] || exit 0
 "$PY" a_hlsl.py "$obra/materia.hlsl" materia.inc ../../materiales/gpu.c:PRUEBA
-hacer ../../materiales/programas-materia.inc materia.hlsl comparar completo sencillo de_mapa numeros
+hacer ../../materiales/programas-materia.inc materia.hlsl cs_6_0 comparar completo sencillo de_mapa numeros

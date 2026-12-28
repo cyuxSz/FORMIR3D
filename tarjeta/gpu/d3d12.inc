@@ -17,6 +17,7 @@ static struct {
     ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma;
     ID3D12DescriptorHeap *vistas, *copia; // Lugar 0: la imagen de los pasos con `mapa`. Lugar 1: lo que se borra.
     ID3D12Resource *sube, *baja, *tex; uint64_t sube_bytes, baja_bytes;
+    HRESULT cierre;
     char nombre[200];
 } G;
 static char motivo[600];
@@ -36,7 +37,8 @@ static void g_cerrar(void) {
 }
 // Manda lo que hay en la lista, espera a que acabe y la deja lista para lo que sigue.
 static bool g_envia(void) {
-    if (mal(ID3D12GraphicsCommandList_Close(G.lista), "la orden quedó mal armada")) return false;
+    G.cierre = ID3D12GraphicsCommandList_Close(G.lista);
+    if (mal(G.cierre, "la orden quedó mal armada")) return false;
     ID3D12CommandList *una = (ID3D12CommandList *)G.lista;
     ID3D12CommandQueue_ExecuteCommandLists(G.cola, 1, &una);
     if (mal(ID3D12CommandQueue_Signal(G.cola, G.valla, ++G.van), "la tarjeta no recibió la orden")) return false;
@@ -47,12 +49,18 @@ static bool g_envia(void) {
     if (mal(ID3D12Device_GetDeviceRemovedReason(G.disp), "la tarjeta dejó de responder")) return false;
     return !mal(ID3D12CommandAllocator_Reset(G.mem), "no se pudo reusar la orden") && !mal(ID3D12GraphicsCommandList_Reset(G.lista, G.mem, NULL), "no se pudo reusar la orden");
 }
-static ID3D12Resource *bloque(uint64_t bytes, D3D12_HEAP_TYPE donde) {
+static ID3D12Resource *reservar(uint64_t bytes, D3D12_HEAP_TYPE donde, D3D12_RESOURCE_STATES e) {
     D3D12_HEAP_PROPERTIES h = {.Type = donde, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (bytes + 3) / 4 * 4, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = donde == D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
-    D3D12_RESOURCE_STATES e = donde == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : donde == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource *r = NULL;
     if (mal(ID3D12Device_CreateCommittedResource(G.disp, &h, D3D12_HEAP_FLAG_NONE, &d, e, NULL, &IID_ID3D12Resource, (void **)&r), "no cabe en la memoria de la tarjeta")) return NULL;
+    return r;
+}
+static bool dxr_memoria(void);
+static ID3D12Resource *bloque(uint64_t bytes, D3D12_HEAP_TYPE donde) {
+    D3D12_RESOURCE_STATES e = donde == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : donde == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource *r = reservar(bytes, donde, e);
+    if (!r && dxr_memoria()) r = reservar(bytes, donde, e);
     return r;
 }
 static bool g_abrir(void) {
@@ -111,8 +119,12 @@ static bool g_borrar(Caja *c) {
     ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(G.lista, g, b, (ID3D12Resource *)c->r, ceros, 0, NULL);
     return g_envia();
 }
-static bool g_leer(Caja *c, void *out, uint64_t bytes) {
+static bool g_bajada(uint64_t bytes) {
     if (bytes > G.baja_bytes) { SUELTA(G.baja); G.baja = bloque(bytes, D3D12_HEAP_TYPE_READBACK); G.baja_bytes = G.baja ? bytes : 0; if (!G.baja) return false; }
+    return true;
+}
+static bool g_leer(Caja *c, void *out, uint64_t bytes) {
+    if (!g_bajada(bytes)) return false;
     ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, G.baja, 0, (ID3D12Resource *)c->r, 0, bytes);
     if (!g_envia()) return false;
     void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)bytes}, nada = {0, 0};
