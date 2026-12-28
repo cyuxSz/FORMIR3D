@@ -1,4 +1,4 @@
-// Abre la tarjeta gráfica sin ventana y le da rayos. Usa la misma biblioteca que ya usa la ventana en Linux (wgpu-native v29).
+// Abre la tarjeta gráfica sin ventana y le da trabajo: con wgpu-native v29 en Linux y con Direct3D 12 en Windows.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -204,6 +204,10 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
     return cual < 6 ? v[cual] : 0;
 }
 
+#include "wgpu.inc"
+#include "luz.inc"
+#elif defined(_WIN32)
+#include "d3d12.inc"
 #include "luz.inc"
 #else
 #include "sin.inc"

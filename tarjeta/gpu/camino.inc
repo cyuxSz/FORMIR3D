@@ -256,7 +256,7 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
     let r = camino(o, normalize(d), h, k);
     let bien = brillo(r.luz);
     // Un infinito o algo que no es número no se suma, como en el procesador.
-    if (!(bien < 1.0e30)) { continue; }
+    if ((bitcast<u32>(bien) & 0x7fffffffu) >= 0x7149f2cau) { continue; }
     let y = bien / max(brillo(r.color), 0.02);
     va[0] += r.luz.x; va[1] += r.luz.y; va[2] += r.luz.z;
     va[3] += r.color.x; va[4] += r.color.y; va[5] += r.color.z;
