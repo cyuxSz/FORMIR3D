@@ -11,7 +11,7 @@ static struct {
     Vertices *vertices;
     size_t n;
     bool pendiente, uso_unidad;
-    uint64_t armar_us, veces, temporal;
+    uint64_t armar_us, veces, temporal, blas, procesados;
     unsigned nota;
 } R;
 
@@ -153,6 +153,8 @@ static bool dxr_armar(void) {
     if (!bien) return dxr_reintentar();
     R.pendiente = false;
     R.veces++;
+    R.blas++;
+    R.procesados += R.n;
     return true;
 }
 static bool dxr_preparar(void) {

@@ -195,7 +195,7 @@ uint64_t ft_luz_medida(uint32_t cual) {
     uint64_t estructura = R.malla.bytes + R.mundo.bytes;
     bytes += estructura;
     uint64_t rayos[] = {R.disp != NULL, R.armar_us, estructura, R.veces, R.nota,
-                        R.malla.bytes, R.mundo.bytes, R.temporal, R.n, R.uso_unidad && !R.disp};
+                        R.malla.bytes, R.mundo.bytes, R.temporal, R.n, R.uso_unidad && !R.disp, R.blas, R.procesados};
     if (cual >= 9 && cual - 9 < sizeof rayos / sizeof *rayos) return rayos[cual - 9];
 #else
     if (cual == 13 && L.pide_unidad) return 6;
