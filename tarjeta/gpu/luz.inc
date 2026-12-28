@@ -41,10 +41,31 @@ static int grados(void) {
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
     bool pide_unidad;
+    uint64_t reserva_video, pico_video;
     uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
 
+// Incluye las siete listas y hasta otra escena en escrituras pendientes.
+// Direct3D reutiliza una sola subida. Los 2 MiB cubren el redondeo de
+// hasta 32 recursos a páginas de 64 KiB, incluido el temporal de DXR.
+static bool cabe_video(uint64_t crecimiento, uint64_t extra) {
+    if (!L.reserva_video) return true;
+    uint64_t listas = crecimiento;
+    for (int i = 0; i < LISTAS; i++) listas += L.lista[i].bytes;
+    uint64_t n = L.reserva_video + 2 * listas + extra + (2u << 20);
+#ifdef _WIN32
+    n += R.malla.bytes + R.mundo.bytes;
+#endif
+    if (n > 1000000000) {
+        snprintf(motivo, sizeof motivo, "la escena de vídeo superaría 1 GB");
+        return false;
+    }
+    if (n > L.pico_video) L.pico_video = n;
+    return true;
+}
+
 void ft_luz_cerrar(void) {
+    soltar_video();
 #ifdef _WIN32
     dxr_soltar();
     memset(&R, 0, sizeof R);
@@ -53,11 +74,13 @@ void ft_luz_cerrar(void) {
     g_soltar(&L.suma);
     g_soltar_paso(&L.paso);
     g_cerrar();
+    if (L.abierta) vuelta++; // Las poses de los platos anteriores ya no están arriba.
     memset(&L, 0, sizeof L);
 }
 uint32_t ft_luz_abrir(void) {
     L.abrir_us = 0;
     if (L.abierta) return 1;
+    soltar_video();
     uint64_t t0 = ahora();
     if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
     const char *modo = getenv("FORMIR_RAYOS");
@@ -71,6 +94,7 @@ uint32_t ft_luz_abrir(void) {
 }
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
+    soltar_video();
     uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
     L.subir_us = L.trazar_us = L.bajar_us = L.envios = L.descanso_us = 0; L.tope = 0;
 #ifdef _WIN32
@@ -82,7 +106,18 @@ uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
 }
 static uint32_t llenar(uint32_t cual, const void *datos, size_t n) {
     uint64_t t0 = ahora(), bytes = n * MIDE[cual], pide = bytes ? bytes : MIDE[cual];
-    if (pide > L.lista[cual].bytes) { g_soltar(&L.lista[cual]); if (!g_caja(&L.lista[cual], pide)) return 0; }
+    if (pide > L.lista[cual].bytes) {
+        uint64_t crecimiento = pide - L.lista[cual].bytes;
+        if (!cabe_video(crecimiento, 0)) {
+#ifdef _WIN32
+            if (!dxr_memoria() || !cabe_video(crecimiento, 0)) return 0;
+#else
+            return 0;
+#endif
+        }
+        g_soltar(&L.lista[cual]);
+        if (!g_caja(&L.lista[cual], pide)) return 0;
+    }
     bool bien = !bytes || g_poner(&L.lista[cual], 0, datos, bytes);
     L.subir_us += ahora() - t0;
     return bien;
@@ -137,17 +172,18 @@ static void enfriar(uint64_t us) {
 }
 
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
-uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
-    if (n != 1 || !L.abierta || !L.suma.bytes) return 0;
+static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t video) {
+    if (n != 1 || !L.abierta || !destino->bytes) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    cajas[LISTAS] = &L.suma;
+    a[31] = video; // Hueco tras densidad en Ajustes.
+    cajas[LISTAS] = destino;
     Paso *paso = &L.paso;
 #ifdef _WIN32
-    if (R.disp && (!g_subida(256) || !g_bajada(L.suma.bytes) || !dxr_preparar())) return 0;
+    if (R.disp && (!g_subida(256) || (!video && !g_bajada(destino->bytes)) || !dxr_preparar())) return 0;
     if (R.mundo.r) { paso = &R.paso; cajas[0] = &R.mundo; }
 #endif
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
@@ -180,6 +216,9 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     }
     L.trazar_us += ahora() - t0;
     return bien;
+}
+uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
+    return trazar_en(ajustes, n, &L.suma, 0);
 }
 uint32_t ft_luz_bajar(float *out, size_t n) {
     uint64_t t0 = ahora();

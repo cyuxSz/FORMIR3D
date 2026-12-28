@@ -12,6 +12,7 @@ hacer() { # salida programa.hlsl modelo entradas...
   for f in "$@"; do wait; done
   {
     echo "// Generado por tarjeta/gpu/generar.sh. No editar."
+    echo "#define GUIAS_25_${1} 1"
     for f in "$@"; do
       [ -s "$obra/$f" ]
       echo "static const uint8_t dx_$f[] = {"
@@ -27,6 +28,8 @@ hacer programas.inc luz.hlsl cs_6_0 exponer
 hacer unidad.inc unidad.hlsl cs_6_5 exponer_tarjeta
 "$PY" a_hlsl.py "$obra/contraste.hlsl" --contrastar rayos.inc:RAYOS
 hacer contraste.inc contraste.hlsl cs_6_5 contrastar
+"$PY" a_hlsl.py "$obra/video.hlsl" video.inc
+hacer programas-video.inc video.hlsl cs_6_0 limpiar_video
 [ "$1" != luz ] || exit 0
 "$PY" a_hlsl.py "$obra/materia.hlsl" materia.inc ../../materiales/gpu.c:PRUEBA
 hacer ../../materiales/programas-materia.inc materia.hlsl cs_6_0 comparar completo sencillo de_mapa numeros

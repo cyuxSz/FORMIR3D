@@ -204,12 +204,17 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
     return cual < 6 ? v[cual] : 0;
 }
 
+#include "video.inc"
 #include "wgpu.inc"
+static void soltar_video(void);
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "d3d12.inc"
+static bool cabe_video(uint64_t crecimiento, uint64_t extra);
 #include "dxr.inc"
+static void soltar_video(void);
 #include "luz.inc"
 #else
 #include "sin.inc"
 #endif
+#include "limpiar.inc"

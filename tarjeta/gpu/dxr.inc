@@ -125,14 +125,16 @@ static bool dxr_armar(void) {
     ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(R.disp, &malla, &a);
     ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(R.disp, &mundo, &b);
     if (!a.ResultDataMaxSizeInBytes || !b.ResultDataMaxSizeInBytes) return dxr_mano(SIN_MALLA);
+    R.temporal = alinear_as(a.ScratchDataSizeInBytes > b.ScratchDataSizeInBytes ? a.ScratchDataSizeInBytes : b.ScratchDataSizeInBytes);
+    uint64_t bytes = sizeof(D3D12_RAYTRACING_INSTANCE_DESC) + R.n * sizeof(Vertices);
+    if (!cabe_video(0, alinear_as(a.ResultDataMaxSizeInBytes) + alinear_as(b.ResultDataMaxSizeInBytes) +
+                       R.temporal + bytes)) return dxr_memoria();
     if (!dxr_resultado(&R.malla, a.ResultDataMaxSizeInBytes) || !dxr_resultado(&R.mundo, b.ResultDataMaxSizeInBytes)) return dxr_memoria();
 
     D3D12_RAYTRACING_INSTANCE_DESC instancia = {
         .Transform = {{1,0,0,0},{0,1,0,0},{0,0,1,0}}, .InstanceMask = 255,
         .AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)R.malla.r)
     };
-    uint64_t bytes = sizeof instancia + R.n * sizeof(Vertices);
-    R.temporal = alinear_as(a.ScratchDataSizeInBytes > b.ScratchDataSizeInBytes ? a.ScratchDataSizeInBytes : b.ScratchDataSizeInBytes);
     ID3D12Resource *sube = reservar(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *temporal = R.temporal ? reservar(R.temporal, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : NULL;
     void *p = NULL;
