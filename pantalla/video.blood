@@ -1,0 +1,144 @@
+/// Guías de vídeo antes del revelado. Las distancias son inversas y el cielo vale cero.
+namespace pantalla
+
+@derive(Copy)
+struct PuntoVideo {
+    luz: motor.V3, tinte: motor.V3, normal: motor.V3, objeto: motor.V3
+    inv: f64, pieza: u64, reflejada: u64, hechas: f64, ruido: f64, baja: f64
+}
+
+@inline
+priv fn tres_video(v: Vec<f32>, k: u64) -> motor.V3 {
+    motor.v3(v[k].to_f64(), v[k + 1].to_f64(), v[k + 2].to_f64())
+}
+
+@inline
+priv fn sin_tinte(v: motor.V3, c: motor.V3) -> motor.V3 {
+    motor.v3(v.x / c.x, v.y / c.y, v.z / c.z)
+}
+
+fn leer_video(v: Vec<f32>, k: u64, base: u64, n: f64, borroso: f64) -> PuntoVideo {
+    let h = k + base
+    let hechas = v[h + 11].to_f64()
+    let luz = tres_video(v, k).mul(1.0 / n)
+    let mancha = borroso * v[k + 12].to_f64() / n
+    let f = escalar(1.0, 4.0, mancha)
+    let tinte = tres_video(v, k + 3).mul(1.0 / n).high(parejo(0.02)).mul(1.0 - f).add(parejo(f))
+    let impares = (hechas.to_u64() / 2).to_f64()
+    let a = tres_video(v, h).mul(1.0 / (hechas - impares))
+    let b = if impares > 0.0 { tres_video(v, h + 3).mul(1.0 / impares) } else { a }
+    let d = sin_tinte(a.sub(b), tinte)
+    PuntoVideo {
+        luz, tinte, normal: tres_video(v, k + 6).mul(1.0 / n), objeto: tres_video(v, h + 8)
+        inv: v[k + 9].to_f64() / n, pieza: v[h + 6].to_f64().to_u64(), reflejada: v[h + 7].to_f64().to_u64()
+        hechas, ruido: d.dot(d) * 0.25, baja: std.f64.min(brillo(a), brillo(b))
+    }
+}
+
+@inline
+fn compatibles_video(p: PuntoVideo, q: PuntoVideo) -> bool {
+    if p.pieza != q.pieza || p.reflejada != q.reflejada { return false }
+    if std.f64.abs(p.inv - q.inv) > 0.04 * std.f64.max(p.inv, q.inv) { return false }
+    let d = p.normal.sub(q.normal)
+    d.dot(d) <= 0.08
+}
+
+@derive(Copy)
+struct RepartoVideo { sale: motor.V3, parte: motor.V3 }
+
+/// Cada destino recoge su parte en otra pasada, incluso si el origen está en otra franja.
+fn pico_video(v: Vec<PuntoVideo>, i: u64, w: u64) -> RepartoVideo {
+    let p = v[i]
+    let cero = RepartoVideo { sale: parejo(0.0), parte: parejo(0.0) }
+    let b = brillo(p.luz)
+    if b <= 4.0 * p.baja + 0.05 { return cero }
+    let x = i % w
+    let y = i / w
+    let suma: f64 = 0.0
+    let vecinos: f64 = 0.0
+    for yy in margen_video(y, 1)..std.num.min(y + 2, v.len() / w) { for xx in margen_video(x, 1)..std.num.min(x + 2, w) {
+        let j = yy * w + xx
+        if i == j || !compatibles_video(p, v[j]) { continue }
+        suma += brillo(v[j].luz)
+        vecinos += 1.0
+    } }
+    if vecinos < 2.0 || b <= 4.0 * suma / vecinos + 0.05 { return cero }
+    let sale = p.luz.mul(1.0 - std.f64.max(p.baja, suma / vecinos) / b)
+    RepartoVideo { sale, parte: sale.mul(1.0 / vecinos) }
+}
+
+fn margen_video(x: u64, r: u64) -> u64 { if x > r { x - r } else { 0 } }
+
+/// La energía apartada se suma después del filtro. No vuelve a entrar en los pesos.
+fn preparar_video(mut v: Vec<PuntoVideo>, w: u64) -> Vec<motor.V3> needs { std.tasks.Tasks } {
+    let cero = RepartoVideo { sale: parejo(0.0), parte: parejo(0.0) }
+    let picos = std.Vec.filled<RepartoVideo>(v.len(), cero)
+    std.tasks.par_for_chunks_mut<RepartoVideo>(mut picos.view_of_mut(), w, |y: u64, mut fila: [RepartoVideo]| -> () {
+        for x in 0..w { fila[x] = pico_video(v, y * w + x, w) }
+    })
+    let llega = std.Vec.filled<motor.V3>(v.len(), parejo(0.0))
+    let duda = std.Vec.filled<f64>(v.len(), 0.0)
+    for y in 0..v.len() / w { for x in 0..w {
+        let i = y * w + x
+        let p = v[i]
+        let suma: f64 = 0.0
+        let cuenta: f64 = 0.0
+        let extra = parejo(0.0)
+        for yy in margen_video(y, 1)..std.num.min(y + 2, v.len() / w) { for xx in margen_video(x, 1)..std.num.min(x + 2, w) {
+            let j = yy * w + xx
+            if !compatibles_video(p, v[j]) { continue }
+            if i != j { extra = extra.add(picos[j].parte) }
+            if brillo(picos[j].sale) > 0.0 { continue }
+            suma += v[j].ruido
+            cuenta += 1.0
+        } }
+        llega[i] = extra
+        duda[i] = suma / std.f64.max(1.0, cuenta)
+    } }
+    for i in 0..v.len() {
+        let p = v[i]
+        v[i].luz = sin_tinte(p.luz.sub(picos[i].sale), p.tinte)
+        v[i].ruido = duda[i]
+    }
+    llega
+}
+
+/// Diferencia RGB en unidades de la varianza combinada.
+@inline
+fn distancia_video(a: PuntoVideo, b: PuntoVideo) -> f64 {
+    let d = a.luz.sub(b.luz)
+    d.dot(d) / (a.ruido + b.ruido + 0.00000001)
+}
+
+fn parche_video(a: Vec<PuntoVideo>, i: u64, b: Vec<PuntoVideo>, j: u64, w: u64, fuerza: f64) -> f64 {
+    let centro = distancia_video(a[i], b[j])
+    if centro > 9.0 * fuerza * fuerza { return 0.0 }
+    let suma: f64 = 0.0
+    let n: f64 = 0.0
+    for dy in 0..3u64 { for dx in 0..3u64 {
+        if i % w + dx < 1 || i % w + dx > w || j % w + dx < 1 || j % w + dx > w { continue }
+        if i / w + dy < 1 || i / w + dy > a.len() / w || j / w + dy < 1 || j / w + dy > b.len() / w { continue }
+        let u = i + dy * w + dx - w - 1
+        let v = j + dy * w + dx - w - 1
+        if !compatibles_video(a[i], a[u]) || !compatibles_video(b[j], b[v]) { continue }
+        suma += distancia_video(a[u], b[v])
+        n += 1.0
+    } }
+    let costo = std.f64.max(suma / n - 1.0, 0.0) + 0.25 * std.f64.max(centro - 2.0, 0.0)
+    std.f64.exp(-costo / (fuerza * fuerza))
+}
+
+fn espacial_video(v: Vec<PuntoVideo>, i: u64, w: u64, fuerza: f64) -> motor.V3 {
+    let x = i % w
+    let y = i / w
+    let suma = v[i].luz
+    let peso: f64 = 1.0
+    for yy in margen_video(y, 3)..std.num.min(y + 4, v.len() / w) { for xx in margen_video(x, 3)..std.num.min(x + 4, w) {
+        let j = yy * w + xx
+        if i == j || !compatibles_video(v[i], v[j]) { continue }
+        let f = parche_video(v, i, v, j, w, fuerza)
+        suma = suma.add(v[j].luz.mul(f))
+        peso += f
+    } }
+    suma.mul(1.0 / peso)
+}
