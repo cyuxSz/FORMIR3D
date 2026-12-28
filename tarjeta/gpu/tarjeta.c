@@ -213,3 +213,12 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 #else
 #include "sin.inc"
 #endif
+
+// Presupuesto de los cuadros en vuelo. La malla y el dispositivo son comunes.
+uint32_t ft_vuelo(uint64_t puntos) {
+    const char *modo = getenv("FORMIR_SOLAPE");
+    if (!modo || strcmp(modo, "1")) return 0;
+    const uint64_t mib = 1u << 20;
+    if (puntos > (1024 * mib - 32 * mib) / 256 || puntos > 512 * mib / 104) return 1;
+    return 2;
+}
