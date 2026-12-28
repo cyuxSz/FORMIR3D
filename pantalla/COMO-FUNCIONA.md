@@ -118,6 +118,24 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - Para romper una regla a propósito, `--toma abrir --licencia estrellas`, que queda en `licencias`. Las reglas son `fondo`, `sol`,
   `relleno`, `sombras`, `niebla` y `estrellas`.
 
+**Piezas encimadas o en el aire.** `--revisar` compara solas todas las piezas en 13 momentos de la toma: primero sus cajas y luego sus caras.
+Dice cuáles se enciman, cuántos milímetros, en qué segundo y cuánto moverlas; y cuáles no tocan nada que llegue a lo más bajo de la escena.
+Un tornillo en su agujero no choca, porque el agujero es hueco. Dentro de una misma talla las partes encimadas se toman como soldadas.
+
+- `--apoyo Nave=flota` la deja en el aire a propósito, `Clavo=unida:Placa` permite que se encimen esas dos y `automatico` lo quita. En una
+  toma del espacio las piezas empiezan flotando. Flotar no perdona encimarse.
+- `--asentar Libro` separa la pieza lo mínimo, o la acerca a lo más próximo si está en el aire. Nada se mueve sin pedirlo, y se deshace.
+- `--callar A,B` esconde ese aviso y `--atender A,B` lo devuelve; con un solo nombre, el de la pieza en el aire.
+- `--revision apagada` no revisa esa toma. Todo vive en `imagen.<toma>.revision`, con la `holgura` que se perdona (0.3 mm).
+
+**Luz de escena.** `--luz taller --sujeto Hormiga` cambia las luces de la toma por una principal, un relleno enfrente, un borde detrás y una
+para el fondo, según la cámara. Si la escena tiene una lámpara, ella es la principal. Hay `taller`, `estudio`, `noche` y `espacio`, que
+deja un solo sol. Son luces normales: se cambian o se quitan. `--revisar` también dice si algo sale quemado, si hay negros sin detalle o si
+el sujeto se confunde con el fondo; son consejos y no cuentan como falla.
+
+**Por MCP.** `formir-pantalla proyecto.formir --mcp` da una herramienta, `toma`, con estas mismas órdenes para ese proyecto. No filma ni abre
+otros archivos.
+
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
 
