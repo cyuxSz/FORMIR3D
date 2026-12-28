@@ -50,6 +50,26 @@ formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 
 - En el proyecto no se guardan los trozos, solo dónde pegó y cuándo: salen iguales con la misma `semilla`. `entera` quita la rotura.
 - Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos ya no chocan.
 
+- `reparto` dice cuántos chicos hay por cada grande. La roca rota anda entre 2.5 y 3.5; con 0 todos salen parejos.
+
+## Dos motores
+
+`ajustar choque motor=jolt` cambia de motor; todo lo demás es igual. MuJoCo es el de siempre y el más exacto para mecanismos. Jolt va
+mejor con muchos cuerpos y es el único con telas. `simulacion/jolt/armar.sh` lo baja de su repositorio, lo comprueba y lo compila.
+
+## Telas
+
+```sh
+formir-fisica cena.formir 'tela cae Mantel gramos=300' --simular --revisar
+formir-fisica plaza.formir 'tela ondea Bandera sujeta=izquierda viento=9000,1500,0' --simular
+```
+
+- Sirve cualquier pieza delgada y alineada a los ejes: su lado más corto es el grueso. `lado` es lo que mide cada cuadrito.
+- `sujeta` la agarra de una o varias orillas; vacía cae libre. `tiesa` va de seda a cartón y `viento` lleva mm por segundo.
+- Queda guardada punto por punto, treinta veces por segundo. `sintela` la quita.
+- `--revisar` avisa si se mete en algo, si se atraviesa a sí misma o si al final tiembla. `propia=no` la deja
+  doblarse sin tocarse, más rápido. No va con piezas que se rompen en la misma toma.
+
 ## Polvo y chispas
 
 Salen del registro de contactos y se saben en cualquier instante. `restos choque modo=cine polvo=2 chispas=0` los ajusta sin volver a

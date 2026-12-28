@@ -53,9 +53,10 @@ case "$1" in
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
     if [ -f "salida/formir-fisica$EXE" ]; then
-      MOTOR=libmujoco.so; [ "$EXE" ] && MOTOR=mujoco.dll
+      MOTOR=libmujoco.so; OTRO=libjolt.so; [ "$EXE" ] && MOTOR=mujoco.dll && OTRO=jolt.dll
+      set --; [ -f "simulacion/terceros/$OTRO" ] && set -- "simulacion/terceros/$OTRO=$OTRO"
       "$PY" modulos/empacar.py simulacion/modulo.json "$SISTEMA" salida/paquetes "salida/formir-fisica$EXE=formir-fisica$EXE" \
-        "simulacion/terceros/$MOTOR=$MOTOR" simulacion/terceros/LICENSE=LICENSE-MuJoCo simulacion/terceros/LICENSES_THIRD_PARTY.md=LICENSES-MuJoCo.md \
+        "simulacion/terceros/$MOTOR=$MOTOR" "$@" simulacion/terceros/LICENSE=LICENSE-MuJoCo simulacion/terceros/LICENSES_THIRD_PARTY.md=LICENSES-MuJoCo.md \
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
     if [ -f "salida/formir-puente$EXE" ]; then
@@ -74,5 +75,5 @@ case "$1" in
     "$BLOOD" test apps/simulacion/
     letras; EXE="$(case "$BLOOD" in *.exe) echo .exe ;; esac)"
     "$BLOOD" build --release simulacion.main -o "$(ruta "$AQUI")/salida/formir-fisica$EXE"
-    for f in mujoco.dll libmujoco.so; do if [ -f "$AQUI/simulacion/terceros/$f" ]; then cp "$AQUI/simulacion/terceros/$f" "$AQUI/salida/"; fi; done ;;
+    for f in mujoco.dll libmujoco.so jolt.dll libjolt.so; do if [ -f "$AQUI/simulacion/terceros/$f" ]; then cp "$AQUI/simulacion/terceros/$f" "$AQUI/salida/"; fi; done ;;
 esac

@@ -20,6 +20,8 @@ fn Solido.clone_solido(s: Solido) -> Solido {
 
 pub struct Mundo {
     escena: Scene
+    /// Si no es 0, el mundo es de Jolt y sus cuerpos llevan los números de `Solido`.
+    jolt: u64 = 0
     ids: Vec<i32> = []
     /// Qué cuerpo es cada uno del motor, y cada malla con huecos.
     quien: std.Map<i32, u32>
@@ -40,8 +42,9 @@ priv fn numeros(v: Vec<motor.V3>) -> str {
     join(out, " ")
 }
 
-/// Abre la escena en MuJoCo. `dt` va en segundos y la gravedad, en m/s².
-pub fn Mundo.abrir(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64) -> Mundo needs { Puente } fails { SimError } {
+/// `dt` va en segundos y la gravedad, en m/s². `con` es el motor: ya tiene que estar abierto.
+pub fn Mundo.abrir(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64, con: str = "mujoco") -> Mundo needs { Puente } fails { SimError } {
+    if con == "jolt" { return en_jolt(solidos, gravedad, dt)? }
     let mallas: Vec<str> = []
     let cuerpos: Vec<str> = []
     let extra: Vec<str> = []
@@ -78,31 +81,117 @@ pub fn Mundo.abrir(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64) -> Mundo n
     m
 }
 
-pub fn Mundo.cerrar(m: Mundo) needs { Puente } { m.escena.close() }
+priv fn juntos(v: Vec<motor.V3>, mut out: Vec<f64>) { for p in v { out.push(p.x); out.push(p.y); out.push(p.z) } }
 
-pub fn Mundo.paso(m: Mundo) needs { Puente } fails { SimError } { m.escena.step(1u32)? }
+fn trece(e: fisica.Estado) -> [f64; 13] { [e.p.x, e.p.y, e.p.z, e.q.w, e.q.x, e.q.y, e.q.z, e.v.x, e.v.y, e.v.z, e.w.x, e.w.y, e.w.z] }
+
+priv fn en_jolt(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64) -> Mundo needs { Puente } fails { SimError } {
+    let g: [f64; 3] = [gravedad.x, gravedad.y, gravedad.z]
+    let m = Mundo { escena: Scene { h: 0 }, jolt: Puente.j_abrir(solidos.len().to_u32() + 64u32, g, dt), quien: std.Map.new<i32, u32>() }
+    if m.jolt == 0 { fail SimError.Scene("no se pudo abrir Jolt") }
+    for i in 0..solidos.len() {
+        let s = solidos[i]
+        let puntos: Vec<f64> = []
+        let id: i32 = -1i32
+        if s.hueca is .Some(h) {
+            let caras: Vec<u32> = []
+            h.triangles(mut caras)
+            for p in h.pts { puntos.push(p.x * 0.001); puntos.push(p.y * 0.001); puntos.push(p.z * 0.001) }
+            id = Puente.j_hueca(m.jolt, puntos.view_of(), caras.view_of(), s.roce, s.rebote)
+        } else {
+            let cuantos: Vec<u32> = []
+            for q in s.partes { cuantos.push(q.len().to_u32()); juntos(q, mut puntos) }
+            id = Puente.j_cuerpo(m.jolt, cuantos.view_of(), puntos.view_of(), trece(s.empieza), if s.fijo { 0.0 } else { s.masa.kg }, s.masa.inercia, s.roce, s.rebote)
+        }
+        if id < 0i32 { m.cerrar(); fail SimError.Scene("«${s.nombre}» no tiene una forma que sirva para chocar") }
+        m.ids.push(id)
+        m.quien.insert(id, i.to_u32())
+        if !s.fijo { m.poner(i, s.empieza) }
+    }
+    m
+}
+
+pub fn Mundo.cerrar(m: Mundo) needs { Puente } { if m.jolt != 0 { Puente.j_cerrar(m.jolt) } else { m.escena.close() } }
+
+pub fn Mundo.paso(m: Mundo) needs { Puente } fails { SimError } {
+    if m.jolt == 0 { return m.escena.step(1u32)? }
+    if Puente.j_paso(m.jolt) != 0i32 { fail SimError.Unstable }
+}
 
 pub fn Mundo.estado(m: Mundo, i: u64) -> Option<fisica.Estado> needs { Puente } {
     let v: [f64; 13] = [0.0; 13]
-    if !m.escena.estado(m.ids[i], mut v) { return .None }
+    if m.jolt != 0 { if Puente.j_estado(m.jolt, m.ids[i], mut v) == 0i32 { return .None } } else if !m.escena.estado(m.ids[i], mut v) { return .None }
     let q = fisica.Giro { w: v[3], x: v[4], y: v[5], z: v[6] }.unidad()
-    .Some(fisica.Estado { p: motor.v3(v[0], v[1], v[2]), q, v: motor.v3(v[7], v[8], v[9]), w: q.gira(motor.v3(v[10], v[11], v[12])) })
+    .Some(fisica.Estado { p: motor.v3(v[0], v[1], v[2]), q, v: motor.v3(v[7], v[8], v[9]), w: if m.jolt != 0 { motor.v3(v[10], v[11], v[12]) } else { q.gira(motor.v3(v[10], v[11], v[12])) } })
 }
 
 pub fn Mundo.poner(m: Mundo, i: u64, e: fisica.Estado) needs { Puente } {
+    if m.jolt != 0 { Puente.j_poner(m.jolt, m.ids[i], trece(e)); return }
     let w = e.q.inverso().gira(e.w)
     let v: [f64; 13] = [e.p.x, e.p.y, e.p.z, e.q.w, e.q.x, e.q.y, e.q.z, e.v.x, e.v.y, e.v.z, w.x, w.y, w.z]
     m.escena.poner(m.ids[i], v)
 }
 
+/// Pone una tela y dice su número. Solo Jolt sabe de telas.
+fn Mundo.tela(m: Mundo, t: fisica.Tela, r: fisica.Rejilla) -> i32 needs { Puente } fails { SimError } {
+    if m.jolt == 0 { fail SimError.Scene("las telas piden jolt") }
+    let puntos: Vec<f64> = []
+    let caras = fisica.cuadricula(r.ancho, r.alto)
+    for p in r.puntos { puntos.push(p.x * 0.001); puntos.push(p.y * 0.001); puntos.push(p.z * 0.001) }
+    // Entre la seda y el cartón hay un millón de veces: se recorre por potencias.
+    let dobla = if t.tiesa >= 1.0 { 0.0 } else { std.f64.pow(10.0, (1.0 - t.tiesa) * 6.0) }
+    let cede = if t.estira <= 0.0 { 0.0 } else { 0.0000001 * std.f64.pow(10.0, t.estira * 4.0) }
+    let id = Puente.j_tela(m.jolt, puntos.view_of(), caras.view_of(), r.sujetos.view_of(), r.kg, cede, dobla, t.roce, t.freno, std.f64.max(r.grueso * 0.0005, 0.002), 2u32, if t.propia { 1u32 } else { 0u32 })
+    if id < 0i32 { fail SimError.Scene("la tela «${t.pieza}» no se pudo armar") }
+    id
+}
+
+/// Los puntos de la tela, en mm.
+fn Mundo.puntos(m: Mundo, id: i32, cuantos: u64) -> Vec<motor.V3> needs { Puente } {
+    let v = std.Vec.filled<f64>(cuantos * 3, 0.0)
+    let _ = Puente.j_puntos(m.jolt, id, mut v.view_of_mut())
+    let out: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(cuantos)
+    for i in 0..cuantos { out.push(motor.v3(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]).mul(1000.0)) }
+    out
+}
+
+/// Lo que toca una tela, como un contacto más: cada uno trae a qué velocidad llegó la parte que pegó. `yo` es su número en el registro.
+fn Mundo.roces(m: Mundo, id: i32, yo: u32, mut out: Vec<fisica.Toque>) -> motor.V3 needs { Puente } {
+    let g: [f64; 176] = [0.0; 176]
+    let n = Puente.j_roces(m.jolt, id, mut g).to_u64()
+    let (lleva, f) = (motor.v3(0.0, 0.0, 0.0), 0.0f64)
+    for k in 0..n {
+        let j = k * 11
+        let .Some(b) = m.quien.lookup(g[j].to_i32()) else { continue }
+        out.push(fisica.Toque { a: yo, b, punto: motor.v3(g[j + 1], g[j + 2], g[j + 3]), normal: motor.v3(g[j + 4], g[j + 5], g[j + 6]), fuerza: g[j + 7] })
+        lleva = lleva.add(motor.v3(g[j + 8], g[j + 9], g[j + 10]).mul(g[j + 7]))
+        f += g[j + 7]
+    }
+    if f > 0.0 { lleva.mul(1.0 / f) } else { lleva }
+}
+
+fn Mundo.cruces(m: Mundo, id: i32) -> i32 needs { Puente } { Puente.j_cruces(m.jolt, id) }
+
+fn Mundo.sopla(m: Mundo, id: i32, v: motor.V3) needs { Puente } { let w: [f64; 3] = [v.x, v.y, v.z]; Puente.j_viento(m.jolt, id, w, 1.2) }
+
+/// Lo más adentro que quedó de algo, en mm, y de qué cuerpo.
+fn Mundo.hondo(m: Mundo, id: i32) -> (f64, Option<u64>) needs { Puente } {
+    let cual: i32 = -1i32
+    let d = Puente.j_hondo(m.jolt, id, mut cual)
+    for i in 0..m.ids.len() { if m.ids[i] == cual { return (d * 1000.0, .Some(i)) } }
+    (d * 1000.0, .None)
+}
+
+priv fn Mundo.leer_toques(mut m: Mundo) -> u64 needs { Puente } { (if m.jolt != 0 { Puente.j_toques(m.jolt, mut m.guarda.view_of_mut()) } else { m.escena.toques(mut m.guarda.view_of_mut()) }).to_u64() }
+
 /// Lo que se tocó en el último paso.
 pub fn Mundo.toques(mut m: Mundo, mut out: Vec<fisica.Toque>) needs { Puente } {
     out.clear()
     if m.guarda.len() == 0 { m.guarda = std.Vec.filled<f64>(2560, 0.0) }
-    let n = m.escena.toques(mut m.guarda.view_of_mut()).to_u64()
+    let n = m.leer_toques()
     if n * 10 > m.guarda.len() {
         m.guarda = std.Vec.filled<f64>(n * 15, 0.0)
-        let _ = m.escena.toques(mut m.guarda.view_of_mut())
+        let _ = m.leer_toques()
     }
     for k in 0..n {
         let j = k * 10
