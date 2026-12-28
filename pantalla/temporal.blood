@@ -28,6 +28,8 @@ fn proyectar_video(p: PuntoVideo, x: u64, y: u64, a: PoseVideo, b: PoseVideo, w:
     let d = b.camara
     let escala = c.pendiente() / cy
     let rayo = c.frente().add(c.derecha.mul((x.to_f64() + 0.5 - cx) * escala)).add(c.arriba().mul((cy - y.to_f64() - 0.5) * escala)).unit()
+    let ajuste_x: f64 = 0.0
+    let ajuste_y: f64 = 0.0
     let rumbo = rayo
     let normal = rayo.mul(-1.0)
     let inv: f64 = 0.0
@@ -36,11 +38,19 @@ fn proyectar_video(p: PuntoVideo, x: u64, y: u64, a: PoseVideo, b: PoseVideo, w:
         let m = a.marcos[p.pieza - 1]
         let n = b.marcos[p.pieza - 1]
         normal = n.gira(m.vuelve(p.normal))
-        let punto = trasladar_video(c.desde.add(rayo.mul(1.0 / p.inv)), m, n)
+        let origen = c.desde.add(rayo.mul(1.0 / p.inv))
+        let punto = trasladar_video(origen, m, n)
         rumbo = punto.sub(d.desde)
         if p.reflejada > 0 {
             if p.reflejada > a.marcos.len() || p.reflejada > b.marcos.len() { return fuera }
             let k = p.reflejada - 1
+            // El primer rayo tiene un desplazamiento subpíxel. Se usa el cambio de proyección.
+            let antes = p.normal.unit()
+            let inicial = p.objeto.sub(antes.mul(2.0 * p.objeto.sub(origen).dot(antes))).sub(c.desde)
+            let fondo = inicial.dot(c.frente())
+            if fondo <= 0.0 { return fuera }
+            ajuste_x = x.to_f64() + 0.5 - cx - inicial.dot(c.derecha) / (escala * fondo)
+            ajuste_y = y.to_f64() + 0.5 - cy + inicial.dot(c.arriba()) / (escala * fondo)
             let objeto = trasladar_video(p.objeto, a.marcos[k], b.marcos[k])
             let cara = normal.unit()
             let imagen = objeto.sub(cara.mul(2.0 * objeto.sub(punto).dot(cara)))
@@ -56,8 +66,8 @@ fn proyectar_video(p: PuntoVideo, x: u64, y: u64, a: PoseVideo, b: PoseVideo, w:
     let z = rumbo.dot(d.frente())
     if z <= 0.0 { return fuera }
     let f = cy / (z * d.pendiente())
-    let px = cx + rumbo.dot(d.derecha) * f
-    let py = cy - rumbo.dot(d.arriba()) * f
+    let px = cx + ajuste_x + rumbo.dot(d.derecha) * f
+    let py = cy + ajuste_y - rumbo.dot(d.arriba()) * f
     if px < 0.0 || px >= w.to_f64() || py < 0.0 || py >= h.to_f64() { return fuera }
     DestinoVideo { x: px.to_u64(), y: py.to_u64(), normal, inv }
 }
@@ -65,8 +75,8 @@ fn proyectar_video(p: PuntoVideo, x: u64, y: u64, a: PoseVideo, b: PoseVideo, w:
 struct FranjaVideo { inicio: u64, puntos: Vec<PuntoVideo>, extra: Vec<motor.V3> }
 
 /// Dos radios de nueve cubren la salida y llegada de los picos. El reparto adaptativo propaga dos por ronda.
-priv fn Plato.franja_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, desde: u64, hasta: u64, mut capas: Capas) -> FranjaVideo needs { std.tasks.Tasks } {
-    let margen: u64 = 18
+priv fn Plato.franja_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, desde: u64, hasta: u64, central: bool, mut capas: Capas) -> FranjaVideo needs { std.tasks.Tasks } {
+    let margen: u64 = if central { 18 } else { 16 }
     if s.imagen.ruido > 0.0 {
         let van = s.imagen.minimo
         while van < s.imagen.muestras { margen += 2; van *= 2 }
@@ -84,7 +94,7 @@ priv fn Plato.franja_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h
             for k in 0..base { capas.datos.push(v[i * paso + k]) }
         }
     }
-    let extra = preparar_video(mut puntos, w)
+    let extra = preparar_video(mut puntos, w, central)
     FranjaVideo { inicio, puntos, extra }
 }
 
@@ -112,6 +122,7 @@ priv fn Plato.vecina_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h
     let fuerza = s.imagen.limpiar
     let inicio = (desde - a.inicio) * w
     let destinos = std.Vec.with_capacity<DestinoVideo>(medias.len())
+    let usadas = std.Vec.filled<bool>(h, false)
     let menor = h
     let mayor: u64 = 0
     for k in 0..medias.len() {
@@ -119,15 +130,18 @@ priv fn Plato.vecina_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h
         let d = proyectar_video(p, k % w, desde + k / w, pose, otra, w, h)
         destinos.push(d)
         if d.y < h && mezcla_video(p, fuerza) > 0.0 {
+            usadas[d.y] = true
             menor = std.num.min(menor, d.y)
             mayor = std.num.max(mayor, d.y + 1)
         }
     }
     // El movimiento puede llevar a filas alejadas. Solo se mantiene una franja vecina.
     while menor < mayor {
+        if !usadas[menor] { menor += 1; continue }
         let fin = std.num.min(menor + FILAS_VIDEO, mayor)
+        while !usadas[fin - 1] { fin -= 1 }
         let vacias = Capas {}
-        let b = s.franja_video(t, segundo, w, h, menor, fin, mut vacias)
+        let b = s.franja_video(t, segundo, w, h, menor, fin, false, mut vacias)
         std.tasks.par_for_chunks_mut<MediaVideo>(mut medias.view_of_mut(), w, |y: u64, mut fila: [MediaVideo]| -> () {
             for x in 0..w {
                 let k = y * w + x
@@ -164,7 +178,7 @@ fn Plato.video(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w: u64, h: u64, m
     let desde: u64 = 0
     while desde < h {
         let hasta = std.num.min(desde + FILAS_VIDEO, h)
-        let a = s.franja_video(t, segundo, w, h, desde, hasta, mut capas)
+        let a = s.franja_video(t, segundo, w, h, desde, hasta, true, mut capas)
         let inicio = (desde - a.inicio) * w
         let cero = MediaVideo { centro: parejo(0.0), suma: parejo(0.0), peso: 1.0 }
         let medias = std.Vec.filled<MediaVideo>((hasta - desde) * w, cero)
