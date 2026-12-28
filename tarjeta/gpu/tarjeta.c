@@ -6,6 +6,9 @@
 #include <string.h>
 #include <time.h>
 #include "abrir.h"
+#if HAY_TARJETA || defined(_WIN32)
+static bool en_vuelo;
+#endif
 #if HAY_TARJETA
 
 #define TEXTO(...) #__VA_ARGS__
@@ -205,11 +208,14 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 }
 
 #include "wgpu.inc"
+#include "vuelo.inc"
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "d3d12.inc"
 #include "dxr.inc"
+#include "vuelo.inc"
 #include "luz.inc"
 #else
 #include "sin.inc"
+#include "vuelo.inc"
 #endif

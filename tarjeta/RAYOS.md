@@ -7,7 +7,37 @@ FORMIR_RAYOS=mano ./salida/formir-pantalla.exe tarjeta/medir.formir --toma medir
 FORMIR_RAYOS=tarjeta ./salida/formir-pantalla.exe tarjeta/medir.formir --toma medir salida/tarjeta --tarjeta --cps 10 --cuadro 0-3 --tamano 640x360 --muestras 8
 ```
 
-El interruptor se lee al abrir. Sin él se usa la unidad de rayos si la tarjeta la tiene; `mano` la apaga. Comprueba `rayos` en las notas. Si falta soporte o memoria para la unidad, se mantiene el programa a mano hasta cerrar. En Linux el recorrido siempre es `mano`.
+El interruptor se lee al abrir. Sin él se usa la unidad de rayos si la tarjeta la tiene; `mano` la apaga. Comprueba `rayos` en las notas. Si falta soporte para la unidad, se mantiene el programa a mano hasta cerrar. Ante falta de memoria durante la serie con solape se detiene la toma. En Linux el recorrido siempre es `mano`.
+
+## Solape entre cuadros
+
+Con `--tarjeta`, las tomas compatibles sin capas aprovechan dos hilos o más para trazar el cuadro siguiente durante el revelado y guardado del anterior. El resultado siguiente permanece en la tarjeta hasta que el escritor termina. Hay una sola descarga en RAM. La pose preparada se consume incluso si cambia el número de plazas.
+
+- `FORMIR_SOLAPE=0` elige el recorrido anterior. Sin la variable se decide en cada cuadro. `FORMIR_SOLAPE=1` también respeta los límites.
+- `FORMIR_SOLAPE_RAM_MIB` permite bajar el presupuesto de imagen para admitir dos cuadros. Su máximo es 1024 MiB. Con 0 se prueba una plaza con los mismos controles de parada y tiempos.
+- La toma se detiene ante un error de envío, una cancelación o una lectura de 79 °C o más. La lectura requiere NVML y usa el dispositivo 0. Los PNG se publican en orden mediante escritura atómica. Para continuar, usa el primer número que falta, por ejemplo `--cuadro 3-9`.
+
+Para dos plazas se presupuestan 212 bytes por píxel en RAM más 32 MiB. Se cuentan 52 de descarga, 52 de lectura del controlador, 76 de guía, pasadas y RGBA, y 32 para temporales. En video se permiten hasta 512 MiB para suma y lectura a 104 bytes por píxel. Son presupuestos de imagen. La escena, las estructuras de rayos y el controlador también consumen memoria.
+
+Para solapar se dejan libres 1280 MiB más 128 MiB de margen para cambios de escena, además de las reservas pendientes. Una plaza suelta las pasadas antes del siguiente trazado cuando falta espacio. Si tampoco se pueden mantener 256 MiB de margen con una plaza, la toma se detiene. Windows consulta la RAM física y el límite de compromiso. Linux usa `MemAvailable` cuando está disponible. En Windows también se comprueba el presupuesto local de DXGI durante los envíos.
+
+Cada línea `solape: cuadro=` de las notas incluye tiempos en microsegundos.
+
+| Campo | Qué mide |
+| --- | --- |
+| `plazas` | 2 si se adelanta el siguiente cuadro durante el revelado de este. En el último siempre vale 1. |
+| `trazar_us` | Suma de los envíos de trazado hasta la valla, sin armado ni enfriamiento. Es tiempo observado desde el procesador. |
+| `espera_tarjeta_us` | Desde la descarga anterior hasta empezar la exposición y desde el final de esta hasta poder descargar. El primer cuadro empieza con espera cero. |
+| `espera_procesador_us` | Desde terminar el PNG anterior hasta recibir la descarga actual. En el primero incluye la exposición inicial. |
+| `ciclo_us` | Entre dos descargas completas. El primero se cuenta desde el inicio de la exposición. |
+| `procesador_us`, `png_us` | Limpieza y revelado del cuadro, luego codificación y publicación. |
+| `simultaneos` | Envíos de este cuadro que coincidieron con el trabajo del procesador sobre el anterior. |
+
+Los tiempos se superponen. Para medir la espera de tarjeta entre cuadros, divide la suma de `espera_tarjeta_us` entre la de `ciclo_us` excluyendo el primer cuadro. Las notas se imprimen al terminar la toma.
+
+Desde la raíz con el ejecutable ya construido, `python tarjeta/solape.py probar` exige una tarjeta, dos hilos, memoria suficiente y una consola que permita enviar Ctrl+C o Ctrl+Break. Comprueba trabajo simultáneo, una plaza, orden, error de escritura, cancelación y continuación contra los PNG del recorrido apagado. `python tarjeta/solape.py medir` compara cuatro cuadros a 1080p y 176 muestras con arranque. Admite `--proyecto`, `--toma`, `--cps`, `--cuadros`, `--tamano`, `--muestras` y `--exe`. Cada ejecución guarda sus registros e imágenes en una carpeta nueva bajo `salida/`.
+
+## Construcciones
 
 `construcciones` cuenta desde que se abrió la tarjeta e incluye la primera malla. Los cambios de varios trozos se juntan antes de trazar. En esta toma la pieza empieza a moverse después del segundo 0,2. Con la unidad activa se esperan 1, 1, 1 y 2 construcciones. La conversión a vértices y la comparación con la copia anterior entran en `armar_y_subir`. `armar_us` mide por cuadro las reservas, la copia y la construcción de ambas estructuras hasta la valla. Se excluye de `trazar`.
 

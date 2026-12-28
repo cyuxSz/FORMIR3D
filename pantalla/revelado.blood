@@ -11,10 +11,26 @@ const GUIA: u64 = 10
 /// Trabaja sobre la luz sin el color de la pieza: así la textura no se borra. Lo desenfocado no tiene textura que cuidar y ahí se
 /// quita el grano de todo. Un punto en la orilla mezcla dos superficies: al final se rehace con las de sus lados. `borroso` es cuántos puntos mide la mancha de algo muy lejano. Devuelve tres números por punto.
 fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let b = Laboratorio {}
+    limpiar_en(suma, ancho, alto, n, fuerza, borroso, mut b, false)
+    std.mem.take<Vec<f32>>(mut b.luz)
+}
+
+// La guía y las dos pasadas se sobrescriben por completo, incluso en los bordes.
+struct Laboratorio {
+    guia: Vec<f32> = [], escribe: Vec<f32> = []
+    luz: Vec<f32> = [], bytes: Vec<u8> = []
+}
+
+priv fn espacio(mut v: Vec<f32>, cantidad: u64) -> Vec<f32> {
+    if v.len() == cantidad { return std.mem.take<Vec<f32>>(mut v) }
+    std.Vec.filled<f32>(cantidad, 0.0f32)
+}
+
+fn limpiar_en(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64, mut b: Laboratorio, reusar: bool) needs { std.tasks.Tasks } {
     let total = ancho * alto
-    // Luz y cuánto se puede equivocar.
-    let a = std.Vec.filled<f32>(total * 4, 0.0f32)
-    let guia = std.Vec.filled<f32>(total * GUIA, 0.0f32)
+    let a = espacio(mut b.luz, total * 4)
+    let guia = espacio(mut b.guia, total * GUIA)
     for i in 0..total {
         let k = i * CAMPOS
         let cerca = std.f64.max(suma[k + 9].to_f64() / n, 1.0e-6)
@@ -43,18 +59,31 @@ fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: 
     if fuerza > 0.0 {
         for vuelta in 0..5u64 {
             let paso = 1u64 << vuelta
-            let escribe = std.Vec.filled<f32>(total * 4, 0.0f32)
+            let escribe = espacio(mut b.escribe, total * 4)
             std.tasks.par_for_chunks_mut<f32>(mut escribe.view_of_mut(), ancho * 4, |y: u64, mut out: [f32]| -> () {
                 for x in 0..ancho { vecinos_de(a, guia, x, y, ancho, alto, paso, fuerza, mut out) }
             })
-            a = move escribe
+            if reusar { std.mem.swap<Vec<f32>>(mut a, mut escribe); b.escribe = move escribe }
+            else { a = move escribe }
         }
     }
-    let out = std.Vec.filled<f32>(total * 3, 0.0f32)
+    // Las dos pasadas de cuatro canales ya tienen espacio para las dos copias RGB.
+    // Sin filtro, compactar hacia delante nunca pisa un punto aún sin leer.
+    if reusar && fuerza <= 0.0 {
+        for i in 0..total { for c in 0..3u64 { a[i * 3 + c] = a[i * 4 + c] * guia[i * GUIA + c] } }
+        b.guia = move guia
+        b.luz = move a
+        return
+    }
+    let out = if reusar { std.mem.take<Vec<f32>>(mut b.escribe) } else { std.Vec.filled<f32>(total * 3, 0.0f32) }
     for i in 0..total { for c in 0..3u64 { out[i * 3 + c] = a[i * 4 + c] * guia[i * GUIA + c] } }
-    if fuerza <= 0.0 { return out }
-    let lista = std.Vec.filled<f32>(total * 3, 0.0f32)
+    if fuerza <= 0.0 {
+        b.luz = move out
+        return
+    }
+    let lista = if reusar { std.mem.take<Vec<f32>>(mut a) } else { std.Vec.filled<f32>(total * 3, 0.0f32) }
     std.tasks.par_for_chunks_mut<f32>(mut lista.view_of_mut(), ancho * 3, |y: u64, mut fila: [f32]| -> () {
+        if y >= alto { return }
         for x in 0..ancho {
             let c = orilla_en(out, guia, suma, n, x, y, ancho, alto)
             fila[x * 3] = c.x.to_f32()
@@ -62,7 +91,8 @@ fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: 
             fila[x * 3 + 2] = c.z.to_f32()
         }
     })
-    lista
+    if reusar { b.guia = move guia; b.escribe = move out }
+    b.luz = move lista
 }
 
 /// Cuánto varía la luz de un punto entre sus muestras, como parte de ella misma: vale igual con cualquier color de pieza y de lámpara.
@@ -243,7 +273,7 @@ fn Capa3.en(c: Capa3, u: f64, v: f64, k: u64) -> f64 {
 
 /// Lo que se derrama de las luces fuertes: la suma de copias cada vez más chicas, que son cada vez más borrosas.
 fn derramar(luz: Vec<f32>, ancho: u64, alto: u64, umbral: f64) -> Capa3 {
-    let base = Capa3 { w: ancho, h: alto, v: std.Vec.filled<f32>(luz.len(), 0.0f32) }
+    let base = Capa3 { w: ancho, h: alto, v: std.Vec.filled<f32>(ancho * alto * 3, 0.0f32) }
     for i in 0..ancho * alto {
         let c = motor.v3(luz[i * 3].to_f64(), luz[i * 3 + 1].to_f64(), luz[i * 3 + 2].to_f64())
         let l = brillo(c)
@@ -289,10 +319,17 @@ priv fn tinte(s: str) -> motor.V3 {
 }
 
 fn revelar(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let bytes: Vec<u8> = []
+    revelar_en(mut luz, m, ancho, alto, semilla, mut bytes)
+    bytes
+}
+
+fn revelar_en(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64, mut bytes: Vec<u8>) needs { std.tasks.Tasks } {
     if m.resplandor.fuerza > 0.0 {
         let halo = derramar(luz, ancho, alto, m.resplandor.umbral)
         let f = m.resplandor.fuerza
         std.tasks.par_for_chunks_mut<f32>(mut luz.view_of_mut(), ancho * 3, |y: u64, mut out: [f32]| -> () {
+            if y >= alto { return }
             for x in 0..ancho { for k in 0..3u64 {
                 out[x * 3 + k] += (halo.en((x.to_f64() + 0.5) / ancho.to_f64(), (y.to_f64() + 0.5) / alto.to_f64(), k) * f).to_f32()
             } }
@@ -304,7 +341,7 @@ fn revelar(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64) ->
     let oscuro = tinte(t.sombras)
     let claro = tinte(t.luces)
     let tabla = tabla_bytes()
-    let bytes = std.Vec.filled<u8>(ancho * alto * 4, 255u8)
+    if bytes.len() != ancho * alto * 4 { bytes = std.Vec.filled<u8>(ancho * alto * 4, 255u8) }
     std.tasks.par_for_chunks_mut<u8>(mut bytes.view_of_mut(), ancho * 4, |y: u64, mut out: [u8]| -> () {
         for x in 0..ancho {
             let i = (y * ancho + x) * 3
@@ -329,5 +366,4 @@ fn revelar(mut luz: Vec<f32>, m: Imagen, ancho: u64, alto: u64, semilla: u64) ->
             }
         }
     })
-    bytes
 }
