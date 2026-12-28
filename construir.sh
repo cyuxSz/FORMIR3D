@@ -39,7 +39,9 @@ case "$1" in
   revisar) "$BLOOD" check --all-errors apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/fisica/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
   probar)
     cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
-    "$BLOOD" test apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/fisica/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
+    # PAQUETES prueba solo esos; sin él, todos.
+    set --; for p in ${PAQUETES:-motor trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto pantalla puente}; do set -- "$@" "apps/$p/"; done
+    "$BLOOD" test "$@" ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   pantalla) letras; "$BLOOD" build --release pantalla.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
