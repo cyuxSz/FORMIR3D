@@ -127,19 +127,34 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
     }
     case 4u, 5u: {
       let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
-      let grano = nubes(q * 0.35, 4u, s);
+      let pn = vec3f(a, b, 0.0);
+      let grano = nubes(pn * 0.35, 4u, s);
       if (m.clase == 5u) {
         let alto = e * 0.32;
         let fila = entera(b / alto);
         let x = a + select(e * 0.5, 0.0, floor(fila * 0.5) * 2.0 == fila) + ruido(vec3f(a * 0.05, b * 0.05, 3.0), s + 8u) * e * 0.012;
         let y = b + ruido(vec3f(a * 0.05, b * 0.05, 7.0), s + 9u) * e * 0.012;
-        let r = dado(entera(x / e), fila, 2.0, s + 2u);
-        let junta = 1.0 - escalar(e * 0.018, e * 0.045, min(orilla(x, e), orilla(y, alto)) + grano * e * 0.012);
-        t.color = mix(t.color * ((0.66 + 0.55 * r) * (1.0 + 0.45 * grano)), m.otro * (1.0 + 0.3 * grano), junta);
-        t.alto = e * (0.022 * grano - 0.05 * junta + 0.012 * r);
+        let cual = entera(x / e);
+        let r = dado(cual, fila, 2.0, s + 2u); let r2 = dado(cual, fila, 4.0, s + 2u);
+        let dx = orilla(x, e); let dy = orilla(y, alto); let vuelta = e * 0.06;
+        var cerca = min(dx, dy);
+        if (dx < vuelta && dy < vuelta) { cerca = vuelta - sqrt((vuelta - dx) * (vuelta - dx) + (vuelta - dy) * (vuelta - dy)); }
+        let mordida = escalar(0.1, 0.55, ruido(pn * (7.0 / e), s + 10u)) * (0.3 + m.desgaste) * e * 0.045;
+        let borde = cerca - mordida + grano * e * 0.014;
+        let junta = 1.0 - escalar(e * 0.016, e * 0.034, borde);
+        let lomo = escalar(e * 0.03, e * 0.085, borde);
+        let poro = escalar(0.4, 0.75, ruido(pn * 0.8, s + 11u)) * escalar(-0.2, 0.3, ruido(pn * 0.12, s + 16u));
+        let ladeo = (dado(cual, fila, 5.0, s + 2u) - 0.5) * (x / e - cual - 0.5) + (dado(cual, fila, 6.0, s + 2u) - 0.5) * (y / alto - floor(y / alto) - 0.5);
+        let cuerpo = 0.02 * grano + 0.045 * (r - 0.5) + 0.035 * ladeo - 0.022 * (1.0 - lomo) - 0.016 * poro;
+        t.alto = e * mix(cuerpo, 0.012 * grano - 0.085, junta);
+        if (!solo) {
+          let barro = t.color * vec3f(1.0 + 0.16 * (r2 - 0.5), 1.0, 1.0 - 0.3 * (r2 - 0.5)) * ((0.64 + 0.55 * r) * (1.0 + 0.4 * grano) * (1.0 - 0.45 * escalar(0.8, 0.9, r2)) * (1.0 - 0.35 * poro) * (1.0 + 0.15 * (1.0 - lomo)));
+          let sal = escalar(0.12, 0.5, nubes(pn * (2.2 / e), 3u, s + 15u)) * m.desgaste * 0.3;
+          t.color = mix(mix(barro, m.otro, sal), m.otro * (0.9 + 0.35 * grano), junta);
+        }
       } else {
-        let onda = nubes(q * (1.6 / e), 4u, s + 5u);
-        let falta = escalar(0.16, 0.2, nubes(q * (2.7 / e), 5u, s + 12u) - 0.24 * (1.0 - m.desgaste)) * escalar(0.0, 0.05, m.desgaste);
+        let onda = nubes(pn * (1.6 / e), 4u, s + 5u);
+        let falta = escalar(0.16, 0.2, nubes(pn * (2.7 / e), 5u, s + 12u) - 0.24 * (1.0 - m.desgaste)) * escalar(0.0, 0.05, m.desgaste);
         t.color = mix(t.color * (1.0 + 0.1 * grano + 0.16 * onda), m.otro, falta);
         t.alto = 0.45 * grano + 0.8 * onda - 0.9 * falta;
       }
@@ -159,6 +174,26 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
         linea = max(linea, 0.22 * max(renglon(orilla(a, e * 0.1), g1 * 0.5), renglon(orilla(b, e * 0.1), g1 * 0.5)));
         t.color = mix(t.color * (1.0 + 0.3 * doblez), m.otro, linea);
       }
+    }
+    case 10u: {
+      let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y; let hilo = e * 0.02;
+      let cruce = sin(a * 6.283185307 / hilo) * sin(b * 6.283185307 / hilo);
+      let grueso = ruido(vec3f(a * 0.4 / hilo, b * 0.05 / hilo, 1.0), s) + ruido(vec3f(a * 0.05 / hilo, b * 0.4 / hilo, 2.0), s + 1u);
+      t.alto = hilo * (0.16 * cruce + 0.1 * grueso);
+      if (!solo) {
+        let usado = nubes(q * (5.0 / e), 4u, s + 2u);
+        let gasto = escalar(0.15, 0.8, canto * 1.2 + usado * 0.9) * m.desgaste;
+        t.color = mix(t.color * ((0.86 + 0.14 * cruce) * (1.0 + 0.1 * grueso) * (1.0 + 0.3 * usado)), m.otro, 0.7 * gasto);
+        t.aspereza = clamp(t.aspereza + 0.12 * usado + 0.1 * gasto, 0.3, 1.0);
+      }
+    }
+    case 11u: {
+      let hoja = e * 0.012;
+      let corre_hoja = ruido(vec3f(v * 1.5 / e, w * 1.5 / e, 3.0), s) * hoja * 1.5;
+      let r = dado(entera((u + corre_hoja) / hoja), 1.0, 1.0, s + 1u);
+      let grupo = ruido(vec3f((u + corre_hoja) * 0.18 / hoja, v * 0.6 / e, w * 0.6 / e), s + 2u);
+      t.alto = hoja * (0.5 * r + 0.8 * grupo);
+      if (!solo) { t.color = mix(t.color * ((0.74 + 0.3 * r) * (1.0 + 0.12 * grupo)), m.otro, escalar(-0.1, 0.5, nubes(q * (3.0 / e), 4u, s + 3u)) * m.desgaste * 0.6); }
     }
     default: { return t; }
   }

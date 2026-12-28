@@ -5,6 +5,16 @@ static const uint64_t MIDE[LISTAS] = {64, 48, 48, 112, 80, 64, 32};
 #define AJUSTES 192u
 // Lo que dura un envío, para no congelar la tarjeta.
 #define ENVIO_US 80000u
+// Desde aquí se descansa entre envíos.
+#define SIN_PAUSA_US 10000000u
+static uint64_t trabajo;
+static void dormir_us(uint64_t us) {
+#ifdef _WIN32
+    Sleep((DWORD)(us / 1000));
+#else
+    struct timespec t = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000}; nanosleep(&t, NULL);
+#endif
+}
 
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
@@ -73,6 +83,9 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         if (otro > L.por_envio * 3) otro = L.por_envio * 3;
         L.por_envio = otro < 4096 ? 4096 : otro;
         L.envios++;
+        // En una toma larga descansa un poco entre envíos: así la tarjeta no se calienta de más.
+        trabajo += us;
+        if (trabajo > SIN_PAUSA_US) dormir_us(us / 6);
         fila += filas;
         if (fila >= alto) { fila = 0; k += muestras; }
     }
