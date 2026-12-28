@@ -27,6 +27,11 @@ proyecto (.formir) ──▶ motor (malla exacta) ──▶ STL / 3MF        se 
   Un acabado lleva `metal`, `aspereza`, `transparencia` y `luz`, de 0 a 1; lo que no dice queda como plástico mate. El de un paso
   reemplaza completo al de su pieza.
 
+Con `--revisar`, tanto `formir` como `formir-pantalla` comprueban cada pieza por destino. GLB y video admiten superficies
+abiertas. STL y 3MF exigen que cierren. En una copia se unen puntos coincidentes y se quitan triángulos sin área. Si queda
+una abertura, el aviso indica la pieza, cuántas orillas quedan y la primera en milímetros. En tallas y figuras la revisión
+de impresión solo describe la malla. Siguen fuera de los archivos de impresión del proyecto.
+
 ## Qué hace
 
 1. **`.glb` para juegos**. Un nodo por pieza, color por pieza o por paso, normales suaves y meta de triángulos. Lo

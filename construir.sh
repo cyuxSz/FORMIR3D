@@ -36,7 +36,9 @@ letras() { mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$
 cd "$BLOOD_DIR"
 case "$1" in
   revisar) "$BLOOD" check --all-errors apps/motor/ apps/trazo/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
-  probar) "$BLOOD" test apps/motor/ apps/trazo/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
+  probar)
+    cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
+    "$BLOOD" test apps/motor/ apps/trazo/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   pantalla) letras; "$BLOOD" build --release pantalla.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
