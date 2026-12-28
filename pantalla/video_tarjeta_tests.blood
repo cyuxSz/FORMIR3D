@@ -1,0 +1,309 @@
+/// FORMIR_EXIGIR_GPU=1 convierte la ausencia de dispositivo o de programa en fallo.
+namespace pantalla
+
+priv fn sin_video_gpu() -> bool needs { tarjeta.Luz, std.sys.Env, std.sys.Stdio } {
+    if tarjeta.video_iniciar(9, 9, 1, 1.0) { return false }
+    std.sys.Stdio.eprintln("No se pudo iniciar la prueba en tarjeta, ${tarjeta.por_que()}")
+    let exige = std.sys.Env.var("FORMIR_EXIGIR_GPU") ?? ""
+    exige != "1"
+}
+
+test "vídeo RGB contra procesador por canal con movimiento, bordes, franjas y cambio de toma" {
+    provide { std.tasks.PoolTasks, tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() { return }
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":80,\"fondo\":80,\"alto\":5}}]},{\"nombre\":\"Ficha\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":12,\"fondo\":12,\"alto\":18},\"z\":5}]}]}")?
+        p.poner("pantalla", "{\"colores\":{\"Ficha\":\"#e04420\"},\"imagen\":{\"va\":{\"muestras\":7,\"rebotes\":2,\"ruido\":0.05,\"minimo\":4},\"corte\":{\"muestras\":5,\"rebotes\":1}}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[58,-95,72],\"hacia\":[0,0,8],\"abertura\":45},{\"segundo\":1,\"desde\":[48,-90,76],\"hacia\":[0,0,8],\"abertura\":45}],\"piezas\":{\"Ficha\":[{\"segundo\":0},{\"segundo\":1,\"mueve\":[12,20,0],\"gira\":70}]},\"luces\":[{\"tipo\":\"punto\",\"lugar\":[45,-50,60],\"tamano\":30}]},{\"nombre\":\"corte\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[-80,30,40],\"hacia\":[0,0,3],\"abertura\":60}]}]}")?
+        let e = Escena.de(p)?
+        let tomas = escena.leer(p, e.cajas(), 0.75)?
+        for directo in [false, true] {
+            for (t, k) in [(0u64, 0u64), (0, 2), (0, 4), (1, 0), (0, 2)] {
+                let cpu = Rodaje.final(e, tomas[t].clone())?
+                let gpu = Rodaje.final(e, tomas[t].clone())?
+                let pedidas: Vec<u64> = if directo { [] } else { [CALCULO, RESPLANDOR] }
+                let ca = Capas { pedidas: pedidas.clone() }
+                let cb = Capas { pedidas: pedidas.clone() }
+                let a = cpu.cuadro_video(k, 5, 54, 72, mut ca)
+                gpu.en_tarjeta = true
+                let b = gpu.elegir_video(k, 5, 54, 72, mut cb)
+                assert gpu.notas.len() == 1 && gpu.notas[0].contains("limpiador de vídeo bytes=")
+                assert a.len() == 54 * 72 * 4 && b.len() == a.len()
+                assert ca.datos == cb.datos && ca.muestras == cb.muestras
+                if directo {
+                    let minimo: u64 = if k == 2 { 5 } else { 3 }
+                    assert gpu.notas[0].contains("guías=tarjeta") && tarjeta.medida(5u32) >= minimo
+                    std.sys.Stdio.eprintln(gpu.notas[0])
+                    gpu.en_tarjeta = false
+                    assert gpu.elegir_video(k, 5, 54, 72, mut cb) == a
+                }
+                for canal in 0..3u64 {
+                    let suma: u64 = 0
+                    let pico: u64 = 0
+                    for i in 0..54 * 72u64 {
+                        let j = 4 * i + canal
+                        let x = a[j].to_u64()
+                        let y = b[j].to_u64()
+                        let d = if x > y { x - y } else { y - x }
+                        suma += d
+                        pico = std.num.max(pico, d)
+                    }
+                    let media = suma.to_f64() / (54.0 * 72.0)
+                    std.sys.Stdio.eprintln("Vídeo directo=$directo toma=$t cuadro=$k canal=$canal media=$media máximo=$pico en niveles de 255")
+                    assert suma <= 54 * 72 && pico <= 4
+                }
+            }
+        }
+    }
+}
+
+priv fn pose_prueba_video(dx: f64) -> Vec<f32> {
+    let c = escena.Camara { desde: motor.v3(0.0, 0.0, 3.0), hacia: parejo(0.0), derecha: motor.v3(1.0, 0.0, 0.0), abertura: 90.0 }
+    let a = Marco.de(escena.Lugar {})
+    let b = Marco.de(escena.Lugar { mueve: motor.v3(dx, 0.0, 0.0) })
+    let p = PoseVideo { camara: c, marcos: [a, b] }
+    p.plana()
+}
+
+/// Tres muestras con medias de mitad l+0.03 y l-0.06.
+priv fn muestra_video(mut v: Vec<f32>, i: u64, l: f64, pieza: f32) {
+    let j = i * (CAMPOS + EXTRA_VIDEO)
+    for c in 0..3u64 {
+        v[j+c] = (3.0 * l).to_f32()
+        v[j+3+c] = 3.0f32
+        v[j+CAMPOS+c] = (2.0 * (l + 0.03)).to_f32()
+        v[j+CAMPOS+3+c] = (l - 0.06).to_f32()
+    }
+    v[j+8] = 3.0f32
+    v[j+9] = 1.0f32
+    v[j+CAMPOS+6] = pieza
+    v[j+CAMPOS+11] = 3.0f32
+}
+
+priv fn raya_video(k: u64) -> Vec<f32> {
+    let v = std.Vec.filled<f32>(9 * 9 * (CAMPOS + EXTRA_VIDEO), 0.0f32)
+    for i in 0..81u64 {
+        // Luz total fija, para aislar el parpadeo de la compensación global.
+        let d = if k % 2 == 0 { 0.01f64 } else { -0.01f64 }
+        let l = if i % 9 == 4 { 0.75 + d } else { 0.1 - d / 8.0 }
+        muestra_video(mut v, i, l, 1.0f32)
+    }
+    v
+}
+
+test "parpadeo RMS de una línea fija de un píxel sin perder contraste" {
+    provide { tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() { return }
+        let pose = pose_prueba_video(0.0)
+        let anterior = std.Vec.filled<f32>(9, 0.0f32)
+        let suma: f64 = 0.0
+        for k in 0..9u64 {
+            assert tarjeta.video_iniciar(9, 9, 2, 1.0)
+            assert tarjeta.video_franja(raya_video(k), pose, 3.0, 0.0, 0, 9, 0, true)
+            for j in margen_video(k, 2)..std.num.min(k + 3, 9u64) {
+                if j != k { assert tarjeta.video_franja(raya_video(j), pose, 3.0, 0.0, 0, 9, 0, false) }
+            }
+            assert tarjeta.video_mezclar()
+            let rgb = std.Vec.filled<f32>(243, 0.0f32)
+            assert tarjeta.video_bajar(mut rgb) > 0
+            for y in 0..9u64 {
+                let i = 3 * (9 * y + 4)
+                assert rgb[i] - rgb[i - 3] > 0.62f32
+                let d = rgb[i].to_f64() - anterior[y].to_f64()
+                if k > 0 { suma += d * d }
+                anterior[y] = rgb[i]
+            }
+        }
+        let rms = std.f64.sqrt(suma / 72.0)
+        std.sys.Stdio.eprintln("Parpadeo RMS lineal de la línea fija, entrada 0.02, tarjeta $rms")
+        assert rms < 0.01
+    }
+}
+
+test "la imagen del espejo sigue al segundo impacto y descarta una pieza recién descubierta" {
+    provide { tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() { return }
+        let centro: u64 = 16 * 33 + 16
+        let a = std.Vec.filled<f32>(33 * 33 * (CAMPOS + EXTRA_VIDEO), 0.0f32)
+        for i in 0..33 * 33u64 { muestra_video(mut a, i, 0.1, 2.0f32) }
+        let b = a.clone()
+        muestra_video(mut a, centro, 0.5, 1.0f32)
+        muestra_video(mut b, centro + 2, 0.55, 1.0f32)
+        let i = centro * (CAMPOS + EXTRA_VIDEO) + CAMPOS
+        let j = i + 2 * (CAMPOS + EXTRA_VIDEO)
+        a[i+7] = 2.0f32
+        a[i+10] = 1.5f32
+        for visible in [true, false] {
+            b[j+7] = if visible { 2.0f32 } else { 0.0f32 }
+            assert tarjeta.video_iniciar(33, 33, 2, 1.0)
+            assert tarjeta.video_franja(a, pose_prueba_video(0.0), 3.0, 0.0, 0, 33, 0, true)
+            assert tarjeta.video_franja(b, pose_prueba_video(0.55), 3.0, 0.0, 0, 33, 0, false)
+            assert tarjeta.video_mezclar()
+            let rgb = std.Vec.filled<f32>(33 * 33 * 3, 0.0f32)
+            assert tarjeta.video_bajar(mut rgb) > 0
+            let ideal = if visible { 0.525f64 } else { 0.5f64 }
+            assert std.f64.abs(rgb[3 * centro].to_f64() - ideal) < 0.0001
+        }
+    }
+}
+
+test "un punto blanco reparte su energía entre franjas una sola vez" {
+    provide { tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() { return }
+        let pose = pose_prueba_video(0.0)
+        assert tarjeta.video_iniciar(3, 96, 2, 1.0)
+        for (desde, hasta, inicio, fin) in [(0u64, 64u64, 0u64, 82u64), (64, 96, 46, 96)] {
+            let v = std.Vec.filled<f32>(3 * (fin - inicio) * (CAMPOS + EXTRA_VIDEO), 0.0f32)
+            for i in 0..3 * (fin - inicio) { muestra_video(mut v, i, 1.0, 1.0f32) }
+            let k = ((63 - inicio) * 3 + 1) * (CAMPOS + EXTRA_VIDEO)
+            for c in 0..3u64 {
+                v[k+c] = 27.0f32
+                v[k+CAMPOS+c] = 26.0f32
+                v[k+CAMPOS+3+c] = 1.0f32
+            }
+            assert tarjeta.video_franja(v, pose, 3.0, 0.0, desde, hasta, inicio, true)
+            assert tarjeta.video_mezclar()
+        }
+        let rgb = std.Vec.filled<f32>(3 * 96 * 3, 0.0f32)
+        assert tarjeta.video_bajar(mut rgb) > 0
+        for y in 0..96u64 { for x in 0..3u64 {
+            let recibe = y >= 54 && y <= 72 && !(y == 63 && x == 1)
+            let ideal = if recibe { 1.0f64 + 8.0 / 56.0 } else { 1.0f64 }
+            assert std.f64.abs(rgb[(3 * y + x) * 3].to_f64() - ideal) < 0.0001
+        } }
+    }
+}
+
+test "si el tamaño no cabe se avisa y se repite en procesador con las mismas capas" {
+    provide { std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":40,\"fondo\":40,\"alto\":10}}]}]}")?
+        p.poner("pantalla", "{\"imagen\":{\"va\":{\"muestras\":2,\"rebotes\":1}}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1}]}")?
+        let e = Escena.de(p)?
+        let r = Rodaje.final(e, escena.leer(p, e.cajas(), 1.5)?[0].clone())?
+        let ca = Capas { pedidas: [COLOR] }
+        let cb = Capas { pedidas: [COLOR] }
+        let a = r.cuadro_video(0, 1, 1922, 2, mut ca)
+        r.en_tarjeta = true
+        let b = r.elegir_video(0, 1, 1922, 2, mut cb)
+        assert a == b && ca.datos == cb.datos
+        assert r.notas.len() == 1 && r.notas[0].contains("se usa el procesador")
+    }
+}
+
+test "la descarga rechaza una historia incompleta aunque haya un cuadro anterior" {
+    provide { tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() { return }
+        let pose = pose_prueba_video(0.0)
+        let rgb = std.Vec.filled<f32>(243, 0.0f32)
+        assert tarjeta.video_iniciar(9, 9, 2, 1.0)
+        assert tarjeta.video_franja(raya_video(0), pose, 3.0, 0.0, 0, 9, 0, true)
+        assert tarjeta.video_mezclar()
+        assert tarjeta.video_bajar(mut rgb) > 0
+        assert tarjeta.video_iniciar(9, 9, 2, 1.0)
+        assert tarjeta.video_franja(raya_video(1), pose, 3.0, 0.0, 0, 8, 0, true)
+        assert tarjeta.video_mezclar()
+        assert tarjeta.video_bajar(mut rgb) == 0
+        assert tarjeta.por_que().contains("incompleto")
+    }
+}
+
+test "a 176 muestras el ruido de al lado no borra un detalle resuelto ni cruza superficies" {
+    provide { tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() { return }
+        let pose = pose_prueba_video(0.0)
+        let paso = CAMPOS + EXTRA_VIDEO
+        let centro = 12 * paso
+        for caso in 0..5u64 {
+            let v = std.Vec.filled<f32>(25 * paso, 0.0f32)
+            for i in 0..25u64 {
+                let j = i * paso
+                let l = if i == 12 { 0.52f32 } else { 0.5f32 }
+                let d = if i == 12 && caso == 0 { 0.0f32 } else { 0.04f32 }
+                for c in 0..3u64 {
+                    v[j+c] = 176.0f32 * l
+                    v[j+3+c] = 176.0f32
+                    v[j+13+c] = 88.0f32 * (l+d)
+                    v[j+16+c] = 88.0f32 * (l-d)
+                }
+                v[j+8] = 176.0f32
+                v[j+9] = 176.0f32
+                v[j+11] = 176.0f32
+                v[j+19] = 1.0f32
+                v[j+24] = 176.0f32
+            }
+            if caso == 1 { v[centro+19] = 2.0f32 }
+            if caso == 2 { v[centro+6] = 35.2f32; v[centro+8] = 172.44f32 }
+            if caso == 3 { v[centro+9] = 179.52f32; v[centro+11] = 183.1104f32 }
+            assert tarjeta.video_iniciar(5, 5, 2, 1.0)
+            assert tarjeta.video_franja(v, pose, 176.0, 0.0, 0, 5, 0, true)
+            assert tarjeta.video_mezclar()
+            let rgb = std.Vec.filled<f32>(75, 0.0f32)
+            assert tarjeta.video_bajar(mut rgb) > 0
+            if caso == 4 { assert rgb[36] < 0.51f32 } else { assert std.f64.abs(rgb[36].to_f64() - 0.52) < 0.0001 }
+        }
+    }
+}
+
+test "un fallo al bajar el halo conserva el RGB compensado y cuenta ambas lecturas" {
+    provide { tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        if sin_video_gpu() || sin_revelar_gpu() { return }
+        let m = Imagen { resplandor: Resplandor { fuerza: 0.5, umbral: 0.2 } }
+        let base = std.Vec.filled<f32>(243, 0.0f32)
+        let rgb = std.Vec.filled<f32>(243, 0.0f32)
+        let out = std.Vec.filled<u8>(324, 0u8)
+        for i in 0..2u64 {
+            assert tarjeta.video_iniciar(9, 9, 2, 1.0)
+            assert tarjeta.video_franja(raya_video(0), pose_prueba_video(0.0), 3.0, 0.0, 0, 9, 0, true)
+            assert tarjeta.video_mezclar()
+            if i == 0 {
+                assert tarjeta.video_bajar(mut base) > 0
+            } else {
+                assert tarjeta.revelar_video(revelado_de(m, 9, 9, 1.0, 0), mut out) > 0
+                let corto = std.Vec.filled<f32>(47, 0.0f32)
+                assert !tarjeta.revelar_halo(mut corto)
+                assert tarjeta.video_bajar(mut rgb) > 0
+                assert tarjeta.medida(22u32) == 324 + 972
+            }
+        }
+        assert rgb == base
+        let cpu = revelar(mut rgb, m, 9, 9, 0)
+        for i in 0..cpu.len() { assert std.f64.abs(cpu[i].to_f64() - out[i].to_f64()) <= 1.0 }
+    }
+}
+
+test "solo la capa resplandor activa añade una lectura y conserva las demás capas" {
+    provide { std.tasks.PoolTasks, tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if sin_video_gpu() || sin_revelar_gpu() { return }
+        let g = Giro { ancho: 9, alto: 9 }
+        for activa in [false, true] {
+            let m = Imagen { resplandor: Resplandor { fuerza: if activa { 0.75 } else { 0.0 }, umbral: 0.1 } }
+            let canales = Capas { pedidas: [COLOR, RESPLANDOR, PROFUNDIDAD] }
+            canales.datos = std.Vec.filled<f32>(81 * canales.paso(), 0.0f32)
+            for i in 0..81u64 {
+                canales.datos[i * canales.paso() + CAMPOS] = 0.25f32
+                canales.datos[i * canales.paso() + CAMPOS + 6] = 0.75f32
+            }
+            let capas = Capas {}
+            let notas: Vec<str> = []
+            let destino: Vec<u8> = []
+            let referencia: Vec<u8> = []
+            for gpu in [false, true] {
+                assert tarjeta.video_iniciar(9, 9, 2, 1.0)
+                assert tarjeta.video_franja(raya_video(0), pose_prueba_video(0.0), 3.0, 0.0, 0, 9, 0, true)
+                assert tarjeta.video_mezclar()
+                let copia = Capas { pedidas: canales.pedidas.clone(), datos: canales.datos.clone() }
+                assert terminar_video_revelar(move copia, m, 9, 9, 0.0, false, gpu, mut capas, mut notas, mut destino).is_some()
+                let halo = capas.revelar_capa(1, g, m.tono, 0)
+                if !gpu { referencia = move halo; continue }
+                let extra: u64 = if activa { 192 } else { 0 }
+                assert tarjeta.medida(22u32) == 324 + extra
+                for j in [0u64, 2u64] {
+                    assert capas.revelar_capa(j, g, m.tono, 0) == canales.revelar_capa(j, g, m.tono, 0)
+                }
+                for i in 0..halo.len() {
+                    assert std.f64.abs(halo[i].to_f64() - referencia[i].to_f64()) <= 1.0
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,182 @@
+/// Se trazan las mismas muestras que en Plato.video. Solo baja el RGB ya compensado.
+namespace pantalla
+
+fn Plato.usa_video(s: Plato, t: escena.Toma, k: u64, cps: u64) -> bool {
+    s.imagen.limpiar > 0.0 && s.imagen.muestras >= 2 && k < t.cuadros(cps)
+}
+
+priv fn eje_video(mut v: Vec<f32>, p: motor.V3) {
+    v.push(p.x.to_f32())
+    v.push(p.y.to_f32())
+    v.push(p.z.to_f32())
+}
+
+fn PoseVideo.plana(p: PoseVideo) -> Vec<f32> {
+    let v = std.Vec.with_capacity<f32>(13 + 12 * p.marcos.len())
+    eje_video(mut v, p.camara.desde)
+    eje_video(mut v, p.camara.frente())
+    eje_video(mut v, p.camara.derecha)
+    eje_video(mut v, p.camara.arriba())
+    v.push(p.camara.pendiente().to_f32())
+    for m in p.marcos {
+        eje_video(mut v, m.x)
+        eje_video(mut v, m.y)
+        eje_video(mut v, m.z)
+        eje_video(mut v, m.o)
+    }
+    v
+}
+
+priv fn fallo_video(mut notas: Vec<str>) -> Option<Vec<u8>> needs { tarjeta.Luz } {
+    tarjeta.cerrar_luz()
+    notas.push("tarjeta: falló el limpiador (${tarjeta.por_que()}) y se usa el procesador")
+    .None
+}
+
+struct GuiasVideo { datos: Vec<f32>, inicio: u64, muestras: f64, borroso: f64 }
+
+/// Solo viajan los 25 campos que necesita la tarjeta. Las capas se guardan
+/// aparte y el margen usado por las decisiones adaptativas se queda aquí.
+priv fn Plato.guias_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, desde: u64, hasta: u64, radio: u64, mut capas: Capas) -> GuiasVideo needs { std.tasks.Tasks } {
+    let margen = radio
+    if s.imagen.ruido > 0.0 {
+        let van = s.imagen.minimo
+        while van < s.imagen.muestras { margen += 2; van *= 2 }
+    }
+    let inicio = margen_video(desde, radio)
+    let fin = std.num.min(hasta + radio, h)
+    let primera = margen_video(desde, margen)
+    let filas = std.num.min(hasta + margen, h) - primera
+    let (v, n, borroso) = s.capturar(t, segundo, w, h, primera, filas, capas.pedidas, true)
+    let base = capas.paso()
+    let paso = base + EXTRA_VIDEO
+    if base > CAMPOS {
+        capas.muestras = n
+        for i in (desde - primera) * w..(hasta - primera) * w {
+            for k in 0..base { capas.datos.push(v[i * paso + k]) }
+        }
+    } else if inicio == primera && fin == primera + filas {
+        return GuiasVideo { datos: move v, inicio, muestras: n, borroso }
+    }
+    let datos = std.Vec.with_capacity<f32>((fin - inicio) * w * (CAMPOS + EXTRA_VIDEO))
+    for i in (inicio - primera) * w..(fin - primera) * w {
+        for k in 0..CAMPOS { datos.push(v[i * paso + k]) }
+        for k in 0..EXTRA_VIDEO { datos.push(v[i * paso + base + k]) }
+    }
+    GuiasVideo { datos, inicio, muestras: n, borroso }
+}
+
+/// Planifica qué filas trazar con las guías que aún están en origen.
+/// La tarjeta calcula la correspondencia y todos los pesos por su cuenta.
+priv fn Plato.vecina_en_tarjeta(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, desde: u64, hasta: u64, a: GuiasVideo, pose: PoseVideo) -> bool needs { std.tasks.Tasks, tarjeta.Luz } {
+    let otra = s.pose_video(t, segundo)
+    let plana = otra.plana()
+    let usadas = std.Vec.filled<bool>(h, false)
+    if h <= FILAS_VIDEO {
+        usadas[0] = true
+        usadas[h - 1] = true
+    } else {
+        for y in desde..hasta { for x in 0..w {
+            let i = ((y - a.inicio) * w + x) * (CAMPOS + EXTRA_VIDEO)
+            let p = leer_video(a.datos, i, CAMPOS, a.muestras, a.borroso)
+            let d = proyectar_video(p, x, y, pose, otra, w, h)
+            if d.y >= h { continue }
+            // Una fila adicional por el redondeo de la proyección en f32.
+            usadas[margen_video(d.y, 1)] = true
+            usadas[d.y] = true
+            usadas[std.num.min(d.y + 1, h - 1)] = true
+        } }
+    }
+    let menor: u64 = 0
+    while menor < h {
+        if !usadas[menor] { menor += 1; continue }
+        let fin = std.num.min(menor + FILAS_VIDEO, h)
+        while !usadas[fin - 1] { fin -= 1 }
+        let vacias = Capas {}
+        let b = s.guias_video(t, segundo, w, h, menor, fin, 16, mut vacias)
+        if !tarjeta.video_franja(b.datos, plana, b.muestras, b.borroso, menor, fin, b.inicio, false) { return false }
+        menor = fin
+    }
+    true
+}
+
+/// Con capas se mantienen los canales exactos del procesador y el filtro por franjas.
+priv fn Plato.video_con_capas(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w: u64, h: u64, mut capas: Capas, mut notas: Vec<str>, revelar_en_tarjeta: bool, mut destino: Vec<u8>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
+    let segundo = k.to_f64() / cps.to_f64()
+    let pose = s.pose_video(t, segundo)
+    let m = s.imagen.clone()
+    if !tarjeta.video_iniciar(w, h, pose.marcos.len(), m.limpiar) { return fallo_video(mut notas) }
+    // No publicar capas parciales si una franja falla y se repite el cuadro.
+    let canales = Capas { pedidas: capas.pedidas.clone() }
+    let desde: u64 = 0
+    while desde < h {
+        let hasta = std.num.min(desde + FILAS_VIDEO, h)
+        let a = s.guias_video(t, segundo, w, h, desde, hasta, 18, mut canales)
+        if !tarjeta.video_franja(a.datos, pose.plana(), a.muestras, a.borroso, desde, hasta, a.inicio, true) { return fallo_video(mut notas) }
+        for j in margen_video(k, 2)..std.num.min(k + 3, t.cuadros(cps)) {
+            if j == k { continue }
+            if !s.vecina_en_tarjeta(t, j.to_f64() / cps.to_f64(), w, h, desde, hasta, a, pose) { return fallo_video(mut notas) }
+        }
+        if !tarjeta.video_mezclar() { return fallo_video(mut notas) }
+        desde = hasta
+    }
+    return terminar_video_revelar(move canales, m, w, h, segundo, false, revelar_en_tarjeta, mut capas, mut notas, mut destino)
+}
+
+/// La cuenta de cada punto sigue en la tarjeta, incluso entre rondas adaptativas.
+priv fn Plato.trazar_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, mut notas: Vec<str>) -> bool needs { tarjeta.Luz } {
+    let m = s.imagen.clone()
+    let tandas: u64 = if m.obturador > 0.0 { std.num.min(m.muestras, 8u64) } else { 1 }
+    let cada = (m.muestras + tandas - 1) / tandas
+    let van: u64 = 0
+    let toca = if m.ruido > 0.0 { std.num.min((m.minimo + tandas - 1) / tandas, cada) } else { cada }
+    let foco: f64 = 0.0
+    loop {
+        for j in 0..tandas {
+            let instante = segundo + m.obturador * j.to_f64() / tandas.to_f64()
+            let (bien, distancia) = s.tanda_tarjeta(t, instante, w, h, van * tandas + j * toca, toca, segundo.to_bits(), true, mut notas)
+            if !bien { return false }
+            foco = distancia
+        }
+        van += toca
+        if van >= cada { break }
+        if !tarjeta.video_zonas(m.ruido) { return false }
+        toca = std.num.min(van, cada - van)
+    }
+    tarjeta.video_cuadro(s.pose_video(t, segundo).plana(), m.lente.apertura / (foco * s.punto))
+}
+
+fn Plato.video_en_tarjeta(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w: u64, h: u64, mut capas: Capas, mut notas: Vec<str>, revelar_en_tarjeta: bool, mut destino: Vec<u8>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
+    if capas.pedidas.len() > 0 { return s.video_con_capas(t, k, cps, w, h, mut capas, mut notas, revelar_en_tarjeta, mut destino) }
+    let falta = s.falta_en_tarjeta(capas, true)
+    if falta.len() > 0 { notas.push("tarjeta: todavía no sabe hacer $falta, se usa el procesador"); return .None }
+    let segundo = k.to_f64() / cps.to_f64()
+    let m = s.imagen.clone()
+    let piezas = s.marcos.len()
+    if !tarjeta.video_iniciar(w, h, piezas, m.limpiar, true) || !s.subir_fondo() { return fallo_video(mut notas) }
+    if !s.trazar_video(t, segundo, w, h, mut notas) { return fallo_video(mut notas) }
+    for j in margen_video(k, 2)..std.num.min(k + 3, t.cuadros(cps)) {
+        if j != k && !s.trazar_video(t, j.to_f64() / cps.to_f64(), w, h, mut notas) { return fallo_video(mut notas) }
+    }
+    if !tarjeta.video_mezclar() { return fallo_video(mut notas) }
+    let canales = Capas {}
+    terminar_video_revelar(move canales, m, w, h, segundo, true, revelar_en_tarjeta, mut capas, mut notas, mut destino)
+}
+
+fn Rodaje.elegir_video_en(mut r: Rodaje, k: u64, cps: u64, w: u64, h: u64, mut capas: Capas, mut destino: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks, tarjeta.Luz } {
+    if r.plato.len() == 0 { return r.cuadro_video(k, cps, w, h, mut capas) }
+    if r.en_tarjeta {
+        let intento = if r.plato[0].usa_video(r.toma, k, cps) {
+            r.plato[0].video_en_tarjeta(r.toma.clone(), k, cps, w, h, mut capas, mut r.notas, r.revelar_tarjeta, mut destino)
+        } else {
+            r.plato[0].foto_en_tarjeta(r.toma.clone(), k.to_f64() / cps.to_f64(), w, h, capas, mut r.notas, r.revelar_tarjeta, mut destino)
+        }
+        if intento is .Some(im) { return move im }
+    }
+    r.plato[0].video(r.toma.clone(), k, cps, w, h, mut capas, mut destino)
+}
+
+fn Rodaje.elegir_video(mut r: Rodaje, k: u64, cps: u64, w: u64, h: u64, mut capas: Capas) -> Vec<u8> needs { std.tasks.Tasks, tarjeta.Luz } {
+    let vacio: Vec<u8> = []
+    r.elegir_video_en(k, cps, w, h, mut capas, mut vacio)
+}

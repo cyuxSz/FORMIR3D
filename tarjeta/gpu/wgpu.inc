@@ -23,7 +23,8 @@ static bool g_abrir(void) {
     if (G) return true;
     if (!(G = abrir())) return false;
     g_ajustes = caja(G, 192, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
-    return g_ajustes && !fallo;
+    if (!g_ajustes || fallo) { g_cerrar(); return false; }
+    return true;
 }
 static void g_soltar(Caja *c) { if (c->r) wgpuBufferRelease((WGPUBuffer)c->r); c->r = NULL; c->bytes = 0; }
 static bool g_caja(Caja *c, uint64_t bytes) {
@@ -47,10 +48,24 @@ static bool g_borrar(Caja *c) {
     wgpuCommandEncoderClearBuffer(enc, (WGPUBuffer)c->r, 0, c->bytes);
     return g_envia(enc);
 }
+static void g_limitar_lectura(uint64_t tope) {
+    if (g_baja_bytes > tope) {
+        wgpuBufferRelease(g_baja);
+        g_baja = NULL; g_baja_bytes = 0;
+    }
+}
 static bool g_leer(Caja *c, void *out, uint64_t bytes) {
+    if (!c || !c->r || !out || !bytes || bytes > c->bytes || bytes % 4u) {
+        snprintf(motivo, sizeof motivo, "lectura fuera del búfer");
+        return false;
+    }
     fallo = false;
     if (bytes > g_baja_bytes) { if (g_baja) wgpuBufferRelease(g_baja); g_baja = caja(G, bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst); g_baja_bytes = g_baja ? bytes : 0; }
-    if (!g_baja || fallo) return false;
+    if (!g_baja || fallo) {
+        if (g_baja) wgpuBufferRelease(g_baja);
+        g_baja = NULL; g_baja_bytes = 0;
+        return false;
+    }
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(G->disp, NULL);
     wgpuCommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)c->r, 0, g_baja, 0, bytes);
     if (!g_envia(enc)) return false;
@@ -60,7 +75,10 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     wgpuBufferMapAsync(g_baja, WGPUMapMode_Read, 0, bytes, cm);
     for (int i = 0; i < 1000 && !listo; i++) wgpuDevicePoll(G->disp, true, NULL);
     const void *x = listo == 1 ? wgpuBufferGetConstMappedRange(g_baja, 0, bytes) : NULL;
-    if (!x) return false;
+    if (!x) {
+        if (listo == 1) wgpuBufferUnmap(g_baja);
+        return false;
+    }
     memcpy(out, x, bytes);
     wgpuBufferUnmap(g_baja);
     return true;

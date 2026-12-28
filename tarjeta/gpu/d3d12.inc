@@ -119,12 +119,21 @@ static bool g_borrar(Caja *c) {
     ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(G.lista, g, b, (ID3D12Resource *)c->r, ceros, 0, NULL);
     return g_envia();
 }
+static void g_limitar_lectura(uint64_t tope) {
+    if (G.baja_bytes > tope) { SUELTA(G.baja); G.baja_bytes = 0; }
+}
 static bool g_bajada(uint64_t bytes) {
     if (bytes > G.baja_bytes) { SUELTA(G.baja); G.baja = bloque(bytes, D3D12_HEAP_TYPE_READBACK); G.baja_bytes = G.baja ? bytes : 0; if (!G.baja) return false; }
     return true;
 }
 static bool g_leer(Caja *c, void *out, uint64_t bytes) {
-    if (!g_bajada(bytes)) return false;
+    if (!c || !c->r || !out || !bytes || bytes > c->bytes || bytes % 4u) {
+        snprintf(motivo, sizeof motivo, "lectura fuera del búfer");
+        return false;
+    }
+    // Cada despacho termina en g_envia y espera su valla. Los buffers vuelven
+    // a COMMON entre envíos y la copia los promueve a COPY_SOURCE.
+    if (FAILED(G.cierre) || !g_bajada(bytes)) return false;
     ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, G.baja, 0, (ID3D12Resource *)c->r, 0, bytes);
     if (!g_envia()) return false;
     void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)bytes}, nada = {0, 0};

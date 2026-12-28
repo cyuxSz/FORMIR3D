@@ -91,9 +91,11 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
-- `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
-  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (planetas, roca, paneles, estrellas, capas,
-  ruido por zonas o más de 8 lámparas), lo hace el procesador y el mensaje final dice por qué.
+- En una toma o un corto, `--tarjeta` con `limpiar` positivo y al menos dos muestras activa la limpieza en la tarjeta.
+  El procesador traza las muestras, planifica las franjas y revela el RGB. La tarjeta limpia con hasta dos cuadros a cada
+  lado de la misma toma. Admite hasta 1920×1080 y 16384 piezas. En Windows hay que generar los programas antes de compilar
+  con `sh tarjeta/gpu/generar.sh`. En Linux usa wgpu. Si falla, el mensaje final lo indica y el procesador repite el cuadro.
+  Sin limpieza temporal, `--tarjeta` intenta trazar el cuadro en la tarjeta con las limitaciones del trazador de fotos.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`

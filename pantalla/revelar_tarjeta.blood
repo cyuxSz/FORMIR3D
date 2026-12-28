@@ -1,0 +1,145 @@
+/// Revelado en la tarjeta gráfica (derrame, color y paso a 8 bits) y descarga selectiva por formato o capas.
+namespace pantalla
+
+/// Interruptores leídos a la entrada y pasados como dato.
+/// Apagados conservan el camino original byte por byte.
+@derive(Copy, Eq, Show)
+pub struct Modos {
+    pub revelar_tarjeta: bool = true
+    pub guardar_hilo: bool = true
+}
+
+/// Formato pedido al bajar un cuadro de la tarjeta.
+@derive(Copy, Eq, Show)
+pub enum FormatoSalida { Rgba8, RgbLineal }
+
+/// Empaqueta los parámetros del revelado para la tarjeta, con la misma escala y semilla que `revelar`.
+fn revelado_de(m: Imagen, ancho: u64, alto: u64, muestras: f64, semilla: u64, solo_halo: bool = false) -> tarjeta.Revelado {
+    let t = m.tono
+    let g = std.f64.exp2(t.exposicion)
+    let calor = motor.v3(g * (1.0 + 0.22 * t.temperatura), g, g * (1.0 - 0.28 * t.temperatura))
+    let oscuro = tinte(t.sombras)
+    let claro = tinte(t.luces)
+    let pivote = std.f64.pow(0.18, t.contraste) * (0.82 / 0.18)
+    let h = semilla.wrapping_mul(0x9e3779b97f4a7c15u64)
+    tarjeta.Revelado {
+        ancho: ancho.to_u32(), alto: alto.to_u32()
+        semilla_baja: (h & 0xffffffffu64).to_u32(), semilla_alta: (h >> 32u64).to_u32()
+        muestras: muestras.to_f32(), umbral: m.resplandor.umbral.to_f32()
+        resplandor: m.resplandor.fuerza.to_f32(), vineta: if solo_halo { 0.0f32 } else { m.vineta.to_f32() }
+        calor: trazo.dibujo.narrow(calor), saturacion: t.saturacion.to_f32()
+        oscuro: trazo.dibujo.narrow(oscuro), contraste: t.contraste.to_f32()
+        claro: trazo.dibujo.narrow(claro), pivote: pivote.to_f32()
+        grano: if solo_halo { 0.0f32 } else { m.grano.to_f32() }
+        solo_halo: if solo_halo { 1u32 } else { 0u32 }
+    }
+}
+
+/// Si entre las capas pedidas hace falta el halo de resplandor.
+fn necesita_halo(capas: Capas, m: Imagen) -> bool {
+    if m.resplandor.fuerza <= 0.0 { return false }
+    for c in capas.pedidas { if c == RESPLANDOR { return true } }
+    false
+}
+
+/// Reutiliza `destino` si ya tiene el tamaño exacto de RGBA8; si no, reserva uno nuevo.
+fn preparar_destino(mut destino: Vec<u8>, ancho: u64, alto: u64) -> Vec<u8> {
+    let total = ancho * alto * 4
+    if destino.len() == total { return std.mem.take<Vec<u8>>(mut destino) }
+    std.Vec.filled<u8>(total, 255u8)
+}
+
+/// Baja solo el nivel 0 del derrame (mitad de ancho y alto) cuando se pidió la capa `resplandor`.
+priv fn llenar_halo_tarjeta(mut capas: Capas, m: Imagen, w: u64, h: u64) -> bool needs { tarjeta.Luz } {
+    let hw = std.num.max(w / 2, 1u64)
+    let hh = std.num.max(h / 2, 1u64)
+    let datos = std.Vec.filled<f32>(hw * hh * 3, 0.0f32)
+    if !tarjeta.revelar_halo(mut datos) { return false }
+    let halo = Capa3 { w: hw, h: hh, v: move datos }
+    let paso = capas.paso()
+    for j in 0..capas.pedidas.len() {
+        if capas.pedidas[j] != RESPLANDOR { continue }
+        for y in 0..h { for x in 0..w {
+            let en = (y * w + x) * paso + CAMPOS + j * 3
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let v = (y.to_f64() + 0.5) / h.to_f64()
+            for k in 0..3u64 { capas.datos[en + k] = (halo.en(u, v, k) * m.resplandor.fuerza).to_f32() }
+        } }
+    }
+    true
+}
+
+/// Termina un cuadro de vídeo limpio en la tarjeta: intenta revelar en la tarjeta y bajar solo RGBA8.
+/// Si se pidió `resplandor`, baja además solo el halo a mitad de resolución. Con fallo vuelve al procesador.
+fn terminar_video_revelar(move recibidas: Capas, m: Imagen, w: u64, h: u64, segundo: f64, directo: bool, en_tarjeta: bool, mut capas: Capas, mut notas: Vec<str>, mut destino: Vec<u8>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
+    let canal_recibido = move recibidas
+    let rayos = if tarjeta.medida(9u32) == 1 { "tarjeta" } else { "mano" }
+    let origen = if directo { "guías=tarjeta rayos=$rayos motivo=${tarjeta.medida(13u32)} trazar_us=${tarjeta.medida(2u32)}" } else { "guías=procesador por capas" }
+    if en_tarjeta {
+        let out = preparar_destino(mut destino, w, h)
+        let pedido = revelado_de(m, w, h, 1.0, segundo.to_bits())
+        let bytes = tarjeta.revelar_video(pedido, mut out)
+        if bytes > 0 {
+            let halo_ok = !necesita_halo(canal_recibido, m) || llenar_halo_tarjeta(mut canal_recibido, m, w, h)
+            if halo_ok {
+                notas.push("tarjeta: limpiador de vídeo bytes=$bytes $origen revelado=tarjeta bajada_bytes=${tarjeta.medida(22u32)} revelar_us=${tarjeta.medida(21u32)}")
+                capas = move canal_recibido
+                return .Some(move out)
+            }
+        } else if tarjeta.por_que().contains("luz no finita") {
+            tarjeta.cerrar_luz()
+            notas.push("tarjeta: luz no finita, se usa el procesador")
+            return .None
+        }
+        destino = move out
+    }
+    let luz = std.Vec.filled<f32>(3 * w * h, 0.0f32)
+    let bytes = tarjeta.video_bajar(mut luz)
+    if bytes == 0 {
+        tarjeta.cerrar_luz()
+        notas.push("tarjeta: falló el limpiador (${tarjeta.por_que()}) y se usa el procesador")
+        return .None
+    }
+    for c in luz {
+        if !std.f32.is_finite(c) {
+            tarjeta.cerrar_luz()
+            notas.push("tarjeta: luz no finita, se usa el procesador")
+            return .None
+        }
+    }
+    notas.push("tarjeta: limpiador de vídeo bytes=$bytes $origen revelado=procesador bajada_bytes=${tarjeta.medida(22u32)}")
+    capas = move canal_recibido
+    capas.halo(luz, m.resplandor, w, h)
+    .Some(revelar_en(mut luz, m, w, h, segundo.to_bits(), mut destino))
+}
+
+/// Intenta revelar en la tarjeta una foto sin limpieza espacial (baja ~8 MB RGBA8 en vez de ~103 MB de sumas).
+/// 0 = volver a bajar sumas, 1 = revelado listo en `out`, 2 = luz no finita (volver al procesador).
+fn revelar_foto_tarjeta(m: Imagen, ancho: u64, alto: u64, muestras: f64, semilla: u64, mut out: Vec<u8>) -> u8 needs { tarjeta.Luz } {
+    let total = ancho * alto * 4
+    if out.len() != total { out = std.Vec.filled<u8>(total, 255u8) }
+    let pedido = revelado_de(m, ancho, alto, muestras, semilla)
+    if tarjeta.revelar_foto(pedido, mut out) { return 1u8 }
+    if tarjeta.por_que().contains("luz no finita") { return 2u8 }
+    0u8
+}
+
+/// Baja solo la luz lineal RGB (12 B/px en vez de 52 B/px) cuando se pide otro formato.
+fn bajar_foto_lineal(ancho: u64, alto: u64, muestras: f64) -> Option<Vec<f32>> needs { tarjeta.Luz } {
+    if ancho == 0 || alto == 0 || ancho > 3840 || alto > 3840 || !(muestras > 0.0) || !std.f64.is_finite(muestras) { return .None }
+    let luz = std.Vec.filled<f32>(ancho * alto * 3, 0.0f32)
+    if tarjeta.revelar_bajar_rgb(ancho, alto, muestras, mut luz) { return .Some(move luz) }
+    if tarjeta.por_que().contains("luz no finita") { return .None }
+    let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
+    if !tarjeta.bajar(mut suma) { return .None }
+    let inv = 1.0 / muestras
+    for i in 0..ancho * alto {
+        let k = i * CAMPOS
+        for c in 0..3u64 {
+            let v = (suma[k + c].to_f64() * inv).to_f32()
+            if !std.f32.is_finite(v) { return .None }
+            luz[i * 3 + c] = v
+        }
+    }
+    .Some(move luz)
+}

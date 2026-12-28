@@ -368,7 +368,9 @@ fn atardecer(alto: f64) -> motor.V3 {
 
 /// Lo que ve un camino. `color`, `mira` y `lejos` son de lo primero que toca y sirven para quitar el grano sin borrar bordes.
 @derive(Copy)
-struct Camino { luz: motor.V3, color: motor.V3, mira: motor.V3, lejos: f64, tope: f64 = 8.0 }
+struct Camino { luz: motor.V3, color: motor.V3, mira: motor.V3, lejos: f64, objeto: motor.V3
+    tope: f64 = 8.0, pieza: u64 = 0, reflejada: u64 = 0
+}
 
 @inline
 priv fn brillo(c: motor.V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
@@ -446,9 +448,10 @@ priv struct Mesa {
 fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mesa: Mesa, mut partes: Vec<motor.V3>) -> Camino {
     let o = desde
     let d = hacia
-    let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 1.0e6, tope: s.tope }
+    let out = Camino { luz: parejo(0.0), color: parejo(1.0), mira: hacia.mul(-1.0), lejos: 0.0, tope: s.tope, objeto: parejo(0.0) }
     let paso = parejo(1.0)
     let espejo = true
+    let sigue_reflejo = false
     // Lo que ve del foco de una lámpara: solo lo que llega por reflejo.
     let luce = paso
     mesa.cruzadas.clear()
@@ -502,7 +505,8 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
         let alfa2 = r * r * r * r
         let f0 = parejo(0.04 * (1.0 - c.t.metal)).add(c.t.color.mul(c.t.metal))
         let sup = Superficie { n: c.n, v, nv, difusa: c.t.color.mul(1.0 - c.t.metal), f0, alfa2, sale: smith(nv, alfa2) }
-        if b == 0 { out.color = if brilla { parejo(1.0) } else { sup.difusa.add(f0) }; out.mira = c.n; out.lejos = lejos }
+        if b == 0 { out.color = if brilla { parejo(1.0) } else { sup.difusa.add(f0) }; out.mira = c.n; out.lejos = lejos; out.pieza = s.pieza[tri].to_u64() + 1 }
+        if b == 1 && sigue_reflejo { out.reflejada = s.pieza[tri].to_u64() + 1; out.objeto = c.p }
         if b == 0 && partes.len() > 0 { out.superficie(c.t.color, s.pieza[tri], mut partes) }
         let p = c.p
         // La primera lámpara se prueba siempre en lo que ve la cámara. De las demás se prueba una, y más seguido la que más alumbra.
@@ -575,6 +579,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
         // Un reflejo borroso ya no deja ver el foco como en un espejo.
         luce = if r < 0.6 { por_canal(paso, sale.reflejo).mul(1.0 / sale.seguido) } else { parejo(0.0) }
         espejo = espejo && r < 0.6
+        if b == 0 { sigue_reflejo = espejo && parte >= 0.5 }
         paso = por_canal(paso, sale.mate.add(sale.reflejo)).mul(1.0 / sale.seguido)
         d = rumbo
         o = p
@@ -597,7 +602,7 @@ fn Plato.camino(s: Plato, desde: motor.V3, hacia: motor.V3, r0: Reparto, mut mes
 const CAMPOS: u64 = 13
 
 /// Suma `cuantas` muestras a las que ya hay en `suma`, a todos los puntos o solo a los `activos`.
-fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cuantas: u64, semilla: u64, mut suma: Vec<f32>, pedidas: Vec<u64>, activos: Vec<bool>) needs { std.tasks.Tasks } {
+fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cuantas: u64, semilla: u64, mut suma: Vec<f32>, pedidas: Vec<u64>, activos: Vec<bool>, inicio: u64, video: bool) needs { std.tasks.Tasks } {
     let frente = c.frente()
     let arriba = c.arriba()
     let alza = c.pendiente()
@@ -605,13 +610,15 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
     let foco = if s.imagen.lente.distancia > 0.0 { s.imagen.lente.distancia } else { c.hacia.sub(c.desde).len() }
     let boca = s.imagen.lente.apertura * 0.5
     // Capas: cada fila tiene su propio reparto y conserva el orden de las muestras.
-    let paso = CAMPOS + 3 * pedidas.len()
-    std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * paso, |fila: u64, mut out: [f32]| -> () {
+    let base = CAMPOS + 3 * pedidas.len()
+    let paso = base + if video { EXTRA_VIDEO } else { 0 }
+    std.tasks.par_for_chunks_mut<f32>(mut suma.view_of_mut(), ancho * paso, |local_y: u64, mut out: [f32]| -> () {
+        let fila = inicio + local_y
         let mesa = Mesa { paso: trazo.arbol.Paso.nuevo(s.luces.len()), lamparas: std.Vec.filled<Prueba>(s.luces.len(), Prueba { mira: parejo(0.0), tono: parejo(0.0) }) }
         let partes: Vec<motor.V3> = []
         if pedidas.len() > 0 { partes = std.Vec.filled<motor.V3>(CAPAS.len, parejo(0.0)) }
         for x in 0..ancho {
-            if activos.len() > 0 && !activos[fila * ancho + x] { continue }
+            if activos.len() > 0 && !activos[local_y * ancho + x] { continue }
             let h = revolver((fila * ancho + x).wrapping_mul(0x9e3779b97f4a7c15u64) ^ semilla.wrapping_mul(0xd1342543de82ef95u64))
             for k in van..van + cuantas {
                 let r0 = Reparto { punto: h, muestra: k.to_u32(), suelto: s.suelto }
@@ -634,13 +641,25 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
                 let r = s.camino(o, d.unit(), r0, mut mesa, mut partes)
                 let bien = brillo(r.luz)
                 if !std.f64.is_finite(bien) { continue }
-                // La luz al cuadrado se guarda entre su color: con la luz y el color sumados da una duda que nunca es negativa.
-                let duda = bien * bien / std.f64.max(brillo(r.color), 0.02)
+                // Sumar el piso conmuta con la media. Aplicar un máximo no.
+                let duda = bien * bien / (brillo(r.color) + 0.02)
                 let en = x * paso
                 // De la distancia se suma su inverso: un solo rayo que llega al cielo no se lleva a todo el punto con él.
-                let cerca = 1.0 / std.f64.clamp(r.lejos, 0.001, 1.0e6)
+                let cerca = if r.lejos > 0.0 { 1.0 / std.f64.max(r.lejos, 0.001) } else { 0.0 }
                 let datos = [r.luz.x, r.luz.y, r.luz.z, r.color.x, r.color.y, r.color.z, r.mira.x, r.mira.y, r.mira.z, cerca, duda, cerca * cerca, std.f64.abs(1.0 - foco * cerca)]
                 for i in 0..CAMPOS { out[en + i] += datos[i].to_f32() }
+                if video {
+                    let a = en + base
+                    let mitad = a + (k % 2) * 3
+                    for i in 0..3u64 { out[mitad + i] += datos[i].to_f32() }
+                    if k == 0 {
+                        out[a + 6] = r.pieza.to_f64().to_f32()
+                        out[a + 7] = r.reflejada.to_f64().to_f32()
+                        out[a + 8] = r.objeto.x.to_f32()
+                        out[a + 9] = r.objeto.y.to_f32()
+                        out[a + 10] = r.objeto.z.to_f32()
+                    }
+                }
                 if partes.len() > 0 { sumar_capas(pedidas, partes, k == 0, en, mut out) }
             }
         }
@@ -648,16 +667,31 @@ fn Plato.exponer(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u64, cu
 }
 
 /// La imagen terminada de un segundo de la toma. Si la cámara queda abierta, el tiempo se reparte en varios instantes.
-fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, mut capas: Capas) -> Vec<u8> needs { std.tasks.Tasks } {
+fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, mut capas: Capas, mut destino: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let (suma, n, borroso) = s.capturar(toma, segundo, ancho, alto, 0, alto, capas.pedidas, false)
+    let m = s.imagen.clone()
+    let semilla = segundo.to_bits()
+    let base = capas.separar(move suma, n)
+    let luz = limpiar(base, ancho, alto, n, m.limpiar, borroso)
+    capas.halo(luz, m.resplandor, ancho, alto)
+    revelar_en(mut luz, m, ancho, alto, semilla, mut destino)
+}
+
+/// Dos sumas RGB, las dos piezas, el punto del segundo impacto y la cuenta real.
+const EXTRA_VIDEO: u64 = 12
+
+fn Plato.capturar(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, inicio: u64, filas: u64, pedidas: Vec<u64>, video: bool) -> (Vec<f32>, f64, f64) needs { std.tasks.Tasks } {
     let m = s.imagen.clone()
     let tandas: u64 = if m.obturador > 0.0 { std.num.min(m.muestras, 8u64) } else { 1 }
     let cada = (m.muestras + tandas - 1) / tandas
-    let suma = std.Vec.filled<f32>(ancho * alto * capas.paso(), 0.0f32)
+    let base = CAMPOS + 3 * pedidas.len()
+    let paso = base + if video { EXTRA_VIDEO } else { 0 }
+    let suma = std.Vec.filled<f32>(ancho * filas * paso, 0.0f32)
     let semilla = segundo.to_bits()
     let foco: f64 = 0.0
     // Con `ruido`, se empieza con pocas y cada vuelta sigue solo donde hace falta. Cada una pasa por todos los instantes.
     let zonas = Zonas {}
-    if m.ruido > 0.0 { zonas.cuantas = std.Vec.filled<u32>(ancho * alto, 0u32) }
+    if m.ruido > 0.0 { zonas.cuantas = std.Vec.filled<u32>(ancho * filas, 0u32) }
     let van: u64 = 0
     let toca = if m.ruido > 0.0 { std.num.min((m.minimo + tandas - 1) / tandas, cada) } else { cada }
     loop {
@@ -667,17 +701,20 @@ fn Plato.foto(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u
             s.alumbrar(i.luces)
             s.punto = 2.0 * i.camara.pendiente() / alto.to_f64()
             foco = if m.lente.distancia > 0.0 { m.lente.distancia } else { i.camara.hacia.sub(i.camara.desde).len() }
-            s.exponer(i.camara, ancho, alto, van * tandas + j * toca, toca, semilla, mut suma, capas.pedidas, zonas.activos)
+            s.exponer(i.camara, ancho, alto, van * tandas + j * toca, toca, semilla, mut suma, pedidas, zonas.activos, inicio, video)
         }
         van += toca
         if m.ruido > 0.0 { zonas.contar(van * tandas) }
-        if van >= cada || !zonas.faltan(suma, capas.paso(), ancho, alto, m.ruido) { break }
+        if van >= cada || !zonas.faltan(suma, paso, ancho, filas, m.ruido) { break }
         toca = std.num.min(van, cada - van)
     }
     let n = (cada * tandas).to_f64()
-    zonas.igualar(mut suma, capas.paso(), capas.pedidas, cada * tandas)
-    let base = capas.separar(move suma, n)
-    let luz = limpiar(base, ancho, alto, n, m.limpiar, m.lente.apertura / (foco * s.punto))
-    capas.halo(luz, m.resplandor, ancho, alto)
-    revelar(mut luz, m, ancho, alto, semilla)
+    zonas.igualar(mut suma, paso, pedidas, cada * tandas)
+    if video {
+        for i in 0..ancho * filas {
+            let hechas = if zonas.cuantas.len() > 0 { zonas.cuantas[i].to_f64() } else { n }
+            suma[i * paso + base + 11] = hechas.to_f32()
+        }
+    }
+    (suma, n, m.lente.apertura / (foco * s.punto))
 }

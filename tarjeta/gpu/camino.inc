@@ -8,7 +8,7 @@ struct Claro { hacia: vec3f, lejos: f32, tono: vec3f, cerca: f32 }
 struct Ajustes {
   desde: vec3f, alza: f32, frente: vec3f, aspecto: f32, derecha: vec3f, boca: f32, arriba: vec3f, foco: f32,
   ancho: u32, alto: u32, van: u32, cuantas: u32, fila: u32, filas: u32, luces: u32, claros: u32,
-  semilla: vec2u, rebotes: u32, sin_mezcla: u32, punto: f32, tope: f32, densidad: f32, n0: f32,
+  semilla: vec2u, rebotes: u32, sin_mezcla: u32, punto: f32, tope: f32, densidad: f32, video: u32,
   horizonte: vec3f, n1: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, n4: f32
 }
 @group(0) @binding(2) var<storage, read> normales: array<vec4f>;
@@ -128,7 +128,7 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> 
 }
 
 struct Prueba { mira: vec3f, hasta: f32, tono: vec3f, peso: f32 }
-struct Camino { luz: vec3f, lejos: f32, color: vec3f, mira: vec3f }
+struct Camino { luz: vec3f, lejos: f32, color: vec3f, mira: vec3f, pieza: u32, reflejada: u32, objeto: vec3f }
 var<private> pruebas: array<Prueba, 8>;
 var<private> cruzadas: array<Prueba, 8>;
 fn topar(c: vec3f) -> vec3f { let m = max(c.x, max(c.y, c.z)); if (m > aj.tope) { return c * (aj.tope / m); } return c; }
@@ -136,7 +136,8 @@ fn aporta(c: vec3f, b: u32) -> vec3f { if (b == 0u) { return c; } return topar(c
 
 fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
   var o = desde; var d = hacia; var luz = vec3f(0.0);
-  var s = Camino(vec3f(0.0), 1.0e6, vec3f(1.0), -hacia);
+  var s = Camino(vec3f(0.0), 0.0, vec3f(1.0), -hacia, 0u, 0u, vec3f(0.0));
+  var sigue_reflejo = false;
   var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true; var cuantas_cruza = 0u;
   let n = aj.luces;
   for (var b = 0u; b <= aj.rebotes; b++) {
@@ -171,6 +172,10 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     let f0 = vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
     let sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0);
     if (b == 0u) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
+    if (aj.video != 0u && k == 0u) {
+      if (b == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
+      if (b == 1u && sigue_reflejo) { s.reflejada = triangulos[golpe.k].y + 1u; s.objeto = c.p; }
+    }
     let p = c.p; let toca_par = 4u + b * 5u;
     let otras = par(h, k, toca_par + 1u); let decide = par(h, k, toca_par + 3u);
     let lado = 1.0 - min(nv, 1.0);
@@ -223,6 +228,7 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     }
     luce = select(vec3f(0.0), paso * sale.reflejo / sale.seguido, r < 0.6);
     espejo = espejo && r < 0.6;
+    if (b == 0u) { sigue_reflejo = espejo && parte >= 0.5; }
     paso = paso * (sale.mate + sale.reflejo) / sale.seguido;
     d = rumbo; o = p;
     let queda = max(paso.x, max(paso.y, paso.z));
@@ -247,7 +253,22 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
   let h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
   // Se sigue la suma que ya había: así el redondeo no depende de en cuántos envíos se repartan las muestras.
   var va: array<f32, 13>;
-  for (var i = 0u; i < 13u; i++) { va[i] = suma[lugar * 13u + i]; }
+  // 0 foto, 1 centro, 2 vecina. La primera tanda sobrescribe el cuadro anterior.
+  let video = aj.video != 0u;
+  let inicio = select(0u, aj.ancho * aj.alto, aj.video == 2u);
+  let base = (lugar + inicio) * select(13u, 25u, video);
+  var pares = vec3f(0.0);
+  var impares = vec3f(0.0);
+  if (video && aj.van == 0u) {
+    for (var i = 19u; i < 24u; i++) { suma[base+i] = 0.0; }
+  } else {
+    if (video) {
+      if (suma[base+24u] < 0.0) { return; }
+      pares = vec3f(suma[base+13u], suma[base+14u], suma[base+15u]);
+      impares = vec3f(suma[base+16u], suma[base+17u], suma[base+18u]);
+    }
+    for (var i = 0u; i < 13u; i++) { va[i] = suma[base+i]; }
+  }
   for (var k = aj.van; k < aj.van + aj.cuantas; k++) {
     let corre_borde = par(h, k, 0u);
     let px = ((f32(x) + 0.5 + borde_de(corre_borde.x) * 0.85) / f32(aj.ancho) * 2.0 - 1.0) * aj.aspecto * aj.alza;
@@ -259,12 +280,25 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
     let bien = brillo(r.luz);
     // Un infinito o algo que no es número no se suma, como en el procesador.
     if ((bitcast<u32>(bien) & 0x7fffffffu) >= 0x7149f2cau) { continue; }
-    let cerca = 1.0 / clamp(r.lejos, 0.001, 1.0e6);
+    let cerca = select(0.0, 1.0 / max(r.lejos, 0.001), r.lejos > 0.0);
     va[0] += r.luz.x; va[1] += r.luz.y; va[2] += r.luz.z;
     va[3] += r.color.x; va[4] += r.color.y; va[5] += r.color.z;
     va[6] += r.mira.x; va[7] += r.mira.y; va[8] += r.mira.z;
-    va[9] += cerca; va[10] += bien * bien / max(brillo(r.color), 0.02); va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
+    va[9] += cerca; va[10] += bien * bien / (brillo(r.color) + 0.02); va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
+    if (video) {
+      if (k % 2u == 0u) { pares += r.luz; } else { impares += r.luz; }
+      if (k == 0u) {
+        suma[base+19u] = f32(r.pieza);
+        suma[base+20u] = f32(r.reflejada);
+        suma[base+21u] = r.objeto.x; suma[base+22u] = r.objeto.y; suma[base+23u] = r.objeto.z;
+      }
+    }
   }
-  for (var i = 0u; i < 13u; i++) { suma[lugar * 13u + i] = va[i]; }
+  for (var i = 0u; i < 13u; i++) { suma[base+i] = va[i]; }
+  if (video) {
+    suma[base+13u] = pares.x; suma[base+14u] = pares.y; suma[base+15u] = pares.z;
+    suma[base+16u] = impares.x; suma[base+17u] = impares.y; suma[base+18u] = impares.z;
+    suma[base+24u] = f32(aj.van + aj.cuantas);
+  }
 }
 );
