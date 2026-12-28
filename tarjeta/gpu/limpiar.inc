@@ -1,0 +1,109 @@
+// La misma cola y la misma firma que en luz.inc. El binario de Windows se
+// produce con generar.sh; sin él se conserva el camino del procesador.
+#if defined(_WIN32) && __has_include("programas-video.inc")
+#include "programas-video.inc"
+#define HAY_VIDEO_DX 1
+#endif
+
+#if HAY_TARJETA || defined(HAY_VIDEO_DX)
+typedef struct {
+    uint32_t w, h, fase, b, medias, filas, pose, piezas;
+    uint32_t desde, hasta, inicio, alto, otra, fin, base, cantidad;
+    float muestras, borroso, fuerza;
+    uint32_t relleno[29];
+} AjustesVideo;
+_Static_assert(sizeof(AjustesVideo) == AJUSTES, "uniforme de video");
+static struct {
+    Paso paso;
+    Caja poses, trabajo, rgb;
+    AjustesVideo a;
+    uint64_t bytes;
+    bool listo;
+} V;
+
+static void soltar_video(void) {
+    g_soltar(&V.poses); g_soltar(&V.trabajo); g_soltar(&V.rgb);
+    g_soltar_paso(&V.paso);
+    memset(&V, 0, sizeof V);
+}
+static uint32_t error_video(const char *razon) {
+    if (razon) snprintf(motivo, sizeof motivo, "%s", razon);
+    ft_luz_cerrar();
+    return 0;
+}
+uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza) {
+    if (!w || w > 1920 || !h || h > 64 || piezas > 16384 || !(fuerza > 0))
+        return error_video("dimensiones o piezas fuera de rango");
+    if (L.abierta) ft_luz_cerrar();
+    if (!V.listo) {
+        if (!g_abrir() || !g_paso(&V.paso, "limpiar_video", CODIGO(limpiar_video, VIDEO))) return error_video(NULL);
+        V.listo = true;
+    }
+    AjustesVideo a = {.w=w, .h=h, .fuerza=fuerza, .piezas=piezas, .pose=13+12*piezas};
+    a.b = 25*w*h;
+    a.medias = 2*a.b;
+    a.filas = a.medias + 10*w*h;
+    uint64_t poses = 8*a.pose, trabajo = 4*(a.filas + 2*h), rgb = 16*w*h;
+    V.bytes = poses + trabajo + rgb + 12*w*h + 4*a.b + 256;
+    if (V.bytes > 140000000) return error_video("más de 140 MB de video");
+    if (poses != V.poses.bytes || trabajo != V.trabajo.bytes || rgb != V.rgb.bytes) {
+        g_soltar(&V.poses); g_soltar(&V.trabajo); g_soltar(&V.rgb);
+        if (!g_caja(&V.poses, poses) || !g_caja(&V.trabajo, trabajo) || !g_caja(&V.rgb, rgb)) return error_video(NULL);
+    }
+    V.a = a;
+    return 1;
+}
+static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
+    Caja *cajas[8] = {&V.poses, NULL, NULL, NULL, NULL, NULL, &V.rgb, &V.trabajo};
+    V.a.fase = fase;
+    return g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (h+7)/8);
+}
+uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, float muestras, float borroso,
+                         uint32_t desde, uint32_t hasta, uint32_t inicio, uint32_t central) {
+    AjustesVideo *a = &V.a;
+    if (!V.listo || !a->w || p != a->pose || n > a->b || n % (25*a->w) || !(muestras > 0))
+        return error_video("guías de video incompletas");
+    uint32_t alto = (uint32_t)n / (25*a->w);
+    if (inicio > desde || desde >= hasta || hasta > a->h || inicio+alto < hasta || inicio+alto > a->h)
+        return error_video("franja fuera del cuadro");
+    if (central) {
+        a->desde = desde; a->hasta = hasta; a->inicio = inicio; a->alto = alto;
+    } else {
+        a->otra = desde; a->fin = hasta; a->base = inicio; a->cantidad = alto;
+    }
+    a->muestras = muestras; a->borroso = borroso;
+    if (!g_poner(&V.poses, central ? 0 : 4*p, pose, 4*p) ||
+        !g_poner(&V.trabajo, central ? 0 : 4*a->b, v, 4*n)) return error_video(NULL);
+    for (uint32_t k = 0; k < 3; k++)
+        if (!fase_video((central ? 0 : 3)+k, a->w, alto)) return error_video(NULL);
+    if (!fase_video(central ? 6 : 7, a->w, a->hasta-a->desde)) return error_video(NULL);
+    return 1;
+}
+uint32_t ft_video_mezclar(void) {
+    if (!V.listo || !fase_video(8, V.a.w, V.a.hasta-V.a.desde)) return error_video(NULL);
+    return 1;
+}
+uint64_t ft_video_bajar(float *out, size_t n) {
+    if (!V.listo || n != 3*V.a.w*V.a.h || !fase_video(9, 1, V.a.h) || !fase_video(10, 1, 1) ||
+        !fase_video(11, V.a.w, V.a.h) || !g_leer(&V.rgb, out, 4*n)) return error_video(NULL);
+    return V.bytes;
+}
+#else
+#ifdef _WIN32
+static void soltar_video(void) {}
+#endif
+uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza) {
+    (void)w; (void)h; (void)piezas; (void)fuerza;
+#ifdef _WIN32
+    snprintf(motivo, sizeof motivo, "falta programas-video.inc, ejecutar tarjeta/gpu/generar.sh");
+#endif
+    return 0;
+}
+uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, float muestras, float borroso,
+                         uint32_t desde, uint32_t hasta, uint32_t inicio, uint32_t central) {
+    (void)v; (void)n; (void)pose; (void)p; (void)muestras; (void)borroso;
+    (void)desde; (void)hasta; (void)inicio; (void)central; return 0;
+}
+uint32_t ft_video_mezclar(void) { return 0; }
+uint64_t ft_video_bajar(float *out, size_t n) { (void)out; (void)n; return 0; }
+#endif

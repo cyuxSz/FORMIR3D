@@ -23,5 +23,7 @@ hacer() { # salida programa.hlsl entradas...
 }
 "$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
 hacer programas.inc luz.hlsl exponer
+"$PY" a_hlsl.py "$obra/video.hlsl" video.inc
+hacer programas-video.inc video.hlsl limpiar_video
 "$PY" a_hlsl.py "$obra/materia.hlsl" materia.inc ../../materiales/gpu.c:PRUEBA
 hacer ../../materiales/programas-materia.inc materia.hlsl comparar completo sencillo de_mapa numeros

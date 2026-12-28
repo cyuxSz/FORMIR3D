@@ -44,6 +44,7 @@ static struct {
 } L;
 
 void ft_luz_cerrar(void) {
+    soltar_video();
     for (int i = 0; i < LISTAS; i++) g_soltar(&L.lista[i]);
     g_soltar(&L.suma);
     g_soltar_paso(&L.paso);
