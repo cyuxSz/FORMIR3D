@@ -124,6 +124,8 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 { "tipo": "bisel", "medidas": { "largo": 0.4 }, "caras": ["base.abajo"], "aristas": [["base.abajo", "agujero.curva"]] }
 ```
 
+- Si un corte partió una cara en varias, se dice cuál con un punto sobre ella, medido desde la pieza: `base.arriba@20,0,5`. Si después
+  esa cara cambia de lugar, hay que corregir el punto.
 - Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
 - Se trabajan aristas rectas entre caras planas y bordes curvos de una cara plana. Haz los bordes después de redondear las esquinas:
   el contorno las sigue.
