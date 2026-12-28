@@ -224,7 +224,7 @@ struct Pliegue {
         for (const auto &[i, j] : orillas) {
             auto &x = v[i], &y = v[j];
             const bool tx = lado[i].LengthSq() > 0, ty = lado[j].LengthSq() > 0;
-            if ((!tx && !ty) || (tx && ty && lado[i].Dot(lado[j]) > 0.98f)) continue;
+            if ((!tx && !ty) || (tx && ty && lado[i].NormalizedOr(Vec3::sZero()).Dot(lado[j].NormalizedOr(Vec3::sZero())) > 0.98f)) continue;
             for (const float u : {0.25f, 0.5f, 0.75f}) {
                 const float peso = (1 - u) * (1 - u) * x.mInvMass + u * u * y.mInvMass;
                 if (peso <= 0) continue;
@@ -624,7 +624,8 @@ SALE int32_t jf_paso(void *h) {
             }
         }
         for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.esquinas(m->sistema, l.GetBody(), b.lado, m->dt), p.frenar(t, m->dt), p.recordar(v);
-        std::fill(b.lado.begin(), b.lado.end(), Vec3::sZero());
+        // La marca dura unas centésimas: al apartar un hilo, sus puntos dejan de tocar un momento.
+        for (auto &x : b.lado) x = x.LengthSq() < 0.01f ? Vec3::sZero() : x * (1.0f - std::min(60.0f * m->dt, 0.5f));
         for (size_t i = 0; i < v.size(); i++) b.antes[i] = v[i].mVelocity;
     }
     std::vector<RVec3> centro;

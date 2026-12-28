@@ -32,17 +32,17 @@ static void caja(void *m, double x, double y, double z, double alto) {
 
 int main(int c, char **v) {
     if (c < 9) return 2;
-    const bool mantel = !strcmp(v[1], "mantel");
-    const double dt = atof(v[5]) * 0.001, g[3] = {0, 0, -9.80665}, a = mantel ? 0.9 : 0.5, b = mantel ? 0.9 : 0.7;
+    const bool grande = !strcmp(v[1], "grande"), mantel = grande || !strcmp(v[1], "mantel");
+    const double dt = atof(v[5]) * 0.001, g[3] = {0, 0, -9.80665}, a = grande ? 1.3 : mantel ? 0.9 : 0.5, b = grande ? 1.3 : mantel ? 0.9 : 0.7;
     void *m = jf_abrir(8, g, dt);
-    if (mantel) caja(m, 0.6, 0.6, 0.04, 0.48); else caja(m, 2, 2, 0.04, -0.02);
-    const double lado = mantel ? 0.9 / 48 : 0.02;
+    if (grande) caja(m, 0.9, 0.9, 0.04, 0.49); else if (mantel) caja(m, 0.6, 0.6, 0.04, 0.48); else caja(m, 2, 2, 0.04, -0.02);
+    const double lado = mantel ? a / 48 : 0.02;
     const uint32_t nx = uint32_t(std::ceil(a / lado - 0.001)) + 1, ny = uint32_t(std::ceil(b / lado - 0.001)) + 1, n = nx * ny;
     std::vector<double> p, q(n * 3), antes;
     std::vector<uint32_t> f;
     for (uint32_t j = 0; j < ny; j++) for (uint32_t i = 0; i < nx; i++) {
         const double x = a * (double(i) / (nx - 1) - 0.5), y = b * (double(j) / (ny - 1) - 0.5);
-        if (mantel) p.insert(p.end(), {x, y, 0.54}); else p.insert(p.end(), {x, 0, 0.4 + y});
+        if (mantel) p.insert(p.end(), {x, y, grande ? 0.561 : 0.54}); else p.insert(p.end(), {x, 0, 0.4 + y});
     }
     for (uint32_t j = 0; j + 1 < ny; j++) for (uint32_t i = 0; i + 1 < nx; i++) {
         const uint32_t A = j * nx + i, B = A + 1, C = A + nx, D = C + 1;
