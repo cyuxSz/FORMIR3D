@@ -54,6 +54,7 @@ void ft_luz_cerrar(void) {
 uint32_t ft_luz_abrir(void) {
     L.abrir_us = 0;
     if (L.abierta) return 1;
+    soltar_video();
     uint64_t t0 = ahora();
     if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
     L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;

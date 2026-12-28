@@ -19,6 +19,8 @@ pub struct Filmacion {
     rodando: Vec<Rodando> = []
     laminas: Vec<Lamina> = []
     cuentas: Vec<Cuenta> = []
+    en_tarjeta: bool = false
+    notas: Vec<str> = []
 }
 
 priv fn carpeta_de(ruta: str) -> str {
@@ -111,6 +113,7 @@ priv fn Filmacion.rodar(mut f: Filmacion, a: corto.Capa) -> u64 needs { std.sys.
     for t in tomas { fichas.push(t.ficha()) }
     let .Some(k) = escena.cual(fichas, a.toma_id, a.toma) else { fail Falla { por: "${a.archivo}: no hay una toma «${a.toma}»" } }
     let r = Rodaje.final(f.montados[m].escena, tomas[k].clone())?
+    r.en_tarjeta = f.en_tarjeta
     f.rodando.push(Rodando { capa: a.id, rodaje: move r })
     f.rodando.len() - 1
 }
@@ -188,7 +191,7 @@ fn encimar(mut dst: Vec<u8>, src: Vec<u8>, opacidad: f64) {
     }
 }
 
-priv fn Filmacion.plano(mut f: Filmacion, v: corto.Vista) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+priv fn Filmacion.plano(mut f: Filmacion, v: corto.Vista) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
     let ancho = f.corto.ancho
     let alto = f.corto.alto
     let capas = f.corto.planos[v.plano].capas.clone()
@@ -202,7 +205,9 @@ priv fn Filmacion.plano(mut f: Filmacion, v: corto.Vista) -> Vec<u8> needs { std
         if a.tipo == "toma" {
             let r = f.rodar(a)?
             let canales = Capas {}
-            let foto = f.rodando[r].rodaje.cuadro_video(v.cuadro, f.corto.cuadros_por_segundo, ancho, alto, mut canales)
+            let foto = f.rodando[r].rodaje.elegir_video(v.cuadro, f.corto.cuadros_por_segundo, ancho, alto, mut canales)
+            for nota in f.rodando[r].rodaje.notas { f.notas.push(nota.clone()) }
+            f.rodando[r].rodaje.notas = []
             if a.opacidad == 1.0 { out = move foto; continue }
             if out.len() == 0 { out = negro(ancho, alto) }
             encimar(mut out, foto, a.opacidad)
@@ -231,7 +236,7 @@ priv fn negro(ancho: u64, alto: u64) -> Vec<u8> {
 }
 
 /// La imagen de un cuadro del corto, contando desde 0.
-pub fn Filmacion.cuadro(mut f: Filmacion, k: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+pub fn Filmacion.cuadro(mut f: Filmacion, k: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
     let vistas = f.corto.en(k)
     f.soltar(vistas)
     if vistas.len() == 1 && vistas[0].peso == 1.0 { return f.plano(vistas[0])? }
@@ -274,13 +279,13 @@ pub fn Filmacion.ffmpeg(f: Filmacion, carpeta: str, windows: bool) -> str {
     "ffmpeg -framerate $cps -i ${entre_comillas("$carpeta/cuadro-%04d.png", windows)}$entradas -filter_complex \"$color$sonido\" -map \"[v]\"$mapa -t ${std.text.fmt_f64_fixed(c.segundos(n), 6)} -c:v libx264 -crf 18 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart ${entre_comillas("$carpeta/corto.mp4", windows)}"
 }
 
-const USO_CORTO: str = "Uso: formir-pantalla mi.corto carpeta [--desde cuadro] [--hasta cuadro] [--tamano 1280x720]"
+const USO_CORTO: str = "Uso: formir-pantalla mi.corto carpeta [--desde cuadro] [--hasta cuadro] [--tamano 1280x720] [--tarjeta]"
 
 priv fn mala(t: str) -> Salida { Salida { codigo: 2, texto: "$t\n$USO_CORTO" } }
 
 /// `--desde` y `--hasta` filman solo ese tramo, los dos incluidos, con los mismos nombres que en el corto completo.
-priv fn filmar_corto(args: Vec<str>, letras: str) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
-    if args.len() < 2 || args.len() % 2 != 0 || args[1].starts_with("--") { return Salida { codigo: 2, texto: USO_CORTO.clone() } }
+priv fn filmar_corto(args: Vec<str>, letras: str) -> Salida needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    if args.len() < 2 || args[1].starts_with("--") { return Salida { codigo: 2, texto: USO_CORTO.clone() } }
     let ruta = args[0]
     let carpeta = args[1]
     // ffmpeg lee un % como parte del número del cuadro.
@@ -297,8 +302,11 @@ priv fn filmar_corto(args: Vec<str>, letras: str) -> Salida needs { std.sys.Fs, 
     if total == 0 { return mal("$ruta: el corto no tiene planos") }
     let desde: u64 = 0
     let hasta = total - 1
+    let en_tarjeta = false
     let i: u64 = 2
     while i < args.len() {
+        if args[i] == "--tarjeta" { en_tarjeta = true; i += 1; continue }
+        if i + 1 >= args.len() { return mala("Falta el valor de ${args[i]}.") }
         let v = args[i + 1]
         if args[i] == "--desde" || args[i] == "--hasta" {
             let .Some(n) = entero(v, 0, total - 1) else { return mala("${args[i]} lleva un cuadro del 0 al ${total - 1}.") }
@@ -315,12 +323,14 @@ priv fn filmar_corto(args: Vec<str>, letras: str) -> Salida needs { std.sys.Fs, 
     if desde > hasta { return mala("--desde no puede ir después de --hasta.") }
     let f = try { Filmacion.abrir(move c, carpeta_de(ruta), letras)? } catch { x => return mal("$ruta: ${x.por}") }
     try { std.sys.Fs.make_dir_all(carpeta)? } catch { x => return mal("$carpeta: ${proyecto.reason(x.kind)}") }
+    f.en_tarjeta = en_tarjeta
     let g = Giro { ancho: f.corto.ancho, alto: f.corto.alto }
     for k in desde..hasta + 1 {
         let foto = try { f.cuadro(k)? } catch { x => return mal("$ruta: ${x.por}") }
         if guardar(carpeta, k, g, move foto) is .Some(por) { return mal(por) }
     }
     let out = "Guardados ${hasta - desde + 1} cuadros de $total en $carpeta.\n"
+    for aviso in f.notas { out.push("$aviso\n") }
     if desde == 0 && hasta + 1 == total { out.push("Para el video:\n${f.ffmpeg(carpeta, std.os.target() is .Windows)}\n") }
     Salida { codigo: 0, texto: out }
 }

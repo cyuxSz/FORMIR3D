@@ -6,7 +6,7 @@ struct Video {
   medias: u32, filas: u32, pose: u32, piezas: u32,
   desde: u32, hasta: u32, inicio: u32, alto: u32,
   otra: u32, fin: u32, base: u32, cantidad: u32,
-  muestras: f32, borroso: f32, fuerza: f32, nulo: u32
+  muestras: f32, borroso: f32, fuerza: f32, salto: u32
 }
 @group(0) @binding(0) var<storage, read> poses: array<f32>;
 @group(0) @binding(6) var<storage, read_write> resultado: array<f32>;
@@ -117,7 +117,10 @@ fn parche(i: u32, j: u32, x: u32, y: u32, xx: u32, yy: u32, h: u32, hh: u32, fac
   return exp(-costo * factor / (aj.fuerza * aj.fuerza));
 }
 fn espacial(a: u32, h: u32, x: u32, y: u32, i: u32) -> vec3f {
-  var suma = tres(i);
+  // Sumar diferencias conserva exactamente los parches constantes y evita
+  // disparar el umbral de aislado por redondeo al dividir dos sumas.
+  let origen = tres(i);
+  var suma = vec3f(0.0);
   var peso = 1.0;
   var cerca = suma;
   var cuenta = 1.0;
@@ -126,10 +129,11 @@ fn espacial(a: u32, h: u32, x: u32, y: u32, i: u32) -> vec3f {
       let j = a + 25u * (yy * aj.w + xx);
       if (j == i || !compatibles(i, j)) { continue; }
       let f = parche(i, j, x, y, xx, yy, h, h, 1.0);
-      suma += tres(j) * f;
+      let aporte = (tres(j) - origen) * f;
+      suma += aporte;
       peso += f;
       if (xx+2u >= x && x+2u >= xx && yy+2u >= y && y+2u >= yy) {
-        cerca += tres(j) * f;
+        cerca += aporte;
         cuenta += f;
       }
     }
@@ -137,7 +141,7 @@ fn espacial(a: u32, h: u32, x: u32, y: u32, i: u32) -> vec3f {
   let corta = cerca / cuenta;
   let amplia = suma / peso;
   let d = corta - amplia;
-  return select(amplia, corta, dot(d, d) * cuenta > 2.5 * v[i+24u]);
+  return origen + select(amplia, corta, dot(d, d) * cuenta > 2.5 * v[i+24u]);
 }
 fn mezcla(i: u32) -> f32 {
   let relativa = v[i+24u] / (0.000001 + dot(tres(i), tres(i)));
@@ -257,7 +261,7 @@ fn compensar() {
 @compute @workgroup_size(8, 8)
 fn limpiar_video(@builtin(global_invocation_id) id: vec3u) {
   let x = id.x;
-  let y = id.y;
+  let y = id.y + aj.salto;
   if (x >= aj.w || y >= aj.h) { return; }
   if (aj.fase == 9u) { if (x == 0u) { fila(y); } return; }
   if (aj.fase == 10u) { if (x+y == 0u) { compensar(); } return; }

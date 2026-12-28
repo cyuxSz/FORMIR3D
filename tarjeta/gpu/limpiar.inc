@@ -10,7 +10,7 @@ typedef struct {
     uint32_t w, h, fase, b, medias, filas, pose, piezas;
     uint32_t desde, hasta, inicio, alto, otra, fin, base, cantidad;
     float muestras, borroso, fuerza;
-    uint32_t relleno[29];
+    uint32_t salto, relleno[28];
 } AjustesVideo;
 _Static_assert(sizeof(AjustesVideo) == AJUSTES, "uniforme de video");
 static struct {
@@ -32,19 +32,24 @@ static uint32_t error_video(const char *razon) {
     return 0;
 }
 uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza) {
-    if (!w || w > 1920 || !h || h > 64 || piezas > 16384 || !(fuerza > 0))
+    if (!w || w > 1920 || !h || h > 1080 || piezas > 16384 || !(fuerza > 0))
         return error_video("dimensiones o piezas fuera de rango");
-    if (L.abierta) ft_luz_cerrar();
+    // Libera también las copias de subida y bajada al cambiar de tamaño.
+    if (L.abierta || (V.listo && (V.a.w != w || V.a.h != h || V.a.piezas != piezas))) ft_luz_cerrar();
     if (!V.listo) {
         if (!g_abrir() || !g_paso(&V.paso, "limpiar_video", CODIGO(limpiar_video, VIDEO))) return error_video(NULL);
         V.listo = true;
     }
     AjustesVideo a = {.w=w, .h=h, .fuerza=fuerza, .piezas=piezas, .pose=13+12*piezas};
-    a.b = 25*w*h;
+    // Núcleo de 64 filas, 18 de margen por lado. El margen adaptativo
+    // se descarta en origen, una vez decidido el número de muestras.
+    a.b = 25*w*(h < 100 ? h : 100);
     a.medias = 2*a.b;
-    a.filas = a.medias + 10*w*h;
+    a.filas = a.medias + 10*w*(h < 64 ? h : 64);
     uint64_t poses = 8*a.pose, trabajo = 4*(a.filas + 2*h), rgb = 16*w*h;
-    V.bytes = poses + trabajo + rgb + 12*w*h + 4*a.b + 256;
+    uint64_t subida = 4*a.b > 4*a.pose ? 4*a.b : 4*a.pose;
+    if (subida < 256) subida = 256;
+    V.bytes = poses + trabajo + rgb + 12*w*h + subida + 256;
     if (V.bytes > 140000000) return error_video("más de 140 MB de video");
     if (poses != V.poses.bytes || trabajo != V.trabajo.bytes || rgb != V.rgb.bytes) {
         g_soltar(&V.poses); g_soltar(&V.trabajo); g_soltar(&V.rgb);
@@ -56,7 +61,16 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza)
 static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
     Caja *cajas[8] = {&V.poses, NULL, NULL, NULL, NULL, NULL, &V.rgb, &V.trabajo};
     V.a.fase = fase;
-    return g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (h+7)/8);
+    // El paso espacial puede comparar 120 parches por punto.
+    uint32_t lote = fase == 6 || fase == 7 ? 8 : h;
+    for (uint32_t y = 0; y < h; y += lote) {
+        V.a.salto = y;
+        uint32_t filas = lote < h-y ? lote : h-y;
+        uint64_t antes = ahora();
+        if (!g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (filas+7)/8)) return false;
+        enfriar(ahora() - antes);
+    }
+    return true;
 }
 uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, float muestras, float borroso,
                          uint32_t desde, uint32_t hasta, uint32_t inicio, uint32_t central) {
@@ -64,8 +78,9 @@ uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, 
     if (!V.listo || !a->w || p != a->pose || n > a->b || n % (25*a->w) || !(muestras > 0))
         return error_video("guías de video incompletas");
     uint32_t alto = (uint32_t)n / (25*a->w);
-    if (inicio > desde || desde >= hasta || hasta > a->h || inicio+alto < hasta || inicio+alto > a->h)
+    if (inicio > desde || desde >= hasta || hasta-desde > 64 || hasta > a->h || inicio+alto < hasta || inicio+alto > a->h)
         return error_video("franja fuera del cuadro");
+    if (!central && !a->alto) return error_video("falta el centro de video");
     if (central) {
         a->desde = desde; a->hasta = hasta; a->inicio = inicio; a->alto = alto;
     } else {
@@ -80,7 +95,7 @@ uint32_t ft_video_franja(const float *v, size_t n, const float *pose, size_t p, 
     return 1;
 }
 uint32_t ft_video_mezclar(void) {
-    if (!V.listo || !fase_video(8, V.a.w, V.a.hasta-V.a.desde)) return error_video(NULL);
+    if (!V.listo || !V.a.alto || !fase_video(8, V.a.w, V.a.hasta-V.a.desde)) return error_video(NULL);
     return 1;
 }
 uint64_t ft_video_bajar(float *out, size_t n) {
