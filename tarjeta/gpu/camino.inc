@@ -8,8 +8,9 @@ struct Claro { hacia: vec3f, lejos: f32, tono: vec3f, cerca: f32 }
 struct Ajustes {
   desde: vec3f, alza: f32, frente: vec3f, aspecto: f32, derecha: vec3f, boca: f32, arriba: vec3f, foco: f32,
   ancho: u32, alto: u32, van: u32, cuantas: u32, fila: u32, filas: u32, luces: u32, claros: u32,
-  semilla: vec2u, rebotes: u32, sin_mezcla: u32, punto: f32, tope: f32, densidad: f32, n0: f32,
-  horizonte: vec3f, n1: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, n4: f32
+  semilla: vec2u, rebotes: u32, sin_mezcla: u32, punto: f32, tope: f32, densidad: f32, estrellas: f32,
+  @si horizonte: vec3f, nebulosa: f32, cielo: vec3f, aires: u32, suelo: vec3f, primer_aire: u32, niebla: vec3f, nitido: u32
+  @no horizonte: vec3f, nebulosa: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, n4: f32 @fin
 }
 @group(0) @binding(2) var<storage, read> normales: array<vec4f>;
 @group(0) @binding(3) var<storage, read> pintadas: array<Pintada>;
@@ -89,10 +90,107 @@ fn fondo(d: vec3f) -> vec3f {
 }
 fn libre(p: vec3f, hacia: vec3f, largo: f32) -> bool { let e = margen(p); return !tapa(Rayo(p, e, hacia, min(largo - e, 1.0e30))); }
 
-struct Choque { p: vec3f, cara: vec3f, n: vec3f, t: Toca, luz: vec3f }
+@si
+// La receta de un material con historia también va al final de `pintadas`: primero el material sin tocar, con cuántos pasos lleva en `semilla`,
+// y luego los pasos: `clase` es el tipo, `u` el eje, `v` la tinta, `escala` el ancho, `desgaste` la fuerza, `relieve` la profundidad y `semilla` la sal.
+fn paso_en(i: u32) -> Paso { let m = pintadas[i].m; return Paso(m.u, m.clase, m.v, m.escala, m.desgaste, m.relieve, m.semilla); }
+fn de_fabrica(receta: u32) -> Estado {
+  let x = pintadas[receta]; let t = limitar(Toca(x.color, x.metal, x.aspereza, 0.0));
+  return Estado(t, t, 0.0, 0.0, 0.0, 0u);
+}
+// Reconstruye el metal descubierto cuesta arriba.
+fn escurrir(receta: u32, l: Lugar, fin: u32, e: Estado) -> f32 {
+  let cuesta = l.arriba - l.n * dot(l.n, l.arriba); let paso = paso_en(fin);
+  if (length(cuesta) < 0.001 || !desnudo(e) || dosis(paso) == 0.0) { return 0.0; }
+  var aporte = 0.0;
+  for (var k = 1u; k < 7u; k++) {
+    var q = l;
+    q.p = l.p + normalize(cuesta) * (paso.ancho * f32(k) * 0.5);
+    var origen = de_fabrica(receta);
+    for (var j = receta + 1u; j < fin; j++) { origen = aplicar(origen, q, paso_en(j), 0.0); }
+    if (!desnudo(origen)) { break; }
+    aporte = max(aporte, curva((intensidad(q, paso) - 0.42) * 2.0) * (1.0 - f32(k) / 7.0));
+  }
+  return aporte * length(cuesta);
+}
+fn historia(m: Hecha, q: vec3f, n: vec3f, arriba: vec3f, canto: f32) -> Toca {
+  let k = m.escala / 50.0;
+  let l = Lugar(q / k, clamp(canto, 0.0, 1.0), n, clamp(-canto, 0.0, 1.0), arriba);
+  var e = de_fabrica(m.n1);
+  let fin = m.n1 + 1u + pintadas[m.n1].m.semilla;
+  for (var i = m.n1 + 1u; i < fin; i++) {
+    let paso = paso_en(i);
+    var aporte = 0.0;
+    if (paso.tipo == 11u) { aporte = escurrir(m.n1, l, i, e); }
+    e = aplicar(e, l, paso, aporte);
+  }
+  return Toca(e.visible.color, e.visible.metal, e.visible.aspereza, e.altura * k * m.relieve);
+}
+
+// El relieve que no cabe en un punto de la imagen: su pendiente media y cuánto varía ahí dentro. Ver `Zona.pendientes`.
+const FINO: f32 = 0.015;
+struct Varia { media: vec2f, xx: f32, xy: f32, yy: f32 }
+fn proyectar(rayo: vec3f, paso: vec3f) -> vec2f { return paso.xy - rayo.xy * (paso.z / rayo.z); }
+// La aspereza que da el mismo reflejo con esa variación; `v` ya lleva la fuerza.
+fn ensanchar(base: f32, v: vec3f) -> f32 {
+  if (v.x == 0.0 && v.y == 0.0 && v.z == 0.0) { return base; }
+  let a = base * base * base * base;
+  let xx = a + 2.0 * v.x; let yy = a + 2.0 * v.z; let xy = 2.0 * v.y;
+  let mitad = (xx - yy) * 0.5; let largo = sqrt(mitad * mitad + xy * xy); let medio = (xx + yy) * 0.5;
+  return sqrt(sqrt((clamp(medio + largo, 0.0, 1.0) + clamp(medio - largo, 0.0, 1.0)) * 0.5));
+}
+// La aspereza sobre una dirección después de sumarle lo que varía la pendiente hacia allá.
+fn abierta(r: f32, v: vec3f, x: f32, y: f32) -> f32 {
+  let suma = v.x * x * x + 2.0 * v.y * x * y + v.z * y * y;
+  if (suma <= 0.0) { return r; }
+  return min(sqrt(sqrt(r * r * r * r + 2.0 * suma)), 1.0);
+}
+@fin
+
+@si
+fn fondo_de_camara(d: vec3f) -> vec3f {
+  var c = fondo(d);
+  if (aj.nebulosa > 0.0) { c += nebulosa(d) * aj.nebulosa; }
+  if (aj.estrellas > 0.0) { c += estrellas(d, aj.punto) * aj.estrellas; }
+  return c;
+}
+@fin
+
+struct Choque { p: vec3f, cara: vec3f, n: vec3f, t: Toca, luz: vec3f @si , clase: u32, pieza: u32, gana: f32, varia: vec3f, eu: vec3f, ev: vec3f @fin }
 fn gira(m: Marco, v: vec3f) -> vec3f { return m.x * v.x + m.y * v.y + m.z * v.z; }
 fn vuelve(m: Marco, v: vec3f) -> vec3f { return vec3f(dot(v, m.x), dot(v, m.y), dot(v, m.z)); }
-fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> Choque {
+@si
+fn astro_de(m: Marco, desde_centro: vec3f, n: vec3f, d: vec3f, lejos: f32) -> Astro {
+  var sol = vec3f(0.0);
+  for (var i = 0u; i < aj.luces; i++) { if (lamparas[i].sol != 0u) { sol = normalize(vuelve(m, lamparas[i].hacia)); break; } }
+  return Astro(sol, lejos * aj.punto / (max(0.05, abs(dot(n, d))) * max(0.000001, length(desde_centro))));
+}
+// El aire de los planetas que cruza la mirada. Cada uno va al final de `marcos`: `o` es su centro, `x` su radio y su grueso y `n0` su pieza.
+fn aire(o: vec3f, d: vec3f, t: f32) -> vec3f {
+  var luz = vec3f(0.0);
+  if (aj.luces == 0u) { return luz; }
+  for (var i = 0u; i < aj.aires; i++) {
+    let a = marcos[aj.primer_aire + i]; let radio = a.x.x; let grueso = a.x.y;
+    let hasta = a.o - o; let va = dot(hasta, d);
+    if (va <= 0.0 || t < va - radio * 1.05) { continue; }
+    let pasa = d * va - hasta; let alto = length(pasa) - radio;
+    var espesor = 0.0; var donde = vec3f(0.0);
+    if (alto > 0.0 || t > va) { espesor = exp(-max(alto, 0.0) / grueso); donde = normalize(pasa); }
+    else {
+      let entra = va - sqrt(max(radio * radio - (alto + radio) * (alto + radio), 0.0));
+      donde = normalize(d * entra - hasta);
+      espesor = min(1.0, 0.06 + pow(1.0 - clamp(-dot(donde, d), 0.0, 1.0), 3.2));
+    }
+    if (espesor < 0.0005) { continue; }
+    let x = desde_luz(lamparas[0], a.o + donde * radio, vec2f(0.0, 0.0));
+    let sol = dot(donde, x.mira);
+    let tarde = escalar(0.25, -0.1, sol);
+    luz += vec3f(0.16 + 0.35 * tarde, 0.4 + 0.05 * tarde, 1.0 - 0.45 * tarde) * x.tono * (espesor * escalar(-0.22, 0.5, sol) * 0.42);
+  }
+  return luz;
+}
+@fin
+fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool @si , h: vec2u, dado: u32 @fin ) -> Choque {
   let f = triangulos[k];
   let g = cross(f.u, f.v); let cara = normalize(g);
   var ap = o - f.p + d * lejos;
@@ -104,14 +202,79 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> 
   var n = normalize(na * (1.0 - wb - wc) + nb * wb + nc * wc);
   let p = f.p + ap;
   let pinta = pintadas[f.x];
+  @amplio
+  base_sal = vec2u(pinta.m.semilla, pinta.m.n1);
+  if (pinta.m.clase == 14u) { base_sal.y = pintadas[pinta.m.n1].m.n1; }
+  @finA
   let base = Toca(pinta.color, pinta.metal, pinta.aspereza, 0.0);
   var t = base;
+  @si
+  // `gana` es la aspereza que suma el relieve lejano; lo que varía la pendiente va en `varia` sobre `eu` y `ev`.
+  var gana = 0.0; var varia = vec3f(0.0); var eu = cara; var ev = cara;
+  if ((pinta.m.clase == 6u || pinta.m.clase == 15u) && veta) {
+    let marco = marcos[f.y];
+    let q = vuelve(marco, p - marco.o) - marco.centro; let local = vuelve(marco, n); let e = ejes(local);
+    let paso = select(0.0, max(lejos * aj.punto * 0.8, 0.015), relieve && pinta.m.relieve > 0.0);
+    let g = globo(pinta.m, base, q, e.a, e.b, paso, astro_de(marco, q, n, d, lejos));
+    t = g.t;
+    if (paso > 0.0) { n = gira(marco, normalize(local - e.a * clamp((g.hu - t.alto) / paso, -1.5, 1.5) - e.b * clamp((g.hv - t.alto) / paso, -1.5, 1.5))); }
+  } else
+  @fin
   if (pinta.m.clase != 0u && veta) {
     let marco = marcos[f.y];
     var q = vuelve(marco, p - marco.o);
     let canto = clamp((1.0 - max(dot(n, na), max(dot(n, nb), dot(n, nc)))) * 9.0, 0.0, 1.0);
     let local = vuelve(marco, n);
-    if (pinta.m.clase == 9u) { q -= marco.centro; }
+    if (pinta.m.clase == 9u @si || pinta.m.clase == 7u || pinta.m.clase == 14u @fin) { q -= marco.centro; }
+    @si
+    // El material se mira en una sola vuelta: primero el punto y luego lo que hace falta para su pendiente. Así el programa lleva
+    // una copia de cada material y se prepara antes. `n2` y `n3` de cada pieza son los puntos y la fuerza del relieve lejano.
+    let e = ejes(local); let arriba = vuelve(marco, vec3f(0.0, 0.0, 1.0)); let hay = relieve && pinta.m.relieve > 0.0;
+    let ancho = lejos * aj.punto; var pasa = 0.0; var paso = max(ancho * 0.8, FINO); var veces = select(1u, 3u, hay);
+    var dx = vec2f(0.0, 0.0); var dy = vec2f(0.0, 0.0); var giro = 0.0;
+    if (hay && marco.n2 != 0u) { pasa = bitcast<f32>(marco.n3) * escalar(0.02, 0.08, ancho); }
+    if (pasa > 0.0) {
+      paso = FINO; veces = 1u + marco.n2 * 3u; giro = par(h, dado, 1100u).x;
+      let va = vuelve(marco, d); let mira = ejes(va);
+      var rayo = vec3f(dot(va, e.a), dot(va, e.b), dot(va, local));
+      if (abs(rayo.z) < 0.08) { rayo.z = select(0.08, -0.08, rayo.z < 0.0); }
+      dx = proyectar(rayo, vec3f(dot(mira.a, e.a), dot(mira.a, e.b), dot(mira.a, local)) * ancho);
+      dy = proyectar(rayo, vec3f(dot(mira.b, e.a), dot(mira.b, e.b), dot(mira.b, local)) * ancho);
+    }
+    var r = Varia(vec2f(0.0, 0.0), 0.0, 0.0, 0.0); var lugar = q; var alto = 0.0; var hu = 0.0;
+    for (var vuelta = 0u; vuelta < veces; vuelta++) {
+      var i = 0u; var cual = vuelta;
+      if (pasa > 0.0 && vuelta > 0u) {
+        i = (vuelta - 1u) / 3u; cual = vuelta - 1u - i * 3u;
+        if (cual == 0u) {
+          let sale = sqrt(-2.0 * log(max(1.0 - (f32(i) + par(h, dado, 1101u + i).x) / f32(marco.n2), 1.0e-9))) * 0.2886751345948129;
+          let g = 2.0 * PI * (giro + f32(i) * 0.6180339887498949);
+          let corre = (dx * cos(g) + dy * sin(g)) * sale;
+          lugar = q + e.a * corre.x + e.b * corre.y;
+        }
+      }
+      var aqui = lugar;
+      if (cual == 1u) { aqui += e.a * paso; }
+      if (cual == 2u) { aqui += e.b * paso; }
+      var x = base;
+      if (pinta.m.clase == 14u) { x = historia(pinta.m, aqui, local, arriba, canto); } else { x = en(pinta.m, base, aqui, local, n.z, canto, vuelta > 0u); }
+      if (vuelta == 0u) { t = x; }
+      if (cual == 0u) { alto = x.alto; }
+      if (cual == 1u) { hu = clamp((x.alto - alto) / paso, -1.5, 1.5); }
+      if (cual == 2u) {
+        let va = vec2f(hu, clamp((x.alto - alto) / paso, -1.5, 1.5));
+        let antes = va - r.media; r.media += antes / f32(i + 1u);
+        let queda = va - r.media;
+        r.xx += antes.x * queda.x; r.xy += antes.x * queda.y; r.yy += antes.y * queda.y;
+      }
+    }
+    if (hay) { n = gira(marco, normalize(local - e.a * r.media.x - e.b * r.media.y)); }
+    if (pasa > 0.0) {
+      varia = vec3f(r.xx, r.xy, r.yy) * (pasa / f32(marco.n2)); eu = gira(marco, e.a); ev = gira(marco, e.b);
+      let propia = max(t.aspereza, 0.045);
+      t.aspereza = ensanchar(propia, varia); gana = t.aspereza - propia;
+    }
+    @no
     t = en(pinta.m, base, q, local, n.z, canto, false);
     if (relieve && pinta.m.relieve > 0.0) {
       let paso = max(lejos * aj.punto * 0.8, 0.015);
@@ -121,23 +284,72 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool) -> 
       let du = clamp((hu - t.alto) / paso, -1.5, 1.5); let dv = clamp((hv - t.alto) / paso, -1.5, 1.5);
       n = gira(marco, normalize(local - e.a * du - e.b * dv));
     }
+    @fin
   }
   let de_frente = -dot(n, d);
   if (de_frente < 0.02) { n = normalize(n - d * (0.02 - de_frente)); }
-  return Choque(p, cara, n, t, pinta.luz);
+  @amplio
+  // La niebla y el fondo de las muestras siguientes usan sus propias sales.
+  base_sal = vec2u(0u);
+  @finA
+  return Choque(p, cara, n, t, pinta.luz @si , pinta.m.clase, f.y, gana, varia, eu, ev @fin );
 }
+
+@si
+// El brillo de una pieza va al final de `pintadas`, con otros nombres: `clase` es cuál (1 cepillado, 2 raso, 3 tela, 4 cera), `u` el eje,
+// `v` el tono, `w` el alcance, `escala` el hilo, `semilla` si da vuelta, `relieve` la fuerza, `desgaste` la parte y `polvo` el barniz.
+fn lustre_de(m: Hecha, marco: Marco, c: Choque) -> Lustre {
+  let n = c.n; let p = c.p; let t = c.t;
+  var hilo = m.u;
+  if (m.semilla != 0u) { hilo = cross(m.u, vuelve(marco, p - marco.o) - marco.centro); }
+  hilo = gira(marco, hilo);
+  var x = hilo - n * dot(hilo, n);
+  if (length(x) > 0.0001) { x = normalize(x); } else { x = ejes(n).a; }
+  let r = max(t.aspereza - c.gana, 0.045); let k = sqrt(sqrt(1.0 - 0.96 * m.escala)); let y = cross(n, x);
+  let rx = abierta(r * k, c.varia, dot(x, c.eu), dot(x, c.ev)); let ry = abierta(min(r / k, 1.0), c.varia, dot(y, c.eu), dot(y, c.ev));
+  let color = clamp(t.color, vec3f(0.0), vec3f(1.0));
+  var b = Lustre(x, m.relieve, y, m.desgaste, m.v, 0.0, color, m.polvo, vec3f(0.0), 0u, anchos_de(rx, ry));
+  // Donde asoma pintura u óxido no hay metal que cepillar.
+  if (m.clase == 1u) { b.con = m.relieve * clamp(t.metal, 0.0, 1.0); b.parte = 1.0; b.f0 = color; b.color = vec3f(0.0); b.espejo = 1u; }
+  if (m.clase == 3u) { b.parte = 0.0; b.pelo = m.desgaste; b.tono = m.v; }
+  return b;
+}
+fn dentro_de(b: Lustre, n: vec3f, d: vec3f) -> vec3f { return vec3f(dot(d, b.x), dot(d, b.y), dot(d, n)); }
+fn manda_piel(b: Lustre, s: Superficie, hacia: vec3f, parte: f32) -> Manda {
+  if (b.con == 0.0) { return manda(s, hacia, parte); }
+  if (dot(s.n, hacia) <= 0.0) { return Manda(vec3f(0.0), 0.0, vec3f(0.0)); }
+  let suyo = lustre_manda(b, dentro_de(b, s.n, s.v), dentro_de(b, s.n, hacia));
+  var m = Manda(vec3f(0.0), 0.0, vec3f(0.0));
+  if (b.con < 1.0) { m = manda(s, hacia, parte); }
+  let resto = 1.0 - b.con;
+  m = Manda(m.mate * resto, m.seguido * resto + suyo.seguido * b.con, m.reflejo * resto);
+  if (b.espejo != 0u) { m.reflejo += suyo.luz * b.con; } else { m.mate += suyo.luz * b.con; }
+  return m;
+}
+@fin
 
 struct Prueba { mira: vec3f, hasta: f32, tono: vec3f, peso: f32 }
 struct Camino { luz: vec3f, lejos: f32, color: vec3f, mira: vec3f }
+@amplio
+// En el programa amplio solo se guarda lo necesario para reconstruir los cruces
+// en el rebote siguiente, cuando ya se conoce la distancia a la primera pieza.
+struct Reflejo { tono: vec3f, seguido: f32, sigue: f32, mezcla: bool }
+@normal
 var<private> pruebas: array<Prueba, 8>;
 var<private> cruzadas: array<Prueba, 8>;
+@finA
 fn topar(c: vec3f) -> vec3f { let m = max(c.x, max(c.y, c.z)); if (m > aj.tope) { return c * (aj.tope / m); } return c; }
 fn aporta(c: vec3f, b: u32) -> vec3f { if (b == 0u) { return c; } return topar(c); }
 
 fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
   var o = desde; var d = hacia; var luz = vec3f(0.0);
   var s = Camino(vec3f(0.0), 1.0e6, vec3f(1.0), -hacia);
-  var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true; var cuantas_cruza = 0u;
+  var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true;
+  @amplio
+  var reflejo = Reflejo(vec3f(0.0), 0.0, 1.0, false);
+  @normal
+  var cuantas_cruza = 0u;
+  @finA
   let n = aj.luces;
   for (var b = 0u; b <= aj.rebotes; b++) {
     let golpe = elegir(Rayo(o, select(margen(o), 0.001, b == 0u), d, LEJOS));
@@ -155,7 +367,23 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       }
       paso *= exp(-aj.densidad * largo);
     }
+    @si
+    if (b == 0u && aj.aires > 0u) { luz += aire(o, d, lejos); }
+    @fin
     var es_foco = false;
+@amplio
+    if (reflejo.mezcla) {
+      for (var i = 0u; i < n; i++) {
+        let l = lamparas[i]; let hasta = cruza(l, o, d);
+        if (hasta < 0.0 || (hay && lejos <= hasta - margen(o))) { continue; }
+        let tono = reflejo.tono * manda_luz(l, d, hasta) * peso_lampara(densidad_luz(l, o, d), reflejo.seguido);
+        if (brillo(tono) > 0.0) {
+          luz += aporta(tono / reflejo.sigue, b - 1u);
+          if (lejos - hasta < l.radio * 2.0) { es_foco = true; }
+        }
+      }
+    }
+@normal
     for (var i = 0u; i < cuantas_cruza; i++) {
       let x = cruzadas[i];
       if (hay && lejos <= x.hasta - margen(o)) { continue; }
@@ -163,56 +391,158 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       if (lejos - x.hasta < x.peso) { es_foco = true; }
     }
     cuantas_cruza = 0u;
-    if (!hay) { luz += aporta(paso * fondo(d), b); break; }
-    let c = chocar(golpe.k, o, d, lejos, b == 0u || espejo, b == 0u);
+@finA
+    if (!hay) {
+      @si
+      if (b == 0u) { luz += paso * fondo_de_camara(d); break; }
+      @fin
+      luz += aporta(paso * fondo(d), b); break;
+    }
+    var c = chocar(golpe.k, o, d, lejos, b == 0u || espejo, b == 0u @si , h, k @fin );
     let brilla = brillo(c.luz) > 0.0;
     if (brilla && !es_foco) { luz += aporta(select(luce, paso, b == 0u) * c.luz, b); }
-    let v = -d; let nv = max(dot(c.n, v), 0.0001); let r = max(0.045, c.t.aspereza); let alfa2 = r * r * r * r;
-    let f0 = vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
-    let sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0);
+    let v = -d; var nv = max(dot(c.n, v), 0.0001); let r = max(0.045, c.t.aspereza); let alfa2 = r * r * r * r;
+    var f0 = vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
+    var sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0);
     if (b == 0u) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
-    let p = c.p; let toca_par = 4u + b * 5u;
+    var p = c.p; let toca_par = 4u + b * 5u;
     let otras = par(h, k, toca_par + 1u); let decide = par(h, k, toca_par + 3u);
+    @si
+    var piel = sin_lustre(); var capa = 0.0;
+    if (pintadas[triangulos[golpe.k].x].m.n0 != 0u) {
+      let suyo = pintadas[pintadas[triangulos[golpe.k].x].m.n0].m;
+      capa = par(h, k, toca_par + 4u).y;
+      if (suyo.clase == 4u) {
+        // Una parte de la luz entra, camina y sale por otro punto. Lo que se refleja encima no cambia.
+        let roce = f0 + (1.0 - f0) * quinta(nv);
+        let opaca = brillo(sup.difusa);
+        var entra = 0.0;
+        if (opaca > 0.0001) { entra = suyo.relieve * clamp(opaca / (opaca + brillo(roce)), 0.1, 0.9); }
+        if (capa < entra) {
+          let va = cera_camina(sup.difusa, suyo.w, capa / entra, par(h, k, 1000u + b));
+          paso *= va.luz * (1.0 - roce) * (suyo.relieve / (va.densidad * entra));
+          // Busca desde afuera hacia adentro la misma pieza. Si por ahí no hay, sale por donde entró.
+          let lados = ejes(c.cara); let alza = length(va.punto) + 0.01; let baja = -c.cara;
+          let alto = p + lados.a * va.punto.x + lados.b * va.punto.y + c.cara * alza;
+          let pieza = triangulos[golpe.k].y;
+          var cerca = 0.0;
+          for (var i = 0u; i < 4u; i++) {
+            let otro = elegir(Rayo(alto, cerca, baja, 2.0 * alza));
+            if (otro.id == NADA) { break; }
+            if (triangulos[otro.k].y == pieza) { c = chocar(otro.k, alto, baja, otro.t, false, false, h, k); p = c.p; break; }
+            cerca = otro.t + margen(alto);
+          }
+          if (dot(c.n, c.cara) <= 0.02) { c.n = c.cara; }
+          let e = ejes(c.n);
+          piel.x = e.a; piel.y = e.b; piel.con = 1.0; piel.color = vec3f(1.0);
+          sup = Superficie(c.n, 1.0, c.n, 1.0, vec3f(1.0), 1.0, vec3f(0.0));
+          nv = 1.0; f0 = vec3f(0.0);
+        } else {
+          paso /= 1.0 - entra;
+          sup.difusa *= 1.0 - suyo.relieve;
+        }
+      } else { piel = lustre_de(suyo, marcos[triangulos[golpe.k].y], c); }
+    }
+    @fin
     let lado = 1.0 - min(nv, 1.0);
     let borde = f0 + (1.0 - f0) * (lado * lado * lado * lado * lado * (1.0 - r * 0.7));
     let mate = brillo(sup.difusa);
     let parte = select(clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9), 1.0, mate <= 0.0001);
-    let mezcla = b < aj.rebotes && aj.sin_mezcla == 0u;
+    @si
+    var con_aire = false; var alza = vec3f(0.0);
+    for (var i = 0u; i < aj.aires; i++) { let a = marcos[aj.primer_aire + i]; if (a.n0 == c.pieza) { con_aire = true; alza = normalize(p - a.o); break; } }
+    // En el espacio algo chico no le hace sombra a un planeta lejano.
+    let lejano = aj.nitido != 0u && (c.clase == 6u || c.clase == 15u);
+    @fin
+    let mezcla = b < aj.rebotes && @amplio (aj.sin_mezcla & 1u) @normal aj.sin_mezcla @finA == 0u @si && !con_aire && !lejano @fin;
     let primera_otra = select(0u, 1u, b == 0u);
     var total = 0.0;
+    @amplio
+    // Sumar y volver a recorrer en el mismo orden para elegir con el mismo número.
+    var cae = 0.0; var elegida = Prueba(vec3f(0.0), 0.0, vec3f(0.0), 0.0); var cual = n;
+    for (var vuelta = 0u; vuelta < 2u; vuelta++) {
+      if (vuelta == 1u) {
+        if (total <= 0.00001) { break; }
+        cae = decide.x * total;
+      }
+      for (var i = select(0u, primera_otra, vuelta == 1u); i < n; i++) {
+    @normal
     for (var i = 0u; i < n; i++) {
+    @finA
       var azar = otras;
       if (b == 0u && i == 0u) { azar = par(h, k, toca_par); }
+      @si
+      var x = desde_luz(lamparas[i], p, azar);
+      if (con_aire && lamparas[i].sol != 0u) { x.tono *= atardecer(dot(alza, x.mira)); }
+      @no
       let x = desde_luz(lamparas[i], p, azar);
-      pruebas[i].peso = 0.0;
+      @fin
+      @amplio @normal pruebas[i].peso = 0.0; @finA
       if (dot(c.n, x.mira) <= 0.0 || dot(c.cara, x.mira) <= 0.0 || brillo(x.tono) < 0.00001) { continue; }
-      let sale = manda(sup, x.mira, parte);
+      let sale = @si manda_piel(piel, sup, x.mira, parte) @no manda(sup, x.mira, parte) @fin;
       var llega = paso * (sale.mate + sale.reflejo) * x.tono;
       if (mezcla) { llega *= peso_lampara(densidad_luz(lamparas[i], p, x.mira), sale.seguido); }
       let peso = brillo(llega);
+@amplio
+        if (i < primera_otra) {
+          if (peso > 0.00001 && ((lejano && lamparas[i].sol != 0u) || libre(p, x.mira, x.largo))) { luz += llega; }
+        } else if (vuelta == 0u) { total += peso; }
+        else if (peso > 0.0) {
+          elegida = Prueba(x.mira, x.largo, llega, peso); cual = i; cae -= peso;
+          if (cae <= 0.0) { break; }
+        }
+      }
+    }
+    if (cual < n) {
+      if ((lejano && lamparas[cual].sol != 0u) || libre(p, elegida.mira, elegida.hasta)) {
+        luz += aporta(elegida.tono * (total / elegida.peso), b);
+      }
+    }
+@normal
       pruebas[i] = Prueba(x.mira, x.largo, llega, peso);
       if (i >= primera_otra) { total += peso; }
     }
     if (b == 0u && n > 0u && pruebas[0].peso > 0.00001) {
-      if (libre(p, pruebas[0].mira, pruebas[0].hasta)) { luz += pruebas[0].tono; }
+      if ( @si (lejano && lamparas[0].sol != 0u) || @fin libre(p, pruebas[0].mira, pruebas[0].hasta)) { luz += pruebas[0].tono; }
     }
     if (total > 0.00001) {
       var cae = decide.x * total; var cual = n;
       for (var i = primera_otra; i < n; i++) { let peso = pruebas[i].peso; if (peso > 0.0) { cual = i; cae -= peso; if (cae <= 0.0) { break; } } }
-      if (cual < n) { let x = pruebas[cual]; if (libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
+      if (cual < n) { let x = pruebas[cual]; if ( @si (lejano && lamparas[cual].sol != 0u) || @fin libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
     }
+@finA
     if (b == aj.rebotes) { break; }
     let azar = par(h, k, toca_par + 2u); let e = ejes(c.n);
+    @si
+    // Primero se ve si toca el brillo propio; lo que queda del número decide lo demás.
+    var resta = decide.y; var propio = false;
+    if (piel.con > 0.0) {
+      propio = decide.y < piel.con;
+      if (propio) { resta = decide.y / piel.con; } else { resta = (decide.y - piel.con) / (1.0 - piel.con); }
+    }
+    espejo = resta < parte;
+    @no
     espejo = decide.y < parte;
+    @fin
     var rumbo: vec3f;
+    @si
+    if (propio) {
+      espejo = piel.espejo != 0u;
+      let q = lustre_rumbo(piel, dentro_de(piel, c.n, sup.v), capa, resta, azar);
+      rumbo = normalize(piel.x * q.x + piel.y * q.y + c.n * q.z);
+    } else
+    @fin
     if (espejo) {
       let ve = vec3f(dot(e.a, v), dot(e.b, v), nv);
       let cara = cara_vista(ve, r * r, azar); let m = cara * (2.0 * dot(ve, cara)) - ve;
       rumbo = normalize(e.a * m.x + e.b * m.y + c.n * m.z);
     } else { let q = disco(azar); rumbo = normalize(e.a * q.x + e.b * q.y + c.n * sqrt(max(1.0 - azar.x, 0.0))); }
     if (dot(c.n, rumbo) <= 0.0 || dot(c.cara, rumbo) <= 0.0) { break; }
-    let sale = manda(sup, rumbo, parte);
+    let sale = @si manda_piel(piel, sup, rumbo, parte) @no manda(sup, rumbo, parte) @fin;
     if (!(sale.seguido > 0.0)) { break; }
+@amplio
+    reflejo = Reflejo(paso * (sale.mate + sale.reflejo), sale.seguido, 1.0, mezcla);
+@normal
     if (mezcla) {
       for (var i = 0u; i < n; i++) {
         let l = lamparas[i]; let hasta = cruza(l, p, rumbo);
@@ -221,6 +551,7 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
         if (brillo(tono) > 0.0) { cruzadas[cuantas_cruza] = Prueba(rumbo, hasta, tono, l.radio * 2.0); cuantas_cruza++; }
       }
     }
+@finA
     luce = select(vec3f(0.0), paso * sale.reflejo / sale.seguido, r < 0.6);
     espejo = espejo && r < 0.6;
     paso = paso * (sale.mate + sale.reflejo) / sale.seguido;
@@ -230,7 +561,11 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       let sigue = max(queda * 4.0, 0.05);
       if (par(h, k, toca_par + 4u).x > sigue) { break; }
       paso /= sigue; luce /= sigue;
+@amplio
+      reflejo.sigue = sigue;
+@normal
       for (var i = 0u; i < cuantas_cruza; i++) { cruzadas[i].tono /= sigue; }
+@finA
     }
     if (!(queda > 0.0)) { break; }
   }
@@ -243,6 +578,10 @@ fn borde_de(x: f32) -> f32 { return select(1.0 - sqrt(max(2.0 - 2.0 * x, 0.0)), 
 fn exponer(@builtin(global_invocation_id) id: vec3u) {
   let x = id.x; let fila = id.y + aj.fila;
   if (x >= aj.ancho || fila >= aj.alto || id.y >= aj.filas) { return; }
+  @amplio
+  suelto = (aj.sin_mezcla & 2u) != 0u;
+  base_sal = vec2u(0u);
+  @finA
   let lugar = fila * aj.ancho + x;
   let h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
   // Se sigue la suma que ya había: así el redondeo no depende de en cuántos envíos se repartan las muestras.

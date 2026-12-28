@@ -21,12 +21,27 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/salida.inc"
   mv "$obra/salida.inc" "$salida"
 }
-"$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
-hacer programas.inc luz.hlsl cs_6_0 exponer
-"$PY" a_hlsl.py "$obra/unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
-hacer unidad.inc unidad.hlsl cs_6_5 exponer_tarjeta
+# Las tres variantes comparten las entradas y la disposición de las listas.
+luz() { # salida modelo entrada [--rayquery]
+  "$PY" a_hlsl.py "$obra/sencillo.hlsl" ${4:+"$4"} rayos.inc:RAYOS materia.inc camino.inc
+  hacer "$obra/a.inc" sencillo.hlsl "$2" "$3"
+  for modo in completo amplio; do
+    marca=COMPLETO
+    if [ "$modo" = amplio ]; then marca=AMPLIO; fi
+    "$PY" a_hlsl.py "$obra/$modo.hlsl" ${4:+"$4"} rayos.inc:RAYOS modo.inc:$marca materia.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc
+    if [ -n "$4" ]; then
+      sed -i "s/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_$modo/" "$obra/$modo.hlsl"
+    else
+      sed -i "s/\bvoid exponer(/void exponer_$modo(/" "$obra/$modo.hlsl"
+    fi
+    hacer "$obra/$modo.inc" "$modo.hlsl" "$2" "${3}_$modo"
+  done
+  { cat "$obra/a.inc"; sed 1d "$obra/completo.inc"; sed 1d "$obra/amplio.inc"; echo "#define HAY_${3}_amplio 1"; } > "$1"
+}
+luz programas.inc cs_6_0 exponer
+luz unidad.inc cs_6_5 exponer_tarjeta --rayquery
 "$PY" a_hlsl.py "$obra/contraste.hlsl" --contrastar rayos.inc:RAYOS
 hacer contraste.inc contraste.hlsl cs_6_5 contrastar
 [ "$1" != luz ] || exit 0
-"$PY" a_hlsl.py "$obra/materia.hlsl" materia.inc ../../materiales/gpu.c:PRUEBA
+"$PY" a_hlsl.py "$obra/materia.hlsl" modo.inc:COMPLETO materia.inc ../../materiales/gpu.c:PRUEBA
 hacer ../../materiales/programas-materia.inc materia.hlsl cs_6_0 comparar completo sencillo de_mapa numeros

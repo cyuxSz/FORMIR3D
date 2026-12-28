@@ -67,8 +67,8 @@ uint64_t ft_materia_medida(uint32_t cual) { return cual ? correr_us : preparar_u
 void ft_materia_cerrar(void) { for (int i = 0; i < 5; i++) g_soltar_paso(&pasos_m[i]); g_cerrar(); }
 uint32_t ft_materia_abrir(void) {
     uint64_t t0 = ahora();
-    if (!g_abrir() || !g_paso(&pasos_m[0], "comparar", CODIGO(comparar, MATERIA, PRUEBA)) || !g_paso(&pasos_m[1], "completo", CODIGO(completo, MATERIA, PRUEBA))
-        || !g_paso(&pasos_m[2], "sencillo", CODIGO(sencillo, MATERIA, PRUEBA)) || !g_paso(&pasos_m[3], "de_mapa", CODIGO(de_mapa, MATERIA, PRUEBA)) || !g_paso(&pasos_m[4], "numeros", CODIGO(numeros, MATERIA, PRUEBA))) return 0;
+    if (!g_abrir() || !g_paso(&pasos_m[0], "comparar", CODIGO(comparar, COMPLETO, MATERIA, PRUEBA)) || !g_paso(&pasos_m[1], "completo", CODIGO(completo, COMPLETO, MATERIA, PRUEBA))
+        || !g_paso(&pasos_m[2], "sencillo", CODIGO(sencillo, COMPLETO, MATERIA, PRUEBA)) || !g_paso(&pasos_m[3], "de_mapa", CODIGO(de_mapa, COMPLETO, MATERIA, PRUEBA)) || !g_paso(&pasos_m[4], "numeros", CODIGO(numeros, COMPLETO, MATERIA, PRUEBA))) return 0;
     preparar_us = ahora() - t0;
     pasos_m[3].mapa = true;
     // Con números al azar: una imagen vacía se comprime y saldría más rápida de lo que es.
@@ -85,7 +85,7 @@ uint32_t ft_materia(const void *hechas, size_t nh, const void *puntos, size_t np
     uint64_t entra = modo == 4 ? 16 : 64, sale = modo == 4 ? 16 : 32;
     if (modo > 4 || np == 0 || no < np || np > 64u * 65535u) { snprintf(motivo, sizeof motivo, "tamaño fuera de rango"); return 0; }
     Caja h = {0}, p = {0}, s = {0};
-    bool bien = g_caja(&h, nh * 80) && g_caja(&p, np * entra) && g_caja(&s, np * sale) && g_poner(&h, hechas, nh * 80) && g_poner(&p, puntos, np * entra);
+    bool bien = g_caja(&h, nh * 80) && g_caja(&p, np * entra) && g_caja(&s, np * sale) && g_poner(&h, 0, hechas, nh * 80) && g_poner(&p, 0, puntos, np * entra);
     if (bien) {
         Caja *cajas[8] = {modo < 3 ? &h : NULL, modo < 4 ? &p : NULL, modo < 4 ? &s : NULL, NULL, NULL, modo == 4 ? &p : NULL, modo == 4 ? &s : NULL, NULL};
         uint64_t t0 = ahora();

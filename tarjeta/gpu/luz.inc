@@ -39,7 +39,8 @@ static int grados(void) {
 }
 
 static struct {
-    bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
+    bool abierta; Paso paso, completo, amplio; bool pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
+    int modo_anterior; Caja lista[LISTAS], suma; uint64_t por_envio;
     bool pide_unidad;
     uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
@@ -52,6 +53,8 @@ void ft_luz_cerrar(void) {
     for (int i = 0; i < LISTAS; i++) g_soltar(&L.lista[i]);
     g_soltar(&L.suma);
     g_soltar_paso(&L.paso);
+    g_soltar_paso(&L.completo);
+    g_soltar_paso(&L.amplio);
     g_cerrar();
     memset(&L, 0, sizeof L);
 }
@@ -115,9 +118,30 @@ uint32_t ft_luz_triangulos(const void *d, size_t n) {
 #endif
 }
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
-uint32_t ft_luz_pintadas(const void *d, size_t n) { return llenar(3, d, n); }
-uint32_t ft_luz_marcos(const void *d, size_t n) { return llenar(4, d, n); }
-uint32_t ft_luz_lamparas(const void *d, size_t n) { return llenar(5, d, n); }
+// Cada material dice si basta el programa sencillo: las clases 6 y 15 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, y `n0` lleva a su brillo.
+uint32_t ft_luz_pintadas(const void *d, size_t n) {
+    L.pide_completo = L.semilla_larga = false;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t clase, brillo, baja, alta;
+        memcpy(&clase, (const uint8_t *)d + i * MIDE[3] + 12, sizeof clase);
+        memcpy(&brillo, (const uint8_t *)d + i * MIDE[3] + 72, sizeof brillo);
+        // n1 guarda la mitad alta, salvo cuando apunta a la cabecera de una receta.
+        // Reservar también margen para las sales de las siguientes capas.
+        memcpy(&baja, (const uint8_t *)d + i * MIDE[3] + 44, sizeof baja);
+        memcpy(&alta, (const uint8_t *)d + i * MIDE[3] + 76, sizeof alta);
+        if (clase != 14 && (alta || baja >= 0xffff0000u)) L.semilla_larga = true;
+        if (clase == 6 || clase == 15 || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
+    }
+    return llenar(3, d, n);
+}
+// El `n2` de una pieza no es cero si lleva relieve lejano, y eso solo lo sabe el programa completo.
+uint32_t ft_luz_marcos(const void *d, size_t n) {
+    uint32_t lejos = 0;
+    if (n) memcpy(&lejos, (const uint8_t *)d + 44, sizeof lejos);
+    L.pide_lejos = lejos != 0;
+    return llenar(4, d, n);
+}
+uint32_t ft_luz_lamparas(const void *d, size_t n) { return n <= 2097152u && llenar(5, d, n); }
 uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 
 static void mirar_grados(void) {
@@ -136,20 +160,61 @@ static void enfriar(uint64_t us) {
     L.descanso_us += ahora() - t0;
 }
 
+// Las estrellas y la nebulosa no dependen de una pieza: las piden los ajustes de cada cuadro.
+static bool va_completo(void) { return L.pide_completo || L.pide_cielo || L.pide_lejos; }
+static Paso *paso_a_mano(void) {
+    if (L.pide_amplio) {
+#if !defined(_WIN32) || defined(HAY_exponer_amplio)
+        if (!L.amplio.paso && !g_paso(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, MATERIA, BRILLOS, PROCESOS, CIELO, PLANETA, CAMINO))) return NULL;
+        return &L.amplio;
+#else
+        snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
+        return NULL;
+#endif
+    }
+    if (!va_completo()) return &L.paso;
+    if (!L.completo.paso && !g_paso(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CIELO, PLANETA, CAMINO))) return NULL;
+    return &L.completo;
+}
+#ifdef _WIN32
+static Paso *con_unidad(void) {
+    if (L.pide_amplio) {
+#ifdef HAY_exponer_tarjeta_amplio
+        if (!R.amplio.paso && !g_paso(&R.amplio, "exponer_tarjeta", CODIGO(exponer_tarjeta_amplio))) return NULL;
+        return &R.amplio;
+#else
+        return NULL;
+#endif
+    }
+    if (!va_completo()) return &R.paso;
+    if (!R.completo.paso && !g_paso(&R.completo, "exponer_tarjeta", CODIGO(exponer_tarjeta_completo))) return NULL;
+    return &R.completo;
+}
+#endif
+
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     if (n != 1 || !L.abierta || !L.suma.bytes) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
+    if (a[22] > L.lista[5].bytes / MIDE[5]) return 0;
+    L.pide_amplio = a[22] > 8u || L.semilla_larga || (a[27] & 2u);
+    L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
     cajas[LISTAS] = &L.suma;
-    Paso *paso = &L.paso;
+    Paso *paso = NULL;
 #ifdef _WIN32
     if (R.disp && (!g_subida(256) || !g_bajada(L.suma.bytes) || !dxr_preparar())) return 0;
-    if (R.mundo.r) { paso = &R.paso; cajas[0] = &R.mundo; }
+    if (R.mundo.r && !(paso = con_unidad()) && !dxr_mano(SIN_PROGRAMA)) return 0;
+    bool unidad = paso != NULL;
+    if (unidad) cajas[0] = &R.mundo;
 #endif
+    if (!paso && !(paso = paso_a_mano())) return 0;
+    // El otro programa tarda distinto: se vuelve a tantear desde envíos cortos.
+    int modo = L.pide_amplio ? 2 : va_completo();
+    if (modo != L.modo_anterior) { L.modo_anterior = modo; L.por_envio = 1u << 16; }
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = 0, fila = 0;
     bool bien = true;
@@ -161,12 +226,13 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         uint64_t t1 = ahora();
         bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
 #ifdef _WIN32
-        if (!bien && paso == &R.paso && dxr_reintentar()) {
-            paso = &L.paso;
+        if (!bien && unidad && dxr_reintentar()) {
+            unidad = false;
+            if (!(paso = paso_a_mano())) return 0;
             cajas[0] = &L.lista[0];
             bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
         }
-        if (bien && paso == &R.paso) R.uso_unidad = true;
+        if (bien && unidad) R.uso_unidad = true;
 #endif
         uint64_t us = ahora() - t1, hecho = (uint64_t)ancho * filas * muestras;
         // El siguiente envío se ajusta a lo que tardó este, sin crecer de golpe.

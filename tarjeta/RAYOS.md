@@ -35,3 +35,11 @@ La lista incluye los límites del segmento, donde a mano se admite la igualdad y
 Para pasar a una malla por pieza habría que guardar vértices locales y una instancia por pieza, asociar a cada instancia su índice inicial para recuperar `k` y actualizar las transformaciones del nivel superior en cada movimiento rígido. Solo una deformación o un cambio de geometría exigiría rehacer la malla de esa pieza.
 
 Para regenerar solo los programas de luz y contraste se usa `sh tarjeta/gpu/generar.sh luz`.
+
+## Lámparas
+
+Hasta ocho lámparas se mantienen las dos listas privadas del recorrido habitual. Con más, el programa amplio suma los pesos y repite el recorrido en el mismo orden hasta encontrar la elegida. Para los reflejos calcula los cruces cuando ya sabe qué pieza tapa la luz. El espacio por rayo es constante.
+
+Cada lámpara activa ocupa 64 bytes en la lista compartida. El límite de subida es 128 MiB (2 097 152 lámparas) y la reserva crece según haga falta. El lector de tomas admite 32, es decir, hasta 2048 bytes. La prueba de nueve y de 32 usa discos coincidentes para que un solo rebote pueda cruzarlos todos.
+
+Con Pillow y el ejecutable construido en GitHub, ejecutar desde la raíz `python tarjeta/probar-cielo.py salida/formir-pantalla.exe`. Repetir con `FORMIR_RAYOS=mano` y `FORMIR_RAYOS=tarjeta` en Windows. La prueba exige envíos a la tarjeta en cada cuadro y compara los canales RGB con el procesador.
