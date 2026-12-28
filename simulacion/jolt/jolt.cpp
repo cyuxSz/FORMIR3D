@@ -58,8 +58,23 @@ void callar(const char *, ...) {}
 struct Pliegue {
     uint32_t cuerpo;
     float hueco, celda;
+    uint32_t veces;
     std::vector<Vec3> reposo;
     std::vector<uint32_t> cabeza, sigue;
+    std::vector<uint8_t> junto;
+    std::vector<std::pair<uint32_t, uint32_t>> orillas;
+    std::vector<uint32_t> desde, de_cada; // las orillas de cada punto
+
+    bool cosido(uint32_t i, uint32_t j) const { return (reposo[i] - reposo[j]).LengthSq() < celda * celda * 1.02f; }
+    void coser(const std::vector<std::pair<uint32_t, uint32_t>> &hilos) {
+        orillas = hilos;
+        desde.assign(reposo.size() + 1, 0);
+        for (const auto &h : hilos) desde[h.first + 1]++, desde[h.second + 1]++;
+        for (size_t i = 1; i < desde.size(); i++) desde[i] += desde[i - 1];
+        de_cada.resize(hilos.size() * 2);
+        auto va = desde;
+        for (uint32_t e = 0; e < hilos.size(); e++) de_cada[va[hilos[e].first]++] = e, de_cada[va[hilos[e].second]++] = e;
+    }
 
     static uint32_t llave(int x, int y, int z, uint32_t mascara) { return (uint32_t(x) * 73856093u ^ uint32_t(y) * 19349663u ^ uint32_t(z) * 83492791u) & mascara; }
     int de(float v) const { return int(std::floor(v / celda)); }
@@ -88,41 +103,83 @@ struct Pliegue {
         for (int k = 0; k < 3; k++) if ((reposo[i] - reposo[c.mVertex[k]]).Length() < celda * 1.01f) return true;
         return false;
     }
-    // Antes de cada paso: quita la velocidad con que un punto cruzaría una cara. Nunca mueve puntos, porque eso estira los hilos
-    // y al regresar la tela estalla.
+    // Marca los puntos que tienen cerca una parte de la tela que extendida les queda lejos. Donde no hay pliegues no hay nada que cuidar.
+    void marcar(const Array<SoftBodyVertex> &v, float lejos) {
+        junto.assign(v.size(), 0);
+        const Vec3 aire = Vec3::sReplicate(lejos);
+        for (uint32_t i = 0; i < v.size(); i++) cerca(v, v[i].mPosition - aire, v[i].mPosition + aire, [&](uint32_t j) {
+            const float d = (v[i].mPosition - v[j].mPosition).LengthSq();
+            if (d < lejos * lejos && d < 0.5f * (reposo[i] - reposo[j]).LengthSq()) junto[i] = 1;
+        });
+    }
+    // Quita a cuatro puntos la velocidad con que se juntarían de más. `b` dice cuánto pesa cada uno en los dos lugares que se acercan.
+    void apartar(Array<SoftBodyVertex> &v, const uint32_t *q, const float *b, Vec3 n, float d, float dt) const {
+        float peso = 0;
+        Vec3 r = Vec3::sZero();
+        for (int k = 0; k < 4; k++) peso += b[k] * b[k] * v[q[k]].mInvMass, r += v[q[k]].mVelocity * b[k];
+        if (peso <= 0) return;
+        const float va = r.Dot(n), quiere = d > hueco ? (0.5f * hueco - d) / dt : std::min(0.1f * (hueco - d) / dt, 0.15f);
+        if (va >= quiere) return;
+        Vec3 j = n * (quiere - va);
+        if (d < hueco) j -= (r - n * va) * 0.1f;
+        j /= peso;
+        for (int k = 0; k < 4; k++) v[q[k]].mVelocity += j * (b[k] * v[q[k]].mInvMass);
+    }
+    // Antes de cada paso: cuida cada punto contra las caras y cada orilla contra las otras. Nunca mueve puntos, porque eso estira los
+    // hilos y al regresar la tela estalla.
     void frenar(SoftBodyMotionProperties *t, float dt) {
         auto &v = t->GetVertices();
         repartir(v);
         const float ve = hueco + celda * 0.5f;
+        marcar(v, ve + celda * 1.5f);
         const Vec3 aire = Vec3::sReplicate(ve);
-        for (const auto &c : t->GetFaces()) {
-            const uint32_t q[3] = {c.mVertex[0], c.mVertex[1], c.mVertex[2]};
-            const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a;
-            Vec3 n = ab.Cross(ac);
-            const float nn = n.LengthSq();
-            if (nn < 1.0e-16f) continue;
-            const Vec3 m = n / nn;
-            n /= std::sqrt(nn);
-            cerca(v, Vec3::sMin(a, Vec3::sMin(a + ab, a + ac)) - aire, Vec3::sMax(a, Vec3::sMax(a + ab, a + ac)) + aire, [&](uint32_t i) {
-                const Vec3 p = v[i].mPosition - a;
-                const float s = p.Dot(n), d = std::abs(s);
-                if (d > ve) return;
-                const float u = p.Cross(ac).Dot(m), w = ab.Cross(p).Dot(m);
-                if (u < -0.05f || w < -0.05f || u + w > 1.05f || vecino(i, c)) return;
-                const float b[3] = {1.0f - u - w, u, w};
-                float peso = v[i].mInvMass;
-                Vec3 r = v[i].mVelocity;
-                for (int k = 0; k < 3; k++) peso += b[k] * b[k] * v[q[k]].mInvMass, r -= v[q[k]].mVelocity * b[k];
-                if (peso <= 0) return;
-                const Vec3 fuera = s < 0 ? -n : n;
-                const float va = r.Dot(fuera), quiere = d > hueco ? (0.5f * hueco - d) / dt : std::min(0.1f * (hueco - d) / dt, 0.15f);
-                if (va >= quiere) return;
-                Vec3 j = fuera * (quiere - va);
-                if (d < hueco) j -= (r - fuera * va) * 0.1f;
-                j /= peso;
-                v[i].mVelocity += j * v[i].mInvMass;
-                for (int k = 0; k < 3; k++) v[q[k]].mVelocity -= j * (b[k] * v[q[k]].mInvMass);
-            });
+        for (uint32_t vez = 0; vez < veces; vez++) {
+            for (const auto &c : t->GetFaces()) {
+                const uint32_t q[3] = {c.mVertex[0], c.mVertex[1], c.mVertex[2]};
+                if (!junto[q[0]] && !junto[q[1]] && !junto[q[2]]) continue;
+                const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a;
+                Vec3 n = ab.Cross(ac);
+                const float nn = n.LengthSq();
+                if (nn < 1.0e-16f) continue;
+                const Vec3 m = n / nn;
+                n /= std::sqrt(nn);
+                cerca(v, Vec3::sMin(a, Vec3::sMin(a + ab, a + ac)) - aire, Vec3::sMax(a, Vec3::sMax(a + ab, a + ac)) + aire, [&](uint32_t i) {
+                    const Vec3 p = v[i].mPosition - a;
+                    const float s = p.Dot(n), d = std::abs(s);
+                    if (d > ve) return;
+                    const float u = p.Cross(ac).Dot(m), w = ab.Cross(p).Dot(m);
+                    if (u < -0.05f || w < -0.05f || u + w > 1.05f || vecino(i, c)) return;
+                    const uint32_t g[4] = {i, q[0], q[1], q[2]};
+                    const float b[4] = {1, u + w - 1, -u, -w};
+                    apartar(v, g, b, s < 0 ? -n : n, d, dt);
+                });
+            }
+            const Vec3 ancho = Vec3::sReplicate(ve + celda * 0.75f);
+            for (uint32_t e = 0; e < orillas.size(); e++) {
+                const auto [i, j] = orillas[e];
+                if (!junto[i] && !junto[j]) continue;
+                const Vec3 a = v[i].mPosition, x = v[j].mPosition - a;
+                const float xx = x.LengthSq();
+                cerca(v, Vec3::sMin(a, a + x) - ancho, Vec3::sMax(a, a + x) + ancho, [&](uint32_t k) {
+                    if (!junto[k]) return;
+                    for (uint32_t h = desde[k]; h < desde[k + 1]; h++) {
+                        const uint32_t o = de_cada[h];
+                        if (o <= e) continue;
+                        const auto [g, l] = orillas[o];
+                        const Vec3 c = v[g].mPosition, y = v[l].mPosition - c, z = a - c;
+                        const float yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
+                        if (den < 1.0e-4f * xx * yy) continue;
+                        const float s = (xy * yz - xz * yy) / den, w = (xx * yz - xy * xz) / den;
+                        if (s < 0 || s > 1 || w < 0 || w > 1) continue;
+                        Vec3 n = z + x * s - y * w;
+                        const float d = n.Length();
+                        if (d > ve || d < 1.0e-7f || cosido(i, g) || cosido(i, l) || cosido(j, g) || cosido(j, l)) continue;
+                        const uint32_t q[4] = {i, j, g, l};
+                        const float b[4] = {1 - s, s, w - 1, -w};
+                        apartar(v, q, b, n / d, d, dt);
+                    }
+                });
+            }
         }
     }
     // Cuántas orillas de la tela pasan por en medio de otra de sus caras.
@@ -341,10 +398,11 @@ SALE int32_t jf_tela(void *h, const double *puntos, uint32_t n, const uint32_t *
     std::sort(hilos.begin(), hilos.end());
     hilos.erase(std::unique(hilos.begin(), hilos.end()), hilos.end());
     if (propia) {
-        Pliegue p{uint32_t(m->ids.size()), 0, 0, {}, {}, {}};
+        Pliegue p{uint32_t(m->ids.size()), 0, 0, propia, {}, {}, {}, {}, {}, {}, {}};
         for (uint32_t i = 0; i < n; i++) p.reposo.push_back(Vec3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])));
         for (uint32_t i = 0; i < caras; i++) for (int k = 0; k < 3; k++) p.celda = std::max(p.celda, (p.reposo[esquinas[i * 3 + k]] - p.reposo[esquinas[i * 3 + (k + 1) % 3]]).Length());
         p.hueco = std::max(float(grueso) * 1.5f, p.celda * 0.25f);
+        p.coser(hilos);
         m->pliegues.push_back(std::move(p));
     }
     m->ids.push_back(id);
