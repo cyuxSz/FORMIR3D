@@ -1,0 +1,174 @@
+// Los materiales y los números al azar en la tarjeta. Las mismas cuentas que `pantalla/materia.blood` y `pantalla/reparto.blood`.
+static const char *const MATERIA = TEXTO(
+struct Hecha { u: vec3f, clase: u32, v: vec3f, escala: f32, w: vec3f, semilla: u32, otro: vec3f, relieve: f32, desgaste: f32, polvo: f32, n0: u32, n1: u32 }
+struct Toca { color: vec3f, metal: f32, aspereza: f32, alto: f32 }
+
+// Enteros de 64 bits en dos de 32: primero la mitad baja.
+fn por32(a: u32, b: u32) -> vec2u {
+  let al = a & 0xffffu; let ah = a >> 16u; let bl = b & 0xffffu; let bh = b >> 16u;
+  let m = ah * bl + ((al * bl) >> 16u);
+  let n = al * bh + (m & 0xffffu);
+  return vec2u(a * b, ah * bh + (m >> 16u) + (n >> 16u));
+}
+fn por64(a: vec2u, b: vec2u) -> vec2u { let p = por32(a.x, b.x); return vec2u(p.x, p.y + a.x * b.y + a.y * b.x); }
+fn corre(a: vec2u, n: u32) -> vec2u { return vec2u((a.x >> n) | (a.y << (32u - n)), a.y >> n); }
+fn revolver(x: vec2u) -> vec2u {
+  var h = por64(x ^ corre(x, 30u), vec2u(0x1ce4e5b9u, 0xbf58476du));
+  h = por64(h ^ corre(h, 27u), vec2u(0x133111ebu, 0x94d049bbu));
+  return h ^ corre(h, 31u);
+}
+// Los 24 bits altos: así nunca se redondea a 1.
+fn fraccion(h: vec2u) -> f32 { return f32(h.y >> 8u) * 5.9604644775390625e-8; }
+
+fn por_niveles(x: u32, sal: u32) -> u32 {
+  var v = x + sal;
+  v = v ^ (v * 0x5b3c1d66u);
+  v = v ^ (v * 0xa94f0c2au);
+  v = v + ((sal >> 16u) | 1u);
+  v = v ^ (v * 0xd17e8b34u);
+  return v ^ (v * 0x72c9e45eu);
+}
+fn segunda(i: u32) -> u32 {
+  var x = i ^ ((i >> 8u) & 0x00ffu);
+  x = x ^ ((x >> 4u) & 0x0f0fu);
+  x = x ^ ((x >> 2u) & 0x3333u);
+  return x ^ ((x >> 1u) & 0x5555u);
+}
+fn par_entero(punto: vec2u, muestra: u32, cual: u32) -> vec2u {
+  let a = revolver(punto ^ por64(vec2u(cual + 1u, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)));
+  let b = revolver(a);
+  let i = reverseBits(por_niveles(reverseBits(muestra), a.x)) & 65535u;
+  return vec2u(reverseBits(por_niveles(i, a.y)), reverseBits(por_niveles(segunda(i), b.x)));
+}
+fn par(punto: vec2u, muestra: u32, cual: u32) -> vec2f { return vec2f(par_entero(punto, muestra, cual) >> vec2u(8u)) * 5.9604644775390625e-8; }
+
+const ORIGEN: f32 = 1048576.0;
+fn entera(x: f32) -> f32 { return floor(clamp(x, -ORIGEN, ORIGEN)); }
+fn casilla(x: f32) -> u32 { return u32(min(x, ORIGEN) + ORIGEN); }
+fn sal_de(s: u32) -> vec2u { return por64(vec2u(s, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)); }
+fn celda(x: u32, y: u32, z: u32, sal: vec2u) -> f32 { return fraccion(revolver(vec2u(x | (y << 21u), (y >> 11u) | (z << 10u)) ^ sal)); }
+fn dado(x: f32, y: f32, z: f32, s: u32) -> f32 { return celda(u32(entera(x) + ORIGEN), u32(entera(y) + ORIGEN), u32(entera(z) + ORIGEN), sal_de(s)); }
+fn suave01(t: f32) -> f32 { return t * t * (3.0 - 2.0 * t); }
+fn escalar(a: f32, b: f32, x: f32) -> f32 { return suave01(clamp((x - a) / (b - a), 0.0, 1.0)); }
+
+fn ruido(p: vec3f, s: u32) -> f32 {
+  let c = floor(clamp(p, vec3f(-ORIGEN), vec3f(ORIGEN)));
+  let g = clamp(p - c, vec3f(0.0), vec3f(1.0));
+  let f = g * g * (3.0 - 2.0 * g);
+  let sal = sal_de(s);
+  let x0 = casilla(c.x); let x1 = casilla(c.x + 1.0);
+  let y0 = casilla(c.y); let y1 = casilla(c.y + 1.0);
+  let z0 = casilla(c.z); let z1 = casilla(c.z + 1.0);
+  let a = mix(mix(celda(x0, y0, z0, sal), celda(x1, y0, z0, sal), f.x), mix(celda(x0, y1, z0, sal), celda(x1, y1, z0, sal), f.x), f.y);
+  let b = mix(mix(celda(x0, y0, z1, sal), celda(x1, y0, z1, sal), f.x), mix(celda(x0, y1, z1, sal), celda(x1, y1, z1, sal), f.x), f.y);
+  return mix(a, b, f.z) * 2.0 - 1.0;
+}
+fn nubes(p: vec3f, capas: u32, s: u32) -> f32 {
+  var suma = 0.0; var peso = 0.5; var q = p;
+  for (var i = 0u; i < capas; i++) {
+    suma += ruido(q, s + i) * peso;
+    peso *= 0.5;
+    q = vec3f(q.x * 1.62 + q.y * 1.18 + 7.3, q.y * 1.62 - q.x * 1.18 + 3.1, q.z * 2.03 + 1.7);
+  }
+  return suma;
+}
+
+fn plano_de(m: Hecha, q: vec3f, n: vec3f) -> vec2f {
+  let a = abs(dot(n, m.u)); let b = abs(dot(n, m.v)); let c = abs(dot(n, m.w));
+  if (a >= b && a >= c) { return vec2f(dot(q, m.v), dot(q, m.w)); }
+  if (b >= c) { return vec2f(dot(q, m.u), dot(q, m.w)); }
+  return vec2f(dot(q, m.u), dot(q, m.v));
+}
+fn orilla(x: f32, a: f32) -> f32 { let t = x - floor(x / a) * a; return min(t, a - t); }
+fn renglon(d: f32, ancho: f32) -> f32 { return 1.0 - escalar(ancho * 0.5, ancho * 1.2, abs(d)); }
+
+// Con `solo` basta la altura. Planeta, roca y paneles no están: esas escenas van al procesador.
+fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
+  var t = base;
+  let s = m.semilla; let e = m.escala;
+  let u = dot(q, m.u); let v = dot(q, m.v); let w = dot(q, m.w);
+  switch (m.clase) {
+    case 1u: {
+      let r = dado(entera(v / e), 5.0, 1.0, s);
+      let tuerce = nubes(vec3f(u * 0.011 + r * 61.0, v * 0.045, w * 0.045), 3u, s + 1u);
+      let veta = suave01(0.5 + 0.5 * sin(v * 0.42 + w * 0.6 + tuerce * 17.0 + r * 40.0));
+      let fibra = ruido(vec3f(u * 0.09 + r * 31.0, v * 2.6, w * 2.6), s + 5u);
+      let poro = escalar(0.5, 0.85, ruido(vec3f(u * 0.14, v * 3.7 + r * 11.0, w * 3.7), s + 6u));
+      let junta = 1.0 - escalar(0.25, 1.1, orilla(v, e));
+      let raya = escalar(0.955, 0.985, 1.0 - abs(ruido(vec3f(u * 0.03 + v * 0.05, v * 0.33 - u * 0.06, 2.0), s + 17u))) * escalar(0.1, 0.5, ruido(vec3f(u * 0.03, v * 0.03, 9.0), s + 18u)) * m.desgaste;
+      t.alto = 0.035 * fibra + 0.05 * veta - 0.07 * poro - 0.7 * junta - 0.12 * raya;
+      if (!solo) {
+        let gasto = escalar(0.02, 0.34, nubes(vec3f(u * 0.017, v * 0.02, w * 0.02), 4u, s + 9u)) * m.desgaste;
+        let mancha = escalar(0.12, 0.4, nubes(vec3f(u * 0.023, v * 0.03, 4.0), 3u, s + 14u)) * m.desgaste;
+        t.color *= (0.62 + 0.5 * veta) * (0.94 + 0.14 * fibra) * (0.8 + 0.4 * r) * (1.0 - 0.45 * poro);
+        t.color = mix(t.color, m.otro, 0.4 * gasto + 0.35 * raya) * ((1.0 - 0.4 * mancha) * (1.0 - 0.85 * junta));
+        t.aspereza = clamp(t.aspereza + 0.16 * gasto - 0.12 * mancha + 0.1 * poro + 0.05 * fibra, 0.1, 1.0);
+      }
+    }
+    case 2u: {
+      let salta = escalar(0.3, 0.75, canto * (1.0 + 1.6 * nubes(q * (30.0 / e), 3u, s + 11u))) * m.desgaste;
+      t.alto = 0.006 * ruido(q * 2.2, s + 7u) - 0.02 * salta;
+      if (!solo) {
+        let tono = nubes(q * (6.0 / e), 3u, s + 1u);
+        let huella = nubes(q * (17.0 / e), 3u, s + 4u);
+        t.color = mix(t.color * (1.0 + 0.1 * tono), m.otro, salta) * (1.0 - 0.6 * clamp(-canto, 0.0, 1.0));
+        t.aspereza = clamp(t.aspereza + 0.2 * huella * (0.35 + m.desgaste) + 0.15 * salta, 0.08, 1.0);
+      }
+    }
+    case 3u: {
+      let raya = ruido(vec3f(u * 0.05, v * 5.5, w * 5.5), s) * 0.6 + ruido(vec3f(u * 0.11, v * 13.0, w * 13.0), s + 1u) * 0.4;
+      let honda = escalar(0.965, 0.99, 1.0 - abs(ruido(vec3f(u * 0.09 + v * 0.13, v * 0.5 - u * 0.21, w * 0.4), s + 6u))) * m.desgaste;
+      t.alto = 0.007 * raya - 0.03 * honda;
+      if (!solo) {
+        let sucio = escalar(0.05, 0.4, nubes(q * (4.0 / e), 4u, s + 3u)) * m.desgaste;
+        t.color = mix(t.color * (0.93 + 0.12 * raya), m.otro, 0.45 * sucio);
+        t.aspereza = clamp(t.aspereza + 0.09 * raya + 0.25 * sucio + 0.1 * honda, 0.06, 1.0);
+      }
+    }
+    case 4u, 5u: {
+      let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
+      let grano = nubes(q * 0.35, 4u, s);
+      if (m.clase == 5u) {
+        let alto = e * 0.32;
+        let fila = entera(b / alto);
+        let x = a + select(e * 0.5, 0.0, floor(fila * 0.5) * 2.0 == fila) + ruido(vec3f(a * 0.05, b * 0.05, 3.0), s + 8u) * e * 0.012;
+        let y = b + ruido(vec3f(a * 0.05, b * 0.05, 7.0), s + 9u) * e * 0.012;
+        let r = dado(entera(x / e), fila, 2.0, s + 2u);
+        let junta = 1.0 - escalar(e * 0.018, e * 0.045, min(orilla(x, e), orilla(y, alto)) + grano * e * 0.012);
+        t.color = mix(t.color * ((0.66 + 0.55 * r) * (1.0 + 0.45 * grano)), m.otro * (1.0 + 0.3 * grano), junta);
+        t.alto = e * (0.022 * grano - 0.05 * junta + 0.012 * r);
+      } else {
+        let onda = nubes(q * (1.6 / e), 4u, s + 5u);
+        let falta = escalar(0.16, 0.2, nubes(q * (2.7 / e), 5u, s + 12u) - 0.24 * (1.0 - m.desgaste)) * escalar(0.0, 0.05, m.desgaste);
+        t.color = mix(t.color * (1.0 + 0.1 * grano + 0.16 * onda), m.otro, falta);
+        t.alto = 0.45 * grano + 0.8 * onda - 0.9 * falta;
+      }
+      if (!solo) { t.color *= 1.0 - 0.35 * escalar(0.0, 0.45, nubes(vec3f(a * 5.0 / e, b * 0.7 / e, 1.0), 4u, s + 13u)) * m.desgaste; }
+      t.aspereza = clamp(t.aspereza + 0.08 * grano, 0.3, 1.0);
+    }
+    case 9u: {
+      let doblez = nubes(q * (5.0 / e), 4u, s);
+      t.alto = 0.5 * doblez;
+      if (!solo) {
+        let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
+        let r = length(ab); let g1 = e * 0.0045;
+        let diente = e * (0.3 + 0.028 * clamp(sin(atan2(b, a) * 14.0) * 3.0, -1.0, 1.0));
+        var linea = max(renglon(r - diente, g1), max(renglon(r - e * 0.2, g1), renglon(r - e * 0.07, g1)));
+        let raya = escalar(-0.2, 0.0, sin((a + b) * 60.0 / e));
+        linea = max(linea, 0.7 * raya * max(renglon(a, g1 * 0.6), renglon(b, g1 * 0.6)) * (1.0 - escalar(e * 0.4, e * 0.41, r)));
+        linea = max(linea, 0.22 * max(renglon(orilla(a, e * 0.1), g1 * 0.5), renglon(orilla(b, e * 0.1), g1 * 0.5)));
+        t.color = mix(t.color * (1.0 + 0.3 * doblez), m.otro, linea);
+      }
+    }
+    default: { return t; }
+  }
+  if (m.polvo > 0.0 && sube > 0.0 && !solo) {
+    let cae = clamp(sube * sube * m.polvo * (0.55 + 0.45 * escalar(-0.25, 0.3, nubes(q * 0.09, 4u, s + 200u)) + 0.5 * clamp(-canto, 0.0, 1.0)), 0.0, 0.9);
+    t.color = mix(t.color, vec3f(0.36, 0.33, 0.29), cae);
+    t.aspereza = mix(t.aspereza, 0.95, cae);
+    t.metal *= 1.0 - cae;
+  }
+  t.alto *= m.relieve;
+  return t;
+}
+);
