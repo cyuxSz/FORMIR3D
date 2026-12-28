@@ -15,7 +15,7 @@ VIENE void *jf_abrir(uint32_t, const double *, double);
 VIENE void jf_cerrar(void *);
 VIENE int32_t jf_cuerpo(void *, const uint32_t *, uint32_t, const double *, const double *, double, const double *, double, double);
 VIENE int32_t jf_tela(void *, const double *, uint32_t, const uint32_t *, uint32_t, const uint8_t *, double, double, double, double, double, double, uint32_t, uint32_t, double);
-VIENE void jf_viento(void *, int32_t, const double *, double);
+VIENE void jf_viento(void *, int32_t, const double *, uint32_t, double);
 VIENE int32_t jf_cruces(void *, int32_t);
 VIENE int32_t jf_puntos(void *, int32_t, double *, uint32_t);
 VIENE double jf_hondo(void *, int32_t, int32_t *);
@@ -61,8 +61,8 @@ int main(int c, char **v) {
     std::vector<double> camino(n, 0);
     for (int k = 1; k <= pasos; k++) {
         const auto t1 = std::chrono::steady_clock::now();
-        const double quieto[3] = {0, 0, 0};
-        if (atof(v[7]) > 0) jf_viento(m, t, quieto, atof(v[7]));
+        const double quieto[6] = {0, 0, 0};
+        if (atof(v[7]) > 0) jf_viento(m, t, quieto, 6, atof(v[7]));
         if (jf_paso(m)) { puts("se llenó"); return 1; }
         tarda += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         if (k % marco) continue;

@@ -652,20 +652,31 @@ SALE double jf_hondo(void *h, int32_t i, int32_t *cual) {
 }
 
 // El aire empuja cada cara de la tela según qué tan de frente le pega, en m/s. `aire` son kg por metro cúbico.
-SALE void jf_viento(void *h, int32_t i, const double *v, double aire) {
+// `v` trae el viento medio, a cuántos metros a lo largo de él empieza la primera ráfaga, cada cuántos va otra, y cuánto vale cada una.
+SALE void jf_viento(void *h, int32_t i, const double *v, uint32_t n, double aire) {
     auto *m = static_cast<Mundo *>(h);
     if (i < 0 || size_t(i) >= m->ids.size()) return;
     const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[i]);
     if (!l.Succeeded() || !l.GetBody().IsSoftBody()) return;
     auto *t = static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties());
     auto &p = t->GetVertices();
-    const Vec3 w{float(v[0]), float(v[1]), float(v[2])};
+    const Vec3 medio{float(v[0]), float(v[1]), float(v[2])};
+    if (n < 6) return;
+    // Quieto, el aire solo frena.
+    const Vec3 rumbo = medio.NormalizedOr(Vec3::sZero());
+    const float corre = float(Vec3(l.GetBody().GetCenterOfMassPosition()).Dot(rumbo) - v[3]), cada = float(v[4]);
+    const int ultima = int(n) - 6;
     for (const auto &f : t->GetFaces()) {
         auto &a = p[f.mVertex[0]], &b = p[f.mVertex[1]], &c = p[f.mVertex[2]];
         const Vec3 n = (b.mPosition - a.mPosition).Cross(c.mPosition - a.mPosition); // dos áreas
         const float area2 = n.Length();
         if (area2 <= 0) continue;
         const Vec3 u = n / area2;
+        // La ráfaga en esta cara, entre las dos más cercanas.
+        const float x = std::clamp((corre + (a.mPosition + b.mPosition + c.mPosition).Dot(rumbo) / 3.0f) / cada, 0.0f, float(ultima));
+        const int k = std::min(int(x), std::max(ultima - 1, 0));
+        const float sopla = float(v[5 + k] + (v[5 + std::min(k + 1, ultima)] - v[5 + k]) * (x - float(k)));
+        const Vec3 w = medio * sopla;
         const float q = (w - (a.mVelocity + b.mVelocity + c.mVelocity) / 3.0f).Dot(u);
         const Vec3 j = u * (0.5f * float(aire) * 1.2f * q * std::abs(q) * area2 * 0.5f * m->dt / 3.0f);
         a.mVelocity += j * a.mInvMass, b.mVelocity += j * b.mInvMass, c.mVelocity += j * c.mInvMass;

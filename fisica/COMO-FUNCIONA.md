@@ -70,7 +70,8 @@ formir-fisica plaza.formir 'tela ondea Bandera sujeta=izquierda viento=9000,1500
 ```
 
 - Sirve cualquier pieza delgada y alineada a los ejes: su lado más corto es el grueso. `lado` es lo que mide cada cuadrito.
-- `sujeta` la agarra de una o varias orillas; vacía cae libre. `tiesa` va de seda a cartón y `viento` lleva mm por segundo.
+- `sujeta` la agarra de una o varias orillas; vacía cae libre. `tiesa` va de seda a cartón y `viento` lleva mm por segundo. Las ráfagas avanzan con él: recorren
+  la tela y llegan después a lo que está más lejos. Es el mismo viento de las partículas y el humo si llevan los mismos números.
 - Queda guardada punto por punto, treinta veces por segundo. `sintela` la quita.
 - `--revisar` avisa si se mete en algo, si se atraviesa a sí misma o si al final tiembla. `forma=cuerda` hace una cuerda o un cable (gramos por metro) y
   `forma=blando`, un cuerpo de goma (gramos por litro) que conserva su volumen; por ahora no chocan consigo mismos ni entre sí. `propia=no` la deja
