@@ -87,13 +87,13 @@ static bool g_subida(uint64_t bytes) {
     SUELTA(G.sube); G.sube = bloque(bytes, D3D12_HEAP_TYPE_UPLOAD); G.sube_bytes = G.sube ? bytes : 0;
     return G.sube != NULL;
 }
-static bool g_poner(Caja *c, const void *datos, uint64_t bytes) {
+static bool g_poner(Caja *c, uint64_t desde, const void *datos, uint64_t bytes) {
     if (!g_subida(bytes)) return false;
     void *p = NULL; D3D12_RANGE nada = {0, 0}, todo = {0, (SIZE_T)bytes};
     if (mal(ID3D12Resource_Map(G.sube, 0, &nada, &p), "no se pudo subir")) return false;
     memcpy(p, datos, bytes);
     ID3D12Resource_Unmap(G.sube, 0, &todo);
-    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, (ID3D12Resource *)c->r, 0, G.sube, 0, bytes);
+    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, (ID3D12Resource *)c->r, desde, G.sube, 0, bytes);
     return g_envia();
 }
 static bool g_borrar(Caja *c) {

@@ -32,7 +32,7 @@ static bool g_caja(Caja *c, uint64_t bytes) {
     c->bytes = c->r ? bytes : 0;
     return c->r && !fallo;
 }
-static bool g_poner(Caja *c, const void *datos, uint64_t bytes) { fallo = false; wgpuQueueWriteBuffer(G->cola, (WGPUBuffer)c->r, 0, datos, bytes); return !fallo; }
+static bool g_poner(Caja *c, uint64_t desde, const void *datos, uint64_t bytes) { fallo = false; wgpuQueueWriteBuffer(G->cola, (WGPUBuffer)c->r, desde, datos, bytes); return !fallo; }
 static bool g_envia(WGPUCommandEncoder enc) {
     WGPUCommandBuffer orden = wgpuCommandEncoderFinish(enc, NULL);
     if (orden && !fallo) wgpuQueueSubmit(G->cola, 1, &orden);

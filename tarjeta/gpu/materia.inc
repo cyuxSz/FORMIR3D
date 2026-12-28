@@ -208,6 +208,35 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
       t.alto = hoja * (0.5 * r + 0.8 * grupo);
       if (!solo) { t.color = mix(t.color * ((0.74 + 0.3 * r) * (1.0 + 0.12 * grupo)), m.otro, escalar(-0.1, 0.5, nubes(q * (3.0 / e), 4u, s + 3u)) * m.desgaste * 0.6); }
     }
+    case 12u: {
+      let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
+      let onda = sin(a * 6.283185307 / (e * 0.075));
+      let fibra = ruido(vec3f(a * 9.0 / e, b * 60.0 / e, 1.0), s) + 0.6 * ruido(vec3f(a * 70.0 / e, b * 14.0 / e, 2.0), s + 1u);
+      let golpe = nubes(q * (2.6 / e), 4u, s + 2u);
+      t.alto = e * (0.0003 * onda + 0.0004 * fibra + 0.009 * golpe);
+      if (!solo) {
+        let usado = escalar(0.1, 0.8, canto * 1.3 + golpe * 0.8) * m.desgaste;
+        let mancha = escalar(0.1, 0.45, nubes(q * (1.3 / e), 3u, s + 3u)) * m.desgaste;
+        t.color = mix(t.color * ((1.0 + 0.01 * onda) * (1.0 + 0.07 * fibra) * (1.0 + 0.16 * golpe) * (1.0 - 0.22 * mancha)), m.otro, 0.65 * usado);
+        t.aspereza = clamp(t.aspereza + 0.06 * fibra, 0.5, 1.0);
+      }
+    }
+    case 13u: {
+      let onda = nubes(q * (2.2 / e), 3u, s);
+      let g = q * (9.0 / e) + vec3f(0.3 * onda);
+      let c = vec3f(entera(g.x), entera(g.y), entera(g.z));
+      let en = vec3f(0.3 + 0.4 * dado(c.x, c.y, c.z, s + 5u), 0.3 + 0.4 * dado(c.x, c.y, c.z, s + 6u), 0.3 + 0.4 * dado(c.x, c.y, c.z, s + 7u));
+      let r = 0.26 * dado(c.x, c.y, c.z, s + 8u) - 0.06;
+      var peca = 0.0;
+      if (r > 0.02) { peca = 1.0 - escalar(r * 0.6, r, length(g - c - en)); }
+      t.alto = e * (0.006 * onda - 0.0015 * peca);
+      if (!solo) {
+        let barro = escalar(0.2, 0.9, canto + 0.5 * onda) * m.desgaste;
+        let huella = escalar(0.0, 0.4, nubes(q * (3.0 / e), 4u, s + 2u)) * m.desgaste;
+        t.color = mix(t.color * (1.0 + 0.12 * onda), m.otro, max(0.55 * peca * m.desgaste, 0.8 * barro));
+        t.aspereza = clamp(t.aspereza + 0.12 * huella + 0.3 * barro, 0.04, 1.0);
+      }
+    }
     default: { return t; }
   }
   if (m.polvo > 0.0 && sube > 0.0 && !solo) {

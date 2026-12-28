@@ -5,9 +5,13 @@ static const uint64_t MIDE[LISTAS] = {64, 48, 48, 112, 80, 64, 32};
 #define AJUSTES 192u
 // Lo que dura un envío, para no congelar la tarjeta.
 #define ENVIO_US 80000u
-// Desde aquí se descansa entre envíos.
-#define SIN_PAUSA_US 10000000u
-static uint64_t trabajo;
+// Grados: desde `TIBIA` descansa entre envíos, cada vez más; en `CALIENTE` espera a bajar a `FRESCA`.
+#define TIBIA 70
+#define FRESCA 75
+#define CALIENTE 79
+#define MIRA_US 250000u
+// Cuántas veces se subió la escena completa: dice si lo que hay en la tarjeta sigue siendo de quien pregunta.
+static uint64_t vuelta;
 static void dormir_us(uint64_t us) {
 #ifdef _WIN32
     Sleep((DWORD)(us / 1000));
@@ -16,9 +20,27 @@ static void dormir_us(uint64_t us) {
 #endif
 }
 
+// Los grados de la tarjeta, o 0 si no se pueden leer. Solo mira: no cambia nada del equipo.
+static int grados(void) {
+#ifdef _WIN32
+    static int (*lee)(void *, int, unsigned *); static void *cual; static bool busque;
+    if (!busque) {
+        busque = true;
+        HMODULE m = LoadLibraryExA("nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        int (*inicia)(void) = m ? (int (*)(void))(void *)GetProcAddress(m, "nvmlInit_v2") : NULL;
+        int (*toma)(unsigned, void **) = m ? (int (*)(unsigned, void **))(void *)GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2") : NULL;
+        if (inicia && toma && !inicia() && !toma(0, &cual)) lee = (int (*)(void *, int, unsigned *))(void *)GetProcAddress(m, "nvmlDeviceGetTemperature");
+    }
+    unsigned g = 0;
+    return lee && !lee(cual, 0, &g) ? (int)g : 0;
+#else
+    return 0;
+#endif
+}
+
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
-    uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios;
+    uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
 
 void ft_luz_cerrar(void) {
@@ -39,24 +61,51 @@ uint32_t ft_luz_abrir(void) {
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
-    L.subir_us = L.trazar_us = L.bajar_us = L.envios = 0;
+    L.subir_us = L.trazar_us = L.bajar_us = L.envios = L.descanso_us = 0; L.tope = 0;
     if (bytes != L.suma.bytes) { g_soltar(&L.suma); if (!g_caja(&L.suma, bytes)) return 0; }
     return g_borrar(&L.suma);
 }
 static uint32_t llenar(uint32_t cual, const void *datos, size_t n) {
     uint64_t t0 = ahora(), bytes = n * MIDE[cual], pide = bytes ? bytes : MIDE[cual];
     if (pide > L.lista[cual].bytes) { g_soltar(&L.lista[cual]); if (!g_caja(&L.lista[cual], pide)) return 0; }
-    bool bien = !bytes || g_poner(&L.lista[cual], datos, bytes);
+    bool bien = !bytes || g_poner(&L.lista[cual], 0, datos, bytes);
     L.subir_us += ahora() - t0;
     return bien;
 }
-uint32_t ft_luz_ramas(const void *d, size_t n) { return llenar(0, d, n); }
+// Cambia un pedazo de una lista que ya está arriba.
+static uint32_t cambiar(uint32_t cual, uint64_t desde, const void *datos, size_t n) {
+    uint64_t t0 = ahora(), bytes = n * MIDE[cual], lugar = desde * MIDE[cual];
+    if (lugar + bytes > L.lista[cual].bytes) return 0;
+    bool bien = !bytes || g_poner(&L.lista[cual], lugar, datos, bytes);
+    L.subir_us += ahora() - t0;
+    return bien;
+}
+uint32_t ft_luz_cambia_ramas(uint64_t desde, const void *d, size_t n) { return cambiar(0, desde, d, n); }
+uint32_t ft_luz_cambia_triangulos(uint64_t desde, const void *d, size_t n) { return cambiar(1, desde, d, n); }
+uint32_t ft_luz_cambia_normales(uint64_t desde, const void *d, size_t n) { return cambiar(2, desde, d, n); }
+uint32_t ft_luz_ramas(const void *d, size_t n) { vuelta++; return llenar(0, d, n); }
 uint32_t ft_luz_triangulos(const void *d, size_t n) { return llenar(1, d, n); }
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
 uint32_t ft_luz_pintadas(const void *d, size_t n) { return llenar(3, d, n); }
 uint32_t ft_luz_marcos(const void *d, size_t n) { return llenar(4, d, n); }
 uint32_t ft_luz_lamparas(const void *d, size_t n) { return llenar(5, d, n); }
 uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
+
+static void mirar_grados(void) {
+    uint64_t t = ahora();
+    if (L.mira && t - L.mira < MIRA_US) return;
+    L.mira = t; L.ahora_va = grados();
+    if (L.ahora_va > L.tope) L.tope = L.ahora_va;
+}
+// Descansa según lo caliente que esté la tarjeta. El trabajo es el mismo: solo se reparte en más tiempo.
+static void enfriar(uint64_t us) {
+    uint64_t t0 = ahora();
+    mirar_grados();
+    if (L.ahora_va >= CALIENTE) {
+        while (L.ahora_va > FRESCA && ahora() - t0 < 30000000u) { dormir_us(100000); mirar_grados(); }
+    } else if (L.ahora_va > TIBIA) dormir_us(us * (uint64_t)(L.ahora_va - TIBIA) / 10);
+    L.descanso_us += ahora() - t0;
+}
 
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
@@ -83,9 +132,7 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         if (otro > L.por_envio * 3) otro = L.por_envio * 3;
         L.por_envio = otro < 4096 ? 4096 : otro;
         L.envios++;
-        // En una toma larga descansa un poco entre envíos: así la tarjeta no se calienta de más.
-        trabajo += us;
-        if (trabajo > SIN_PAUSA_US) dormir_us(us / 6);
+        enfriar(us);
         fila += filas;
         if (fila >= alto) { fila = 0; k += muestras; }
     }
@@ -98,10 +145,10 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
     L.bajar_us += ahora() - t0;
     return bien;
 }
-// En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos.
+// En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso (va dentro de trazar). 7 los grados más altos, 8 cuántas veces se subió la escena completa.
 uint64_t ft_luz_medida(uint32_t cual) {
     uint64_t bytes = L.suma.bytes;
     for (int i = 0; i < LISTAS; i++) bytes += L.lista[i].bytes;
-    uint64_t v[6] = {L.abrir_us, L.subir_us, L.trazar_us, L.bajar_us, bytes, L.envios};
-    return cual < 6 ? v[cual] : 0;
+    uint64_t v[9] = {L.abrir_us, L.subir_us, L.trazar_us, L.bajar_us, bytes, L.envios, L.descanso_us, (uint64_t)L.tope, vuelta};
+    return cual < 9 ? v[cual] : 0;
 }
