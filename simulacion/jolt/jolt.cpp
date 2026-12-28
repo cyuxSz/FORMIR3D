@@ -365,9 +365,8 @@ SALE void *jf_abrir(uint32_t cuerpos, const double *gravedad, double dt) {
     PhysicsSettings s = m->sistema.GetPhysicsSettings();
     s.mPenetrationSlop = 0.0005f;
     s.mSpeculativeContactDistance = 0.002f;
-    const char *a = getenv("FORMIR_VUELTAS"), *q = getenv("FORMIR_AJUSTES");
-    s.mNumVelocitySteps = a ? uint(atoi(a)) : 20;
-    s.mNumPositionSteps = q ? uint(atoi(q)) : 4;
+    s.mNumVelocitySteps = 20;
+    s.mNumPositionSteps = 4;
     s.mMinVelocityForRestitution = 0.05f;
     m->sistema.SetPhysicsSettings(s);
     return m;
@@ -549,7 +548,10 @@ SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t 
     auto *m = static_cast<Mundo *>(h);
     Ref<SoftBodySharedSettings> s = new SoftBodySharedSettings;
     const float cada = float(n / kg);
-    for (uint32_t i = 0; i < n; i++) s->mVertices.push_back(SoftBodySharedSettings::Vertex(Float3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])), Float3(0, 0, 0), sujeto[i] ? 0.0f : cada));
+    // Se cuentan desde su centro: en pasos tan cortos lo que cae es tan poco que lejos del cero se pierde al redondear.
+    double c[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < n * 3; i++) c[i % 3] += puntos[i] / n;
+    for (uint32_t i = 0; i < n; i++) s->mVertices.push_back(SoftBodySharedSettings::Vertex(Float3(float(puntos[i * 3] - c[0]), float(puntos[i * 3 + 1] - c[1]), float(puntos[i * 3 + 2] - c[2])), Float3(0, 0, 0), sujeto[i] ? 0.0f : cada));
     for (uint32_t i = 0; i < nc; i++) s->AddFace(SoftBodySharedSettings::Face(caras[i * 3], caras[i * 3 + 1], caras[i * 3 + 2]));
     for (uint32_t i = 0; i < no; i++) s->mEdgeConstraints.push_back(SoftBodySharedSettings::Edge(orillas[i * 2], orillas[i * 2 + 1], float(cede)));
     for (uint32_t i = 0; i < nd; i++) s->mEdgeConstraints.push_back(SoftBodySharedSettings::Edge(dobleces[i * 2], dobleces[i * 2 + 1], float(dobla)));
@@ -557,7 +559,7 @@ SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t 
     s->CalculateEdgeLengths();
     s->CalculateVolumeConstraintVolumes();
     s->Optimize();
-    SoftBodyCreationSettings b(s, RVec3::sZero(), Quat::sIdentity(), SUELTO);
+    SoftBodyCreationSettings b(s, RVec3(c[0], c[1], c[2]), Quat::sIdentity(), SUELTO);
     b.mFriction = float(roce);
     b.mRestitution = 0.0f;
     b.mLinearDamping = float(freno);
