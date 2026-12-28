@@ -21,6 +21,13 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/salida.inc"
   mv "$obra/salida.inc" "$salida"
 }
+"$PY" a_hlsl.py "$obra/zonas.hlsl" rayos.inc:RAYOS materia.inc camino.inc zonas.inc
+hacer zonas-mano.inc zonas.hlsl cs_6_0 por_zonas
+"$PY" a_hlsl.py "$obra/zonas-unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc zonas.inc
+hacer zonas-unidad.inc zonas-unidad.hlsl cs_6_5 por_zonas_tarjeta
+"$PY" a_hlsl.py "$obra/elegir.hlsl" elegir.inc
+hacer zonas-elegir.inc elegir.hlsl cs_6_0 estimar compactar
+[ "$1" != zonas ] || exit 0
 "$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
 hacer programas.inc luz.hlsl cs_6_0 exponer
 "$PY" a_hlsl.py "$obra/unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc

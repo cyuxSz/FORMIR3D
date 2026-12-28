@@ -16,7 +16,7 @@
     X(wgpuAdapterRequestDevice) X(wgpuBindGroupLayoutRelease) X(wgpuBindGroupRelease) X(wgpuBufferGetConstMappedRange) \
     X(wgpuBufferMapAsync) X(wgpuBufferRelease) X(wgpuBufferUnmap) X(wgpuCommandBufferRelease) \
     X(wgpuCommandEncoderBeginComputePass) X(wgpuCommandEncoderClearBuffer) X(wgpuCommandEncoderCopyBufferToBuffer) X(wgpuCommandEncoderFinish) \
-    X(wgpuCommandEncoderRelease) X(wgpuComputePassEncoderDispatchWorkgroups) X(wgpuComputePassEncoderEnd) X(wgpuComputePassEncoderRelease) \
+    X(wgpuCommandEncoderRelease) X(wgpuComputePassEncoderDispatchWorkgroupsIndirect) X(wgpuComputePassEncoderDispatchWorkgroups) X(wgpuComputePassEncoderEnd) X(wgpuComputePassEncoderRelease) \
     X(wgpuComputePassEncoderSetBindGroup) X(wgpuComputePassEncoderSetPipeline) X(wgpuComputePipelineGetBindGroupLayout) X(wgpuComputePipelineRelease) \
     X(wgpuCreateInstance) X(wgpuDeviceCreateBindGroup) X(wgpuDeviceCreateBuffer) X(wgpuDeviceCreateCommandEncoder) \
     X(wgpuDeviceCreateComputePipeline) X(wgpuDeviceCreateSampler) X(wgpuDeviceCreateShaderModule) X(wgpuDeviceCreateTexture) \
@@ -53,6 +53,7 @@ static bool cargar(void) {
 #define wgpuCommandEncoderCopyBufferToBuffer p_wgpuCommandEncoderCopyBufferToBuffer
 #define wgpuCommandEncoderFinish p_wgpuCommandEncoderFinish
 #define wgpuCommandEncoderRelease p_wgpuCommandEncoderRelease
+#define wgpuComputePassEncoderDispatchWorkgroupsIndirect p_wgpuComputePassEncoderDispatchWorkgroupsIndirect
 #define wgpuComputePassEncoderDispatchWorkgroups p_wgpuComputePassEncoderDispatchWorkgroups
 #define wgpuComputePassEncoderEnd p_wgpuComputePassEncoderEnd
 #define wgpuComputePassEncoderRelease p_wgpuComputePassEncoderRelease

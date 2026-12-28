@@ -7,8 +7,7 @@ const LAMPARAS_EN_TARJETA: u64 = 8
 
 /// Por qué esta escena todavía no se puede trazar en la tarjeta; vacío si se puede.
 fn Plato.falta_en_tarjeta(s: Plato, capas: Capas) -> str {
-    if capas.pedidas.len() > 0 { return "las capas" }
-    if s.imagen.ruido > 0.0 { return "el ruido por zonas" }
+    for capa in capas.pedidas { if capa != CALCULO { return "las capas" } }
     if s.nitido || s.aires.len() > 0 { return "el espacio y el aire de los planetas" }
     if s.cielo.estrellas > 0.0 || s.cielo.nebulosa > 0.0 { return "las estrellas y la nebulosa" }
     if s.suelto { return "los números sueltos" }
@@ -97,7 +96,7 @@ priv fn Plato.ajustes(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u6
 }
 
 /// Lo mismo que `Plato.foto`. Da `None` si la escena no cabe o la tarjeta falla: entonces el cuadro completo se hace en el procesador.
-fn Plato.foto_en_tarjeta(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, capas: Capas, mut notas: Vec<str>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
+fn Plato.foto_en_tarjeta(mut s: Plato, toma: escena.Toma, cuadro: u64, segundo: f64, ancho: u64, alto: u64, mut capas: Capas, mut notas: Vec<str>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
     let falta = s.falta_en_tarjeta(capas)
     if falta.len() > 0 { notas.push("tarjeta: todavía no sabe hacer $falta; se usa el procesador"); return .None }
     let t0 = std.perf.now_ns()
@@ -107,30 +106,78 @@ fn Plato.foto_en_tarjeta(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u
     let cada = (m.muestras + tandas - 1) / tandas
     let claros: Vec<tarjeta.Claro> = []
     for x in s.cielo.claros { claros.push(tarjeta.Claro { hacia: corto3(x.hacia), lejos: x.lejos.to_f32(), tono: corto3(x.tono), cerca: x.cerca.to_f32() }) }
-    let bien = tarjeta.empezar(ancho, alto) && tarjeta.subir_quieto(s.pintadas_planas(), claros)
+    // Antes de cada decisión, cada instante aporta el mismo número par a las dos series.
+    let primera = ((std.num.max(m.minimo, 16u64) + 2 * tandas - 1) / (2 * tandas)) * 2
+    let total = ((ancho + 15) / 16) * ((alto + 15) / 16)
+    let adaptar = m.ruido > 0.0 && primera * 2 < cada
+    let coste: u64 = 0
+    if adaptar {
+        coste = tarjeta.medida(25u32)
+        // Aun si todas terminan a la primera oportunidad hay que pagar dos decisiones.
+        let libres = (cada - primera * 2) * tandas
+        adaptar = conviene_elegir(ancho * alto, total, total, libres, 0, 0, coste, 2)
+    }
+    if adaptar { s.memoria_zonas.preparar(cuadro, ancho, alto) }
+    let bien = if adaptar { tarjeta.adaptar(ancho, alto, s.memoria_zonas.error) } else { tarjeta.empezar(ancho, alto) }
+    bien = bien && tarjeta.subir_quieto(s.pintadas_planas(), claros)
     let semilla = segundo.to_bits()
+    let cambios: u64 = 0
     let foco: f64 = 0.0
     let armar: u64 = 0
-    for j in 0..tandas {
-        if !bien { break }
-        let t1 = std.perf.now_ns()
-        let i = toma.en(segundo + m.obturador * j.to_f64() / tandas.to_f64())
-        let antes = s.puestas.clone()
-        s.poner(s.lugares(i.piezas, segundo + m.obturador * j.to_f64() / tandas.to_f64()))
-        s.alumbrar(i.luces)
-        if s.luces.len() > LAMPARAS_EN_TARJETA { notas.push("tarjeta: hay más de $LAMPARAS_EN_TARJETA lámparas; se usa el procesador"); return .None }
-        s.punto = 2.0 * i.camara.pendiente() / alto.to_f64()
-        foco = if m.lente.distancia > 0.0 { m.lente.distancia } else { i.camara.hacia.sub(i.camara.desde).len() }
-        if j == 0 || antes != s.puestas { bien = s.subir_piezas() }
-        bien = bien && tarjeta.subir_lamparas(s.lamparas_planas())
-        armar += std.perf.now_ns() - t1
-        bien = bien && tarjeta.trazar_luz(s.ajustes(i.camara, ancho, alto, j * cada, cada, semilla))
+    let van: u64 = 0
+    let toca = if adaptar { primera } else { cada }
+    while bien && van < cada {
+        for j in 0..tandas {
+            if !bien { break }
+            let t1 = std.perf.now_ns()
+            let i = toma.en(segundo + m.obturador * j.to_f64() / tandas.to_f64())
+            let antes = s.puestas.clone()
+            s.poner(s.lugares(i.piezas, segundo + m.obturador * j.to_f64() / tandas.to_f64()))
+            s.alumbrar(i.luces)
+            if s.luces.len() > LAMPARAS_EN_TARJETA { notas.push("tarjeta: hay más de $LAMPARAS_EN_TARJETA lámparas; se usa el procesador"); return .None }
+            s.punto = 2.0 * i.camara.pendiente() / alto.to_f64()
+            foco = if m.lente.distancia > 0.0 { m.lente.distancia } else { i.camara.hacia.sub(i.camara.desde).len() }
+            if adaptar && j > 0 && antes != s.puestas { cambios += 1 }
+            if j == 0 || antes != s.puestas { bien = s.subir_piezas() }
+            bien = bien && tarjeta.subir_lamparas(s.lamparas_planas())
+            armar += std.perf.now_ns() - t1
+            bien = bien && tarjeta.trazar_luz(s.ajustes(i.camara, ancho, alto, van * tandas + j * toca, toca, semilla))
+        }
+        van += toca
+        if !bien || van == cada { break }
+        bien = tarjeta.elegir(van * tandas, m.ruido, m.tono.exposicion, m.tono.contraste)
+        if !bien || tarjeta.medida(19u32) == 0 { break }
+        toca = std.num.min(van, cada - van)
+        if toca < cada - van {
+            let candidatas = tarjeta.medida(20u32)
+            let utiles = (cada - van - toca) * tandas
+            let mallas = if cambios > 0 { tandas } else { 0u64 }
+            if !conviene_elegir(ancho * alto, total, candidatas, utiles, mallas, s.solido.triangles(), coste, 1) {
+                // Se conserva la lista. Las activas llegan al tope sin otra decisión.
+                notas.push("tarjeta: fin_por_coste=1 van=${van * tandas} candidatas=$candidatas")
+                toca = cada - van
+            }
+        }
     }
     let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
     bien = bien && tarjeta.bajar(mut suma)
+    let mapa: Vec<f32> = []
+    if bien && adaptar {
+        mapa = std.Vec.filled<f32>(3 * total, 0.0f32)
+        bien = tarjeta.mapa(mut mapa)
+    }
     if !bien { notas.push("tarjeta: falló (${tarjeta.por_que()}); se usa el procesador"); return .None }
     let t2 = std.perf.now_ns()
     let n = (cada * tandas).to_f64()
+    if adaptar {
+        let inicio = std.perf.now_ns()
+        s.memoria_zonas.recordar(cuadro, mapa)
+        let reparto = cuentas_tarjeta(mapa, ancho, alto, cada * tandas, mut capas, mut notas)
+        reparto.igualar(mut suma, CAMPOS, [], cada * tandas)
+        notas.push("tarjeta: preparar_zonas_us=${tarjeta.medida(22u32)} elegir_us=${tarjeta.medida(21u32)} igualar_us=${(std.perf.now_ns() - inicio) / 1000} decisiones=${tarjeta.medida(23u32)} indirectos=${tarjeta.medida(24u32)}")
+    } else if m.ruido > 0.0 {
+        notas.push("tarjeta: zonas=0 caminos=${ancho * alto * cada * tandas} media=${cada * tandas} sin margen para dos decisiones")
+    }
     let luz = limpiar(suma, ancho, alto, n, m.limpiar, m.lente.apertura / (foco * s.punto))
     let out = revelar(mut luz, m, ancho, alto, semilla)
     let t3 = std.perf.now_ns()

@@ -92,12 +92,16 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
-  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (planetas, roca, paneles, estrellas, capas,
-  ruido por zonas o más de 8 lámparas), lo hace el procesador y el mensaje final dice por qué.
+  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (planetas, roca, paneles, estrellas, capas distintas
+  de `calculo` o más de 8 lámparas), lo hace el procesador y el mensaje final dice por qué.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
   muestra en claro dónde se calculó más.
+  Con `--tarjeta`, el límite se mide sobre el brillo tras exposición, película y transferencia a pantalla, en escala de 0 a 1.
+  Se empieza con al menos 16 muestras, redondeando a pares por instante. Una zona de 16×16 sigue hasta que ella y sus
+  vecinas pasan dos controles consecutivos o se alcanza el tope. El error anterior solo puede pedir más trabajo.
+  Las notas dan el total de caminos y el coste de elegir. Véase [la prueba de tarjeta](../tarjeta/RAYOS.md).
 - Las muestras de cada punto se reparten: cada una cae donde las anteriores dejaron hueco, en la lámpara, el rebote, el borde y la
   lente. Rinden más si `muestras` es una potencia de 2, como 64 o 128. `--sin reparto` usa números sueltos, para comparar.
 - El reflejo de una lámpara se busca desde la lámpara y desde la superficie, y cada camino pesa según qué tan bien la encuentra. Un

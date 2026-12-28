@@ -27,6 +27,7 @@ def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
 
 def traduce(s):
     s = re.sub(r"//[^\n]*", "", s)
+    s = s.replace("array<atomic<u32>>", "array<u32>")
     estructuras = re.findall(r"struct (\w+) \{", s)
     for n in estructuras: s = re.sub(rf"(?<!struct )(?<!\w)\b{n}\(", f"hace_{n}(", s)
     s = re.sub(r"\b(vec[234][fu])\(", r"\1_(", s)
@@ -45,6 +46,10 @@ def traduce(s):
     s = re.sub(r"@group\(0\) @binding\((\d)\) var<uniform> (\w+): (\w+);", r"ConstantBuffer<\3> \2 : register(b\1);", s)
     s = re.sub(r"@group\(0\) @binding\((\d)\) var (\w+): texture_2d<f32>;", r"Texture2D<float4> \2 : register(t\1, space1);", s)
     s = re.sub(r"@group\(0\) @binding\((\d)\) var (\w+): sampler;", r"SamplerState \2 : register(s\1);", s)
+    s = re.sub(r"var<workgroup> (\w+): array<vec4f, (\d+)>;", r"groupshared float4 \1[\2];", s)
+    s = s.replace("workgroupBarrier()", "GroupMemoryBarrierWithGroupSync()")
+    s = re.sub(r"let (\w+) = atomicAdd\(&([^,]+), ([^)]+)\);", r"uint \1; InterlockedAdd(\2, \3, \1);", s)
+    s = s.replace("atomicMax(&", "InterlockedMax(").replace("atomicAdd(&", "InterlockedAdd(")
     s = re.sub(r"var<private> (\w+): array<(\w+), (\w+)>;", lambda m: f"static {tipo(m[2])} {m[1]}[{m[3]}];", s)
     s = re.sub(r"var (\w+): array<(\w+), (\w+)>;", lambda m: f"{tipo(m[2])} {m[1]}[{m[3]}] = ({tipo(m[2])}[{m[3]}])0;", s)
     s = re.sub(r"\bconst (\w+): (\w+) =", lambda m: f"static const {tipo(m[2])} {m[1]} =", s)

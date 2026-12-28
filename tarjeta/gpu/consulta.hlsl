@@ -55,4 +55,5 @@ void contrastar(uint3 i : SV_DispatchThreadID) {
 #define elegir elegir_tarjeta
 #define tapa tapa_tarjeta
 #define exponer exponer_tarjeta
+#define por_zonas por_zonas_tarjeta
 #endif

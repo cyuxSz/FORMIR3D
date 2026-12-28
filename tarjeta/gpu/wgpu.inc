@@ -47,12 +47,12 @@ static bool g_borrar(Caja *c) {
     wgpuCommandEncoderClearBuffer(enc, (WGPUBuffer)c->r, 0, c->bytes);
     return g_envia(enc);
 }
-static bool g_leer(Caja *c, void *out, uint64_t bytes) {
+static bool g_leer_desde(Caja *c, void *out, uint64_t bytes, uint64_t desde) {
     fallo = false;
     if (bytes > g_baja_bytes) { if (g_baja) wgpuBufferRelease(g_baja); g_baja = caja(G, bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst); g_baja_bytes = g_baja ? bytes : 0; }
     if (!g_baja || fallo) return false;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(G->disp, NULL);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)c->r, 0, g_baja, 0, bytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)c->r, desde, g_baja, 0, bytes);
     if (!g_envia(enc)) return false;
     int listo = 0;
     WGPUBufferMapCallbackInfo cm = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
@@ -65,6 +65,7 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     wgpuBufferUnmap(g_baja);
     return true;
 }
+static bool g_leer(Caja *c, void *out, uint64_t bytes) { return g_leer_desde(c, out, bytes, 0); }
 static void g_soltar_paso(Paso *p) { if (p->paso) wgpuComputePipelineRelease(p->paso); if (p->codigo) wgpuShaderModuleRelease(p->codigo); memset(p, 0, sizeof *p); }
 static bool g_paso(Paso *p, const char *nombre, Codigo c) {
     fallo = false;
@@ -91,7 +92,7 @@ static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {
     return g_vista && g_lee && !fallo;
 }
 // `cajas[i]` va en el lugar `i`; las que el paso no usa van en NULL. `n` son los elementos, para Direct3D: aquí el programa ya lo sabe.
-static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
+static bool g_lanzar(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y, Caja *orden) {
     (void)n;
     fallo = false;
     WGPUBindGroupEntry e[11]; uint32_t k = 0;
@@ -107,11 +108,15 @@ static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_
     WGPUComputePassEncoder c = wgpuCommandEncoderBeginComputePass(enc, NULL);
     wgpuComputePassEncoderSetPipeline(c, p->paso);
     wgpuComputePassEncoderSetBindGroup(c, 0, grupo, 0, NULL);
-    wgpuComputePassEncoderDispatchWorkgroups(c, x, y, 1);
+    if (orden) wgpuComputePassEncoderDispatchWorkgroupsIndirect(c, (WGPUBuffer)orden->r, 0);
+    else wgpuComputePassEncoderDispatchWorkgroups(c, x, y, 1);
     wgpuComputePassEncoderEnd(c);
     wgpuComputePassEncoderRelease(c);
     bool bien = g_envia(enc);
     wgpuBindGroupRelease(grupo); wgpuBindGroupLayoutRelease(forma);
     return bien;
+}
+static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
+    return g_lanzar(p, cajas, ajustes, n, x, y, NULL);
 }
 static __attribute__((unused)) const char *g_nombre(void) { return G->nombre; }

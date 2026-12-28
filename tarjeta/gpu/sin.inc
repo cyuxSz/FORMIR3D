@@ -1,3 +1,4 @@
+#include "sin-zonas.inc"
 // Aquí todavía no hay tarjeta: todo contesta que no y se usa el procesador.
 static const char NO[] = "en este sistema todavía no se usa la tarjeta gráfica";
 uint64_t ft_motivo(uint8_t *out, size_t cabe) { size_t n = strlen(NO); if (n > cabe) n = cabe; memcpy(out, NO, n); return n; }

@@ -12,6 +12,9 @@
 #include "rayos.inc"
 #include "materia.inc"
 #include "camino.inc"
+#include "zonas.inc"
+#include "elegir.inc"
+#define HAY_ZONAS 1
 
 typedef struct {
     WGPUInstance instancia; WGPUAdapter adaptador; WGPUDevice disp; WGPUQueue cola;
@@ -209,6 +212,12 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 #elif defined(_WIN32)
 #include "d3d12.inc"
 #include "dxr.inc"
+#if __has_include("zonas-elegir.inc") && __has_include("zonas-mano.inc") && __has_include("zonas-unidad.inc")
+#define HAY_ZONAS 1
+#include "zonas-mano.inc"
+#include "zonas-unidad.inc"
+#include "zonas-elegir.inc"
+#endif
 #include "luz.inc"
 #else
 #include "sin.inc"

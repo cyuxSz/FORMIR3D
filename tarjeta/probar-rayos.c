@@ -18,6 +18,9 @@ static unsigned reservas;
 
 #include "gpu/tarjeta.c"
 #include "gpu/contraste.inc"
+#if defined(EXIGIR_ZONAS) && !HAY_ZONAS
+#error Regenera los programas de zonas antes de probar
+#endif
 
 #define EXIGE(x) do { if (!(x)) { fprintf(stderr, "Fallo en %d: %s (%s)\n", __LINE__, #x, motivo); exit(1); } } while (0)
 #define CUANTOS(x) (sizeof(x) / sizeof((x)[0]))
@@ -81,6 +84,42 @@ static void comprobar_muestra(unsigned van, float esperado) {
     EXIGE(fabsf(suma[9] - esperado) < 1e-5f);
 }
 
+// La distancia inversa de esta escena es 1. Cuenta caminos realmente ejecutados,
+// incluso si alguien deja de usar la lista pero sigue publicando el mapa correcto.
+#if HAY_ZONAS
+static void probar_zonas(void) {
+    enum { W = 107, H = 79, N = W * H, ZONAS = 7 * 5 };
+    float previo[ZONAS] = {0}, mapa[3 * ZONAS], luz[3] = {16,16,16};
+    static float suma[13 * N];
+    struct { float camara[16]; uint32_t ancho, alto, van, cuantas, resto[28]; } a = {
+        .camara = {0.25f,0.25f,1,0, 0,0,-1}, .ancho = W, .alto = H, .cuantas = 32
+    };
+    EXIGE(ft_luz_abrir() && ft_luz_adaptar(W, H, previo, ZONAS));
+    escena(0);
+    EXIGE(ft_luz_trazar(&a, 1));
+    EXIGE(ft_luz_elegir(32, 0.01f, 1, 1, 0.82f) && Z.activas == ZONAS);
+    a.van = 32;
+    EXIGE(ft_luz_trazar(&a, 1));
+    // Una única muestra brillante en la mitad B de la zona (3,2).
+    EXIGE(g_poner(&L.suma, (32 * W + 48) * 52, luz, sizeof luz));
+    EXIGE(ft_luz_elegir(64, 0.01f, 1, 1, 0.82f) && Z.activas == 9);
+    a.van = 64; a.cuantas = 64;
+    EXIGE(ft_luz_trazar(&a, 1) && ft_luz_medida(24) > 0);
+    EXIGE(ft_luz_bajar(suma, 13 * N) && ft_luz_mapa(mapa, 3 * ZONAS));
+    unsigned trabajo = 0;
+    for (unsigned y = 0; y < H; y++) for (unsigned x = 0; x < W; x++) {
+        unsigned sigue = x >= 32 && x < 80 && y >= 16 && y < 64;
+        EXIGE(mapa[y / 16 * 7 + x / 16] == (sigue ? 0 : 64));
+        float cuenta = suma[(y * W + x) * 13 + 9];
+        EXIGE(cuenta == (sigue ? 128 : 64));
+        trabajo += (unsigned)cuenta;
+    }
+    EXIGE(trabajo == 64 * (N + 9 * 256) && trabajo < 128 * N * 2 / 3);
+    printf("zonas caminos=%u parejo=%u\n", trabajo, 128 * N);
+    ft_luz_cerrar();
+}
+#endif
+
 static void sin_unidad(unsigned causa) {
     EXIGE(ft_luz_abrir() && ft_luz_empezar(1, 1));
     escena(0);
@@ -93,6 +132,9 @@ static void sin_unidad(unsigned causa) {
 int main(void) {
     EXIGE(!_putenv_s("FORMIR_RAYOS", "mano"));
     sin_unidad(0);
+#if HAY_ZONAS
+    probar_zonas();
+#endif
     EXIGE(!_putenv_s("FORMIR_RAYOS", "tarjeta"));
     simula = NIVEL;
     sin_unidad(SIN_NIVEL);
@@ -108,6 +150,9 @@ int main(void) {
     }
     EXIGE(ft_luz_medida(9));
     ft_luz_cerrar();
+#if HAY_ZONAS
+    probar_zonas();
+#endif
     simula = MODELO;
     sin_unidad(SIN_MODELO);
     simula = MEMORIA;

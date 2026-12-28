@@ -14,7 +14,7 @@ typedef struct { const void *datos; size_t bytes; } Codigo;
 
 static struct {
     ID3D12Device *disp; ID3D12CommandQueue *cola; ID3D12CommandAllocator *mem; ID3D12GraphicsCommandList *lista;
-    ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma;
+    ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma; ID3D12CommandSignature *indirecto;
     ID3D12DescriptorHeap *vistas, *copia; // Lugar 0: la imagen de los pasos con `mapa`. Lugar 1: lo que se borra.
     ID3D12Resource *sube, *baja, *tex; uint64_t sube_bytes, baja_bytes;
     HRESULT cierre;
@@ -30,7 +30,7 @@ static bool mal(HRESULT hr, const char *que) {
     return true;
 }
 static void g_cerrar(void) {
-    SUELTA(G.sube); SUELTA(G.baja); SUELTA(G.tex); SUELTA(G.vistas); SUELTA(G.copia); SUELTA(G.firma); SUELTA(G.valla);
+    SUELTA(G.sube); SUELTA(G.baja); SUELTA(G.tex); SUELTA(G.vistas); SUELTA(G.copia); SUELTA(G.indirecto); SUELTA(G.firma); SUELTA(G.valla);
     SUELTA(G.lista); SUELTA(G.mem); SUELTA(G.cola); SUELTA(G.disp);
     if (G.aviso) CloseHandle(G.aviso);
     memset(&G, 0, sizeof G);
@@ -123,9 +123,9 @@ static bool g_bajada(uint64_t bytes) {
     if (bytes > G.baja_bytes) { SUELTA(G.baja); G.baja = bloque(bytes, D3D12_HEAP_TYPE_READBACK); G.baja_bytes = G.baja ? bytes : 0; if (!G.baja) return false; }
     return true;
 }
-static bool g_leer(Caja *c, void *out, uint64_t bytes) {
+static bool g_leer_desde(Caja *c, void *out, uint64_t bytes, uint64_t desde) {
     if (!g_bajada(bytes)) return false;
-    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, G.baja, 0, (ID3D12Resource *)c->r, 0, bytes);
+    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, G.baja, 0, (ID3D12Resource *)c->r, desde, bytes);
     if (!g_envia()) return false;
     void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)bytes}, nada = {0, 0};
     if (mal(ID3D12Resource_Map(G.baja, 0, &todo, &p), "no se pudo bajar")) return false;
@@ -133,6 +133,7 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     ID3D12Resource_Unmap(G.baja, 0, &nada);
     return true;
 }
+static bool g_leer(Caja *c, void *out, uint64_t bytes) { return g_leer_desde(c, out, bytes, 0); }
 static void g_soltar_paso(Paso *p) { SUELTA(p->paso); }
 static bool g_paso(Paso *p, const char *nombre, Codigo c) {
     (void)nombre;
@@ -160,7 +161,13 @@ static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {
     return true;
 }
 // La firma lleva las listas que se leen en 0 a 6, las que se escriben en 7 a 9, los ajustes en 10, cuántos son en 11 y la imagen en 12.
-static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
+static bool g_lanzar(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y, Caja *orden) {
+    if (orden && !G.indirecto) {
+        D3D12_INDIRECT_ARGUMENT_DESC arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+        D3D12_COMMAND_SIGNATURE_DESC firma = {.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS), .NumArgumentDescs = 1, .pArgumentDescs = &arg};
+        if (mal(ID3D12Device_CreateCommandSignature(G.disp, &firma, NULL, &IID_ID3D12CommandSignature,
+            (void **)&G.indirecto), "no se pudo preparar el envío indirecto")) return false;
+    }
     ID3D12GraphicsCommandList *l = G.lista;
     if (ajustes) {
         void *m = NULL; D3D12_RANGE nada = {0, 0};
@@ -180,8 +187,13 @@ static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_
     if (ajustes) ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(l, 10, ID3D12Resource_GetGPUVirtualAddress(G.sube));
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(l, 11, n, 0);
     if (p->mapa) { D3D12_GPU_DESCRIPTOR_HANDLE g; ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(G.vistas, &g); ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 12, g); }
-    ID3D12GraphicsCommandList_Dispatch(l, x, y, 1);
+    // Cada lista se espera en g_envia. Los buffers vuelven a COMMON entre listas.
+    if (orden) ID3D12GraphicsCommandList_ExecuteIndirect(l, G.indirecto, 1, (ID3D12Resource *)orden->r, 0, NULL, 0);
+    else ID3D12GraphicsCommandList_Dispatch(l, x, y, 1);
     return g_envia();
+}
+static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
+    return g_lanzar(p, cajas, ajustes, n, x, y, NULL);
 }
 static __attribute__((unused)) const char *g_nombre(void) { return G.nombre; }
 
