@@ -34,6 +34,27 @@ cayendo al final y si el proyecto cambió después de simular.
 Cada contacto lleva cuándo empezó y terminó, las dos piezas y su material, el punto en milímetros, la fuerza, el impulso, la rapidez y si
 fue `golpe`, `roce` o `rodar`. Lo usan el sonido, las chispas y el polvo.
 
+## Romper
+
+```sh
+formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 semilla=3 estallido=0.15' --simular --revisar
+```
+
+- La pieza va entera hasta el primer golpe de más de `desde` m/s. En ese cuadro se cambia por sus trozos: `trozos` que siguen chocando
+  y `trocitos` que salen disparados de donde pegó. Hay más mientras más cerca del golpe.
+- Los trozos son mallas cerradas y encajan sin huecos: la suma de sus volúmenes es la de la pieza con un error menor a una parte en mil
+  millones. Las caras de afuera conservan su forma; las de adentro son irregulares y pueden llevar otro material.
+- Cada trozo sigue como iba su lugar en la pieza. `estallido` es la parte de la energía del choque que se llevan los trocitos. La masa,
+  el impulso y las vueltas quedan iguales antes y después, contando todo, y `--simular` escribe los dos valores.
+- En el proyecto no se guardan los trozos, solo dónde pegó y cuándo: salen iguales con la misma `semilla`. `entera` quita la rotura.
+- Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos ya no chocan.
+
+## Polvo y chispas
+
+Salen del registro de contactos y se saben en cualquier instante. `restos choque modo=cine polvo=2 chispas=0` los ajusta sin volver a
+simular. En `real` el polvo es una centésima de la masa de los trocitos, se abre y se aleja derecho, y tapa menos mientras más se abre.
+En `cine` hay seis veces más y las brasas duran más. Los metales sueltan chispas al golpear o tallar a más de 1 m/s; la roca, a más de 20.
+
 ## Límites
 
 - Cada pieza choca con su contorno sin huecos; si está hecha de varias partes que se unen, con el de cada parte. Las fijas con huecos
