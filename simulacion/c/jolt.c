@@ -23,6 +23,7 @@ static void *(*p_abrir)(uint32_t, const double *, double);
 static void (*p_cerrar)(void *);
 static int32_t (*p_cuerpo)(void *, const uint32_t *, uint32_t, const double *, const double *, double, const double *, double, double);
 static int32_t (*p_hueca)(void *, const double *, uint32_t, const uint32_t *, uint32_t, double, double);
+static int32_t (*p_blando)(void *, const double *, uint32_t, const uint8_t *, const uint32_t *, uint32_t, const uint32_t *, uint32_t, const uint32_t *, uint32_t, const uint32_t *, uint32_t, double, double, double, double, double, double, uint32_t);
 static int32_t (*p_tela)(void *, const double *, uint32_t, const uint32_t *, uint32_t, const uint8_t *, double, double, double, double, double, double, uint32_t, uint32_t, double);
 static int32_t (*p_puntos)(void *, int32_t, double *, uint32_t);
 static void (*p_viento)(void *, int32_t, const double *, double);
@@ -63,7 +64,7 @@ int32_t bf_jolt(const uint8_t *path, size_t n, uint8_t *err, size_t errn) {
     if (!lib) return di(err, errn, "no se encontró la biblioteca de Jolt");
 #define GET(v, name) if (!(*(void **)&v = SYM(lib, name))) { DROP(lib); lib = NULL; return di(err, errn, "falta " name); }
     GET(p_version, "jf_version") GET(p_abrir, "jf_abrir") GET(p_cerrar, "jf_cerrar") GET(p_cuerpo, "jf_cuerpo")
-    GET(p_hueca, "jf_hueca") GET(p_tela, "jf_tela") GET(p_puntos, "jf_puntos") GET(p_viento, "jf_viento") GET(p_hondo, "jf_hondo") GET(p_cruces, "jf_cruces") GET(p_roces, "jf_roces")
+    GET(p_hueca, "jf_hueca") GET(p_tela, "jf_tela") GET(p_blando, "jf_blando") GET(p_puntos, "jf_puntos") GET(p_viento, "jf_viento") GET(p_hondo, "jf_hondo") GET(p_cruces, "jf_cruces") GET(p_roces, "jf_roces")
     GET(p_paso, "jf_paso") GET(p_estado, "jf_estado") GET(p_poner, "jf_poner") GET(p_toques, "jf_toques")
 #undef GET
     if (strcmp(p_version(), JOLT_VERSION)) { DROP(lib); lib = NULL; return di(err, errn, "se esperaba Jolt " JOLT_VERSION); }
@@ -92,6 +93,11 @@ int32_t bf_j_cuerpo(uint64_t h, const uint32_t *cuantos, size_t partes, const do
 int32_t bf_j_hueca(uint64_t h, const double *puntos, size_t n, const uint32_t *caras, size_t cn, double roce, double rebote) {
     for (size_t i = 0; i < cn; i++) if (caras[i] >= n / 3) return -1;
     return p_hueca(H(h), puntos, (uint32_t)(n / 3), caras, (uint32_t)(cn / 3), roce, rebote);
+}
+static int caben(const uint32_t *x, size_t n, size_t tope) { for (size_t i = 0; i < n; i++) if (x[i] >= tope) return 0; return 1; }
+int32_t bf_j_blando(uint64_t h, const double *puntos, size_t n, const uint8_t *sujeto, size_t sn, const uint32_t *caras, size_t cn, const uint32_t *orillas, size_t on, const uint32_t *dobleces, size_t dn, const uint32_t *cuartos, size_t qn, double kg, double cede, double dobla, double roce, double freno, double radio, uint32_t vueltas) {
+    if (sn != n / 3 || !n || !(kg > 0) || !caben(caras, cn, sn) || !caben(orillas, on, sn) || !caben(dobleces, dn, sn) || !caben(cuartos, qn, sn)) return -1;
+    return p_blando(H(h), puntos, (uint32_t)sn, sujeto, caras, (uint32_t)(cn / 3), orillas, (uint32_t)(on / 2), dobleces, (uint32_t)(dn / 2), cuartos, (uint32_t)(qn / 4), kg, cede, dobla, roce, freno, radio, vueltas);
 }
 int32_t bf_j_tela(uint64_t h, const double *puntos, size_t n, const uint32_t *caras, size_t cn, const uint8_t *sujeto, size_t sn, double kg, double cede, double dobla, double roce, double freno, double grueso, uint32_t vueltas, uint32_t propia, double calma) {
     if (sn != n / 3 || !n || !(kg > 0)) return -1;

@@ -543,6 +543,35 @@ struct Vestida {
 };
 } // namespace
 
+// Un cuerpo blando de cuartitos o una cuerda. Lo que se estira y lo que se dobla cede distinto; el volumen se conserva.
+SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t *sujeto, const uint32_t *caras, uint32_t nc, const uint32_t *orillas, uint32_t no, const uint32_t *dobleces, uint32_t nd, const uint32_t *cuartos, uint32_t nq, double kg, double cede, double dobla, double roce, double freno, double radio, uint32_t vueltas) {
+    auto *m = static_cast<Mundo *>(h);
+    Ref<SoftBodySharedSettings> s = new SoftBodySharedSettings;
+    const float cada = float(n / kg);
+    for (uint32_t i = 0; i < n; i++) s->mVertices.push_back(SoftBodySharedSettings::Vertex(Float3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])), Float3(0, 0, 0), sujeto[i] ? 0.0f : cada));
+    for (uint32_t i = 0; i < nc; i++) s->AddFace(SoftBodySharedSettings::Face(caras[i * 3], caras[i * 3 + 1], caras[i * 3 + 2]));
+    for (uint32_t i = 0; i < no; i++) s->mEdgeConstraints.push_back(SoftBodySharedSettings::Edge(orillas[i * 2], orillas[i * 2 + 1], float(cede)));
+    for (uint32_t i = 0; i < nd; i++) s->mEdgeConstraints.push_back(SoftBodySharedSettings::Edge(dobleces[i * 2], dobleces[i * 2 + 1], float(dobla)));
+    for (uint32_t i = 0; i < nq; i++) s->mVolumeConstraints.push_back(SoftBodySharedSettings::Volume(cuartos[i * 4], cuartos[i * 4 + 1], cuartos[i * 4 + 2], cuartos[i * 4 + 3], 0.0f));
+    s->CalculateEdgeLengths();
+    s->CalculateVolumeConstraintVolumes();
+    s->Optimize();
+    SoftBodyCreationSettings b(s, RVec3::sZero(), Quat::sIdentity(), SUELTO);
+    b.mFriction = float(roce);
+    b.mRestitution = 0.0f;
+    b.mLinearDamping = float(freno);
+    b.mVertexRadius = float(radio);
+    b.mNumIterations = vueltas;
+    b.mAllowSleeping = false;
+    b.mUpdatePosition = false;
+    b.mUserData = m->ids.size();
+    const BodyID id = m->sistema.GetBodyInterface().CreateAndAddSoftBody(b, EActivation::Activate);
+    if (id.IsInvalid()) return -1;
+    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, 0.0f, {}});
+    m->ids.push_back(id);
+    return int32_t(m->ids.size() - 1);
+}
+
 // Cuántas veces se cruza la tela consigo misma en este momento.
 SALE int32_t jf_cruces(void *h, int32_t i) {
     auto *m = static_cast<Mundo *>(h);
