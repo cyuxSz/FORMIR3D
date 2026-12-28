@@ -65,9 +65,38 @@ def traduce(s):
         out.append(l + (" break;" if dentro and l == "    }" else ""))
     return "\n".join(out)
 
+def por_pieza(rayos, materia, camino):
+    """Solo para DXR. Mantiene las mismas cuentas de toca, chocar y camino."""
+    def cambia(s, viejo, nuevo):
+        if s.count(viejo) != 1:
+            raise ValueError(f"Revisar la variante por pieza: {viejo}")
+        return s.replace(viejo, nuevo)
+
+    tipos = rayos[:rayos.index("@group")]
+    constantes = rayos[rayos.index("const LEJOS"):rayos.index("var<private>")]
+    toca = rayos[rayos.index("fn toca"):rayos.index("fn elegir")]
+    toca = cambia(toca, "k: u32", "g: Triangulo")
+    toca = cambia(toca, "let g = triangulos[k];", "")
+    camino = cambia(camino, "centro: vec3f, n4: u32", "centro: vec3f, n4: u32, origen: vec3f, n5: u32")
+    camino = cambia(camino, "normales: array<vec4f>", "datos: array<u32>")
+    camino = cambia(camino, "fn chocar(k: u32", "fn chocar(pieza: u32, k: u32")
+    camino = cambia(camino, "chocar(golpe.k,", "chocar(golpe.id, golpe.k,")
+    camino = cambia(camino, "let f = triangulos[k];", "let f = cara_mundo(pieza, k);")
+    for i, sufijo in enumerate(["", " + 1u", " + 2u"]):
+        camino = cambia(camino, f"normales[f.id * 3u{sufijo}].xyz", f"normal_mundo(pieza, k, {i}u)")
+    camino = cambia(camino, "fn exponer(", "fn exponer_grupos(")
+    camino = cambia(camino, "const PI:", "#consulta_grupos\nconst PI:")
+    consulta = open("consulta.hlsl", encoding="utf8").read()
+    consulta = "#define GRUPOS\n" + consulta
+    fuente = "\n".join([tipos, constantes, toca, materia, camino])
+    acceso = open("grupos.hlsl", encoding="utf8").read()
+    return traduce(fuente).replace("#consulta_grupos", acceso + consulta)
+
 if __name__ == "__main__":
     programa = "// Generado por a_hlsl.py. No editar." + AYUDAS
-    if sys.argv[2] in ("--rayquery", "--contrastar"):
+    if sys.argv[2] == "--grupos":
+        programa += por_pieza(*(texto(r) for r in sys.argv[3:]))
+    elif sys.argv[2] in ("--rayquery", "--contrastar"):
         fuentes = [texto(r) for r in sys.argv[3:]]
         fuentes.insert(1, "#include_consulta")
         consulta = open("consulta.hlsl", encoding="utf8").read()

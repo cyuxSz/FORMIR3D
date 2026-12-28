@@ -22,10 +22,16 @@ Golpe elegir_tarjeta(Rayo r) {
     q.TraceRayInline(mundo, RAY_FLAG_NONE, 255, segmento(r));
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return nada;
+#ifdef GRUPOS
+    uint i = q.CommittedInstanceID(), k = q.CommittedPrimitiveIndex();
+    float t = toca(r, cara_mundo(i, k));
+    return hace_Golpe(i, t < LEJOS ? t : q.CommittedRayT(), k);
+#else
     uint k = q.CommittedPrimitiveIndex();
     float t = toca(r, k);
     // Un borde redondeado puede estar dentro solo para la unidad de rayos.
     return hace_Golpe(triangulos[k].id, t < LEJOS ? t : q.CommittedRayT(), k);
+#endif
 }
 
 bool tapa_tarjeta(Rayo r) {
@@ -54,5 +60,7 @@ void contrastar(uint3 i : SV_DispatchThreadID) {
 #else
 #define elegir elegir_tarjeta
 #define tapa tapa_tarjeta
+#ifndef GRUPOS
 #define exponer exponer_tarjeta
+#endif
 #endif

@@ -21,6 +21,9 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/salida.inc"
   mv "$obra/salida.inc" "$salida"
 }
+"$PY" a_hlsl.py "$obra/grupos.hlsl" --grupos rayos.inc:RAYOS materia.inc camino.inc
+hacer grupos.inc grupos.hlsl cs_6_5 exponer_grupos
+[ "$1" != grupos ] || exit 0
 "$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
 hacer programas.inc luz.hlsl cs_6_0 exponer
 "$PY" a_hlsl.py "$obra/unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
