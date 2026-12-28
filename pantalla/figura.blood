@@ -24,6 +24,8 @@ priv struct Parte { nombre: str, forma: Forma, quita: bool, suave: f64, centro: 
 /// Más partes o más puntos que estos tardan demasiado.
 const PARTES: u64 = 256
 const NUDOS: u64 = 3000000
+/// Cuántos puntos toma cada hilo de una vez.
+const TROZO: u64 = 256
 const LEJOS: f64 = 1000000.0
 
 priv fn sirve(v: f64) -> bool { std.f64.abs(v) <= LEJOS }
@@ -172,20 +174,26 @@ priv fn en_medio(cs: Vec<u64>) -> motor.V3 {
     s.mul(1.0 / cs.len().to_f64())
 }
 
+/// La mezcla en todo un piso de la rejilla. Cada renglón va por su cuenta, así que sale igual con los hilos que haya.
+priv fn Rejilla.piso(r: Rejilla, ps: Vec<Parte>, k: u64, mut out: Vec<f64>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f64>(mut out.view_of_mut(), r.n[0] + 1, |j: u64, mut fila: [f64]| -> () {
+        for i in 0..fila.len() { fila[i] = mezcla(ps, ps.len(), r.en(i, j, k)) }
+    })
+}
+
 /// Recorre la rejilla y saca la superficie donde la mezcla vale cero.
-priv fn Barro.de(ps: Vec<Parte>, r: Rejilla) -> Barro {
+priv fn Barro.de(ps: Vec<Parte>, r: Rejilla) -> Barro needs { std.tasks.Tasks } {
     let out = Barro {}
     let ids = std.Map.new<u64, u32>()
     let nx = r.n[0] + 1
     let ny = r.n[1] + 1
     // Dos pisos de la rejilla a la vez bastan.
     let abajo: Vec<f64> = []
-    let arriba: Vec<f64> = []
-    for j in 0..ny { for i in 0..nx { arriba.push(mezcla(ps, ps.len(), r.en(i, j, 0))) } }
+    let arriba = std.Vec.filled<f64>(nx * ny, 0.0)
+    r.piso(ps, 0, mut arriba)
     for k in 0..r.n[2] {
         abajo = arriba.clone()
-        arriba.clear()
-        for j in 0..ny { for i in 0..nx { arriba.push(mezcla(ps, ps.len(), r.en(i, j, k + 1))) } }
+        r.piso(ps, k + 1, mut arriba)
         for j in 0..ny {
             for i in 0..nx {
                 let orilla = i == 0 || j == 0 || i + 1 == nx || j + 1 == ny
@@ -279,7 +287,7 @@ priv fn Barro.repartir(mut b: Barro, ps: Vec<Parte>, i: u64) {
 /// La figura en triángulos, con la parte que manda en cada uno. Parte de una rejilla fina y se queda con los que se notan.
 /// Reparte los puntos sobre la superficie sin cambiar la forma: cada uno va a medio camino de sus vecinos y de ahí vuelve a ella.
 /// La rejilla deja triángulos muy delgados, que se notan en la luz y en las líneas del dibujo.
-priv fn Barro.alisar(mut b: Barro, ps: Vec<Parte>, celda: f64) {
+priv fn Barro.alisar(mut b: Barro, ps: Vec<Parte>, celda: f64) needs { std.tasks.Tasks } {
     for _ in 0..4u64 {
         let suma = std.Vec.filled<motor.V3>(b.puntos.len(), motor.v3(0.0, 0.0, 0.0))
         let cuantos = std.Vec.filled<f64>(b.puntos.len(), 0.0)
@@ -290,15 +298,17 @@ priv fn Barro.alisar(mut b: Barro, ps: Vec<Parte>, celda: f64) {
             suma[p] = suma[p].add(b.puntos[q])
             cuantos[p] += 1.0
         }
-        for i in 0..b.puntos.len() {
-            let p = suma[i].mul(1.0 / cuantos[i])
-            for _ in 0..2u64 { p = p.sub(hacia(ps, p, celda * 0.05).mul(std.f64.clamp(mezcla(ps, ps.len(), p), 0.0 - celda, celda))) }
-            b.puntos[i] = p
-        }
+        std.tasks.par_for_chunks_mut<motor.V3>(mut b.puntos.view_of_mut(), TROZO, |t: u64, mut fila: [motor.V3]| -> () {
+            for i in 0..fila.len() {
+                let p = suma[t * TROZO + i].mul(1.0 / cuantos[t * TROZO + i])
+                for _ in 0..2u64 { p = p.sub(hacia(ps, p, celda * 0.05).mul(std.f64.clamp(mezcla(ps, ps.len(), p), 0.0 - celda, celda))) }
+                fila[i] = p
+            }
+        })
     }
 }
 
-priv fn moldear(ps: Vec<Parte>, celda: f64, mut b: Barro, distintas: Vec<u64>) -> (motor.Mesh, Ligera) {
+priv fn moldear(ps: Vec<Parte>, celda: f64, mut b: Barro, distintas: Vec<u64>) -> (motor.Mesh, Ligera) needs { std.tasks.Tasks } {
     for i in distintas { b.repartir(ps, i) }
     let m = motor.Mesh { pts: b.puntos.clone(), idx: b.esquinas.clone() }
     for t in 0..b.quien.len() {
@@ -307,14 +317,17 @@ priv fn moldear(ps: Vec<Parte>, celda: f64, mut b: Barro, distintas: Vec<u64>) -
     }
     let l = Ligera.de(m, b.quien, 0u32)
     // La luz sale de la forma y no de los triángulos. Donde hay un filo se queda la de su lado.
-    let vista = std.Vec.filled<bool>(l.normales.len(), false)
-    for k in 0..l.esquinas.len() {
-        let x = l.luces[k].to_u64()
-        if vista[x] { continue }
-        vista[x] = true
-        let g = hacia(ps, l.puntos[l.esquinas[k].to_u64()], celda * 0.25)
-        if g.dot(l.normales[x]) > 0.9 { l.normales[x] = g }
-    }
+    let suyo = std.Vec.filled<u32>(l.normales.len(), 4294967295u32)
+    for k in 0..l.esquinas.len() { let x = l.luces[k].to_u64(); if suyo[x] == 4294967295u32 { suyo[x] = l.esquinas[k] } }
+    let puntos = l.puntos.clone()
+    std.tasks.par_for_chunks_mut<motor.V3>(mut l.normales.view_of_mut(), TROZO, |t: u64, mut fila: [motor.V3]| -> () {
+        for i in 0..fila.len() {
+            let p = suyo[t * TROZO + i]
+            if p == 4294967295u32 { continue }
+            let g = hacia(ps, puntos[p.to_u64()], celda * 0.25)
+            if g.dot(fila[i]) > 0.9 { fila[i] = g }
+        }
+    })
     // Más de unos 20 grados de diferencia ya se vería como un quiebre.
     l.aligerar(0, celda * celda / 100.0, 0.93)
     // Lo mismo como malla, sin los puntos que ya nadie usa.
@@ -366,7 +379,7 @@ priv fn rejilla(lo: motor.V3, hi: motor.V3, celda: f64, quien: str) -> Rejilla f
 }
 
 /// Agrega una figura a la escena, con el color y el acabado que se le pidan a ella o a sus partes.
-fn Escena.poner(mut e: Escena, f: FiguraEscrita, mut pedidos: Vec<Pedido>) fails { Falla } {
+fn Escena.poner(mut e: Escena, f: FiguraEscrita, mut pedidos: Vec<Pedido>) needs { std.tasks.Tasks } fails { Falla } {
     let quien = "figura «${f.nombre}»"
     if f.nombre.len() == 0 { fail Falla { por: "a una figura le falta su nombre" } }
     for c in e.cosas { if c.nombre == f.nombre { fail Falla { por: "$quien: ya hay algo que se llama así" } } }
