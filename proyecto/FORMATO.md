@@ -74,7 +74,7 @@ Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un ganc
 - La curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado, y caber entre los puntos. Si el recorrido se cruza consigo mismo, falla.
 - Los dos extremos son planos: mételos en la pieza, o sácalos un poco si es un conducto.
 
-El perfil también admite de 2 a 100 puntos. Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
+El perfil admite de 2 a 1000 puntos; al editarlo se pueden agregar hasta llegar a 100. Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
 macizo y se cierra solo hasta el eje:
 
 ```json
