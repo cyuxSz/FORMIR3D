@@ -211,27 +211,34 @@ struct Pliegue {
             }
         }
     }
-    // Un hilo entre un punto que toca un lado de una cosa y otro que toca otro lado cortaría la esquina: lo empuja hacia afuera.
-    void esquinas(SoftBodyMotionProperties *t, float dt) const {
+    // Un hilo recto entre lo que está apoyado y lo que cuelga cortaría la esquina de lo que toca: lo empuja hacia afuera.
+    void esquinas(const PhysicsSystem &sistema, const Body &yo, float dt) const {
+        auto *t = const_cast<SoftBodyMotionProperties *>(static_cast<const SoftBodyMotionProperties *>(yo.GetMotionProperties()));
         auto &v = t->GetVertices();
         const float aire = t->GetVertexRadius();
+        const RMat44 a = yo.GetCenterOfMassTransform();
+        const IgnoreSingleBodyFilter otros(yo.GetID());
+        SphereShape bola(aire);
+        bola.SetEmbedded();
+        const CollideShapeSettings como;
         for (const auto &[i, j] : orillas) {
             auto &x = v[i], &y = v[j];
-            if (x.mCollidingShapeIndex < 0 || y.mCollidingShapeIndex != x.mCollidingShapeIndex) continue;
-            const Vec3 n = x.mCollisionPlane.GetNormal(), o = y.mCollisionPlane.GetNormal();
-            const float c = n.Dot(o);
-            if (c > 0.95f || c < -0.5f) continue;
-            const float a = x.mCollisionPlane.SignedDistance(x.mPosition) - y.mCollisionPlane.SignedDistance(x.mPosition);
-            const float b = y.mCollisionPlane.SignedDistance(y.mPosition) - x.mCollisionPlane.SignedDistance(y.mPosition);
-            if (a <= 0 || b <= 0) continue;
-            const float u = a / (a + b), d = x.mCollisionPlane.SignedDistance(x.mPosition + (y.mPosition - x.mPosition) * u);
-            const float peso = (1 - u) * (1 - u) * x.mInvMass + u * u * y.mInvMass;
-            if (d >= aire || peso <= 0) continue;
-            const Vec3 fuera = (n + o).Normalized();
-            const float quiere = std::min(0.2f * (aire - d) / dt, 0.5f), va = (x.mVelocity * (1 - u) + y.mVelocity * u).Dot(fuera);
-            if (va >= quiere) continue;
-            const Vec3 e = fuera * ((quiere - va) / peso);
-            x.mVelocity += e * ((1 - u) * x.mInvMass), y.mVelocity += e * (u * y.mInvMass);
+            const bool tx = x.mCollidingShapeIndex >= 0, ty = y.mCollidingShapeIndex >= 0;
+            if (!tx && !ty) continue;
+            if (tx && ty && x.mCollidingShapeIndex == y.mCollidingShapeIndex && x.mCollisionPlane.GetNormal().Dot(y.mCollisionPlane.GetNormal()) > 0.98f) continue;
+            for (const float u : {0.25f, 0.5f, 0.75f}) {
+                const float peso = (1 - u) * (1 - u) * x.mInvMass + u * u * y.mInvMass;
+                if (peso <= 0) continue;
+                const RVec3 p = a * (x.mPosition + (y.mPosition - x.mPosition) * u);
+                ClosestHitCollisionCollector<CollideShapeCollector> c;
+                sistema.GetNarrowPhaseQueryNoLock().CollideShape(&bola, Vec3::sOne(), RMat44::sTranslation(p), como, p, c, {}, {}, otros);
+                if (!c.HadHit()) continue;
+                const Vec3 fuera = a.Multiply3x3Transposed(-c.mHit.mPenetrationAxis.NormalizedOr(Vec3::sZero()));
+                const float quiere = std::min(0.2f * c.mHit.mPenetrationDepth / dt, 0.5f), va = (x.mVelocity * (1 - u) + y.mVelocity * u).Dot(fuera);
+                if (va >= quiere) continue;
+                const Vec3 e = fuera * ((quiere - va) / peso);
+                x.mVelocity += e * ((1 - u) * x.mInvMass), y.mVelocity += e * (u * y.mInvMass);
+            }
         }
     }
     void recordar(const Array<SoftBodyVertex> &v) {
@@ -609,7 +616,7 @@ SALE int32_t jf_paso(void *h) {
                 x.mVelocity += d * x.mInvMass, y.mVelocity -= d * y.mInvMass;
             }
         }
-        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.esquinas(t, m->dt), p.frenar(t, m->dt), p.recordar(v);
+        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.esquinas(m->sistema, l.GetBody(), m->dt), p.frenar(t, m->dt), p.recordar(v);
         for (size_t i = 0; i < v.size(); i++) b.antes[i] = v[i].mVelocity;
     }
     std::vector<RVec3> centro;
