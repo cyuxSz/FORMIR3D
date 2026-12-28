@@ -210,6 +210,7 @@ static void soltar_video(void);
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "d3d12.inc"
+#include "dxr.inc"
 static void soltar_video(void);
 #include "luz.inc"
 #else
