@@ -393,6 +393,12 @@ SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const 
         ConvexHullShapeSettings s(v, 0.0f);
         s.mHullTolerance = 1.0e-5f;
         auto r = s.Create();
+        // Un trozo muy delgado no cierra con tanta precisión: con una décima de milímetro, sí.
+        if (r.HasError()) {
+            ConvexHullShapeSettings holgada(v, 0.0f);
+            holgada.mHullTolerance = 1.0e-4f;
+            r = holgada.Create();
+        }
         if (r.HasError()) return -1;
         forma = r.Get();
         junta.AddShape(Vec3::sZero(), Quat::sIdentity(), forma);
