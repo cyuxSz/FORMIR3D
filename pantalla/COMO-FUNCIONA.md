@@ -201,10 +201,10 @@ El ejemplo es `ejemplos/pato.formir`.
 
 ```json
 "campos": [{ "nombre": "Cinturon", "semilla": 7, "cuantos": 300, "menor": 2, "mayor": 30, "formas": 12, "giro": 6,
-  "region": { "tipo": "caja", "centro": [0, 400, 0], "mide": [600, 500, 200] }, "libre": [{ "centro": [0, 0, 0], "radio": 60 }] }]
+  "zona": { "tipo": "caja", "centro": [0, 400, 0], "mide": [600, 500, 200] }, "libre": [{ "centro": [0, 0, 0], "radio": 60 }] }]
 ```
 
-`region` también puede ser un `anillo` con `radio`, `ancho` y `alto`. Nada entra en las zonas de `libre`. Cada roca lleva su postura, su eje y
+`zona` también puede ser un `anillo` con `radio`, `ancho` y `alto`. Nada entra en las zonas de `libre`. Cada roca lleva su postura, su eje y
 su giro, y se mueve sola con el tiempo de la toma. El color y el material se piden con el nombre del campo. Una roca chica lleva menos
 triángulos; `detalle` dice, en milímetros, qué tan finas van. En el material `roca`, los cráteres, grietas, piedras y grano que no caben en
 un punto de la imagen no se calculan, y aparecen poco a poco al acercarse.
