@@ -9,6 +9,7 @@ formir-fisica caida.formir 'cuerpo caida Mesa tipo=fijo' 'cuerpo caida "Tornillo
 formir-fisica caida.formir --simular --revisar                          # calcula, guarda y avisa
 formir-fisica caida.formir 'fijar caida "Tornillo 1" 1.2 mueve=60,20,-80' --simular
 formir-fisica caida.formir --contactos caida                            # qué tocó a qué, cuándo y con cuánta fuerza
+formir-fisica caida.formir --contactos caida --json > contactos.json    # lo mismo para el sonido, en segundos de la toma
 ```
 
 Por MCP es `formir-fisica --mcp`, con una herramienta que recibe las mismas órdenes. Se aplican todas o ninguna, y el proyecto guarda la
@@ -53,7 +54,8 @@ formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 
 
 Salen del registro de contactos y se saben en cualquier instante. `restos choque modo=cine polvo=2 chispas=0` los ajusta sin volver a
 simular. En `real` el polvo es una centésima de la masa de los trocitos, se abre y se aleja derecho, y tapa menos mientras más se abre.
-En `cine` hay seis veces más y las brasas duran más. Los metales sueltan chispas al golpear o tallar a más de 1 m/s; la roca, a más de 20.
+Los metales sueltan chispas al golpear o tallar a más de 1 m/s; la roca solo brilla si choca a más de 2 km/s, que es cuando se derrite. Cada
+grano se apaga según su grueso: 0.1 mm en un segundo. En `cine` hay seis veces más polvo y brasas desde 2 m/s, más gruesas.
 
 ## Límites
 
