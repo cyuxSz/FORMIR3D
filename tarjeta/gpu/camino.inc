@@ -245,7 +245,9 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
   if (x >= aj.ancho || fila >= aj.alto || id.y >= aj.filas) { return; }
   let lugar = fila * aj.ancho + x;
   let h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
+  // Se sigue la suma que ya había: así el redondeo no depende de en cuántos envíos se repartan las muestras.
   var va: array<f32, 13>;
+  for (var i = 0u; i < 13u; i++) { va[i] = suma[lugar * 13u + i]; }
   for (var k = aj.van; k < aj.van + aj.cuantas; k++) {
     let corre_borde = par(h, k, 0u);
     let px = ((f32(x) + 0.5 + borde_de(corre_borde.x) * 0.85) / f32(aj.ancho) * 2.0 - 1.0) * aj.aspecto * aj.alza;
@@ -263,6 +265,6 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
     va[6] += r.mira.x; va[7] += r.mira.y; va[8] += r.mira.z;
     va[9] += cerca; va[10] += bien * bien / max(brillo(r.color), 0.02); va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
   }
-  for (var i = 0u; i < 13u; i++) { suma[lugar * 13u + i] += va[i]; }
+  for (var i = 0u; i < 13u; i++) { suma[lugar * 13u + i] = va[i]; }
 }
 );
