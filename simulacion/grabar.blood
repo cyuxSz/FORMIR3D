@@ -92,7 +92,7 @@ struct Vuelta { telas: Vec<Vec<Vec<motor.V3>>> = [], ahora: Vec<fisica.Estado> =
 struct Crujido { cuadro: u64, a: u64, b: u64, punto: motor.V3, normal: motor.V3, choca: f64 }
 
 /// `aguanta`: a cuántos m/s se rompe cada cuerpo; negativo, nunca.
-struct Plan { telas: Vec<fisica.Tela> = [], rejillas: Vec<fisica.Rejilla> = [], semilla: u64 = 1, con: str = "mujoco", aguanta: Vec<f64> = [], rotas_ya: Vec<str> = [], rapido: f64 = 0.0,  solidos: Vec<Solido>, quien: Vec<fisica.Quien>, sueltos: Vec<u64>, gravedad: motor.V3, dt: f64, cada: u64, cps: f64 }
+struct Plan { grietas: Vec<Grieta> = [], telas: Vec<fisica.Tela> = [], rejillas: Vec<fisica.Rejilla> = [], semilla: u64 = 1, con: str = "mujoco", aguanta: Vec<f64> = [], rotas_ya: Vec<str> = [], rapido: f64 = 0.0,  solidos: Vec<Solido>, quien: Vec<fisica.Quien>, sueltos: Vec<u64>, gravedad: motor.V3, dt: f64, cada: u64, cps: f64 }
 
 /// Metros por segundo.
 const QUIETO: f64 = 0.003
@@ -326,26 +326,47 @@ pub fn grabar(armadas: Vec<Armada>, s: fisica.Simulacion, toma: escena.Toma, mut
         p.aguanta = rompibles(p, s, [])
         medida.dt = p.dt
         let rotas: Vec<str> = []
+        if p.aguanta.len() > 0 && p.telas.len() > 0 { fail Falla { por: "en «${s.toma}» hay una rotura y una tela, y juntas todavía no se pueden simular; apaga una" } }
         let desde: u64 = 0
         let pasos: u64 = 0
         let sueltos: u64 = 0
+        let cortes: Vec<f64> = []
         while true {
-            let v = correr(p, rieles, cuadros, desde)?
+            // Hasta el siguiente salto de una grieta, si hay.
+            let corte = cuadros
+            for g in p.grietas { for t in g.quedan { if t.cuadro > desde && t.cuadro + 1 < corte { corte = t.cuadro + 1 } } }
+            let v = correr(p, rieles, corte, desde)?
+            let avanza = v.cruje.is_none() && corte < cuadros
             pasos += v.pasos
             sueltos = std.num.max(sueltos, p.sueltos.len())
-            for i in p.sueltos { for k in 0..hechos.len() { if hechos[k].nombre == p.solidos[i].nombre { for c in v.cuadros[i] { hechos[k].cuadros.push(c) } } } }
+            for i in p.sueltos { for k in 0..hechos.len() { if hechos[k].nombre == p.solidos[i].nombre { for c in 0..v.cuadros[i].len() - (if avanza { 1u64 } else { 0u64 }) { hechos[k].cuadros.push(v.cuadros[i][c].desde(p.solidos[i].masa.centro, hechos[k].centro)) } } } }
             for a in v.avisos { out.avisos.push(a.clone()) }
             for a in v.escucha.encimadas(p.quien) { out.avisos.push(a.clone()) }
             out.quitados += v.escucha.terminar(p.quien, CONTACTOS)
             for c in v.escucha.contactos { out.contactos.push(c.clone()) }
             out.encimado = motor.most(out.encimado, v.escucha.encimado)
             for i in 0..p.telas.len() { let h = fisica.TelaHecha.de(p.telas[i].pieza, p.rejillas[i], s.cps / marcos_cada(s.cps).to_f64(), v.telas[i]); h.forma = p.telas[i].forma.clone(); out.telas.push(move h) }
-            let .Some(x) = v.cruje else { medida.balance(p, v.ahora, false); break }
-            desde = x.cuadro
-            if rotas.len() == 0 { medida.balance(p, v.ahora, true) }
-            out.contactos.push(p.trueno(x, s.cps))
-            p = quebrar(p, v.ahora, x, s, armadas, mut out, mut medida)?
-            for i in [x.a, x.b] { if p.rota_en(i) is .Some(n) { rotas.push(n) } }
+            let nombres: Vec<str> = []
+            for r in rieles { nombres.push(p.solidos[r.quien].nombre.clone()) }
+            if avanza {
+                desde = corte - 1
+                p = soltar(p, p.grietas.clone(), v.ahora, desde, mut out, mut medida)
+            } else {
+                let .Some(x) = v.cruje else { medida.balance(p, v.ahora, false); p.a_medias(cuadros, mut out); break }
+                desde = x.cuadro
+                if rotas.len() == 0 { medida.balance(p, v.ahora, true) }
+                out.contactos.push(p.trueno(x, s.cps))
+                p = quebrar(p, v.ahora, x, s, armadas, mut out, mut medida)?
+                for i in [x.a, x.b] { if p.rota_en(i) is .Some(n) { rotas.push(n) } }
+            }
+            cortes.push(desde.to_f64() / s.cps)
+            // Al partir algo cambian los números de los demás. Lo que se rompió ya no obedece a la toma.
+            let siguen: Vec<Riel> = []
+            for k in 0..rieles.len() {
+                if rotas.contains(nombres[k]) { continue }
+                for i in 0..p.solidos.len() { if p.solidos[i].nombre == nombres[k] { let r = rieles[k].clone(); r.quien = i; siguen.push(move r) } }
+            }
+            rieles = move siguen
             for i in p.sueltos { let hay = false; for h in hechos { if h.nombre == p.solidos[i].nombre { hay = true } }; if !hay { hechos.push(Hecho { nombre: p.solidos[i].nombre.clone(), centro: p.solidos[i].masa.centro, tamano: p.solidos[i].tamano, desde }) } }
             p.aguanta = rompibles(p, s, rotas)
             medida.dt = p.dt
@@ -369,6 +390,8 @@ pub fn grabar(armadas: Vec<Armada>, s: fisica.Simulacion, toma: escena.Toma, mut
             for k in 0..claves.len() { claves[k].cuadro += x.desde }
             out.poner(fisica.Pista { nombre: x.nombre.clone(), centro: x.centro, cps: s.cps, claves })
         }
+        fisica.coser(mut out.contactos, cortes, 0.004)
+        fisica.sin_repetir(mut out.avisos)
         out.contactos.sort_by(|a: fisica.Contacto, b: fisica.Contacto| -> Ordering { motor.order_key(a.desde).cmp(motor.order_key(b.desde)) })
         medida.cuerpos = sueltos
         medida.pasos = pasos

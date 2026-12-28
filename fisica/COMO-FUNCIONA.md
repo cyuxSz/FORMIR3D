@@ -41,12 +41,14 @@ fue `golpe`, `roce` o `rodar`. Lo usan el sonido, las chispas y el polvo.
 formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 semilla=3 estallido=0.15' --simular --revisar
 ```
 
-- La pieza va entera hasta el primer golpe de más de `desde` m/s. En ese cuadro se cambia por sus trozos: `trozos` que siguen chocando
+- La pieza va entera hasta el primer golpe de más de `desde` m/s. Desde ahí se cambia por sus trozos: `trozos` que siguen chocando
   y `trocitos` que salen disparados de donde pegó. Hay más mientras más cerca del golpe.
 - Los trozos son mallas cerradas y encajan sin huecos: la suma de sus volúmenes es la de la pieza con un error menor a una parte en mil
   millones. Las caras de afuera conservan su forma; las de adentro son irregulares y pueden llevar otro material.
 - Cada trozo sigue como iba su lugar en la pieza. `estallido` es la parte de la energía del choque que se llevan los trocitos. La masa,
   el impulso y las vueltas quedan iguales antes y después, contando todo, y `--simular` escribe los dos valores.
+- La grieta sale del golpe y cruza la pieza en `grieta` segundos. Lo que todavía no alcanza sigue siendo una sola pieza que choca y gira.
+  En la roca de verdad va a uno o dos kilómetros por segundo y casi no se ve; `grieta=0` la rompe toda en un cuadro.
 - En el proyecto no se guardan los trozos, solo dónde pegó y cuándo: salen iguales con la misma `semilla`. `entera` quita la rotura.
 - Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos ya no chocan.
 

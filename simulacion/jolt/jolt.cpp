@@ -365,8 +365,9 @@ SALE void *jf_abrir(uint32_t cuerpos, const double *gravedad, double dt) {
     PhysicsSettings s = m->sistema.GetPhysicsSettings();
     s.mPenetrationSlop = 0.0005f;
     s.mSpeculativeContactDistance = 0.002f;
-    s.mNumVelocitySteps = 20;
-    s.mNumPositionSteps = 4;
+    const char *a = getenv("FORMIR_VUELTAS"), *q = getenv("FORMIR_AJUSTES");
+    s.mNumVelocitySteps = a ? uint(atoi(a)) : 20;
+    s.mNumPositionSteps = q ? uint(atoi(q)) : 4;
     s.mMinVelocityForRestitution = 0.05f;
     m->sistema.SetPhysicsSettings(s);
     return m;
@@ -567,7 +568,9 @@ SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t 
     b.mUserData = m->ids.size();
     const BodyID id = m->sistema.GetBodyInterface().CreateAndAddSoftBody(b, EActivation::Activate);
     if (id.IsInvalid()) return -1;
-    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, 0.0f, {}});
+    // La goma y la cuerda también rozan por dentro: sin eso vibran para siempre.
+    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, nq ? 120.0f : 30.0f, {}});
+    for (uint32_t i = 0; i < no; i++) m->blandos.back().hilos.push_back({orillas[i * 2], orillas[i * 2 + 1]});
     m->ids.push_back(id);
     return int32_t(m->ids.size() - 1);
 }
