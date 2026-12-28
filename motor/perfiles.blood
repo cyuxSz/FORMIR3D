@@ -160,21 +160,57 @@ priv fn check_paths(paths: Vec<Path>) fails { CutError } {
     }
 }
 
+/// La materia queda a la izquierda tanto en la orilla como en los huecos.
+priv fn orilla_bisel(p: Path, d: f64) -> Path fails { CutError } {
+    let n = p.pts.len()
+    let dentro: Vec<V3> = []
+    for i in 0..n {
+        let a = p.pts[i]
+        let b = p.pts[(i + 1) % n]
+        dentro.push(v3(a.y - b.y, b.x - a.x, 0.0).unit())
+    }
+    let tapa = Path {}
+    for i in 0..n {
+        let a = dentro[(i + n - 1) % n]
+        let b = dentro[i]
+        let k = 1.0 + a.dot(b)
+        if k <= 1.0e-10 { fail CutError.NotClean }
+        let v = a.add(b).mul(d / k)
+        tapa.pts.push(P2 { x: p.pts[i].x + v.x, y: p.pts[i].y + v.y })
+    }
+    // Si se consume un tramo, el bisel se doblaría sobre sí mismo.
+    for i in 0..n {
+        let a = tapa.pts[i]
+        let b = tapa.pts[(i + 1) % n]
+        if (b.x - a.x) * dentro[i].y - (b.y - a.y) * dentro[i].x <= 0.0 { fail CutError.NotClean }
+    }
+    tapa
+}
+
 /// Estira un contorno con huecos desde z = 0 hasta `h`; el sentido de cada contorno no importa.
 /// Superficies: 0 abajo, 1 arriba y desde 2 los tramos del contorno y luego los de cada hueco.
-pub fn extrude_profile(outer: Contour, holes: Vec<Contour>, h: f64, segs: u64) -> Mesh fails { CutError } {
+pub fn extrude_profile(outer: Contour, holes: Vec<Contour>, h: f64, segs: u64, bisel: f64 = 0.0) -> Mesh fails { CutError } {
     if !(h > 0.0) || !std.f64.is_finite(h) || segs < 8 || segs > 1024 { fail CutError.BadSize }
+    if !(bisel >= 0.0 && 2.0 * bisel < h) { fail CutError.NotClean }
     let next: u64 = 2
     let paths: Vec<Path> = [flatten(outer, segs, mut next)]
     for c in holes { paths.push(flatten(c, segs, mut next)) }
     check_paths(paths)?
     let top: Vec<Vec<V3>> = []
     let low: Vec<Vec<V3>> = []
+    let tapas: Vec<Path> = []
     for i in 0..paths.len() {
         if (area2(paths[i].pts) > 0.0) != (i == 0) { paths[i] = paths[i].turned() }
+        if bisel > 0.0 { tapas.push(orilla_bisel(paths[i], bisel)?) }
+    }
+    if bisel > 0.0 {
+        try { check_paths(tapas)? } catch { _ => fail CutError.NotClean }
+    }
+    for i in 0..paths.len() {
+        let borde: view Vec<P2> = if bisel > 0.0 { tapas[i].pts } else { paths[i].pts }
         let a: Vec<V3> = []
         let b: Vec<V3> = []
-        for p in paths[i].pts { a.push(v3(p.x, p.y, h)); b.push(v3(p.x, p.y, 0.0)) }
+        for p in borde { a.push(v3(p.x, p.y, h)); b.push(v3(p.x, p.y, 0.0)) }
         b.reverse()
         top.push(move a)
         low.push(move b)
@@ -184,12 +220,26 @@ pub fn extrude_profile(outer: Contour, holes: Vec<Contour>, h: f64, segs: u64) -
     s.surface(1, .Flat)
     if !fill_loops(low, v3(0.0, 0.0, -1.0), false, mut s) { fail CutError.BadOutline }
     s.surface(0, .Flat)
-    for p in paths {
+    for k in 0..paths.len() {
+        let p = paths[k]
         for i in 0..p.pts.len() {
             let a = p.pts[i]
-            let b = p.pts[(i + 1) % p.pts.len()]
-            s.quad(v3(a.x, a.y, 0.0), v3(b.x, b.y, 0.0), v3(b.x, b.y, h), v3(a.x, a.y, h))
+            let j = (i + 1) % p.pts.len()
+            let b = p.pts[j]
+            let u = v3(a.x, a.y, bisel)
+            let v = v3(b.x, b.y, bisel)
+            let x = v3(a.x, a.y, h - bisel)
+            let y = v3(b.x, b.y, h - bisel)
+            s.quad(u, v, y, x)
             s.surface(p.part[i], p.kind[i])
+            if bisel > 0.0 {
+                let c = tapas[k].pts[i]
+                let d = tapas[k].pts[j]
+                s.quad(v3(c.x, c.y, 0.0), v3(d.x, d.y, 0.0), v, u)
+                s.surface(next + p.part[i], p.kind[i])
+                s.quad(x, y, v3(d.x, d.y, h), v3(c.x, c.y, h))
+                s.surface(2 * next + p.part[i], p.kind[i])
+            }
         }
     }
     let m = s.weld(0.0)

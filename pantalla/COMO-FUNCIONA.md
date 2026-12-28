@@ -119,8 +119,11 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 
 El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
 
-**Tallas.** `tallas` agrega figuras hechas de bloques de caras planas: cada bloque es lo que envuelve a sus `puntos`, con las aristas
-matadas a `bisel` milímetros. Sirven para la imagen y el juego, no para imprimir.
+**Tallas.** Cada parte de `tallas` lleva `puntos` para envolver un bloque o `perfil` para estirar un `contorno` de pares x, y con
+`huecos` opcionales. El `grueso` se reparte a ambos lados de `centro`, la cara mira hacia `eje` y `gira` va en grados.
+El `bisel` de la parte recorre las dos caras y los huecos. En lugar de las orillas puedes dar `engrane` con `dientes` (3 a 200),
+`radio` exterior, radios de `raiz` y `agujero`, y `rayos` (0 para disco). La raíz y los anchos `ancho_rayo`, `ancho_aro` y
+`ancho_cubo` se calculan si faltan. `formir-pantalla proyecto.formir perfiles.3mf` o `perfiles.stl` guarda solo las partes con perfil.
 
 ## Piezas que se mueven
 

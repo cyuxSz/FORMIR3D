@@ -1,10 +1,14 @@
-/// Cuerpos de caras planas, como una pieza de modelismo: cada parte es la envoltura de unos puntos, con sus filos matados.
-/// Son para juegos y video. No pasan por el motor y nunca se ofrecen para imprimir.
+/// Cada parte envuelve puntos o estira un perfil con sus huecos.
 namespace pantalla
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-struct BloqueEscrito { nombre: str = "", puntos: Vec<Vec<f64>>, bisel: f64 = 0.0 }
+struct BloqueEscrito {
+    nombre: str = ""
+    @std.Json(omit_empty: true, default: true) puntos: Option<Vec<Vec<f64>>>
+    bisel: f64 = 0.0
+    @std.Json(omit_empty: true, default: true) perfil: Option<PerfilEscrito>
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -77,11 +81,18 @@ priv fn con_arista(caras: Vec<Lado3>, a: u64, b: u64) -> Option<(u64, u64)> {
 }
 
 /// Triángulos con la normal de cada esquina.
-priv struct Tallado { puntos: Vec<motor.V3> = [], esquinas: Vec<u32> = [], normales: Vec<motor.V3> = [], quien: Vec<u32> = [] }
+priv struct Tallado {
+    puntos: Vec<motor.V3> = [], esquinas: Vec<u32> = [], normales: Vec<motor.V3> = []
+    luces: Vec<u32> = [], quien: Vec<u32> = []
+}
 
 priv fn Tallado.cara(mut t: Tallado, p: Vec<u64>, n: Vec<motor.V3>, quien: u32) {
     for k in 1..p.len() - 1 {
-        for h in [0u64, k, k + 1] { t.esquinas.push(p[h].to_u32()); t.normales.push(n[h]) }
+        for h in [0u64, k, k + 1] {
+            t.esquinas.push(p[h].to_u32())
+            t.luces.push(t.normales.len().to_u32())
+            t.normales.push(n[h])
+        }
         t.quien.push(quien)
     }
 }
@@ -155,6 +166,40 @@ priv fn Tallado.bloque(mut t: Tallado, p: Vec<motor.V3>, bisel: f64, quien: u32)
     true
 }
 
+/// Un perfil ocupa puntos y triángulos seguidos dentro de la talla.
+struct TramoPerfil { nombre: str, punto: u64, fin: u64, desde: u64, hasta: u64 }
+
+priv fn Tallado.perfil(mut t: Tallado, m: motor.Mesh, quien: u32, nombre: str) -> TramoPerfil {
+    let l = Ligera.de(m, std.Vec.filled<u32>(m.faces(), quien), 0u32)
+    let punto = t.puntos.len()
+    let desde = t.quien.len()
+    let luz = t.normales.len().to_u32()
+    t.puntos.append_copy(l.puntos)
+    t.normales.append_copy(l.normales)
+    for i in l.esquinas { t.esquinas.push(punto.to_u32() + i) }
+    for i in l.luces { t.luces.push(luz + i) }
+    t.quien.append_copy(l.tintas)
+    TramoPerfil { nombre: nombre.clone(), punto, fin: t.puntos.len(), desde, hasta: t.quien.len() }
+}
+
+/// Las partes con perfil se guardan por separado, en su sitio y a tamaño real.
+fn Escena.perfiles(e: Escena) -> Vec<motor.Part> {
+    let partes: Vec<motor.Part> = []
+    for c in e.cosas {
+        for r in c.perfiles {
+            let m = motor.Mesh {}
+            for i in r.punto..r.fin { m.pts.push(c.malla.pts[i].add(c.lugar)) }
+            for f in r.desde..r.hasta {
+                for k in c.malla.from(f)..c.malla.to(f) { m.idx.push(c.malla.idx[k] - r.punto.to_u32()) }
+                m.ends.push(m.idx.len().to_u32())
+                m.tags.push(c.malla.tags[f])
+            }
+            partes.push(motor.Part { name: r.nombre.clone(), m })
+        }
+    }
+    partes
+}
+
 fn Escena.tallar(mut e: Escena, f: TallaEscrita, mut pedidos: Vec<Pedido>) fails { Falla } {
     let quien = "talla «${f.nombre}»"
     if f.nombre.len() == 0 { fail Falla { por: "a una talla le falta su nombre" } }
@@ -164,26 +209,32 @@ fn Escena.tallar(mut e: Escena, f: TallaEscrita, mut pedidos: Vec<Pedido>) fails
     let base = Tinta { color: DE_SERIE[e.cosas.len() % 6] }
     for i in 0..pedidos.len() { if pedidos[i].quien == f.nombre { base = base.con(pedidos[i]); pedidos[i].usado = true } }
     let t = Tallado {}
+    let perfiles: Vec<TramoPerfil> = []
     let tintas: Vec<u32> = []
     for i in 0..f.partes.len() {
         let s = f.partes[i]
         let cual = "$quien, parte ${i + 1}${if s.nombre.len() > 0 { " (${s.nombre})" } else { "" }}"
-        if s.puntos.len() < 4 || s.puntos.len() > PUNTAS { fail Falla { por: "$cual: lleva de 4 a $PUNTAS puntos" } }
+        if s.puntos.is_some() == s.perfil.is_some() { fail Falla { por: "$cual: elige solo una forma, puntos o perfil" } }
         if !(s.bisel >= 0.0 && s.bisel <= 1000000.0) { fail Falla { por: "$cual: bisel va en milímetros, desde 0" } }
-        let p: Vec<motor.V3> = []
-        for q in s.puntos {
-            if q.len() != 3 { fail Falla { por: "$cual: un punto lleva tres números, x, y, z" } }
-            for v in q { if !(std.f64.abs(v) <= 1000000.0) { fail Falla { por: "$cual: un punto va entre -1000000 y 1000000 mm" } } }
-            p.push(motor.v3(q[0], q[1], q[2]))
+        if s.perfil is .Some(perfil) {
+            let nombre = if s.nombre.len() > 0 { "${f.nombre}/${s.nombre}" } else { "${f.nombre}/${i + 1}" }
+            perfiles.push(t.perfil(perfil.extruir(s.bisel, cual)?, i.to_u32(), nombre))
+        } else if s.puntos is .Some(puntos) {
+            if puntos.len() < 4 || puntos.len() > PUNTAS { fail Falla { por: "$cual: lleva de 4 a $PUNTAS puntos" } }
+            let p: Vec<motor.V3> = []
+            for q in puntos {
+                if q.len() != 3 { fail Falla { por: "$cual: un punto lleva tres números, x, y, z" } }
+                for v in q { if !(std.f64.abs(v) <= 1000000.0) { fail Falla { por: "$cual: un punto va entre -1000000 y 1000000 mm" } } }
+                p.push(motor.v3(q[0], q[1], q[2]))
+            }
+            if !t.bloque(p, s.bisel, i.to_u32()) { fail Falla { por: "$cual: sus puntos caen todos en un plano" } }
         }
-        if !t.bloque(p, s.bisel, i.to_u32()) { fail Falla { por: "$cual: sus puntos caen todos en un plano" } }
         let suya = base
         for k in 0..pedidos.len() { if s.nombre.len() > 0 && pedidos[k].quien == "${f.nombre}/${s.nombre}" { suya = suya.con(pedidos[k]); pedidos[k].usado = true } }
         tintas.push(e.tinta(suya))
     }
     let malla = motor.Mesh { pts: t.puntos.clone(), idx: t.esquinas.clone() }
-    let l = Ligera { puntos: t.puntos.clone(), normales: t.normales.clone(), esquinas: t.esquinas.clone() }
-    for k in 0..t.esquinas.len() { l.luces.push(k.to_u32()) }
+    let l = Ligera { puntos: t.puntos.clone(), normales: t.normales.clone(), esquinas: t.esquinas.clone(), luces: t.luces.clone() }
     for k in 0..t.quien.len() {
         malla.ends.push((k * 3 + 3).to_u32())
         malla.tags.push(motor.Tag { kind: .Flat })
@@ -192,5 +243,5 @@ fn Escena.tallar(mut e: Escena, f: TallaEscrita, mut pedidos: Vec<Pedido>) fails
         l.caras.push(k.to_u32())
         l.miras.push(malla.normal(k))
     }
-    e.cosas.push(Cosa { nombre: f.nombre.clone(), malla, lugar: motor.v3(f.x, f.y, f.z), tintas: l.tintas.clone(), lista: .Some(l) })
+    e.cosas.push(Cosa { nombre: f.nombre.clone(), malla, lugar: motor.v3(f.x, f.y, f.z), tintas: l.tintas.clone(), lista: .Some(l), perfiles })
 }
