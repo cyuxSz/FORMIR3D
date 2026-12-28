@@ -82,6 +82,17 @@ fn plano_de(m: Hecha, q: vec3f, n: vec3f) -> vec2f {
 fn orilla(x: f32, a: f32) -> f32 { let t = x - floor(x / a) * a; return min(t, a - t); }
 fn renglon(d: f32, ancho: f32) -> f32 { return 1.0 - escalar(ancho * 0.5, ancho * 1.2, abs(d)); }
 
+fn rayones(ab: vec2f, gira: f32, e: f32, s: u32) -> f32 {
+  let co = cos(gira); let se = sin(gira);
+  let y = (ab.y * co - ab.x * se) / (e * 0.03); let franja = entera(y);
+  let x = (ab.x * co + ab.y * se) / (e * 0.55) + dado(franja, 1.0, 1.0, s) * 7.0;
+  let r = dado(franja, entera(x), 2.0, s);
+  if (r < 0.86) { return 0.0; }
+  let largo = 0.15 + 0.35 * dado(franja, entera(x), 3.0, s);
+  let punta = 1.0 - escalar(largo * 0.6, largo, abs(x - floor(x) - 0.5));
+  return (1.0 - escalar(0.03, 0.11, abs(y - floor(y) - 0.5))) * punta * (r - 0.86) * 7.0;
+}
+
 // Con `solo` basta la altura. Planeta, roca y paneles no están: esas escenas van al procesador.
 fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
   var t = base;
@@ -117,12 +128,14 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
     }
     case 3u: {
       let raya = ruido(vec3f(u * 0.05, v * 5.5, w * 5.5), s) * 0.6 + ruido(vec3f(u * 0.11, v * 13.0, w * 13.0), s + 1u) * 0.4;
-      let honda = escalar(0.965, 0.99, 1.0 - abs(ruido(vec3f(u * 0.09 + v * 0.13, v * 0.5 - u * 0.21, w * 0.4), s + 6u))) * m.desgaste;
-      t.alto = 0.007 * raya - 0.03 * honda;
+      let ab = plano_de(m, q, mira);
+      let rayon = max(rayones(ab, 0.31, e, s + 6u), max(rayones(ab, 1.27, e, s + 7u), rayones(ab, -0.86, e, s + 8u))) * m.desgaste;
+      t.alto = 0.004 * raya - 0.012 * rayon;
       if (!solo) {
-        let sucio = escalar(0.05, 0.4, nubes(q * (4.0 / e), 4u, s + 3u)) * m.desgaste;
-        t.color = mix(t.color * (0.93 + 0.12 * raya), m.otro, 0.45 * sucio);
-        t.aspereza = clamp(t.aspereza + 0.09 * raya + 0.25 * sucio + 0.1 * honda, 0.06, 1.0);
+        let huella = escalar(0.0, 0.45, nubes(q * (4.0 / e), 4u, s + 3u)) * m.desgaste;
+        let filo = clamp(canto, 0.0, 1.0) * m.desgaste; let rincon = clamp(-canto, 0.0, 1.0) * m.desgaste;
+        t.color = mix(mix(t.color * (0.985 + 0.03 * raya), m.otro, 0.08 * huella + 0.6 * rincon), vec3f(0.95), 0.22 * filo + 0.12 * rayon);
+        t.aspereza = clamp(t.aspereza + 0.05 * raya + 0.16 * huella + 0.12 * rayon - 0.1 * filo, 0.06, 1.0);
       }
     }
     case 4u, 5u: {
