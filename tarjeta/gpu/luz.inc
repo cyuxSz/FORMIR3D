@@ -39,7 +39,7 @@ static int grados(void) {
 }
 
 static struct {
-    bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
+    bool abierta; uint32_t variante; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
     bool pide_unidad;
     uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
@@ -55,17 +55,21 @@ void ft_luz_cerrar(void) {
     g_cerrar();
     memset(&L, 0, sizeof L);
 }
-uint32_t ft_luz_abrir(void) {
+uint32_t ft_luz_abrir_con(uint32_t v) {
+    if (v > 7u) return 0;
     L.abrir_us = 0;
-    if (L.abierta) return 1;
+    if (L.abierta) {
+        if (L.variante == v) return 1;
+        snprintf(motivo, sizeof motivo, "la tarjeta ya se abrió con otra variante de luz");
+        return 0;
+    }
     uint64_t t0 = ahora();
 #ifdef _WIN32
 #ifndef FORMIR_VARIANTES
-    if (variante_luz()) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
+    if (v) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
 #endif
-    Codigo programa_luz = MANUAL(exponer, variante_luz());
+    Codigo programa_luz = MANUAL(exponer, v);
 #else
-    unsigned v = variante_luz();
     char modo_luz[128];
     snprintf(modo_luz, sizeof modo_luz, "const EXPERIMENTO: bool = %s; const AZAR32: bool = %s; const MANO_CORTA: bool = %s;",
         v & 1 ? "true" : "false", v & 2 ? "true" : "false", v & 4 ? "true" : "false");
@@ -76,11 +80,12 @@ uint32_t ft_luz_abrir(void) {
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
     bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;
 #ifdef _WIN32
-    if (!a_mano && !dxr_abrir()) { ft_luz_cerrar(); return 0; }
+    if (!a_mano && !dxr_abrir(v)) { ft_luz_cerrar(); return 0; }
 #endif
-    L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;
+    L.variante = v; L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;
     return 1;
 }
+uint32_t ft_luz_abrir(void) { return ft_luz_abrir_con(0); }
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood

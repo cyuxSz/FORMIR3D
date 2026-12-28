@@ -8,6 +8,7 @@ uint32_t ft_escena(uint64_t h, const void *r, size_t n, const void *t, size_t m)
 uint32_t ft_trazar(uint64_t h, const void *r, size_t n, void *out, size_t cabe, uint32_t t, uint32_t v) { (void)h; (void)r; (void)n; (void)out; (void)cabe; (void)t; (void)v; return 0; }
 uint64_t ft_medida(uint64_t h, uint32_t c) { (void)h; (void)c; return 0; }
 void ft_luz_cerrar(void) {}
+uint32_t ft_luz_abrir_con(uint32_t v) { (void)v; return 0; }
 uint32_t ft_luz_abrir(void) { return 0; }
 uint32_t ft_luz_empezar(uint32_t a, uint32_t b) { (void)a; (void)b; return 0; }
 #define NADA_QUE_LLENAR(f) uint32_t f(const void *d, size_t n) { (void)d; (void)n; return 0; }

@@ -6,15 +6,6 @@
 #include <string.h>
 #include <time.h>
 #include "abrir.h"
-#if HAY_TARJETA || defined(_WIN32)
-static unsigned variante_luz(void) {
-    const char *modo = getenv("FORMIR_LUCES");
-    const char *azar = getenv("FORMIR_AZAR");
-    const char *mano = getenv("FORMIR_MANO");
-    unsigned luces = modo && (!strcmp(modo, "escena") || !strcmp(modo, "probar"));
-    return luces | (azar && !strcmp(azar, "32") ? 2u : 0u) | (mano && !strcmp(mano, "corta") ? 4u : 0u);
-}
-#endif
 #if HAY_TARJETA
 
 #define TEXTO(...) #__VA_ARGS__
