@@ -1,0 +1,164 @@
+/// El cielo de cine: miles de estrellas, casi todas débiles, y la franja de la galaxia con su polvo oscuro.
+///
+/// Las estrellas se eligen una sola vez y cada cuadro las pone sobre la imagen, sin rayos: una estrella reparte su luz entre
+/// los nueve puntos que toca y la suma no cambia al moverse la cámara. Por eso no tiembla ni depende de las muestras.
+namespace pantalla
+
+const CIELOS: [str; 2] = ["real", "cine"]
+/// Cuántas hay en todo el cielo, hasta la más débil que se dibuja.
+const ASTROS: u64 = 190000
+/// Lo que mide un punto de la imagen con 40 grados y 1920 de ancho: ahí una estrella tiene su luz completa.
+const PUNTO_CINE: f64 = 0.000379
+
+@derive(Copy)
+struct Astro { x: f32, y: f32, z: f32, r: f32, g: f32, b: f32 }
+/// Una estrella ya puesta en la imagen, en puntos.
+@derive(Copy)
+struct Luciernaga { x: f64, y: f64, tono: motor.V3 }
+
+/// Hacia dónde queda la franja: `polo` es perpendicular a ella y `centro`, su parte más ancha.
+@derive(Copy)
+struct Franja { polo: motor.V3, centro: motor.V3, lado: motor.V3, fuerza: f64 }
+
+struct Firmamento { franja: Franja, luz: f64 = 0.0, astros: Vec<Astro> = [] }
+
+fn Franja.de(gira: f64, fuerza: f64) -> Franja {
+    let g = gira * PI / 180.0
+    let c = std.f64.cos(g)
+    let s = std.f64.sin(g)
+    // Se gira alrededor del eje y.
+    let polo = motor.v3(0.25, -0.45, 0.86).unit()
+    let centro = polo.cross(motor.v3(0.0, 0.3, 1.0)).unit()
+    polo = motor.v3(polo.x * c + polo.z * s, polo.y, polo.z * c - polo.x * s)
+    centro = motor.v3(centro.x * c + centro.z * s, centro.y, centro.z * c - centro.x * s)
+    Franja { polo, centro, lado: polo.cross(centro), fuerza }
+}
+
+/// Cuánto brilla la franja hacia `d`, de 0 a 1, y qué tan cerca queda de su centro.
+fn Franja.brillo(f: Franja, d: motor.V3) -> (f64, f64) {
+    let cerca = 0.5 + 0.5 * d.dot(f.centro)
+    let c = cerca * cerca * cerca * cerca
+    let ancho = 0.085 + 0.13 * c * c
+    let alto = d.dot(f.polo) / ancho
+    (std.f64.exp(-0.5 * alto * alto) * (0.3 + 0.7 * c), c)
+}
+
+/// Qué parte de la luz deja pasar el polvo. Va en hilos y ramas, pegado al plano de la franja.
+fn Franja.polvo(f: Franja, d: motor.V3) -> f64 {
+    let alto = d.dot(f.polo)
+    if std.f64.abs(alto) > 0.42 { return 1.0 }
+    let q = motor.v3(d.dot(f.centro) * 3.2, d.dot(f.lado) * 3.2, alto * 7.5)
+    let tuerce = motor.v3(ruido(q.mul(0.9), 741), ruido(q.mul(0.9), 742), ruido(q.mul(0.9), 743))
+    let u = q.add(tuerce.mul(0.45))
+    let hilos: f64 = 0.0
+    let peso: f64 = 0.5
+    for i in 0..5u64 {
+        // Donde el ruido cruza el cero queda un hilo.
+        hilos += peso * (1.0 - std.f64.min(std.f64.abs(ruido(u, 750 + i)) * 2.6, 1.0))
+        peso *= 0.55
+        u = motor.v3(u.x * 1.62 + u.y * 1.18 + 7.3, u.y * 1.62 - u.x * 1.18 + 3.1, u.z * 2.0 + 1.7)
+    }
+    // El plano serpentea un poco: la grieta oscura no es una raya recta.
+    let corre = alto - 0.022 * tuerce.z
+    let pegado = std.f64.exp(0.0 - corre * corre / 0.0085)
+    std.f64.exp(0.0 - 4.2 * pegado * escalar(0.42, 0.85, hilos + 0.16 * pegado))
+}
+
+/// El color de una estrella por su temperatura, sin cambiar cuánta luz da: 0 es de unos 3000 grados y 1, de unos 20000.
+fn tono_astro(calor: f64) -> motor.V3 {
+    let t = if calor < 0.5 { mezcla3(motor.v3(1.32, 0.95, 0.64), motor.v3(1.04, 1.0, 0.94), calor * 2.0) } else { mezcla3(motor.v3(1.04, 1.0, 0.94), motor.v3(0.8, 0.97, 1.34), calor * 2.0 - 1.0) }
+    t.mul(1.0 / brillo(t))
+}
+@inline
+priv fn mezcla3(a: motor.V3, b: motor.V3, t: f64) -> motor.V3 { a.add(b.sub(a).mul(t)) }
+
+/// La luz de la estrella número `i`, de la más brillante a la más débil. Cada magnitud tiene 3 veces más y da 2.512 veces menos.
+fn luz_astro(i: f64, cuantas: f64) -> f64 { std.f64.pow(cuantas / (i + 1.0), 0.8384) }
+
+fn Firmamento.de(estrellas: f64, nebulosa: f64, gira: f64, cuantas: u64 = ASTROS) -> Firmamento {
+    let f = Firmamento { franja: Franja.de(gira, nebulosa), luz: estrellas }
+    if estrellas <= 0.0 { return f }
+    let azar = Azar { h: 0x57e11au64 }
+    f.astros = std.Vec.with_capacity<Astro>(cuantas)
+    for i in 0..cuantas {
+        let d = motor.v3(0.0, 0.0, 1.0)
+        // Fuera de la franja quedan una de cada cuatro. Tras unos intentos se acepta la última.
+        for _ in 0..12u64 {
+            let z = 2.0 * azar.va() - 1.0
+            let r = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+            let g = azar.va() * 2.0 * PI
+            d = motor.v3(r * std.f64.cos(g), r * std.f64.sin(g), z)
+            let (b, _) = f.franja.brillo(d)
+            if azar.va() < 0.25 + 0.75 * std.f64.sqrt(b) { break }
+        }
+        let l = luz_astro(i.to_f64(), cuantas.to_f64())
+        // Las débiles se ven casi blancas.
+        let viva = 0.25 + 0.75 * escalar(3.0, 60.0, l)
+        let tono = mezcla3(parejo(1.0), tono_astro(azar.va()), viva).mul(l * f.franja.polvo(d))
+        f.astros.push(Astro { x: d.x.to_f32(), y: d.y.to_f32(), z: d.z.to_f32(), r: tono.x.to_f32(), g: tono.y.to_f32(), b: tono.z.to_f32() })
+    }
+    f
+}
+
+/// Las estrellas que caen en la imagen, por renglón.
+fn Firmamento.poner(f: Firmamento, c: escena.Camara, ancho: u64, alto: u64) -> Vec<Vec<Luciernaga>> {
+    let filas: Vec<Vec<Luciernaga>> = []
+    for _ in 0..alto { filas.push([]) }
+    let frente = c.frente()
+    let arriba = c.arriba()
+    let punto = 2.0 * c.pendiente() / alto.to_f64()
+    // Con puntos más grandes una estrella se pierde en el fondo; con más chicos no crece.
+    let luz = 0.05 * f.luz * std.f64.min(PUNTO_CINE / punto, 1.5)
+    for a in f.astros {
+        let d = motor.v3(a.x.to_f64(), a.y.to_f64(), a.z.to_f64())
+        let hondo = d.dot(frente)
+        if hondo <= 0.01 { continue }
+        let x = d.dot(c.derecha) / (hondo * punto) + ancho.to_f64() * 0.5
+        let y = alto.to_f64() * 0.5 - d.dot(arriba) / (hondo * punto)
+        if !(x > -1.5 && y > -1.5 && x < ancho.to_f64() + 1.5 && y < alto.to_f64() + 1.5) { continue }
+        let tono = motor.v3(a.r.to_f64(), a.g.to_f64(), a.b.to_f64()).mul(luz)
+        // Una muy brillante ya sale blanca: más luz solo mancharía a sus vecinos.
+        let mayor = brillo(tono)
+        if mayor > 40.0 { tono = tono.mul(40.0 / mayor) }
+        filas[std.f64.clamp(y, 0.0, alto.to_f64() - 1.0).to_u64()].push(Luciernaga { x, y, tono })
+    }
+    filas
+}
+
+/// Cuánto le toca a un punto que queda a `d` de la estrella. Sumado cada un punto da siempre 1.
+@inline
+fn reparte(d: f64) -> f64 {
+    let a = std.f64.abs(d)
+    if a >= 1.5 { 0.0 } else if a > 0.5 { 0.5 * (1.5 - a) * (1.5 - a) } else { 0.75 - a * a }
+}
+
+/// Lo que se ve de las estrellas en un renglón de la imagen, en rojo, verde y azul por punto.
+fn renglon_de_astros(filas: Vec<Vec<Luciernaga>>, fila: u64, ancho: u64) -> Vec<f64> {
+    let out = std.Vec.filled<f64>(ancho * 3, 0.0)
+    for j in (if fila > 1 { fila - 2 } else { 0u64 })..std.num.min(fila + 3, filas.len()) {
+        for a in filas[j] {
+            let wy = reparte(fila.to_f64() + 0.5 - a.y)
+            if wy <= 0.0 { continue }
+            let medio = std.f64.floor(a.x)
+            for k in 0..3u64 {
+                let x = medio + k.to_f64() - 1.0
+                if x < 0.0 || x >= ancho.to_f64() { continue }
+                let w = wy * reparte(x + 0.5 - a.x)
+                let i = x.to_u64() * 3
+                out[i] += a.tono.x * w
+                out[i + 1] += a.tono.y * w
+                out[i + 2] += a.tono.z * w
+            }
+        }
+    }
+    out
+}
+
+/// La luz de las estrellas que no se separan. No tiene hebras propias: su forma es la de la franja y la de su polvo.
+fn Franja.luz(f: Franja, d: motor.V3) -> motor.V3 {
+    if f.fuerza <= 0.0 { return parejo(0.0) }
+    let (b, c) = f.brillo(d)
+    if b < 0.002 { return parejo(0.0) }
+    let grumos = 1.0 + 0.45 * nubes(d.mul(7.0), 4, 760)
+    mezcla3(motor.v3(0.82, 0.92, 1.18), motor.v3(1.16, 0.98, 0.74), std.f64.sqrt(c)).mul(0.075 * f.fuerza * b * grumos * f.polvo(d))
+}

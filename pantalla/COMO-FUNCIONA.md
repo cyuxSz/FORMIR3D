@@ -102,6 +102,9 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - En el espacio: el cielo es fondo y nada le hace luz ni sombra; hay un sol de rayos paralelos y sombras duras; nada más aclara el lado
   oscuro, salvo lo que rebota de un planeta o las luces que salen de una pieza; una pieza no le hace sombra a un planeta; las estrellas
   son tenues, y una toma con niebla no se filma. El aire solo se ve en el borde del planeta.
+- `"cielo": "cine"` en `entorno` cambia las estrellas del espacio por miles, casi todas débiles, y una franja de galaxia con polvo oscuro.
+  `estrellas` es su luz, `nebulosa` la fuerza de la franja y `gira` sus grados; con 1 y 1 se ven bien junto a algo al sol. Cada estrella
+  ocupa un punto y no tiembla al mover la cámara. `--revisar` dice qué cielo se usa. Sin decirlo queda `real`, con pocas estrellas.
 - En interior no hay estrellas y el entorno no pasa a las lámparas. En exterior hay un solo sol y el cielo también alumbra.
 - `--toma abrir --ambiente espacio` pone los valores de ese ambiente. `--revisar` dice en una frase qué no cuadra y `--arreglar` lo corrige.
 - Para romper una regla a propósito, `--toma abrir --licencia estrellas`, que queda en `licencias`. Las reglas son `fondo`, `sol`,
