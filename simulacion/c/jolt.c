@@ -23,7 +23,7 @@ static void *(*p_abrir)(uint32_t, const double *, double);
 static void (*p_cerrar)(void *);
 static int32_t (*p_cuerpo)(void *, const uint32_t *, uint32_t, const double *, const double *, double, const double *, double, double);
 static int32_t (*p_hueca)(void *, const double *, uint32_t, const uint32_t *, uint32_t, double, double);
-static int32_t (*p_tela)(void *, const double *, uint32_t, const uint32_t *, uint32_t, const uint8_t *, double, double, double, double, double, double, uint32_t, uint32_t);
+static int32_t (*p_tela)(void *, const double *, uint32_t, const uint32_t *, uint32_t, const uint8_t *, double, double, double, double, double, double, uint32_t, uint32_t, double);
 static int32_t (*p_puntos)(void *, int32_t, double *, uint32_t);
 static void (*p_viento)(void *, int32_t, const double *, double);
 static int32_t (*p_roces)(void *, int32_t, double *, uint32_t);
@@ -93,10 +93,10 @@ int32_t bf_j_hueca(uint64_t h, const double *puntos, size_t n, const uint32_t *c
     for (size_t i = 0; i < cn; i++) if (caras[i] >= n / 3) return -1;
     return p_hueca(H(h), puntos, (uint32_t)(n / 3), caras, (uint32_t)(cn / 3), roce, rebote);
 }
-int32_t bf_j_tela(uint64_t h, const double *puntos, size_t n, const uint32_t *caras, size_t cn, const uint8_t *sujeto, size_t sn, double kg, double cede, double dobla, double roce, double freno, double grueso, uint32_t vueltas, uint32_t propia) {
+int32_t bf_j_tela(uint64_t h, const double *puntos, size_t n, const uint32_t *caras, size_t cn, const uint8_t *sujeto, size_t sn, double kg, double cede, double dobla, double roce, double freno, double grueso, uint32_t vueltas, uint32_t propia, double calma) {
     if (sn != n / 3 || !n || !(kg > 0)) return -1;
     for (size_t i = 0; i < cn; i++) if (caras[i] >= n / 3) return -1;
-    return p_tela(H(h), puntos, (uint32_t)(n / 3), caras, (uint32_t)(cn / 3), sujeto, kg, cede, dobla, roce, freno, grueso, vueltas, propia);
+    return p_tela(H(h), puntos, (uint32_t)(n / 3), caras, (uint32_t)(cn / 3), sujeto, kg, cede, dobla, roce, freno, grueso, vueltas, propia, calma);
 }
 int32_t bf_j_puntos(uint64_t h, int32_t i, double *out, size_t n) { return p_puntos(H(h), i, out, (uint32_t)(n / 3)); }
 void bf_j_viento(uint64_t h, int32_t i, const double *v, size_t n, double aire) { if (n >= 3) p_viento(H(h), i, v, aire); }
