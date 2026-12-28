@@ -53,7 +53,7 @@ formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 
   que nadie ha empujado sigue como venía. Más `aplasta` es más lento y más hondo; en ese rato los trozos se enciman hasta esa parte de su
   tamaño. Con `aplasta=0` manda `grieta`, igual que cuando se rompe algo fijo.
 - En el proyecto no se guardan los trozos, solo dónde pegó y cuándo: salen iguales con la misma `semilla`. `entera` quita la rotura.
-- Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos ya no chocan.
+- Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos solo chocan con lo fijo: ahí rebotan, ruedan y se quedan.
 
 - `reparto` dice cuántos chicos hay por cada grande. La roca rota anda entre 2.5 y 3.5; con 0 todos salen parejos.
 
