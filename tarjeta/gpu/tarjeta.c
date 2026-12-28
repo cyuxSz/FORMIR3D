@@ -208,6 +208,7 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "d3d12.inc"
+#include "dxr.inc"
 #include "luz.inc"
 #else
 #include "sin.inc"

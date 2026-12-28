@@ -66,4 +66,14 @@ def traduce(s):
     return "\n".join(out)
 
 if __name__ == "__main__":
-    open(sys.argv[1], "w", encoding="utf8", newline="\n").write("// Generado por a_hlsl.py. No editar." + AYUDAS + traduce("\n".join(texto(r) for r in sys.argv[2:])) + "\n")
+    programa = "// Generado por a_hlsl.py. No editar." + AYUDAS
+    if sys.argv[2] in ("--rayquery", "--contrastar"):
+        fuentes = [texto(r) for r in sys.argv[3:]]
+        fuentes.insert(1, "#include_consulta")
+        consulta = open("consulta.hlsl", encoding="utf8").read()
+        if sys.argv[2] == "--contrastar":
+            programa += f"#define FIRMA {FIRMA}\n#define COMPARAR\n"
+        programa += traduce("\n".join(fuentes)).replace("#include_consulta", consulta)
+    else:
+        programa += traduce("\n".join(texto(r) for r in sys.argv[2:]))
+    open(sys.argv[1], "w", encoding="utf8", newline="\n").write(programa + "\n")

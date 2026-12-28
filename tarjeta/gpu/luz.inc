@@ -40,10 +40,15 @@ static int grados(void) {
 
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
+    bool pide_unidad;
     uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
 } L;
 
 void ft_luz_cerrar(void) {
+#ifdef _WIN32
+    dxr_soltar();
+    memset(&R, 0, sizeof R);
+#endif
     for (int i = 0; i < LISTAS; i++) g_soltar(&L.lista[i]);
     g_soltar(&L.suma);
     g_soltar_paso(&L.paso);
@@ -55,6 +60,11 @@ uint32_t ft_luz_abrir(void) {
     if (L.abierta) return 1;
     uint64_t t0 = ahora();
     if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
+    const char *modo = getenv("FORMIR_RAYOS");
+    L.pide_unidad = modo && !strcmp(modo, "tarjeta");
+#ifdef _WIN32
+    if (L.pide_unidad && !dxr_abrir()) { ft_luz_cerrar(); return 0; }
+#endif
     L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;
     return 1;
 }
@@ -62,6 +72,10 @@ uint32_t ft_luz_abrir(void) {
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
     L.subir_us = L.trazar_us = L.bajar_us = L.envios = L.descanso_us = 0; L.tope = 0;
+#ifdef _WIN32
+    R.armar_us = 0;
+    R.uso_unidad = false;
+#endif
     if (bytes != L.suma.bytes) { g_soltar(&L.suma); if (!g_caja(&L.suma, bytes)) return 0; }
     return g_borrar(&L.suma);
 }
@@ -81,10 +95,24 @@ static uint32_t cambiar(uint32_t cual, uint64_t desde, const void *datos, size_t
     return bien;
 }
 uint32_t ft_luz_cambia_ramas(uint64_t desde, const void *d, size_t n) { return cambiar(0, desde, d, n); }
-uint32_t ft_luz_cambia_triangulos(uint64_t desde, const void *d, size_t n) { return cambiar(1, desde, d, n); }
+uint32_t ft_luz_cambia_triangulos(uint64_t desde, const void *d, size_t n) {
+    if (!cambiar(1, desde, d, n)) return 0;
+#ifdef _WIN32
+    return dxr_recibir(desde, d, n, false);
+#else
+    return 1;
+#endif
+}
 uint32_t ft_luz_cambia_normales(uint64_t desde, const void *d, size_t n) { return cambiar(2, desde, d, n); }
 uint32_t ft_luz_ramas(const void *d, size_t n) { vuelta++; return llenar(0, d, n); }
-uint32_t ft_luz_triangulos(const void *d, size_t n) { return llenar(1, d, n); }
+uint32_t ft_luz_triangulos(const void *d, size_t n) {
+    if (!llenar(1, d, n)) return 0;
+#ifdef _WIN32
+    return dxr_recibir(0, d, n, true);
+#else
+    return 1;
+#endif
+}
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
 uint32_t ft_luz_pintadas(const void *d, size_t n) { return llenar(3, d, n); }
 uint32_t ft_luz_marcos(const void *d, size_t n) { return llenar(4, d, n); }
@@ -116,6 +144,11 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
     cajas[LISTAS] = &L.suma;
+    Paso *paso = &L.paso;
+#ifdef _WIN32
+    if (R.disp && (!g_subida(256) || !g_bajada(L.suma.bytes) || !dxr_preparar())) return 0;
+    if (R.mundo.r) { paso = &R.paso; cajas[0] = &R.mundo; }
+#endif
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = 0, fila = 0;
     bool bien = true;
@@ -125,7 +158,15 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
         else { uint64_t f = L.por_envio / ancho / 8 * 8; if (f < 8) f = 8; filas = f < alto - fila ? (uint32_t)f : alto - fila; }
         a[18] = van + k; a[19] = muestras; a[20] = fila; a[21] = filas;
         uint64_t t1 = ahora();
-        bien = g_correr(&L.paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
+        bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
+#ifdef _WIN32
+        if (!bien && paso == &R.paso && dxr_reintentar()) {
+            paso = &L.paso;
+            cajas[0] = &L.lista[0];
+            bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
+        }
+        if (bien && paso == &R.paso) R.uso_unidad = true;
+#endif
         uint64_t us = ahora() - t1, hecho = (uint64_t)ancho * filas * muestras;
         // El siguiente envío se ajusta a lo que tardó este, sin crecer de golpe.
         uint64_t otro = hecho * ENVIO_US / (us ? us : 1);
@@ -149,6 +190,15 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
 uint64_t ft_luz_medida(uint32_t cual) {
     uint64_t bytes = L.suma.bytes;
     for (int i = 0; i < LISTAS; i++) bytes += L.lista[i].bytes;
+#ifdef _WIN32
+    uint64_t estructura = R.malla.bytes + R.mundo.bytes;
+    bytes += estructura;
+    uint64_t rayos[] = {R.disp != NULL, R.armar_us, estructura, R.veces, R.nota,
+                        R.malla.bytes, R.mundo.bytes, R.temporal, R.n, R.uso_unidad && !R.disp};
+    if (cual >= 9 && cual - 9 < sizeof rayos / sizeof *rayos) return rayos[cual - 9];
+#else
+    if (cual == 13 && L.pide_unidad) return 6;
+#endif
     uint64_t v[9] = {L.abrir_us, L.subir_us, L.trazar_us, L.bajar_us, bytes, L.envios, L.descanso_us, (uint64_t)L.tope, vuelta};
     return cual < 9 ? v[cual] : 0;
 }
