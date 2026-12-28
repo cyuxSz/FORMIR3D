@@ -495,7 +495,7 @@ SALE int32_t jf_tela(void *h, const double *puntos, uint32_t n, const uint32_t *
     b.mUserData = m->ids.size();
     const BodyID id = m->sistema.GetBodyInterface().CreateAndAddSoftBody(b, EActivation::Activate);
     if (id.IsInvalid()) return -1;
-    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, float(calma), float(calma) * 0.1f, std::vector<Vec3>(n, Vec3::sZero())});
+    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, float(calma), float(calma), std::vector<Vec3>(n, Vec3::sZero())});
     for (uint32_t i = 0; i < caras; i++) for (int k = 0; k < 3; k++) { const uint32_t x = esquinas[i * 3 + k], y = esquinas[i * 3 + (k + 1) % 3]; m->blandos.back().hilos.push_back({std::min(x, y), std::max(x, y)}); }
     auto &hilos = m->blandos.back().hilos;
     std::sort(hilos.begin(), hilos.end());
@@ -612,7 +612,7 @@ SALE int32_t jf_paso(void *h) {
         auto &v = t->GetVertices();
         // El tejido roza por dentro: dos puntos unidos se contagian la velocidad. Calma el temblor y no toca cómo cae.
         if (b.calma > 0) {
-            // A lo largo del hilo se frena mucho; de lado poco, porque así también se frena el giro con que la tela se acomoda.
+            // A lo largo del hilo y de lado. Con menos de lado la tela tiembla, y si se amontona estalla.
             const float eje = 1.0f - std::exp(-b.calma * m->dt), lado = 1.0f - std::exp(-b.calma_lado * m->dt);
             for (const auto &h : b.hilos) {
                 auto &x = v[h.first], &y = v[h.second];
