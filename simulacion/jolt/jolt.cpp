@@ -212,7 +212,7 @@ struct Pliegue {
         }
     }
     // Un hilo recto entre lo que está apoyado y lo que cuelga cortaría la esquina de lo que toca: lo empuja hacia afuera.
-    void esquinas(const PhysicsSystem &sistema, const Body &yo, float dt) const {
+    void esquinas(const PhysicsSystem &sistema, const Body &yo, const std::vector<Vec3> &lado, float dt) const {
         auto *t = const_cast<SoftBodyMotionProperties *>(static_cast<const SoftBodyMotionProperties *>(yo.GetMotionProperties()));
         auto &v = t->GetVertices();
         const float aire = t->GetVertexRadius();
@@ -223,9 +223,8 @@ struct Pliegue {
         const CollideShapeSettings como;
         for (const auto &[i, j] : orillas) {
             auto &x = v[i], &y = v[j];
-            const bool tx = x.mCollidingShapeIndex >= 0, ty = y.mCollidingShapeIndex >= 0;
-            if (!tx && !ty) continue;
-            if (tx && ty && x.mCollidingShapeIndex == y.mCollidingShapeIndex && x.mCollisionPlane.GetNormal().Dot(y.mCollisionPlane.GetNormal()) > 0.98f) continue;
+            const bool tx = lado[i].LengthSq() > 0, ty = lado[j].LengthSq() > 0;
+            if ((!tx && !ty) || (tx && ty && lado[i].Dot(lado[j]) > 0.98f)) continue;
             for (const float u : {0.25f, 0.5f, 0.75f}) {
                 const float peso = (1 - u) * (1 - u) * x.mInvMass + u * u * y.mInvMass;
                 if (peso <= 0) continue;
@@ -313,7 +312,7 @@ struct Pliegue {
 };
 
 // Lo que una tela o un cuerpo blando toca en este paso, junto por cada cuerpo con el que choca.
-struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma; };
+struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma, calma_lado; std::vector<Vec3> lado; };
 
 struct Mundo final : ContactListener, SoftBodyContactListener {
     TempAllocatorImplWithMallocFallback memoria{16 * 1024 * 1024};
@@ -352,6 +351,7 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
                 if (!m.HasContact(v[i]) || v[i].mInvMass <= 0) continue;
                 const BodyID q = m.GetContactBodyID(v[i]);
                 const Vec3 n = -m.GetContactNormal(v[i]);
+                b.lado[i] = n;
                 // Lo que lo frenó contra el otro cuerpo, sin contar lo que cae.
                 const float f = ((v[i].mVelocity - b.antes[i]) / dt - g).Dot(n) / v[i].mInvMass;
                 if (f <= 0) continue;
@@ -495,7 +495,7 @@ SALE int32_t jf_tela(void *h, const double *puntos, uint32_t n, const uint32_t *
     b.mUserData = m->ids.size();
     const BodyID id = m->sistema.GetBodyInterface().CreateAndAddSoftBody(b, EActivation::Activate);
     if (id.IsInvalid()) return -1;
-    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, float(calma)});
+    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, float(calma), float(calma) * 0.1f, std::vector<Vec3>(n, Vec3::sZero())});
     for (uint32_t i = 0; i < caras; i++) for (int k = 0; k < 3; k++) { const uint32_t x = esquinas[i * 3 + k], y = esquinas[i * 3 + (k + 1) % 3]; m->blandos.back().hilos.push_back({std::min(x, y), std::max(x, y)}); }
     auto &hilos = m->blandos.back().hilos;
     std::sort(hilos.begin(), hilos.end());
@@ -595,6 +595,11 @@ SALE void jf_viento(void *h, int32_t i, const double *v, double aire) {
 }
 
 // 0 si pudo; si no, qué se llenó.
+// Cuánto se calma el tejido por segundo: a lo largo de cada hilo y de lado.
+SALE void jf_calma(void *h, int32_t i, double eje, double lado) {
+    for (auto &b : static_cast<Mundo *>(h)->blandos) if (int32_t(b.cuerpo) == i) b.calma = float(eje), b.calma_lado = float(lado);
+}
+
 SALE int32_t jf_paso(void *h) {
     auto *m = static_cast<Mundo *>(h);
     if (!m->listo) { m->sistema.OptimizeBroadPhase(); m->listo = true; }
@@ -607,16 +612,19 @@ SALE int32_t jf_paso(void *h) {
         auto &v = t->GetVertices();
         // El tejido roza por dentro: dos puntos unidos se contagian la velocidad. Calma el temblor y no toca cómo cae.
         if (b.calma > 0) {
-            const float parte = 0.5f * (1.0f - std::exp(-b.calma * m->dt));
+            // A lo largo del hilo se frena mucho; de lado poco, porque así también se frena el giro con que la tela se acomoda.
+            const float eje = 1.0f - std::exp(-b.calma * m->dt), lado = 1.0f - std::exp(-b.calma_lado * m->dt);
             for (const auto &h : b.hilos) {
                 auto &x = v[h.first], &y = v[h.second];
                 const float w = x.mInvMass + y.mInvMass;
                 if (w <= 0) continue;
-                const Vec3 d = (y.mVelocity - x.mVelocity) * (2.0f * parte / w);
+                const Vec3 r = y.mVelocity - x.mVelocity, u = (y.mPosition - x.mPosition).NormalizedOr(Vec3::sZero());
+                const Vec3 d = (r * lado + u * (r.Dot(u) * (eje - lado))) / w;
                 x.mVelocity += d * x.mInvMass, y.mVelocity -= d * y.mInvMass;
             }
         }
-        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.esquinas(m->sistema, l.GetBody(), m->dt), p.frenar(t, m->dt), p.recordar(v);
+        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.esquinas(m->sistema, l.GetBody(), b.lado, m->dt), p.frenar(t, m->dt), p.recordar(v);
+        std::fill(b.lado.begin(), b.lado.end(), Vec3::sZero());
         for (size_t i = 0; i < v.size(); i++) b.antes[i] = v[i].mVelocity;
     }
     std::vector<RVec3> centro;

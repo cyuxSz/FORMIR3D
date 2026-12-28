@@ -1,4 +1,4 @@
-// Mide una tela sin lo demás, para escoger sus números. Uso: probar ESCENA PROPIA VUELTAS DOBLA PASO(ms) CALMA(1/s) AIRE
+// Mide una tela sin lo demás, para escoger sus números. Uso: probar ESCENA PROPIA VUELTAS DOBLA PASO(ms) CALMA(1/s) AIRE CALMA_DE_LADO
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +16,7 @@ VIENE void jf_cerrar(void *);
 VIENE int32_t jf_cuerpo(void *, const uint32_t *, uint32_t, const double *, const double *, double, const double *, double, double);
 VIENE int32_t jf_tela(void *, const double *, uint32_t, const uint32_t *, uint32_t, const uint8_t *, double, double, double, double, double, double, uint32_t, uint32_t, double);
 VIENE void jf_viento(void *, int32_t, const double *, double);
+VIENE void jf_calma(void *, int32_t, double, double);
 VIENE int32_t jf_cruces(void *, int32_t);
 VIENE int32_t jf_puntos(void *, int32_t, double *, uint32_t);
 VIENE double jf_hondo(void *, int32_t, int32_t *);
@@ -30,7 +31,7 @@ static void caja(void *m, double x, double y, double z, double alto) {
 }
 
 int main(int c, char **v) {
-    if (c < 8) return 2;
+    if (c < 9) return 2;
     const bool mantel = !strcmp(v[1], "mantel");
     const double dt = atof(v[5]) * 0.001, g[3] = {0, 0, -9.80665}, a = mantel ? 0.9 : 0.5, b = mantel ? 0.9 : 0.7;
     void *m = jf_abrir(8, g, dt);
@@ -50,6 +51,8 @@ int main(int c, char **v) {
     const std::vector<uint8_t> s(n, 0);
     const int32_t t = jf_tela(m, p.data(), n, f.data(), uint32_t(f.size() / 3), s.data(), a * b * 0.2, 0, atof(v[4]), 0.5, 0.4, 0.002, uint32_t(atoi(v[3])), uint32_t(atoi(v[2])), atof(v[6]));
     if (t < 0) { puts("sin tela"); return 1; }
+    jf_calma(m, t, atof(v[6]), atof(v[8]));
+    double pronto = 0;
     int peor = 0;
     double hondo = 0, estira = 0, anda = 0, llega = 0;
     std::vector<double> medio;
@@ -73,7 +76,8 @@ int main(int c, char **v) {
         for (uint32_t j = 0; j < ny; j++) for (uint32_t i = 0; i + 1 < nx; i++) estira = std::max(estira, d(q, j * nx + i, q, j * nx + i + 1) / d(p, j * nx + i, p, j * nx + i + 1) - 1);
         if (k * dt > segundos - 0.5) { if (medio.empty()) medio = q; else for (uint32_t i = 0; i < n; i++) camino[i] += d(q, i, antes, i); }
         antes = q;
-        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 25) { printf("%s propia=%s vueltas=%s dobla=%s paso=%g calma=%s aire=%s: pasa de 25 s en %.2f s; cruces %d, estira %.0f%%\n", v[1], v[2], v[3], v[4], dt * 1000, v[6], v[7], k * dt, peor, estira * 100); return 0; }
+        if (k * dt < 0.8) pronto = q[nx / 2 * 3 + 2];
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 25) { printf("%s propia=%s vueltas=%s dobla=%s paso=%g calma=%s aire=%s lado=%s: pasa de 25 s en %.2f s; cruces %d, estira %.0f%%\n", v[1], v[2], v[3], v[4], dt * 1000, v[6], v[7], v[8], k * dt, peor, estira * 100); return 0; }
     }
     double bajo = 1e9;
     for (uint32_t i = 0; i < n; i++) {
@@ -81,6 +85,6 @@ int main(int c, char **v) {
         const double l = std::sqrt(std::pow(q[i * 3] - medio[i * 3], 2) + std::pow(q[i * 3 + 1] - medio[i * 3 + 1], 2) + std::pow(q[i * 3 + 2] - medio[i * 3 + 2], 2));
         if (camino[i] - l > anda - llega) anda = camino[i], llega = l;
     }
-    printf("%s propia=%s vueltas=%s dobla=%s paso=%g calma=%s aire=%s: %.2f s, cruces %d, hondo %.1f mm, estira %.1f%%, bajo %.0f mm, tiembla %.2f mm (avanza %.2f)\n", v[1], v[2], v[3], v[4], dt * 1000, v[6], v[7], tarda, peor, hondo * 1000, estira * 100, bajo * 1000, (anda - llega) * 1000, llega * 1000);
+    printf("%s propia=%s vueltas=%s dobla=%s paso=%g calma=%s aire=%s lado=%s: %.2f s, cruces %d, hondo %.1f mm, estira %.1f%%, bajo %.0f mm, orilla %.0f y luego %.0f mm, tiembla %.2f mm (avanza %.2f)\n", v[1], v[2], v[3], v[4], dt * 1000, v[6], v[7], v[8], tarda, peor, hondo * 1000, estira * 100, bajo * 1000, pronto * 1000, q[nx / 2 * 3 + 2] * 1000, (anda - llega) * 1000, llega * 1000);
     jf_cerrar(m);
 }
