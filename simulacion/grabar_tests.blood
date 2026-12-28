@@ -431,3 +431,78 @@ test "una goma cae, se aplasta, conserva su volumen y se calma; un cable cuelga 
         for a in g.avisos { assert a.tipo != "atraviesa" && a.tipo != "vuela" && a.tipo != "tiembla" }
     }
 }
+
+/// Una alberca de 3 por 3 m y 1 m de hondo, con lo que se le eche.
+priv fn alberca(cosas: Vec<(str, motor.Mesh, f64)>, segundos: f64) -> (Vec<Armada>, fisica.Simulacion) {
+    let v = [caja_de("Fondo", motor.v3(3000.0, 3000.0, 100.0), motor.v3(0.0, 0.0, -50.0)), caja_de("Agua", motor.v3(3000.0, 3000.0, 1000.0), motor.v3(0.0, 0.0, 500.0))]
+    let s = fisica.Simulacion { toma: "t", segundos, cuerpos: [fisica.Cuerpo { pieza: "Fondo", tipo: "fijo" }], aguas: [fisica.Agua { pieza: "Agua", lado: 60.0, freno: 0.3 }], grabado: .None }
+    for (nombre, malla, densidad) in cosas {
+        s.cuerpos.push(fisica.Cuerpo { pieza: nombre.clone(), densidad, materia: "madera" })
+        v.push(Armada { nombre: nombre.clone(), malla: malla.clone_flat() })
+    }
+    (v, s)
+}
+
+test "en el agua lo ligero flota tan hundido como pesa, lo pesado se va al fondo y el nivel sube lo que ocupan" {
+    provide { Puente, std.os.Libc } {
+        for con in ["mujoco", "jolt"] {
+            let (armadas, s) = alberca([("Madera", motor.box(500.0, 500.0, 300.0, motor.v3(-700.0, 0.0, 1400.0)), 600.0), ("Acero", motor.box(200.0, 200.0, 200.0, motor.v3(800.0, 0.0, 1300.0)), 7850.0)], 6.0)
+            s.motor = con.clone()
+            let medida = Medida {}
+            let g = grabar(armadas, s, toma_de(armadas, 6.0), mut medida)?
+            for a in g.avisos { di("  $con: ${a.texto()}") }
+            let sube = g.telas[0].abrir()?
+            let nivel: f64 = 0.0
+            let fin = sube.en(6.0)
+            for q in fin { nivel += q.z }
+            nivel = nivel / fin.len().to_f64()
+            let madera = pista(g, "Madera")
+            // Hundida 0.6 de sus 300 mm: su centro queda 30 mm abajo del agua.
+            let (centro, mece) = (madera.en(6.0).mueve.z + 1400.0, std.f64.abs(madera.en(6.0).mueve.z - madera.en(5.5).mueve.z))
+            let acero = pista(g, "Acero").en(6.0).mueve.z + 1300.0
+            // Madera, 0.5 por 0.5 por 0.18; acero, 0.2 al cubo; entre 9 metros cuadrados.
+            let toca = 1000.0 + (0.045 + 0.008) / 9.0 * 1000.0
+            di("  $con: agua a $nivel mm (la cuenta da $toca); madera a ${centro - nivel} de la superficie y se mece $mece; acero a $acero")
+            assert std.f64.abs(nivel - toca) < 1.5
+            assert std.f64.abs(centro - nivel + 30.0) < 8.0 && mece < 12.0
+            assert std.f64.abs(acero - 100.0) < 3.0
+            let entran: u64 = 0
+            for c in g.contactos { if c.b == "Agua" && c.choca > 1.0 { entran += 1; assert std.f64.abs(c.punto[2] - 1000.0) < 80.0 } }
+            assert entran >= 2
+        }
+    }
+}
+
+test "el agua hace ondas que llegan a la orilla y se calman, y no sale ni entra una gota" {
+    let a = fisica.Agua { pieza: "Agua", lado: 60.0, freno: 0.2 }
+    let r = a.rejilla(motor.v3(-1500.0, -1500.0, 0.0), motor.v3(1500.0, 1500.0, 1000.0))?
+    let e = Estanque.nuevo(a, r, motor.v3(-1500.0, -1500.0, 0.0), 9.81, 1)
+    let caras: Vec<u32> = []
+    let malla = motor.box(400.0, 400.0, 400.0, motor.v3(0.0, 0.0, 0.0))
+    malla.triangles(mut caras)
+    let puntos: Vec<motor.V3> = []
+    for p in malla.pts { puntos.push(p.mul(MM)) }
+    e.cascos.push(Casco { quien: 0, puntos, caras })
+    e.mojado.push(0.0)
+    e.cuerpo = 0.4
+    let s = Solido { nombre: "Caja", masa: fisica.Masa.de(malla, 500.0) }
+    let ahora: Vec<fisica.Estado> = [fisica.Estado { p: motor.v3(0.0, 0.0, 1.3), v: motor.v3(0.0, 0.0, -3.0) }]
+    let contactos: Vec<fisica.Contacto> = []
+    let quien = [fisica.Quien { nombre: "Caja", materia: "madera", kg: s.masa.kg, tamano: 400.0 }]
+    let solidos: Vec<Solido> = [move s]
+    let (orilla, dt) = (0.0f64, 1.0 / AGUA_CPS)
+    for k in 0..(AGUA_CPS * 12.0).to_u64() {
+        let _ = e.empujar(solidos, mut ahora, dt, k.to_f64() * dt, mut contactos, quien)
+        ahora[0].v = ahora[0].v.add(motor.v3(0.0, 0.0, -9.81 * dt))
+        ahora[0].p = ahora[0].p.add(ahora[0].v.mul(dt))
+        orilla = std.f64.max(orilla, std.f64.abs(e.alto[e.nx / 2]))
+    }
+    let mayor: f64 = 0.0
+    for z in e.alto { mayor = std.f64.max(mayor, std.f64.abs(z - e.sobra() / 9.0)) }
+    provide { std.os.Libc } { di("  la orilla se movió $orilla m; al final la caja mueve ${e.mojado[0]} m³, sobra ${e.sobra()} m³ y queda una onda de $mayor m") }
+    assert orilla > 0.005 && mayor < 0.01
+    assert std.f64.abs(e.sobra() - e.mojado[0]) < 0.0000001
+    // Medio cubo, porque pesa la mitad que el agua.
+    assert std.f64.abs(e.mojado[0] - 0.032) < 0.001
+    assert contactos.len() >= 1 && contactos[0].materia_b == "agua"
+}
