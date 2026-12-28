@@ -14,20 +14,13 @@ RayDesc segmento(Rayo r) {
     return s;
 }
 
-// El frente se decide con las aristas originales, antes de redondear los vértices.
-bool frente(Rayo r, uint k) {
-    Triangulo g = triangulos[k];
-    return dot(g.u, cross(r.d, g.v)) > 0.0f;
-}
-
+// La unidad descarta sola las caras de atrás: con los vértices en el orden p, p+u, p+v, su frente es el mismo que `det > 0`.
 Golpe elegir_tarjeta(Rayo r) {
     Golpe nada = hace_Golpe(NADA, LEJOS, 0u);
     if (r.far <= r.near) return nada;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(mundo, RAY_FLAG_NONE, 255, segmento(r));
-    while (q.Proceed()) {
-        if (frente(r, q.CandidatePrimitiveIndex())) q.CommitNonOpaqueTriangleHit();
-    }
+    q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return nada;
     uint k = q.CommittedPrimitiveIndex();
     float t = toca(r, k);
@@ -37,11 +30,9 @@ Golpe elegir_tarjeta(Rayo r) {
 
 bool tapa_tarjeta(Rayo r) {
     if (r.far <= r.near) return false;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(mundo, RAY_FLAG_NONE, 255, segmento(r));
-    while (q.Proceed()) {
-        if (frente(r, q.CandidatePrimitiveIndex())) q.CommitNonOpaqueTriangleHit();
-    }
+    q.Proceed();
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 

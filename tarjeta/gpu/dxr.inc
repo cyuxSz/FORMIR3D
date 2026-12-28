@@ -109,7 +109,7 @@ static bool dxr_armar(void) {
     g_soltar(&R.mundo);
     D3D12_RAYTRACING_GEOMETRY_DESC geometria = {
         .Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        .Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE, // El programa decide qué cara aceptar.
+        .Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
         .Triangles = {.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT, .VertexCount = (UINT)(R.n * 3), .VertexBuffer = {.StrideInBytes = 12}}
     };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS malla = {
