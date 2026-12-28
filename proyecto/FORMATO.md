@@ -58,6 +58,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja` | `ancho` (X), `fondo` (Y), `alto` (Z) |
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
+| `roca` | `diametro` de lado a lado, `semilla` entera, `crateres` hasta 400 y `detalle`, el tamaño de sus triángulos. Queda centrada en su punto |
 | `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
 | `agujero` | `hondo`. Lleva `tornillo` (`M2`, `M2.5`, `M3`, `M4`), `boca` (`simple` si se omite, `avellanada`, `cilindrica`, `tuerca` o `inserto`) y `hacia`, el lado al que mira la boca (`arriba` si se omite). `x`, `y`, `z` es el centro de la boca |
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |

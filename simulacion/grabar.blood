@@ -56,16 +56,48 @@ priv fn Riel.en(r: Riel, c: f64, cps: f64, centro: motor.V3) -> fisica.Estado {
 }
 
 /// Lo que tarda y lo que ocupa, para no adivinar.
-pub struct Medida { pub cuerpos: u64 = 0, pub pasos: u64 = 0, pub dt: f64 = 0.0, pub segundos: f64 = 0.0 }
+pub struct Medida {
+    pub cuerpos: u64 = 0, pub pasos: u64 = 0, pub dt: f64 = 0.0, pub segundos: f64 = 0.0
+    /// Todo lo suelto justo antes de romperse algo y al final, contando los trocitos que solo se dibujan.
+    pub granos: u64 = 0, pub antes: Balance = Balance {}, pub despues: Balance = Balance {}
+    /// Lo que se llevan los trocitos.
+    pub volado: Balance = Balance {}
+}
 
-priv struct Vuelta { cuadros: Vec<Vec<fisica.Postura>>, escucha: fisica.Escucha, avisos: Vec<fisica.Aviso> = [], pasos: u64 = 0 }
+/// Kilos, kg·m/s, kg·m²/s alrededor del origen, y joules.
+@derive(Copy, Eq, Show)
+pub struct Balance { pub kg: f64 = 0.0, pub impulso: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }, pub vueltas: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }, pub energia: f64 = 0.0 }
 
-priv struct Plan { solidos: Vec<Solido>, quien: Vec<fisica.Quien>, sueltos: Vec<u64>, gravedad: motor.V3, dt: f64, cada: u64, cps: f64 }
+fn Balance.sumar(mut b: Balance, m: fisica.Masa, e: fisica.Estado) {
+    let l = m.momento(e.q, e.w)
+    b.kg += m.kg
+    b.impulso = b.impulso.add(e.v.mul(m.kg))
+    b.vueltas = b.vueltas.add(l).add(e.p.cross(e.v).mul(m.kg))
+    b.energia += 0.5 * m.kg * e.v.dot(e.v) + 0.5 * l.dot(e.w)
+}
+
+priv fn Medida.balance(mut m: Medida, p: Plan, ahora: Vec<fisica.Estado>, antes: bool) {
+    let b = if antes { Balance {} } else { m.volado }
+    for i in p.sueltos { b.sumar(p.solidos[i].masa, ahora[i]) }
+    if antes { m.antes = b } else { m.despues = b }
+}
+
+/// El camino de un cuerpo desde el cuadro en que existe.
+struct Hecho { nombre: str, centro: motor.V3, tamano: f64, desde: u64 = 0, cuadros: Vec<fisica.Postura> = [] }
+
+struct Vuelta { ahora: Vec<fisica.Estado> = [], cruje: Option<Crujido> = .None, cuadros: Vec<Vec<fisica.Postura>>, escucha: fisica.Escucha, avisos: Vec<fisica.Aviso> = [], pasos: u64 = 0 }
+
+/// Un golpe que rompe algo: en qué cuadro iba, quién con quién, dónde, hacia dónde empuja a `a` y a cuántos m/s.
+@derive(Copy)
+struct Crujido { cuadro: u64, a: u64, b: u64, punto: motor.V3, normal: motor.V3, choca: f64 }
+
+/// `aguanta`: a cuántos m/s se rompe cada cuerpo; negativo, nunca.
+struct Plan { aguanta: Vec<f64> = [], rotas_ya: Vec<str> = [],  solidos: Vec<Solido>, quien: Vec<fisica.Quien>, sueltos: Vec<u64>, gravedad: motor.V3, dt: f64, cada: u64, cps: f64 }
 
 /// Metros por segundo.
 const QUIETO: f64 = 0.003
 
-priv fn correr(p: Plan, rieles: Vec<Riel>, cuadros: u64) -> Vuelta needs { Puente } fails { SimError } {
+fn correr(p: Plan, rieles: Vec<Riel>, cuadros: u64, desde: u64 = 0) -> Vuelta needs { Puente } fails { SimError } {
     let n = p.solidos.len()
     let m = Mundo.abrir(p.solidos, p.gravedad, p.dt)?
     let v = Vuelta { cuadros: std.Vec.filled<Vec<fisica.Postura>>(n, []), escucha: fisica.Escucha.nueva() }
@@ -78,7 +110,8 @@ priv fn correr(p: Plan, rieles: Vec<Riel>, cuadros: u64) -> Vuelta needs { Puent
     let quieto: Vec<u64> = std.Vec.filled<u64>(n, 0)
     let cama = ahora.clone()
     let decima = std.f64.ceil(p.cps * 0.1).to_u64()
-    for k in 0..cuadros {
+    let habia: Vec<fisica.Estado> = []
+    for k in desde..cuadros {
         if p.gravedad.len() > 0.0 {
             for i in p.sueltos {
                 if ahora[i].v.len() + ahora[i].w.len() * p.solidos[i].tamano * 0.0005 > QUIETO { quieto[i] = 0; continue }
@@ -91,6 +124,7 @@ priv fn correr(p: Plan, rieles: Vec<Riel>, cuadros: u64) -> Vuelta needs { Puent
         }
         for i in p.sueltos { v.cuadros[i].push(postura(ahora[i], p.solidos[i].masa.centro)) }
         if k + 1 == cuadros { break }
+        if p.aguanta.len() > 0 { habia = ahora.clone() }
         for j in 0..p.cada {
             let c = k.to_f64() + j.to_f64() / p.cada.to_f64()
             let guiada = false
@@ -105,6 +139,7 @@ priv fn correr(p: Plan, rieles: Vec<Riel>, cuadros: u64) -> Vuelta needs { Puent
             for i in p.sueltos { rapida = motor.most(rapida, ahora[i].v.len() + ahora[i].w.len() * p.solidos[i].tamano * 0.0005) }
             match (try m.paso()) { .Ok(_) => {}, .Err(e) => { m.cerrar(); fail e } }
             m.toques(mut toques)
+            if p.aguanta.len() > 0 && p.cruje(toques, ahora, k) is .Some(x) { v.cruje = .Some(x); break }
             let t = c / p.cps
             v.escucha.oir(t, p.dt, toques, ahora, p.quien)
             v.pasos += 1
@@ -118,12 +153,30 @@ priv fn correr(p: Plan, rieles: Vec<Riel>, cuadros: u64) -> Vuelta needs { Puent
                 ahora[i] = e
             }
         }
+        if v.cruje.is_some() { ahora = habia; for i in p.sueltos { let z = v.cuadros[i].len() - 1; v.cuadros[i].truncate(z) }; break }
     }
     m.cerrar()
+    v.ahora = ahora
     v
 }
 
-priv fn mayor_lado(m: motor.Mesh) -> f64 { let (lo, hi) = m.bounds(); let d = hi.sub(lo); motor.most(d.x, motor.most(d.y, d.z)) }
+/// El golpe más fuerte de los que rompen algo en este paso.
+priv fn Plan.cruje(p: Plan, toques: Vec<fisica.Toque>, ahora: Vec<fisica.Estado>, k: u64) -> Option<Crujido> {
+    let out: Option<Crujido> = .None
+    let mejor: f64 = 0.0
+    for x in toques {
+        let a = x.a.to_u64()
+        let b = x.b.to_u64()
+        if p.aguanta[a] < 0.0 && p.aguanta[b] < 0.0 { continue }
+        let choca = 0.0 - ahora[a].en(x.punto).sub(ahora[b].en(x.punto)).dot(x.normal)
+        if choca <= mejor || !((p.aguanta[a] >= 0.0 && choca >= p.aguanta[a]) || (p.aguanta[b] >= 0.0 && choca >= p.aguanta[b])) { continue }
+        mejor = choca
+        out = .Some(Crujido { cuadro: k, a, b, punto: x.punto, normal: x.normal, choca })
+    }
+    out
+}
+
+fn mayor_lado(m: motor.Mesh) -> f64 { let (lo, hi) = m.bounds(); let d = hi.sub(lo); motor.most(d.x, motor.most(d.y, d.z)) }
 
 priv fn solido(a: Armada, c: fisica.Cuerpo) -> Solido fails { Falla } {
     let masa = fisica.Masa.de(a.malla, c.densidad)
@@ -210,30 +263,55 @@ pub fn grabar(armadas: Vec<Armada>, s: fisica.Simulacion, toma: escena.Toma, mut
             for c in r.desde..k + 1 { r.posturas.push(camino.en(c.to_f64() / s.cps)) }
             rieles.push(move r)
         }
-        let v = correr(p, rieles, cuadros)?
+        let out = fisica.Grabado { motor: s.motor.clone(), cps: s.cps, cuadros, gravedad: s.gravedad.clone() }
+        let hechos: Vec<Hecho> = []
+        for i in p.sueltos { hechos.push(Hecho { nombre: p.solidos[i].nombre.clone(), centro: p.solidos[i].masa.centro, tamano: p.solidos[i].tamano }) }
+        p.aguanta = rompibles(p, s, [])
+        let rotas: Vec<str> = []
+        let desde: u64 = 0
+        let pasos: u64 = 0
+        let sueltos: u64 = 0
+        while true {
+            let v = correr(p, rieles, cuadros, desde)?
+            pasos += v.pasos
+            sueltos = std.num.max(sueltos, p.sueltos.len())
+            for i in p.sueltos { for k in 0..hechos.len() { if hechos[k].nombre == p.solidos[i].nombre { for c in v.cuadros[i] { hechos[k].cuadros.push(c) } } } }
+            for a in v.avisos { out.avisos.push(a.clone()) }
+            for a in v.escucha.encimadas(p.quien) { out.avisos.push(a.clone()) }
+            out.quitados += v.escucha.terminar(p.quien, CONTACTOS)
+            for c in v.escucha.contactos { out.contactos.push(c.clone()) }
+            out.encimado = motor.most(out.encimado, v.escucha.encimado)
+            let .Some(x) = v.cruje else { medida.balance(p, v.ahora, false); break }
+            desde = x.cuadro
+            if rotas.len() == 0 { medida.balance(p, v.ahora, true) }
+            out.contactos.push(p.trueno(x, s.cps))
+            p = quebrar(p, v.ahora, x, s, armadas, mut out, mut medida)?
+            for i in [x.a, x.b] { if p.rota_en(i) is .Some(n) { rotas.push(n) } }
+            for i in p.sueltos { let hay = false; for h in hechos { if h.nombre == p.solidos[i].nombre { hay = true } }; if !hay { hechos.push(Hecho { nombre: p.solidos[i].nombre.clone(), centro: p.solidos[i].masa.centro, tamano: p.solidos[i].tamano, desde }) } }
+            p.aguanta = rompibles(p, s, rotas)
+        }
         // El cuadro fijado queda exacto aunque el motor lo haya movido una milésima.
-        for f in fijadas { let k = (f.segundo * s.cps + 0.5).to_u64(); for i in p.sueltos { if p.solidos[i].nombre == f.pieza { v.cuadros[i][k] = f.postura() } } }
-        let out = fisica.Grabado { motor: s.motor.clone(), cps: s.cps, cuadros }
+        for f in fijadas { let k = (f.segundo * s.cps + 0.5).to_u64(); for i in 0..hechos.len() { if hechos[i].nombre == f.pieza && k < hechos[i].cuadros.len() { hechos[i].cuadros[k] = f.postura() } } }
         let piso: f64 = 1.0e30
         for x in p.solidos { if x.fijo { piso = motor.least(piso, x.empieza.p.dot(p.gravedad.mul(-1.0)) / motor.most(p.gravedad.len(), 0.001) - x.tamano * MM) } }
-        out.avisos = v.avisos.clone()
-        for i in p.sueltos {
-            let x = p.solidos[i]
-            if fisica.tiembla(v.cuadros[i], s.cps, x.tamano * 0.5) is .Some((t, cuanto)) { out.avisos.push(fisica.Aviso { tipo: "tiembla", pieza: x.nombre.clone(), segundo: t, cuanto }) }
-            let fin = v.cuadros[i][cuadros - 1].mueve.add(x.masa.centro).mul(MM)
+        for i in 0..hechos.len() {
+            let n = hechos[i].cuadros.len()
+            if n == 0 { continue }
+            let x = hechos[i].clone()
+            if fisica.tiembla(x.cuadros, s.cps, x.tamano * 0.5) is .Some((t, cuanto)) { out.avisos.push(fisica.Aviso { tipo: "tiembla", pieza: x.nombre.clone(), segundo: t + x.desde.to_f64() / s.cps, cuanto }) }
+            let fin = x.cuadros[n - 1].mueve.add(x.centro).mul(MM)
             if p.gravedad.len() > 0.0 && fin.dot(p.gravedad.mul(-1.0)) / p.gravedad.len() < piso { out.avisos.push(fisica.Aviso { tipo: "cae", pieza: x.nombre.clone(), segundo: segundos, cuanto: 0.0 }) }
             // Lo que alguien fijó no se corre.
             let fijo: u64 = 0
             for f in s.fijadas { if f.pieza == x.nombre { fijo = std.num.max(fijo, std.f64.floor(f.segundo * s.cps + 0.5).to_u64() + 1) } }
-            if p.gravedad.len() > 0.0 { reposar(mut v.cuadros[i], x.tamano, fijo) }
-            out.poner(fisica.Pista { nombre: x.nombre.clone(), centro: x.masa.centro, cps: s.cps, claves: fisica.adelgazar(v.cuadros[i], x.tamano * 0.5) })
+            if p.gravedad.len() > 0.0 { reposar(mut x.cuadros, x.tamano, fijo) }
+            let claves = fisica.adelgazar(x.cuadros, x.tamano * 0.5, motor.most(fisica.HOLGURA, x.tamano * 0.00002))
+            for k in 0..claves.len() { claves[k].cuadro += x.desde }
+            out.poner(fisica.Pista { nombre: x.nombre.clone(), centro: x.centro, cps: s.cps, claves })
         }
-        for a in v.escucha.encimadas(p.quien) { out.avisos.push(a.clone()) }
-        out.quitados = v.escucha.terminar(p.quien, CONTACTOS)
-        out.contactos = v.escucha.contactos.clone()
-        out.encimado = v.escucha.encimado
-        medida.cuerpos = p.sueltos.len()
-        medida.pasos = v.pasos
+        out.contactos.sort_by(|a: fisica.Contacto, b: fisica.Contacto| -> Ordering { motor.order_key(a.desde).cmp(motor.order_key(b.desde)) })
+        medida.cuerpos = sueltos
+        medida.pasos = pasos
         medida.dt = p.dt
         medida.segundos = (std.perf.now_ns() - t0).to_f64() / 1000000000.0
         out
