@@ -16,7 +16,7 @@ if(MSVC)
   target_compile_options(jolt PRIVATE /O2 /Gy /fp:precise /GR- /EHs-c- /D_HAS_EXCEPTIONS=0 /utf-8)
   target_link_options(jolt PRIVATE /OPT:REF /OPT:ICF /INCREMENTAL:NO)
 else()
-  target_compile_options(jolt PRIVATE -O2 -msse4.2 -ffp-model=precise -ffp-contract=off -fvisibility=hidden -fno-exceptions -fno-rtti)
+  target_compile_options(jolt PRIVATE -O2 -msse4.2 -fno-fast-math -ffp-contract=off -fvisibility=hidden -fno-exceptions -fno-rtti)
   target_link_options(jolt PRIVATE -s)
 endif()
 # `-DPROBAR=ON` agrega el medidor de telas.
