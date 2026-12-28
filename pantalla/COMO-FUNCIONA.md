@@ -90,6 +90,8 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
   muestra en claro dónde se calculó más.
+- Las muestras de cada punto se reparten: cada una cae donde las anteriores dejaron hueco, en la lámpara, el rebote, el borde y la
+  lente. Rinden más si `muestras` es una potencia de 2, como 64 o 128. `--sin reparto` usa números sueltos, para comparar.
 - `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
 - El mismo proyecto da siempre los mismos cuadros.
 - El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
