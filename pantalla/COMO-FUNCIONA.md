@@ -105,7 +105,11 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - En interior no hay estrellas y el entorno no pasa a las lámparas. En exterior hay un solo sol y el cielo también alumbra.
 - `--toma abrir --ambiente espacio` pone los valores de ese ambiente. `--revisar` dice en una frase qué no cuadra y `--arreglar` lo corrige.
 - Para romper una regla a propósito, `--toma abrir --licencia estrellas`, que queda en `licencias`. Las reglas son `fondo`, `sol`,
-  `relleno`, `sombras`, `niebla` y `estrellas`.
+  `relleno`, `sombras`, `niebla`, `estrellas` y `resplandor`.
+
+En un `planeta` las nubes dejan sombra según el sol. El agua refleja la luz y la costa pierde relieve a distancia.
+Para las toberas, `"resplandor":{"fuerza":0.12,"umbral":2,"radio":0.008}` limita el halo al 0.8 % del alto.
+Sin `radio` o con cero se suman todas las capas, salvo en `espacio`, que usa 0.008 y reduce los radios mayores.
 
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
@@ -166,8 +170,9 @@ La segunda guarda las doce capas de cada cuadro.
 
 ## Figuras
 
-Una figura son bolas, cajas y barras que se funden unas con otras como si fueran de barro: un personaje, una planta, una piedra. Va en
-`figuras`, en los datos de `pantalla`, y **nunca se imprime**: no pasa por el motor y el STL y el 3MF salen igual con ella o sin ella.
+Una figura son bolas, rocas, cajas y barras que se funden unas con otras como si fueran de barro. Va en
+`figuras`, en los datos de `pantalla`. Sale en el GLB y su malla se puede guardar aparte con `cosa.malla.to_stl()`.
+El STL y el 3MF del proyecto salen igual con ella o sin ella.
 El ejemplo es `ejemplos/pato.formir`.
 
 ```json
@@ -181,6 +186,7 @@ El ejemplo es `ejemplos/pato.formir`.
 | Parte | Medidas | Dónde va |
 |---|---|---|
 | `bola` | `diametro`, o `ancho`, `fondo` y `alto` si va estirada | `x`, `y`, `z` es su centro |
+| `roca` | como la bola que la envuelve | `{"tipo":"roca","semilla":19,"medidas":{"diametro":6}}` cambia de forma y de cráteres al cambiar `semilla` |
 | `caja` | `ancho`, `fondo`, `alto` y, si se quiere, `radio` para redondearla | se apoya en `z`, como en las piezas |
 | `barra` | `diametro` y, si se quiere, `punta`: el diámetro al final | por sus `puntos`, con las puntas redondas |
 
