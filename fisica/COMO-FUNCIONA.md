@@ -77,6 +77,24 @@ formir-fisica plaza.formir 'tela ondea Bandera sujeta=izquierda viento=9000,1500
   `forma=blando`, un cuerpo de goma (gramos por litro) que conserva su volumen; por ahora no chocan consigo mismos ni entre sí. `propia=no` la deja
   doblarse sin tocarse, más rápido. No va con piezas que se rompen en la misma toma.
 
+## Agua
+
+```
+formir-fisica alberca.formir 'agua cae Agua freno=0.12' --simular --revisar
+formir-fisica mar.formir 'agua llega Mar olas=600 largo=9000 rumbo=20 densidad=1025' --simular
+```
+
+- La pieza hace de alberca, lago o mar: su cara de arriba es la superficie, y su caja, el fondo y las orillas. `sinagua` la quita.
+- Cada cara mojada de un cuerpo recibe el peso del agua que tiene encima. De ahí sale solo que lo ligero flote, tan hundido como pesa, y
+  que lo pesado se vaya al fondo. También lo frena y le estorba al arrancar.
+- Al entrar, el cuerpo sube el nivel lo que ocupa y hace ondas que rebotan en las orillas y mueven a los demás. No entra ni sale agua.
+- `olas` pone las que ya traía, de esa altura en mm. `freno` es qué tan pronto se calma: 0 casi nada y 1 como aceite. `lado` es el tamaño
+  de los cuadritos; más chico da ondas más finas y tarda más.
+- Cada entrada queda como contacto contra `agua`, con su lugar y su fuerza: de ahí toman el sonido y las gotas.
+- La superficie no se enrolla ni salpica: si se para más de 45 grados, `--revisar` avisa que ahí de verdad reventaría. También avisa si
+  nada la toca.
+- Se guarda como una tela, treinta veces por segundo. No va con piezas que se rompen en la misma toma.
+
 ## Polvo y chispas
 
 Salen del registro de contactos y se saben en cualquier instante. `restos choque modo=cine polvo=2 chispas=0` los ajusta sin volver a
