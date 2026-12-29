@@ -691,6 +691,8 @@ SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const 
     b.mUserData = m->ids.size();
     b.mLinearDamping = b.mAngularDamping = 0.0f;
     b.mMaxLinearVelocity = b.mMaxAngularVelocity = 1.0e5f;
+    // Sin esto Jolt deja fijo el giro de una pieza dispareja que vuela libre, y así se inventa o pierde vueltas: 2.3 % en un segundo.
+    b.mApplyGyroscopicForce = kg > 0;
     b.mAllowSleeping = false;
     b.mMotionQuality = vacia ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
     if (kg > 0) {
