@@ -4,7 +4,7 @@
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
 [Blood](https://github.com/anomalyco/blood) 0.0.23 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
-ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se escriben en el archivo del proyecto.
+ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos en la ventana o con `formir --editar`.
 
 ## Qué hace hoy
 
@@ -41,7 +41,9 @@ ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se
 
 | Ratón, dentro de la vista | Qué hace |
 |---|---|
-| Izquierdo o central | Gira |
+| Arrastrar una flecha X, Y o Z | Mueve el paso elegido o la pieza si no se eligió paso |
+| Arrastrar un punto de barra | Mueve ese punto en el plano de los dos ejes más visibles |
+| Izquierdo o central fuera de esos controles | Gira |
 | Derecho, Mayús + izquierdo o Mayús + central | Mueve |
 | Rueda o Ctrl + central | Acerca y aleja |
 | Doble clic | Encuadra la pieza |
@@ -58,10 +60,22 @@ ejemplo, abrir proyectos y cambiar sus medidas. Las piezas y los pasos nuevos se
 | `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
 | `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
 | `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
+| `Esc` | Cancela el arrastre o suelta la selección |
 | `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
 
 Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir.
-Debajo de la lista se agregan cajas, cajas redondeadas y cilindros que unen o quitan, y piezas nuevas. Un agujero para tornillo, un texto,
+Debajo de la lista se agregan piezas, cajas, cajas redondeadas, cilindros, barras redondas o rectangulares y torneados.
+Elige **Unir** o **Quitar** antes de agregar el cuerpo. En Propiedades, pulsa el número del punto o pasa con **<** y **>**.
+**+ Punto** inserta después del elegido y **− Punto** lo borra. Los campos del perfil son radio y altura.
+
+Al arrastrar, la marca y las medidas anticipan el cambio en milímetros. El salto es de 1 mm o de 0.1 mm con Mayús.
+Soltar aplica el cambio y se deshace de una vez. Perder el ratón cancela el cambio. Los acabados se quedan en su sitio.
+
+Un clic junto a una arista muestra las dos caras que separa. **Bisel** y **Redondeo** trabajan esa arista.
+Para cambiar la lista, elige el acabado, pulsa otra arista y usa **Agregar o quitar arista**. También puedes quitar una
+desde la lista del acabado. Lejos del borde se elige la cara. Dos clics en caras o esquinas permiten medir.
+
+Un agujero para tornillo, un texto,
 un redondeo, un bisel o un vaciado van en la cara elegida con un clic; sin cara, el agujero y el texto van arriba. Un paso del que depende otro no
 se borra hasta quitar ese otro. Si hay cambios sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
 
@@ -79,6 +93,20 @@ Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un
 ./salida/formir3d --proyecto ejemplos/caja.formir
 ./salida/formir3d --proyecto ejemplos/etiqueta.formir --paso 3
 ```
+
+Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
+`--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.
+
+## Editar sin ventana
+
+```sh
+./salida/formir --editar soporte.formir "pieza Soporte" "poner caja nombre=base ancho=60 fondo=30 alto=8"
+./salida/formir soporte.formir --aristas
+./salida/formir --editar soporte.formir "poner bisel largo=1 aristas=base.arriba|base.derecha"
+```
+
+Cada llamada guarda todos sus cambios juntos y conserva la versión anterior. Consulta las
+[órdenes y medidas](proyecto/FORMATO.md#editar-sin-ventana) o usa `formir --ayuda`.
 
 ## Cómo funciona
 
