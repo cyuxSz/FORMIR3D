@@ -12,17 +12,17 @@ static void detener(unsigned causa) {
 static bool detenido(void) { return atomic_load(&parada) != 0; }
 #endif
 
-// Pausa con un grado de margen respecto al objetivo de 80 °C.
-#define TIBIA 76
+// Pausa con un grado de margen respecto al tope de 84 °C.
+#define TIBIA 80
 #define TIBIA_MIN 60
-#define TIBIA_MAX 77
-#define FRESCA 75
-#define CALIENTE 79
+#define TIBIA_MAX 81
+#define FRESCA 79
+#define CALIENTE 83
 #define CRITICA 85
 #define PLAZO_US 30000000u
 
 // Descanso en microsegundos entre envíos de duración `us`.
-// NVML da grados enteros. Con 76, 77 y 78 se descansa 1/3, 2/3 y un envío.
+// NVML da grados enteros. Con 80, 81 y 82 se descansa 1/3, 2/3 y un envío.
 // En `CALIENTE` o más se espera o se detiene la toma, no se duerme un tramo.
 uint64_t ft_descanso_calor(uint32_t grados, uint32_t tibia, uint64_t us) {
     if (grados < tibia || grados >= CALIENTE || !grados) return 0;

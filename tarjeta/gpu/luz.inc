@@ -61,8 +61,7 @@ static bool pide_piezas(void) {
 #endif
 }
 
-// Lo más que ocupa el vídeo, y lo que se deja libre para los demás programas.
-#define TOPE_VIDEO UINT64_C(6500000000)
+// Lo que se deja libre para los demás programas. El resto de lo que concede el sistema se puede usar.
 #define MARGEN_VIDEO UINT64_C(512000000)
 #define PISO_VIDEO UINT64_C(1000000000)
 // Sin poder preguntar cuánta queda.
@@ -71,7 +70,7 @@ static uint64_t tope_video(void) {
     uint64_t concedida = 0, libre = 0;
     if (!g_memoria(&concedida, &libre)) return TOPE_PRUDENTE;
     if (concedida < PISO_VIDEO + MARGEN_VIDEO) return PISO_VIDEO;
-    return concedida - MARGEN_VIDEO < TOPE_VIDEO ? concedida - MARGEN_VIDEO : TOPE_VIDEO;
+    return concedida - MARGEN_VIDEO;
 }
 // Incluye las siete listas y hasta otra escena en escrituras pendientes.
 // Direct3D reutiliza una sola subida. Los 2 MiB cubren el redondeo de
