@@ -71,12 +71,31 @@ struct Pliegue {
     std::vector<Vec3> reposo;
     std::vector<uint32_t> cabeza, sigue;
     std::vector<uint8_t> junto;
-    std::vector<uint32_t> cajon, orden, inicio, vista; // para buscar sin pedir memoria cada vez
+    std::vector<uint32_t> cajon, orden, inicio; // para buscar sin pedir memoria cada vez
     std::vector<std::pair<uint32_t, uint32_t>> orillas;
     std::vector<uint32_t> desde, de_cada; // las orillas de cada punto
     std::vector<Vec3> previa; // antes del paso
     std::vector<Vec3> base; // dónde estaba la tela al hacer las dos listas que siguen
     std::vector<std::pair<uint32_t, uint32_t>> contra, cruzan;
+    struct Roce { uint32_t k; float s, w; Float3 n; float d; }; // qué par de las listas, en qué lugar de cada uno, hacia dónde y a qué distancia
+    std::vector<Roce> roces;
+
+    // Reparte `n` cosas entre los hilos, si hay: `f` recibe qué parte es, desde dónde y hasta dónde.
+    static constexpr uint32_t PARTES = 4;
+    template <class F> static void repartir_en(JobSystem *hilos, uint32_t n, const F &f) {
+        if (!hilos || n < 2048) { f(0, 0, n); return; }
+        JobSystem::Barrier *fin = hilos->CreateBarrier();
+        if (!fin) { f(0, 0, n); return; }
+        for (uint32_t k = 0; k < PARTES; k++) fin->AddJob(hilos->CreateJob("tela", Color::sWhite, [&f, k, n] { f(k, uint32_t(uint64_t(n) * k / PARTES), uint32_t(uint64_t(n) * (k + 1) / PARTES)); }));
+        hilos->WaitForJobs(fin);
+        hilos->DestroyBarrier(fin);
+    }
+    // Lo mismo, y pega lo que halló cada parte en el orden en que saldría con un solo hilo.
+    template <class T, class F> static void juntar(JobSystem *hilos, uint32_t n, std::vector<T> &todo, const F &f) {
+        std::vector<T> partes[PARTES];
+        repartir_en(hilos, n, [&](uint32_t k, uint32_t de, uint32_t a) { f(k ? partes[k] : todo, de, a); });
+        for (const auto &p : partes) todo.insert(todo.end(), p.begin(), p.end());
+    }
 
     bool cosido(uint32_t i, uint32_t j) const { return (reposo[i] - reposo[j]).LengthSq() < celda * celda * 1.02f; }
     void coser(const std::vector<std::pair<uint32_t, uint32_t>> &hilos) {
@@ -163,7 +182,7 @@ struct Pliegue {
         for (int k = 0; k < 4; k++) v[q[k]].mVelocity += j * (b[k] * v[q[k]].mInvMass);
     }
     // Anota qué puntos y caras, y qué orillas, podrían encontrarse antes de que la tela se mueva `aire` / 2 por dentro.
-    void buscar(const SoftBodyMotionProperties *t, float aire) {
+    void buscar(const SoftBodyMotionProperties *t, float aire, JobSystem *hilos) {
         const auto &v = t->GetVertices();
         repartir(v);
         marcar(v, aire + celda * 1.3f);
@@ -172,34 +191,36 @@ struct Pliegue {
         contra.clear(), cruzan.clear();
         const Vec3 ancho = Vec3::sReplicate(aire);
         const auto &caras = t->GetFaces();
-        for (uint32_t f = 0; f < caras.size(); f++) {
+        juntar(hilos, uint32_t(caras.size()), contra, [&](auto &van, uint32_t de, uint32_t a_) { for (uint32_t f = de; f < a_; f++) {
             const auto &c = caras[f];
             if (!junto[c.mVertex[0]] && !junto[c.mVertex[1]] && !junto[c.mVertex[2]]) continue;
             const Vec3 a = v[c.mVertex[0]].mPosition, b = v[c.mVertex[1]].mPosition, d = v[c.mVertex[2]].mPosition;
             const Vec3 n = (b - a).Cross(d - a).NormalizedOr(Vec3::sZero());
             cerca(v, Vec3::sMin(a, Vec3::sMin(b, d)) - ancho, Vec3::sMax(a, Vec3::sMax(b, d)) + ancho, [&](uint32_t i) {
-                if (std::abs((v[i].mPosition - a).Dot(n)) < aire && !vecino(i, c)) contra.push_back({i, f});
+                if (std::abs((v[i].mPosition - a).Dot(n)) < aire && !vecino(i, c)) van.push_back({i, f});
             });
-        }
+        } });
         const Vec3 mas = ancho + Vec3::sReplicate(celda * 0.51f);
-        vista.assign(orillas.size(), UINT32_MAX); // la última orilla con que se miró cada una
-        for (uint32_t e = 0; e < orillas.size(); e++) {
+        juntar(hilos, uint32_t(orillas.size()), cruzan, [&](auto &van, uint32_t de, uint32_t a_) {
+        std::vector<uint32_t> vista(orillas.size() - de, UINT32_MAX); // la última orilla con que se miró cada una
+        for (uint32_t e = de; e < a_; e++) {
             const auto [i, j] = orillas[e];
             if (!junto[i] && !junto[j]) continue;
             const Vec3 a = v[i].mPosition, b = v[j].mPosition, lo = Vec3::sMin(a, b) - ancho, hi = Vec3::sMax(a, b) + ancho;
             cerca(v, lo + ancho - mas, hi - ancho + mas, [&](uint32_t k) {
                 for (uint32_t h = desde[k]; h < desde[k + 1]; h++) {
                     const uint32_t o = de_cada[h];
-                    if (o <= e || vista[o] == e) continue;
-                    vista[o] = e;
+                    if (o <= e || vista[o - de] == e) continue;
+                    vista[o - de] = e;
                     const auto [g, l] = orillas[o];
                     const Vec3 c = v[g].mPosition, d = v[l].mPosition;
                     if (Vec3::sLess(Vec3::sMax(c, d), lo).TestAnyXYZTrue() || Vec3::sGreater(Vec3::sMin(c, d), hi).TestAnyXYZTrue()) continue;
                     if (cosido(i, g) || cosido(i, l) || cosido(j, g) || cosido(j, l)) continue;
-                    cruzan.push_back({e, o});
+                    van.push_back({e, o});
                 }
             });
         }
+        });
     }
     bool movida(const Array<SoftBodyVertex> &v, float tope) const {
         if (base.size() != v.size()) return true;
@@ -211,13 +232,16 @@ struct Pliegue {
     }
     // Antes de cada paso: cuida cada punto contra las caras y cada orilla contra las otras. Nunca mueve puntos, porque eso estira los
     // hilos y al regresar la tela estalla.
-    void frenar(SoftBodyMotionProperties *t, float dt) {
+    void frenar(SoftBodyMotionProperties *t, float dt, JobSystem *hilos) {
         auto &v = t->GetVertices();
         const float ve = hueco + std::min(celda * 0.5f, 6.0f * dt), holgura = celda * 0.4f;
-        if (movida(v, holgura * 0.5f)) buscar(t, ve + holgura);
+        if (movida(v, holgura * 0.5f)) buscar(t, ve + holgura, hilos);
         const auto &caras = t->GetFaces();
-        for (uint32_t vez = 0; vez < veces; vez++) {
-            for (const auto &[i, f] : contra) {
+        // Los puntos no se mueven mientras se frena: lo que mide cada encuentro se saca una vez y las vueltas solo tocan velocidades.
+        roces.clear();
+        const auto puntos_y_caras = [&](std::vector<Roce> &van, uint32_t de, uint32_t a_) {
+            for (uint32_t k = de; k < a_; k++) {
+                const auto [i, f] = contra[k];
                 const uint32_t *q = caras[f].mVertex;
                 const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a, p = v[i].mPosition - a;
                 const Vec3 n = ab.Cross(ac);
@@ -225,13 +249,16 @@ struct Pliegue {
                 if (nn < 1.0e-16f || h * h > ve * ve * nn) continue;
                 const float u = p.Cross(ac).Dot(n) / nn, w = ab.Cross(p).Dot(n) / nn;
                 if (u < -0.05f || w < -0.05f || u + w > 1.05f) continue;
-                const uint32_t g[4] = {i, q[0], q[1], q[2]};
-                const float b[4] = {1, u + w - 1, -u, -w}, largo = std::sqrt(nn);
-                apartar(v, g, b, (h < 0 ? -n : n) / largo, std::abs(h) / largo, dt);
+                const float largo = std::sqrt(nn);
+                Roce r{k, u, w, {}, std::abs(h) / largo};
+                ((h < 0 ? -n : n) / largo).StoreFloat3(&r.n);
+                van.push_back(r);
             }
-            for (const auto &[e, o] : cruzan) {
-                const auto [i, j] = orillas[e];
-                const auto [g, l] = orillas[o];
+        };
+        const auto orilla_y_orilla = [&](std::vector<Roce> &van, uint32_t de, uint32_t a_) {
+            for (uint32_t k = de; k < a_; k++) {
+                const auto [i, j] = orillas[cruzan[k].first];
+                const auto [g, l] = orillas[cruzan[k].second];
                 const Vec3 a = v[i].mPosition, x = v[j].mPosition - a, c = v[g].mPosition, y = v[l].mPosition - c, z = a - c;
                 const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
                 if (den < 1.0e-4f * xx * yy) continue;
@@ -240,9 +267,25 @@ struct Pliegue {
                 const Vec3 n = z + x * s - y * w;
                 const float d = n.Length();
                 if (d > ve || d < 1.0e-7f) continue;
-                const uint32_t q[4] = {i, j, g, l};
-                const float b[4] = {1 - s, s, w - 1, -w};
-                apartar(v, q, b, n / d, d, dt);
+                Roce r{k, s, w, {}, d};
+                (n / d).StoreFloat3(&r.n);
+                van.push_back(r);
+            }
+        };
+        juntar(hilos, uint32_t(contra.size()), roces, puntos_y_caras);
+        const size_t de_cara = roces.size();
+        juntar(hilos, uint32_t(cruzan.size()), roces, orilla_y_orilla);
+        for (uint32_t vez = 0; vez < veces; vez++) for (size_t x = 0; x < roces.size(); x++) {
+            const Roce &c = roces[x];
+            if (x < de_cara) {
+                const uint32_t *f = caras[contra[c.k].second].mVertex, q[4] = {contra[c.k].first, f[0], f[1], f[2]};
+                const float b[4] = {1, c.s + c.w - 1, -c.s, -c.w};
+                apartar(v, q, b, Vec3(c.n), c.d, dt);
+            } else {
+                const auto &e = orillas[cruzan[c.k].first], &o = orillas[cruzan[c.k].second];
+                const uint32_t q[4] = {e.first, e.second, o.first, o.second};
+                const float b[4] = {1 - c.s, c.s, c.w - 1, -c.w};
+                apartar(v, q, b, Vec3(c.n), c.d, dt);
             }
         }
     }
@@ -253,7 +296,7 @@ struct Pliegue {
     // Después del paso: si algo alcanzó a cruzar, sus cuatro puntos avanzan juntos desde donde estaban, a la velocidad de todos.
     // En un montón, separar a unos cruza a otros: si en ocho vueltas no se acaba, todos los que se estorban avanzan como un solo grupo,
     // y por dentro ya no pueden cruzarse.
-    void deshacer(SoftBodyMotionProperties *t) const {
+    void deshacer(SoftBodyMotionProperties *t, JobSystem *hilos) const {
         auto &v = t->GetVertices();
         const auto &caras = t->GetFaces();
         const auto junta = [&](const uint32_t *q) {
@@ -277,44 +320,60 @@ struct Pliegue {
             for (int k = 1; k < 4; k++) jefe[manda(q[k])] = manda(q[0]);
         };
         struct Suma { Vec3 va, lleva; float masa; bool fijo; };
+        const auto cruza_cara = [&](uint32_t i, uint32_t f) {
+            const uint32_t *q = caras[f].mVertex;
+            const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a, p = v[i].mPosition - a, n = ab.Cross(ac);
+            const Vec3 z = previa[q[0]], m = (previa[q[1]] - z).Cross(previa[q[2]] - z);
+            const float era = (previa[i] - z).Dot(m), es = p.Dot(n);
+            if (era * es >= 0) return false;
+            const auto dentro = [](Vec3 p, Vec3 ab, Vec3 ac) {
+                const Vec3 n = ab.Cross(ac);
+                const float nn = n.LengthSq(), u = p.Cross(ac).Dot(n), w = ab.Cross(p).Dot(n);
+                return u >= -0.05f * nn && w >= -0.05f * nn && u + w <= 1.05f * nn;
+            };
+            // También cuenta si pasó por la cara y al final del paso ya se había salido de ella: se mira en el momento en que cruza.
+            const float t = era / (era - es);
+            const Vec3 a0 = z + (a - z) * t;
+            if (!dentro(p, ab, ac) && !dentro(previa[i] + (v[i].mPosition - previa[i]) * t - a0, previa[q[1]] + (v[q[1]].mPosition - previa[q[1]]) * t - a0, previa[q[2]] + (v[q[2]].mPosition - previa[q[2]]) * t - a0)) return false;
+            return true;
+        };
+        const auto cruza_orilla = [&](uint32_t e, uint32_t o) {
+            const uint32_t q[4] = {orillas[e].first, orillas[e].second, orillas[o].first, orillas[o].second};
+            const Vec3 a = v[q[0]].mPosition, x = v[q[1]].mPosition - a, c = v[q[2]].mPosition, y = v[q[3]].mPosition - c, z = a - c;
+            const Vec3 a0 = previa[q[0]], c0 = previa[q[2]];
+            const Vec3 x0 = previa[q[1]] - a0, y0 = previa[q[3]] - c0;
+            const float era = (a0 - c0).Dot(x0.Cross(y0)), es = z.Dot(x.Cross(y));
+            if (era * es >= 0) return false;
+            const auto tocan = [](Vec3 x, Vec3 y, Vec3 z) {
+                const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
+                const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
+                return s >= -0.02f * den && s <= 1.02f * den && w >= -0.02f * den && w <= 1.02f * den;
+            };
+            const float t = era / (era - es);
+            if (!tocan(x, y, z) && !tocan(x0 + (x - x0) * t, y0 + (y - y0) * t, (a0 - c0) * (1 - t) + z * t)) return false;
+            return true;
+        };
+        // Casi ningún paso cruza nada: el primer cruce se busca entre todos los hilos y solo de ahí en adelante se arregla en orden.
+        const uint32_t nc = uint32_t(contra.size()), no = uint32_t(cruzan.size());
+        const auto cruza = [&](uint32_t k) { return k < nc ? cruza_cara(contra[k].first, contra[k].second) : cruza_orilla(cruzan[k - nc].first, cruzan[k - nc].second); };
         for (int vez = 0; vez < 40; vez++) {
-            bool hubo = false;
             if (vez == 8) { jefe.resize(v.size()); for (uint32_t i = 0; i < jefe.size(); i++) jefe[i] = i; }
-            for (const auto &[i, f] : contra) {
-                const uint32_t *q = caras[f].mVertex;
-                const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a, p = v[i].mPosition - a, n = ab.Cross(ac);
-                const Vec3 z = previa[q[0]], m = (previa[q[1]] - z).Cross(previa[q[2]] - z);
-                const float era = (previa[i] - z).Dot(m), es = p.Dot(n);
-                if (era * es >= 0) continue;
-                const auto dentro = [](Vec3 p, Vec3 ab, Vec3 ac) {
-                    const Vec3 n = ab.Cross(ac);
-                    const float nn = n.LengthSq(), u = p.Cross(ac).Dot(n), w = ab.Cross(p).Dot(n);
-                    return u >= -0.05f * nn && w >= -0.05f * nn && u + w <= 1.05f * nn;
-                };
-                // También cuenta si pasó por la cara y al final del paso ya se había salido de ella: se mira en el momento en que cruza.
-                const float t = era / (era - es);
-                const Vec3 a0 = z + (a - z) * t;
-                if (!dentro(p, ab, ac) && !dentro(previa[i] + (v[i].mPosition - previa[i]) * t - a0, previa[q[1]] + (v[q[1]].mPosition - previa[q[1]]) * t - a0, previa[q[2]] + (v[q[2]].mPosition - previa[q[2]]) * t - a0)) continue;
-                const uint32_t g[4] = {i, q[0], q[1], q[2]};
-                separa(g), hubo = true;
+            uint32_t halla[PARTES];
+            std::fill(halla, halla + PARTES, nc + no);
+            repartir_en(hilos, nc + no, [&](uint32_t parte, uint32_t de, uint32_t a) { for (uint32_t k = de; k < a; k++) if (cruza(k)) { halla[parte] = k; return; } });
+            const uint32_t primero = *std::min_element(halla, halla + PARTES);
+            if (primero == nc + no) return;
+            for (uint32_t k = primero; k < nc + no; k++) {
+                if (k > primero && !cruza(k)) continue;
+                if (k < nc) {
+                    const uint32_t *c = caras[contra[k].second].mVertex, q[4] = {contra[k].first, c[0], c[1], c[2]};
+                    separa(q);
+                } else {
+                    const auto &x = orillas[cruzan[k - nc].first], &y = orillas[cruzan[k - nc].second];
+                    const uint32_t q[4] = {x.first, x.second, y.first, y.second};
+                    separa(q);
+                }
             }
-            for (const auto &[e, o] : cruzan) {
-                const uint32_t q[4] = {orillas[e].first, orillas[e].second, orillas[o].first, orillas[o].second};
-                const Vec3 a = v[q[0]].mPosition, x = v[q[1]].mPosition - a, c = v[q[2]].mPosition, y = v[q[3]].mPosition - c, z = a - c;
-                const Vec3 a0 = previa[q[0]], c0 = previa[q[2]];
-                const Vec3 x0 = previa[q[1]] - a0, y0 = previa[q[3]] - c0;
-                const float era = (a0 - c0).Dot(x0.Cross(y0)), es = z.Dot(x.Cross(y));
-                if (era * es >= 0) continue;
-                const auto tocan = [](Vec3 x, Vec3 y, Vec3 z) {
-                    const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
-                    const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
-                    return s >= -0.02f * den && s <= 1.02f * den && w >= -0.02f * den && w <= 1.02f * den;
-                };
-                const float t = era / (era - es);
-                if (!tocan(x, y, z) && !tocan(x0 + (x - x0) * t, y0 + (y - y0) * t, (a0 - c0) * (1 - t) + z * t)) continue;
-                separa(q), hubo = true;
-            }
-            if (!hubo) return;
             if (jefe.empty()) continue;
             std::sort(en_grupo.begin(), en_grupo.end());
             en_grupo.erase(std::unique(en_grupo.begin(), en_grupo.end()), en_grupo.end());
@@ -1174,7 +1233,7 @@ SALE int32_t jf_paso(void *h) {
                 x.mVelocity += d * x.mInvMass, y.mVelocity -= d * y.mInvMass;
             }
         }
-        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.frenar(t, m->dt), p.recordar(v);
+        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.frenar(t, m->dt, m->varios.get()), p.recordar(v);
         m->enredar(b, l.GetBody());
         for (size_t i = 0; i < v.size(); i++) b.antes[i] = v[i].mVelocity;
         if (!b.tela) continue;
@@ -1228,7 +1287,7 @@ SALE int32_t jf_paso(void *h) {
         // Los puntos se cuentan desde el centro de la tela, y el centro se movió.
         const Vec3 corre = Vec3(l.GetBody().GetCenterOfMassPosition() - centro[k]);
         for (auto &x : p.previa) x -= corre;
-        p.deshacer(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()));
+        p.deshacer(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()), m->varios.get());
     }
     // Un hilo diez veces más largo ya no es una tela: la cuenta estalló y seguir no sirve.
     for (const auto &b : m->blandos) {
