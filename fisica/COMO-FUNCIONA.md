@@ -93,7 +93,9 @@ formir-fisica mar.formir 'agua llega Mar olas=600 largo=9000 rumbo=20 densidad=1
 - Cada entrada queda como contacto contra `agua`, con su lugar y su fuerza: de ahí toman el sonido y las gotas.
 - La superficie no se enrolla ni salpica: si se para más de 45 grados, `--revisar` avisa que ahí de verdad reventaría. También avisa si
   nada la toca.
-- Se guarda como una tela, treinta veces por segundo. No va con piezas que se rompen en la misma toma.
+- Va con piezas que se rompen: cada trozo flota o se hunde y hace sus ondas. Los trocitos se frenan y se hunden, o flotan, pero no mueven
+  el agua.
+- Se guarda como una tela, treinta veces por segundo.
 
 ## Polvo y chispas
 

@@ -155,10 +155,38 @@ const APENAS: f64 = 0.5
 const BOTA: f64 = 0.3
 const FRENA: f64 = 0.6
 
+/// En qué parte del camino de `q` a `sigue` una bola de radio `r` topa con algo fijo, y hacia dónde mira; más de uno, si no topa.
+priv fn topa(caras: Vec<(motor.V3, motor.V3, motor.V3, motor.V3)>, q: motor.V3, sigue: motor.V3, r: f64) -> (f64, motor.V3) {
+    let antes: f64 = 2.0
+    let cual = motor.v3(0.0, 0.0, 0.0)
+    for (a, b, c, n) in caras {
+        let (d0, d1) = (q.sub(a).dot(n), sigue.sub(a).dot(n))
+        if d0 < 0.0 || d1 >= d0 || d1 >= r { continue }
+        let u = std.f64.clamp((d0 - r) / (d0 - d1), 0.0, 1.0)
+        if u >= antes { continue }
+        let z = q.add(sigue.sub(q).mul(u))
+        if b.sub(a).cross(z.sub(a)).dot(n) < 0.0 || c.sub(b).cross(z.sub(b)).dot(n) < 0.0 || a.sub(c).cross(z.sub(c)).dot(n) < 0.0 { continue }
+        antes = u
+        cual = n
+    }
+    (antes, cual)
+}
+
+/// En qué agua se mete ese lugar, y a qué altura está su superficie en calma. En metros.
+priv fn Plan.moja_en(p: Plan, q: motor.V3) -> Option<(u64, f64)> {
+    for i in 0..p.aguas.len() {
+        let puntos = p.charcos[i].puntos
+        let (lo, hi) = (puntos[0].mul(MM), puntos[puntos.len() - 1].mul(MM))
+        if q.x >= lo.x && q.y >= lo.y && q.x <= hi.x && q.y <= hi.y && q.z <= lo.z && q.z >= p.fondos[i].z * MM { return .Some((i, lo.z)) }
+    }
+    .None
+}
+
 /// Los rebotes de un trocito en lo fijo hasta que se para: bota, rueda y se queda. En mm, contados desde que se soltó.
-priv fn Plan.rebotar(p: Plan, x: Grano, dura: f64) -> Vec<(f64, fisica.Vuelo)> {
+/// Si cae al agua se frena, y de ahí se hunde parejo o se queda flotando.
+priv fn Plan.rebotar(p: Plan, x: Grano, dura: f64, densidad: f64) -> Vec<(f64, fisica.Vuelo)> {
     let out: Vec<(f64, fisica.Vuelo)> = []
-    if p.suelos.len() == 0 { return out }
+    if p.suelos.len() == 0 && p.aguas.len() == 0 { return out }
     // Se apoya más adentro que su punta: así no queda flotando.
     let r = x.tamano * MM * 0.3
     let g = p.gravedad
@@ -179,17 +207,28 @@ priv fn Plan.rebotar(p: Plan, x: Grano, dura: f64) -> Vec<(f64, fisica.Vuelo)> {
     let paso: f64 = 1.0 / 240.0
     while t < dura && out.len() < 8 {
         let sigue = q.add(v.mul(paso)).add(g.mul(paso * paso * 0.5))
-        let antes: f64 = 2.0
-        let cual = motor.v3(0.0, 0.0, 0.0)
-        for (a, b, c, n) in caras {
-            let (d0, d1) = (q.sub(a).dot(n), sigue.sub(a).dot(n))
-            if d0 < 0.0 || d1 >= d0 || d1 >= r { continue }
-            let u = std.f64.clamp((d0 - r) / (d0 - d1), 0.0, 1.0)
-            if u >= antes { continue }
-            let z = q.add(sigue.sub(q).mul(u))
-            if b.sub(a).cross(z.sub(a)).dot(n) < 0.0 || c.sub(b).cross(z.sub(b)).dot(n) < 0.0 || a.sub(c).cross(z.sub(c)).dot(n) < 0.0 { continue }
-            antes = u
-            cual = n
+        let (antes, cual) = topa(caras, q, sigue, r)
+        if antes > 1.0 && p.moja_en(sigue) is .Some((i, arriba)) {
+            let u = if q.z > arriba { (q.z - arriba) / (q.z - sigue.z) } else { 0.0f64 }
+            q = q.add(sigue.sub(q).mul(u))
+            t += paso * u
+            // Lo que pesa contra lo que lo frena: a esa velocidad se hunde, o sube, sin acelerar.
+            let pesa = densidad / p.aguas[i].densidad - 1.0
+            let va = std.f64.sqrt(1.3333333333 * g.len() * x.tamano * MM * std.f64.abs(pesa))
+            let nada = motor.v3(0.0, 0.0, 0.0)
+            let falta = motor.most(dura - t, 0.0)
+            let (baja, llega) = (motor.v3(v.x * 0.25, v.y * 0.25, if pesa > 0.0 { 0.0 - va } else { va }), falta)
+            if pesa > 0.0 {
+                let fin = q.add(baja.mul(falta))
+                let (toca, _) = topa(caras, q, fin, r)
+                if toca <= 1.0 { llega = falta * toca }
+                llega = motor.least(llega, motor.most(q.z - r - p.fondos[i].z * MM, 0.0) / motor.most(va, 0.000001))
+            } else {
+                llega = motor.least(falta, (arriba - q.z) / motor.most(va, 0.000001))
+            }
+            if llega > 0.001 { out.push((t, fisica.Vuelo { v: baja.mul(1.0 / MM), w: w.mul(0.5), cae: nada })) }
+            out.push((t + llega, fisica.Vuelo { v: nada, w: nada, cae: nada }))
+            return out
         }
         if antes > 1.0 { q = sigue; v = v.add(g.mul(paso)); t += paso; continue }
         let h = paso * antes
@@ -215,11 +254,12 @@ priv fn Plan.rebotar(p: Plan, x: Grano, dura: f64) -> Vec<(f64, fisica.Vuelo)> {
 }
 
 /// Un trozo o trocito que la grieta soltará en ese cuadro. `puntos` es su contorno en metros, desde su centro.
-struct Pedazo { cual: u64, masa: fisica.Masa, puntos: Vec<motor.V3> = [], entera: Vec<motor.V3> = [], tamano: f64, grano: bool, cuadro: u64, sale: f64 = 0.0 }
+struct Pedazo { cual: u64, masa: fisica.Masa, puntos: Vec<motor.V3> = [], entera: Vec<motor.V3> = [], malla: fisica.Trozo = fisica.Trozo {}, tamano: f64, grano: bool, cuadro: u64, sale: f64 = 0.0 }
 
 /// Una pieza a medio romper. Lo que la grieta no ha alcanzado sigue siendo un solo cuerpo. `golpe` va en mm, en la pieza quieta.
 struct Grieta {
     pieza: str, quiebre: u64, golpe: motor.V3, normal: motor.V3
+    densidad: f64
     /// Joules por kilo de trocito.
     energia: f64 = 0.0
     quedan: Vec<Pedazo> = []
@@ -250,7 +290,8 @@ fn masa_junta(v: Vec<Pedazo>) -> fisica.Masa {
 
 /// Desprende lo que la grieta ya alcanzó en ese cuadro. Cada pedazo sale como iba en su sitio y el resto sigue junto: no se pierde nada.
 fn soltar(p: Plan, grietas: Vec<Grieta>, ahora: Vec<fisica.Estado>, cuadro: u64, mut out: fisica.Grabado, mut medida: Medida) -> Plan {
-    let q = Plan { con: p.con.clone(), semilla: p.semilla, solidos: [], quien: [], sueltos: [], gravedad: p.gravedad, dt: p.dt, cada: p.cada, cps: p.cps, rapido: p.rapido, crece: p.crece.clone(), suelos: p.suelos.clone() }
+    let q = Plan { con: p.con.clone(), semilla: p.semilla, solidos: [], quien: [], sueltos: [], gravedad: p.gravedad, dt: p.dt, cada: p.cada, cps: p.cps, rapido: p.rapido, crece: p.crece.clone(), suelos: p.suelos.clone(),
+        aguas: p.aguas.clone(), charcos: p.charcos.clone(), fondos: p.fondos.clone() }
     for i in 0..p.solidos.len() {
         let y = p.solidos[i]
         let e = if y.fijo { y.empieza } else { ahora[i] }
@@ -258,6 +299,14 @@ fn soltar(p: Plan, grietas: Vec<Grieta>, ahora: Vec<fisica.Estado>, cuadro: u64,
         for k in 0..grietas.len() { if grietas[k].pieza == y.nombre { cual = .Some(k) } }
         let .Some(k) = cual else {
             if !y.fijo { q.sueltos.push(q.solidos.len()) }
+            for j in 0..p.cascos.len() {
+                if p.cascos[j].quien != i { continue }
+                let c = p.cascos[j].clone()
+                c.quien = q.solidos.len()
+                c.anterior = .Some(j)
+                q.cascos.push(move c)
+                break
+            }
             let z = y.clone_solido()
             z.empieza = e
             q.quien.push(p.quien[i].clone())
@@ -273,6 +322,11 @@ fn soltar(p: Plan, grietas: Vec<Grieta>, ahora: Vec<fisica.Estado>, cuadro: u64,
             if sigue && t.cuadro > cuadro { quedan.push(t.clone()); continue }
             let va = pegado(e, t.masa.centro.sub(y.masa.centro).mul(MM))
             if t.grano { granos.push(Grano { cual: t.cual, masa: t.masa, e: va, sale: t.sale, tamano: t.tamano }); continue }
+            if p.aguas.len() > 0 {
+                let c = Casco { quien: q.solidos.len(), puntos: [], caras: [] }
+                c.sumar(malla_de(t.malla), t.masa.centro)
+                q.cascos.push(move c)
+            }
             q.sueltos.push(q.solidos.len())
             q.quien.push(fisica.Quien { nombre: "${y.nombre}#${t.cual}", materia: p.quien[i].materia.clone(), kg: t.masa.kg, tamano: t.tamano })
             q.solidos.push(Solido { nombre: "${y.nombre}#${t.cual}", partes: [t.puntos.clone()], masa: t.masa, roce: y.roce, rebote: y.rebote, empieza: va, tamano: t.tamano, entera: t.entera.clone() })
@@ -282,7 +336,7 @@ fn soltar(p: Plan, grietas: Vec<Grieta>, ahora: Vec<fisica.Estado>, cuadro: u64,
         esparcir(mut granos, pegado(e, g.golpe.sub(y.masa.centro).mul(MM)).p, g.normal, p.semilla + g.quiebre * 7919 + cuadro, g.energia * kg)
         for x in granos {
             let dura = (std.num.max(out.cuadros, cuadro) - cuadro).to_f64() / p.cps
-            out.quiebres[g.quiebre].anotar(x.cual, x.masa.centro, x.e.v.mul(1.0 / MM), x.e.w, cuadro, p.rebotar(x, dura))
+            out.quiebres[g.quiebre].anotar(x.cual, x.masa.centro, x.e.v.mul(1.0 / MM), x.e.w, cuadro, p.rebotar(x, dura, g.densidad))
             medida.volado.sumar(x.masa, x.e)
             g.kg += x.masa.kg
             g.suma = g.suma.add(x.e.v.mul(x.masa.kg))
@@ -297,6 +351,11 @@ fn soltar(p: Plan, grietas: Vec<Grieta>, ahora: Vec<fisica.Estado>, cuadro: u64,
         if !sigue { continue }
         let masa = masa_junta(quedan)
         let z = Solido { nombre: y.nombre.clone(), masa, fijo: y.fijo, roce: y.roce, rebote: y.rebote, tamano: y.tamano, empieza: pegado(e, masa.centro.sub(y.masa.centro).mul(MM)) }
+        if !y.fijo && p.aguas.len() > 0 {
+            let c = Casco { quien: q.solidos.len(), puntos: [], caras: [] }
+            for t in quedan { c.sumar(malla_de(t.malla), masa.centro) }
+            q.cascos.push(move c)
+        }
         for t in quedan {
             if t.grano { continue }
             let corre = t.masa.centro.sub(masa.centro).mul(MM)
@@ -352,7 +411,7 @@ fn quebrar(p: Plan, ahora: Vec<fisica.Estado>, x: Crujido, s: fisica.Simulacion,
                 let densidad = y.masa.kg / a.malla.volume()
                 let lado = mayor_lado(a.malla)
                 empuje = motor.most(empuje, r.estallido)
-                let g = Grieta { pieza: y.nombre.clone(), quiebre: out.quiebres.len(), golpe, normal: x.normal, aplasta: !y.fijo && r.aplasta > AIRE }
+                let g = Grieta { pieza: y.nombre.clone(), quiebre: out.quiebres.len(), golpe, normal: x.normal, densidad: densidad * 1.0e9, aplasta: !y.fijo && r.aplasta > AIRE }
                 let lejos: f64 = 0.001
                 for n in 0..v.len() {
                     let m = malla_de(v[n])
@@ -360,6 +419,7 @@ fn quebrar(p: Plan, ahora: Vec<fisica.Estado>, x: Crujido, s: fisica.Simulacion,
                     let l = masa.centro.sub(golpe).len()
                     lejos = motor.most(lejos, l)
                     let t = Pedazo { cual: n, masa, tamano: mayor_lado(m), grano: v[n].celda >= r.trozos || masa.kg < y.masa.kg * 0.00001, cuadro: 0, sale: std.f64.clamp(1.0 - l / (lado * motor.most(r.alcance, 0.05)), 0.0, 1.0) }
+                    if p.aguas.len() > 0 { t.malla = v[n].clone() }
                     if !t.grano { nuevos.push(todos.len()); aire.push(if g.aplasta { r.aplasta } else { AIRE }) }
                     todos.push(Solido { nombre: y.nombre.clone(), partes: if t.grano { [] } else { [envoltura(v[n], masa.centro)] }, masa, empieza: pegado(e, masa.centro.sub(y.masa.centro).mul(MM)), tamano: t.tamano })
                     g.quedan.push(move t)

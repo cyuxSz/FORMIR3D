@@ -3,7 +3,16 @@
 namespace simulacion
 
 /// La malla de un cuerpo desde su centro de masa, para saber qué parte se mojó.
-struct Casco { quien: u64, puntos: Vec<motor.V3>, caras: Vec<u32> }
+struct Casco { quien: u64, puntos: Vec<motor.V3>, caras: Vec<u32>, anterior: Option<u64> = .None }
+
+/// Una pieza a medio romper reúne las mallas enteras de lo que sigue junto.
+fn Casco.sumar(mut c: Casco, m: motor.Mesh, centro: motor.V3) {
+    let inicio = c.puntos.len().to_u32()
+    for x in m.pts { c.puntos.push(x.sub(centro).mul(MM)) }
+    let caras: Vec<u32> = []
+    m.triangles(mut caras)
+    for i in caras { c.caras.push(inicio + i) }
+}
 
 struct Estanque {
     nombre: str
@@ -49,6 +58,48 @@ fn Estanque.nuevo(a: fisica.Agua, r: fisica.Rejilla, bajo: motor.V3, g: f64, sem
         alto: std.Vec.filled<f64>(n, 0.0), vx: std.Vec.filled<f64>(n, 0.0), vy: std.Vec.filled<f64>(n, 0.0), ocupa: std.Vec.filled<f64>(n, 0.0), ocupaba: std.Vec.filled<f64>(n, 0.0), mar: agua.mar(clima), ola: std.Vec.filled<f64>(n, 0.0), con_olas: a.olas > 0.0 }
     e.oleaje()
     e
+}
+
+fn Plan.estanques(p: Plan) -> Vec<Estanque> {
+    let aguas: Vec<Estanque> = []
+    for i in 0..p.aguas.len() {
+        let e = Estanque.nuevo(p.aguas[i], p.charcos[i], p.fondos[i], p.gravedad.len(), p.semilla)
+        e.cambiar(p, true)
+        aguas.push(move e)
+    }
+    aguas
+}
+
+/// Los cuerpos que siguen conservan lo mojado. Los nuevos nacen como están, sin golpe de entrada.
+fn Estanque.cambiar(mut e: Estanque, p: Plan, inicio: bool) {
+    let mojado: Vec<f64> = []
+    let calma = e.hi.z + e.sobra() / ((e.hi.x - e.lo.x) * (e.hi.y - e.lo.y))
+    e.cuerpo = 0.0
+    for c in p.cascos {
+        e.cuerpo = motor.most(e.cuerpo, p.solidos[c.quien].tamano * MM)
+        if inicio { mojado.push(0.0); continue }
+        if c.anterior is .Some(i) { mojado.push(e.mojado[i]); continue }
+        let puntos: Vec<motor.V3> = []
+        let d: Vec<f64> = []
+        let moja: f64 = 0.0
+        if e.cortar(c, p.solidos[c.quien].empieza, calma, mut puntos, mut d) {
+            for m in mojadas(c.caras, puntos, d) { for (_, h) in m.medios() { moja -= m.n.z * h / 3.0 } }
+        }
+        mojado.push(if moja > 0.000000001 { moja } else { 0.0 })
+    }
+    e.mojado = move mojado
+    e.cascos = p.cascos.clone()
+}
+
+/// Copia solo lo que puede cambiar en un cuadro, sobre los mismos arreglos.
+fn Estanque.copiar(mut e: Estanque, de: Estanque) {
+    for k in 0..de.alto.len() {
+        e.alto[k] = de.alto[k]; e.vx[k] = de.vx[k]; e.vy[k] = de.vy[k]
+        e.ocupa[k] = de.ocupa[k]; e.ocupaba[k] = de.ocupaba[k]; e.ola[k] = de.ola[k]
+    }
+    for k in 0..de.mojado.len() { e.mojado[k] = de.mojado[k] }
+    e.t = de.t; e.pasos = de.pasos; e.toco = de.toco
+    e.empinada = de.empinada; e.empino = de.empino
 }
 
 /// Las olas que ya traía el agua, en cada punto.
@@ -182,6 +233,19 @@ priv fn Estanque.plano(e: Estanque, cerca: Vec<Cerca>, x: f64, y: f64) -> (f64, 
     (mz + gx * (x - mx) + gy * (y - my), gx, gy)
 }
 
+/// Qué tan abajo del agua en calma está cada punto del casco. Seco, negativo.
+priv fn Estanque.cortar(e: Estanque, c: Casco, s: fisica.Estado, calma: f64, mut p: Vec<motor.V3>, mut d: Vec<f64>) -> bool {
+    let hay = false
+    for x in c.puntos {
+        let w = s.p.add(s.q.gira(x))
+        let y = if e.ola_en(w.x, w.y) is .Some(z) { calma + z - w.z } else { 0.0 - SECO }
+        if y > 0.0 { hay = true }
+        p.push(w)
+        d.push(y)
+    }
+    hay
+}
+
 /// Lo que el agua le hace a cada cuerpo en `dt` segundos. Cambia sus velocidades en `ahora` y dice a quiénes tocó.
 /// Cada cara mojada recibe el peso del agua que tiene encima; sumadas, dan lo que pesa el agua desalojada.
 fn Estanque.empujar(mut e: Estanque, solidos: Vec<Solido>, mut ahora: Vec<fisica.Estado>, dt: f64, segundo: f64, mut contactos: Vec<fisica.Contacto>, quien: Vec<fisica.Quien>) -> Vec<u64> {
@@ -196,16 +260,7 @@ fn Estanque.empujar(mut e: Estanque, solidos: Vec<Solido>, mut ahora: Vec<fisica
         let (f, giro, moja) = (cero, cero, 0.0f64)
         let p: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(e.cascos[c].puntos.len())
         let d: Vec<f64> = std.Vec.with_capacity<f64>(e.cascos[c].puntos.len())
-        let hay = false
-        for x in e.cascos[c].puntos {
-            let w = s.p.add(s.q.gira(x))
-            // Qué tan abajo del agua en calma está; seco, negativo.
-            let y = if e.ola_en(w.x, w.y) is .Some(z) { calma + z - w.z } else { 0.0 - SECO }
-            if y > 0.0 { hay = true }
-            p.push(w)
-            d.push(y)
-        }
-        if !hay { e.mojado[c] = 0.0; continue }
+        if !e.cortar(e.cascos[c], s, calma, mut p, mut d) { e.mojado[c] = 0.0; continue }
         // El lugar que ocupa se cuenta contra el agua en calma, y la onda la siente con el mismo reparto con que la hace.
         // Si se midiera contra el bulto que él mismo levanta, el cuerpo se empujaría solo y nunca se calmaría.
         let (cx, cy, cz, xx, yy, xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
