@@ -46,4 +46,10 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.
 
+## Licencia
+
+Gratis y con el código a la vista. Lo que creas es tuyo y puedes venderlo; el código del motor no se puede copiar a otro
+programa ni redistribuir. Cada parte está explicada en [LICENCIAS.md](LICENCIAS.md), y cómo ayudar en
+[CONTRIBUIR.md](CONTRIBUIR.md).
+
 El código de terceros y sus licencias están en [AVISOS.md](AVISOS.md).
