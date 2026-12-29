@@ -15,7 +15,7 @@ if [ "$1" = revisar ]; then
         pos += RLENGTH
       }
     }
-    /(^|[^[:alnum:]_])(ui|visor)[[:space:]]*\./ || (FILENAME ~ /package\.blood$/ && /"(ui|visor)"/) || tolower($0) ~ /d3d12|direct3d[[:space:]]*12/ {
+    /(^|[^[:alnum:]_])(ui|visor)[[:space:]]*\./ || (FILENAME ~ /package\.blood$/ && /"(ui|visor)"/) || (FILENAME !~ /^tarjeta\// && tolower($0) ~ /d3d12|direct3d[[:space:]]*12/) {
       print FILENAME ":" FNR ": dependencia de la ventana: " $0
       fallo = 1
     }
