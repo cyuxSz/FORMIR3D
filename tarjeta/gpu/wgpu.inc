@@ -1,6 +1,6 @@
 // Lo que pide `luz.inc`, con wgpu: cajas de memoria y pasos de cómputo. Cada paso se espera hasta que acaba.
 typedef struct { void *r; uint64_t bytes; } Caja;
-typedef struct { WGPUShaderModule codigo; WGPUComputePipeline paso; bool mapa; } Paso;
+typedef struct { WGPUShaderModule codigo; WGPUComputePipeline paso; bool mapa; bool azul; } Paso;
 typedef struct { const char *textos[4]; int n; } Codigo;
 #define CODIGO(nombre, ...) ((Codigo){{__VA_ARGS__}, (int)(sizeof((const char *const[]){__VA_ARGS__}) / sizeof(char *))})
 static Tarjeta *G;
@@ -9,8 +9,11 @@ static uint64_t g_baja_bytes;
 static WGPUTexture g_tex;
 static WGPUTextureView g_vista;
 static WGPUSampler g_lee;
+static Caja g_azul_caja;
 
 static void g_cerrar(void) {
+    if (g_azul_caja.r) wgpuBufferRelease((WGPUBuffer)g_azul_caja.r);
+    g_azul_caja.r = NULL; g_azul_caja.bytes = 0;
     if (g_ajustes) wgpuBufferRelease(g_ajustes);
     if (g_baja) wgpuBufferRelease(g_baja);
     if (g_vista) wgpuTextureViewRelease(g_vista);
@@ -66,6 +69,10 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     return true;
 }
 static void g_soltar_paso(Paso *p) { if (p->paso) wgpuComputePipelineRelease(p->paso); if (p->codigo) wgpuShaderModuleRelease(p->codigo); memset(p, 0, sizeof *p); }
+static bool g_azul(const void *datos, uint64_t bytes) {
+    g_soltar(&g_azul_caja);
+    return g_caja(&g_azul_caja, bytes) && g_poner(&g_azul_caja, 0, datos, bytes);
+}
 static bool g_paso(Paso *p, const char *nombre, Codigo c) {
     fallo = false;
     p->codigo = programa(G, c.textos, c.n);
@@ -94,11 +101,12 @@ static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {
 static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
     (void)n;
     fallo = false;
-    WGPUBindGroupEntry e[11]; uint32_t k = 0;
-    for (int i = 0; i < 11; i++) e[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+    WGPUBindGroupEntry e[12]; uint32_t k = 0;
+    for (int i = 0; i < 12; i++) e[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
     for (uint32_t i = 0; i < 8; i++) if (cajas[i]) { e[k].binding = i; e[k].buffer = (WGPUBuffer)cajas[i]->r; e[k].size = WGPU_WHOLE_SIZE; k++; }
     if (p->mapa) { e[k].binding = 3; e[k++].textureView = g_vista; e[k].binding = 4; e[k++].sampler = g_lee; }
     if (ajustes) { wgpuQueueWriteBuffer(G->cola, g_ajustes, 0, ajustes, 192); e[k].binding = 8; e[k].buffer = g_ajustes; e[k].size = WGPU_WHOLE_SIZE; k++; }
+    if (p->azul && g_azul_caja.r) { e[k].binding = 9; e[k].buffer = (WGPUBuffer)g_azul_caja.r; e[k].size = WGPU_WHOLE_SIZE; k++; }
     WGPUBindGroupLayout forma = wgpuComputePipelineGetBindGroupLayout(p->paso, 0);
     WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     gd.layout = forma; gd.entryCount = k; gd.entries = e;

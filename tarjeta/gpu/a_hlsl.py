@@ -14,7 +14,7 @@ float3 elige(float3 f, float3 t, bool c) { return c ? t : f; } uint2 elige(uint2
 float3 elige(float3 f, float3 t, bool3 c) { return float3(c.x ? t.x : f.x, c.y ? t.y : f.y, c.z ? t.z : f.z); }
 cbuffer Cuantos : register(b7) { uint cuantos_hay; }
 """
-FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2), UAV(u6), UAV(u7), CBV(b8), RootConstants(num32BitConstants=1, b7), DescriptorTable(SRV(t3, space=1)), StaticSampler(s4, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT)"'
+FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2), UAV(u6), UAV(u7), CBV(b8), RootConstants(num32BitConstants=1, b7), DescriptorTable(SRV(t3, space=1)), SRV(t9), StaticSampler(s4, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT)"'
 TIPOS = {"f32": "float", "u32": "uint", "bool": "bool", "vec2f": "float2", "vec3f": "float3", "vec4f": "float4", "vec2u": "uint2", "vec3u": "uint3", "vec4u": "uint4"}
 tipo = lambda t: TIPOS.get(t.strip(), t.strip())
 

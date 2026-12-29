@@ -12,6 +12,7 @@ hacer() { # salida programa.hlsl modelo entradas...
   for f in "$@"; do wait; done
   {
     echo "// Generado por tarjeta/gpu/generar.sh. No editar."
+    [ "$salida" = programas.inc ] && echo "#define FORMIR_MUESTREO_GPU 1"
     for f in "$@"; do
       [ -s "$obra/$f" ]
       echo "static const uint8_t dx_$f[] = {"

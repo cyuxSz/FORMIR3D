@@ -41,7 +41,7 @@ static int grados(void) {
 static struct {
     bool abierta; Paso paso; Caja lista[LISTAS], suma; uint64_t por_envio;
     bool pide_unidad;
-    uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira; int ahora_va, tope;
+    uint64_t abrir_us, subir_us, trazar_us, bajar_us, envios, descanso_us, mira, azul_bytes; int ahora_va, tope;
 } L;
 
 void ft_luz_cerrar(void) {
@@ -59,7 +59,8 @@ uint32_t ft_luz_abrir(void) {
     L.abrir_us = 0;
     if (L.abierta) return 1;
     uint64_t t0 = ahora();
-    if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO))) { ft_luz_cerrar(); return 0; }
+    if (!g_abrir() || !g_paso(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, CAMINO)) || !g_azul(AZUL_TABLA, sizeof AZUL_TABLA)) { ft_luz_cerrar(); return 0; }
+    L.paso.azul = true; L.azul_bytes = sizeof AZUL_TABLA;
     const char *modo = getenv("FORMIR_RAYOS");
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
     bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;
@@ -141,6 +142,9 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     if (n != 1 || !L.abierta || !L.suma.bytes) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
+#if defined(_WIN32) && !defined(FORMIR_MUESTREO_GPU)
+    if (a[47] != 0u) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh"); return 0; }
+#endif
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
@@ -189,7 +193,7 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
 }
 // En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso (va dentro de trazar). 7 los grados más altos, 8 cuántas veces se subió la escena completa.
 uint64_t ft_luz_medida(uint32_t cual) {
-    uint64_t bytes = L.suma.bytes;
+    uint64_t bytes = L.suma.bytes + L.azul_bytes;
     for (int i = 0; i < LISTAS; i++) bytes += L.lista[i].bytes;
 #ifdef _WIN32
     uint64_t estructura = R.malla.bytes + R.mundo.bytes;

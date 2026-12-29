@@ -76,6 +76,8 @@ static Tarjeta *abrir(void) {
     wgpuAdapterGetLimits(t->adaptador, &lim);
     WGPULimits quiere = WGPU_LIMITS_INIT;
     quiere.maxStorageBufferBindingSize = lim.maxStorageBufferBindingSize; quiere.maxBufferSize = lim.maxBufferSize;
+    // El programa de luz lee nueve listas y lo de fábrica son ocho.
+    quiere.maxStorageBuffersPerShaderStage = lim.maxStorageBuffersPerShaderStage;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
     dd.requiredLimits = &quiere; dd.uncapturedErrorCallbackInfo.callback = al_error;
     WGPURequestDeviceCallbackInfo cd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
@@ -204,9 +206,11 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
     return cual < 6 ? v[cual] : 0;
 }
 
+#include "azul.inc"
 #include "wgpu.inc"
 #include "luz.inc"
 #elif defined(_WIN32)
+#include "azul.inc"
 #include "d3d12.inc"
 #include "dxr.inc"
 #include "luz.inc"

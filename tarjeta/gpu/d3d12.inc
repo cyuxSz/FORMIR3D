@@ -8,7 +8,7 @@
 
 #define SUELTA(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 typedef struct { void *r; uint64_t bytes; } Caja;
-typedef struct { ID3D12PipelineState *paso; bool mapa; } Paso;
+typedef struct { ID3D12PipelineState *paso; bool mapa; bool azul; } Paso;
 typedef struct { const void *datos; size_t bytes; } Codigo;
 #define CODIGO(nombre, ...) ((Codigo){dx_##nombre, sizeof dx_##nombre})
 
@@ -17,6 +17,7 @@ static struct {
     ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma;
     ID3D12DescriptorHeap *vistas, *copia; // Lugar 0: la imagen de los pasos con `mapa`. Lugar 1: lo que se borra.
     ID3D12Resource *sube, *baja, *tex; uint64_t sube_bytes, baja_bytes;
+    Caja azul;
     HRESULT cierre;
     char nombre[200];
 } G;
@@ -30,6 +31,7 @@ static bool mal(HRESULT hr, const char *que) {
     return true;
 }
 static void g_cerrar(void) {
+    SUELTA(G.azul.r); G.azul.bytes = 0;
     SUELTA(G.sube); SUELTA(G.baja); SUELTA(G.tex); SUELTA(G.vistas); SUELTA(G.copia); SUELTA(G.firma); SUELTA(G.valla);
     SUELTA(G.lista); SUELTA(G.mem); SUELTA(G.cola); SUELTA(G.disp);
     if (G.aviso) CloseHandle(G.aviso);
@@ -134,6 +136,10 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     return true;
 }
 static void g_soltar_paso(Paso *p) { SUELTA(p->paso); }
+static bool g_azul(const void *datos, uint64_t bytes) {
+    g_soltar(&G.azul);
+    return g_caja(&G.azul, bytes) && g_poner(&G.azul, 0, datos, bytes);
+}
 static bool g_paso(Paso *p, const char *nombre, Codigo c) {
     (void)nombre;
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {.pRootSignature = G.firma, .CS = {c.datos, c.bytes}};
@@ -159,7 +165,7 @@ static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {
     ID3D12Device_CreateShaderResourceView(G.disp, G.tex, NULL, v);
     return true;
 }
-// La firma lleva las listas que se leen en 0 a 6, las que se escriben en 7 a 9, los ajustes en 10, cuántos son en 11 y la imagen en 12.
+// La firma lleva las listas que se leen en 0 a 6, las que se escriben en 7 a 9, los ajustes en 10, cuántos son en 11, la imagen en 12 y la tabla azul en 13.
 static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_t n, uint32_t x, uint32_t y) {
     ID3D12GraphicsCommandList *l = G.lista;
     if (ajustes) {
@@ -180,6 +186,9 @@ static bool g_correr(Paso *p, Caja *const cajas[8], const void *ajustes, uint32_
     if (ajustes) ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(l, 10, ID3D12Resource_GetGPUVirtualAddress(G.sube));
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(l, 11, n, 0);
     if (p->mapa) { D3D12_GPU_DESCRIPTOR_HANDLE g; ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(G.vistas, &g); ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 12, g); }
+#ifdef FORMIR_MUESTREO_GPU
+    if (p->azul && G.azul.r) ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 13, ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)G.azul.r));
+#endif
     ID3D12GraphicsCommandList_Dispatch(l, x, y, 1);
     return g_envia();
 }

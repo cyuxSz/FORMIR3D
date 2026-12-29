@@ -9,7 +9,7 @@ struct Ajustes {
   desde: vec3f, alza: f32, frente: vec3f, aspecto: f32, derecha: vec3f, boca: f32, arriba: vec3f, foco: f32,
   ancho: u32, alto: u32, van: u32, cuantas: u32, fila: u32, filas: u32, luces: u32, claros: u32,
   semilla: vec2u, rebotes: u32, sin_mezcla: u32, punto: f32, tope: f32, densidad: f32, n0: f32,
-  horizonte: vec3f, n1: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, n4: f32
+  horizonte: vec3f, n1: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, muestreo: u32
 }
 @group(0) @binding(2) var<storage, read> normales: array<vec4f>;
 @group(0) @binding(3) var<storage, read> pintadas: array<Pintada>;
@@ -18,6 +18,7 @@ struct Ajustes {
 @group(0) @binding(6) var<storage, read> claros: array<Claro>;
 @group(0) @binding(7) var<storage, read_write> suma: array<f32>;
 @group(0) @binding(8) var<uniform> aj: Ajustes;
+@group(0) @binding(9) var<storage, read> azul: array<u32>;
 
 const PI: f32 = 3.141592653589793;
 struct Ejes { a: vec3f, b: vec3f }
@@ -62,8 +63,27 @@ fn densidad_luz(b: Lampara, p: vec3f, d: vec3f) -> f32 {
 }
 fn peso_lampara(de_lampara: f32, de_rebote: f32) -> f32 { if (de_lampara > 0.0) { return de_lampara / (de_lampara + de_rebote / PI); } return 1.0; }
 
-struct Superficie { n: vec3f, nv: f32, v: vec3f, alfa2: f32, difusa: vec3f, sale: f32, f0: vec3f }
+struct Superficie { n: vec3f, nv: f32, v: vec3f, alfa2: f32, difusa: vec3f, sale: f32, f0: vec3f, cota: f32 }
 struct Manda { mate: vec3f, seguido: f32, reflejo: vec3f }
+// Eto y Tokuyoshi (SIGGRAPH Asia 2023), ec. 5 y 8: factor k y razón (nv+t)/(k*nv+t).
+fn factor_acotado(nv: f32, alfa2: f32) -> f32 {
+  if (nv <= 0.0) { return 1.0; }
+  let a2 = min(alfa2, 1.0);
+  let s = 1.0 + sqrt(max(1.0 - nv * nv, 0.0));
+  let s2 = s * s;
+  return (1.0 - a2) * s2 / (s2 + a2 * nv * nv);
+}
+fn cota_acotada(nv: f32, alfa2: f32) -> f32 {
+  let k = factor_acotado(nv, alfa2);
+  let t = sqrt(alfa2 + (1.0 - alfa2) * nv * nv);
+  return (nv + t) / (k * nv + t);
+}
+// Heitz (JCGT 2014), ec. 99: sombra y ocultación correlacionadas en altura para GGX.
+fn smith_g2_correlada(nv: f32, nl: f32, alfa2: f32) -> f32 {
+  let tv = sqrt(alfa2 + (1.0 - alfa2) * nv * nv);
+  let tl = sqrt(alfa2 + (1.0 - alfa2) * nl * nl);
+  return 2.0 * nv * nl / (nl * tv + nv * tl);
+}
 fn manda(s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   let nl = dot(s.n, hacia);
   if (nl <= 0.0) { return Manda(vec3f(0.0), 0.0, vec3f(0.0)); }
@@ -73,12 +93,29 @@ fn manda(s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   // Con el seno se pierden menos cifras que con 1 menos el coseno: importa en lo muy pulido.
   let c = cross(s.n, h); let sen2 = clamp(dot(c, c), 0.0, 1.0);
   let d = s.alfa2 + (1.0 - s.alfa2) * sen2;
-  let visto = s.alfa2 / (d * d) * s.sale / (4.0 * s.nv);
-  return Manda(s.difusa * (1.0 - fresnel) * nl, parte * visto + (1.0 - parte) * nl, fresnel * (visto * smith(nl, s.alfa2)));
+  let ndf = s.alfa2 / (d * d);
+  let visto = ndf * s.sale / (4.0 * s.nv);
+  var pdf_reflejo = visto;
+  if ((aj.muestreo & 1u) != 0u) { pdf_reflejo = visto * s.cota; }
+  var reflejo = fresnel * (visto * smith(nl, s.alfa2));
+  if ((aj.muestreo & 4u) != 0u) { reflejo = fresnel * (ndf * smith_g2_correlada(s.nv, nl, s.alfa2) / (4.0 * s.nv)); }
+  return Manda(s.difusa * (1.0 - fresnel) * nl, parte * pdf_reflejo + (1.0 - parte) * nl, reflejo);
 }
 fn cara_vista(v: vec3f, alfa: f32, p: vec2f) -> vec3f {
   let e = normalize(vec3f(v.xy * alfa, v.z));
   let z = (1.0 - p.x) * (1.0 + e.z) - e.z;
+  let r = sqrt(max(1.0 - z * z, 0.0)); let g = 2.0 * PI * p.y;
+  return normalize(vec3f((r * cos(g) + e.x) * alfa, (r * sin(g) + e.y) * alfa, max(z + e.z, 0.0)));
+}
+fn cara_vista_acotada(v: vec3f, alfa: f32, p: vec2f) -> vec3f {
+  let e = normalize(vec3f(v.xy * alfa, v.z));
+  let a = min(alfa, 1.0);
+  let a2 = a * a;
+  let s = 1.0 + length(v.xy);
+  let s2 = s * s;
+  let k = select(1.0, (1.0 - a2) * s2 / (s2 + a2 * v.z * v.z), v.z > 0.0);
+  let b = k * e.z;
+  let z = (1.0 - p.x) * (1.0 + b) - b;
   let r = sqrt(max(1.0 - z * z, 0.0)); let g = 2.0 * PI * p.y;
   return normalize(vec3f((r * cos(g) + e.x) * alfa, (r * sin(g) + e.y) * alfa, max(z + e.z, 0.0)));
 }
@@ -133,8 +170,16 @@ var<private> pruebas: array<Prueba, 8>;
 var<private> cruzadas: array<Prueba, 8>;
 fn topar(c: vec3f) -> vec3f { let m = max(c.x, max(c.y, c.z)); if (m > aj.tope) { return c * (aj.tope / m); } return c; }
 fn aporta(c: vec3f, b: u32) -> vec3f { if (b == 0u) { return c; } return topar(c); }
+fn par_azul(punto: vec2u, muestra: u32, cual: u32, tabla_par: vec2u) -> vec2f {
+  var m = muestra;
+  if (cual < 8u) {
+    let w = select(tabla_par.y, tabla_par.x, cual < 4u);
+    m = muestra ^ ((w >> ((cual & 3u) * 8u)) & 255u);
+  }
+  return par(punto, m, cual);
+}
 
-fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
+fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32, azul_par: vec2u) -> Camino {
   var o = desde; var d = hacia; var luz = vec3f(0.0);
   var s = Camino(vec3f(0.0), 1.0e6, vec3f(1.0), -hacia);
   var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true; var cuantas_cruza = 0u;
@@ -144,10 +189,10 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     let hay = golpe.id != NADA;
     let lejos = select(1.0e30, golpe.t, hay);
     if (b == 0u && aj.densidad > 0.0) {
-      let largo = min(lejos, 3000.0); let azar = par(h, k, 2u); let va = azar.x * largo; let p = o + d * va;
+      let largo = min(lejos, 3000.0); let azar = par_azul(h, k, 2u, azul_par); let va = azar.x * largo; let p = o + d * va;
       if (n > 0u) {
         let cual = min(u32(azar.y * f32(n)), n - 1u);
-        let x = desde_luz(lamparas[cual], p, par(h, k, 3u));
+        let x = desde_luz(lamparas[cual], p, par_azul(h, k, 3u, azul_par));
         if (brillo(x.tono) > 0.0001 && libre(p, x.mira, x.largo)) {
           let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
           luz += aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
@@ -169,20 +214,22 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     if (brilla && !es_foco) { luz += aporta(select(luce, paso, b == 0u) * c.luz, b); }
     let v = -d; let nv = max(dot(c.n, v), 0.0001); let r = max(0.045, c.t.aspereza); let alfa2 = r * r * r * r;
     let f0 = vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
-    let sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0);
+    let cota = select(1.0, cota_acotada(nv, alfa2), (aj.muestreo & 1u) != 0u);
+    let sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0, cota);
     if (b == 0u) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
     let p = c.p; let toca_par = 4u + b * 5u;
-    let otras = par(h, k, toca_par + 1u); let decide = par(h, k, toca_par + 3u);
+    let otras = par_azul(h, k, toca_par + 1u, azul_par); let decide = par_azul(h, k, toca_par + 3u, azul_par);
     let lado = 1.0 - min(nv, 1.0);
     let borde = f0 + (1.0 - f0) * (lado * lado * lado * lado * lado * (1.0 - r * 0.7));
     let mate = brillo(sup.difusa);
-    let parte = select(clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9), 1.0, mate <= 0.0001);
+    let piso = select(0.12, 0.02, (aj.muestreo & 2u) != 0u);
+    let parte = select(clamp(brillo(borde) / (brillo(borde) + mate), piso, 0.9), 1.0, mate <= 0.0001);
     let mezcla = b < aj.rebotes && aj.sin_mezcla == 0u;
     let primera_otra = select(0u, 1u, b == 0u);
     var total = 0.0;
     for (var i = 0u; i < n; i++) {
       var azar = otras;
-      if (b == 0u && i == 0u) { azar = par(h, k, toca_par); }
+      if (b == 0u && i == 0u) { azar = par_azul(h, k, toca_par, azul_par); }
       let x = desde_luz(lamparas[i], p, azar);
       pruebas[i].peso = 0.0;
       if (dot(c.n, x.mira) <= 0.0 || dot(c.cara, x.mira) <= 0.0 || brillo(x.tono) < 0.00001) { continue; }
@@ -202,12 +249,14 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
       if (cual < n) { let x = pruebas[cual]; if (libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
     }
     if (b == aj.rebotes) { break; }
-    let azar = par(h, k, toca_par + 2u); let e = ejes(c.n);
+    let azar = par_azul(h, k, toca_par + 2u, azul_par); let e = ejes(c.n);
     espejo = decide.y < parte;
     var rumbo: vec3f;
     if (espejo) {
       let ve = vec3f(dot(e.a, v), dot(e.b, v), nv);
-      let cara = cara_vista(ve, r * r, azar); let m = cara * (2.0 * dot(ve, cara)) - ve;
+      var cara: vec3f;
+      if ((aj.muestreo & 1u) != 0u) { cara = cara_vista_acotada(ve, r * r, azar); } else { cara = cara_vista(ve, r * r, azar); }
+      let m = cara * (2.0 * dot(ve, cara)) - ve;
       rumbo = normalize(e.a * m.x + e.b * m.y + c.n * m.z);
     } else { let q = disco(azar); rumbo = normalize(e.a * q.x + e.b * q.y + c.n * sqrt(max(1.0 - azar.x, 0.0))); }
     if (dot(c.n, rumbo) <= 0.0 || dot(c.cara, rumbo) <= 0.0) { break; }
@@ -228,7 +277,7 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32) -> Camino {
     let queda = max(paso.x, max(paso.y, paso.z));
     if (b >= 1u && queda < 0.25) {
       let sigue = max(queda * 4.0, 0.05);
-      if (par(h, k, toca_par + 4u).x > sigue) { break; }
+      if (par_azul(h, k, toca_par + 4u, azul_par).x > sigue) { break; }
       paso /= sigue; luce /= sigue;
       for (var i = 0u; i < cuantas_cruza; i++) { cruzadas[i].tono /= sigue; }
     }
@@ -244,18 +293,27 @@ fn exponer(@builtin(global_invocation_id) id: vec3u) {
   let x = id.x; let fila = id.y + aj.fila;
   if (x >= aj.ancho || fila >= aj.alto || id.y >= aj.filas) { return; }
   let lugar = fila * aj.ancho + x;
-  let h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
+  var h = revolver(por64(vec2u(lugar, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ aj.semilla);
+  var azul_par = vec2u(0u, 0u);
+  if ((aj.muestreo & 8u) != 0u) {
+    // Cada bloque de 64x64, y cada cuadro salvo con el bit 16, corre la tabla distinto: igual que `lugar_azul` en el procesador.
+    let del_cuadro = select(aj.semilla, vec2u(0u, 0u), (aj.muestreo & 16u) != 0u);
+    let corre_azul = revolver(por64(vec2u(x >> 6u, fila >> 6u), vec2u(0x7f4a7c15u, 0x9e3779b9u)) ^ del_cuadro).x;
+    let celda_azul = ((fila + ((corre_azul >> 6u) & 63u)) & 63u) * 64u + ((x + (corre_azul & 63u)) & 63u);
+    h = revolver(por64(vec2u(celda_azul, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)));
+    azul_par = vec2u(azul[celda_azul * 2u], azul[celda_azul * 2u + 1u]);
+  }
   // Se sigue la suma que ya había: así el redondeo no depende de en cuántos envíos se repartan las muestras.
   var va: array<f32, 13>;
   for (var i = 0u; i < 13u; i++) { va[i] = suma[lugar * 13u + i]; }
   for (var k = aj.van; k < aj.van + aj.cuantas; k++) {
-    let corre_borde = par(h, k, 0u);
+    let corre_borde = par_azul(h, k, 0u, azul_par);
     let px = ((f32(x) + 0.5 + borde_de(corre_borde.x) * 0.85) / f32(aj.ancho) * 2.0 - 1.0) * aj.aspecto * aj.alza;
     let py = (1.0 - (f32(fila) + 0.5 + borde_de(corre_borde.y) * 0.85) / f32(aj.alto) * 2.0) * aj.alza;
     var d = aj.frente + aj.derecha * px + aj.arriba * py;
     var o = aj.desde;
-    if (aj.boca > 0.0) { let q = disco(par(h, k, 1u)) * aj.boca; let sale = aj.derecha * q.x + aj.arriba * q.y; o += sale; d -= sale / aj.foco; }
-    let r = camino(o, normalize(d), h, k);
+    if (aj.boca > 0.0) { let q = disco(par_azul(h, k, 1u, azul_par)) * aj.boca; let sale = aj.derecha * q.x + aj.arriba * q.y; o += sale; d -= sale / aj.foco; }
+    let r = camino(o, normalize(d), h, k, azul_par);
     let bien = brillo(r.luz);
     // Un infinito o algo que no es número no se suma, como en el procesador.
     if ((bitcast<u32>(bien) & 0x7fffffffu) >= 0x7149f2cau) { continue; }
