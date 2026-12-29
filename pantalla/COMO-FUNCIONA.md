@@ -132,6 +132,8 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   brilla igual de lejos que de cerca. Viene apagado. `puntos` va de 2 a 32; con más, menos grano y más tiempo. Se compara con
   `--sin relieve_lejos`, se ve solo con la capa `relieve_lejos` y en la tarjeta sirve con todo menos los planetas.
 - `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
+- Con el obturador abierto, `"estelas": 1` reparte el tiempo por muestra. Se apaga con `--sin estelas` o guardando 0.
+  [Cómo activarlo y medir las rayas, la memoria y los árboles](ESTELAS.md).
 - El mismo proyecto da siempre los mismos cuadros.
 - Las vetas, las manchas y el contorno de los ladrillos salen de números de 32 bits, que cuestan menos. Un proyecto hecho antes conserva
   sus vetas con `"dibujo": "antes"` en el módulo `pantalla`, para todas sus tomas: `formir hacer mi.formir "dibujo antes"`, igual por MCP.
