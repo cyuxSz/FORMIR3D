@@ -838,7 +838,9 @@ SALE int32_t jf_miga(void *h, const double *puntos, uint32_t n, const double *es
     auto *m = static_cast<Mundo *>(h);
     Array<Vec3> v;
     for (uint32_t i = 0; i < n; i++) v.push_back(Vec3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])));
-    ConvexHullShapeSettings s(v, 0.0f);
+    // Con cantos vivos, dos caras que apenas se tocan no dicen de qué lado están, y a veces Jolt saca un trocito quieto por debajo del piso.
+    // Un canto redondo del 2 % de lo que mide lo evita.
+    ConvexHullShapeSettings s(v, float(mide) * 0.02f);
     s.mHullTolerance = std::max(1.0e-6f, float(mide) * 0.001f);
     const auto r = s.Create();
     ShapeRefC forma = r.HasError() ? ShapeRefC(new SphereShape(std::max(float(mide) * 0.3f, 1.0e-5f))) : ShapeRefC(r.Get());
