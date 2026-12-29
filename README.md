@@ -108,7 +108,7 @@ Con un proyecto abierto, el panel derecho tiene tres pestañas:
 |---|---|
 | Pieza | Medidas del paso elegido, girar, escalar, alinear, duplicar, agrupar, material, color, «Ver colores» y medir |
 | Imagen | La toma, su cámara y sus luces, su ambiente (espacio, interior o exterior), cada efecto con su interruptor y sus ajustes, y el render |
-| Módulos | Instalar, encender, apagar y quitar lo que va aparte. Descargar de internet está apagado |
+| Módulos | Instalar, encender, apagar y quitar lo que va aparte. La descarga de internet viene apagada; encendida, baja solo lo que pides y lo comprueba antes de instalar |
 
 Pulsa **Terreno** para editar el primer terreno activo o crear **Prado** si no hay ninguno. Elige el terreno a la
 izquierda y el pincel, la capa, el radio y la fuerza a la derecha. Arrastra con el botón izquierdo para **Subir**,

@@ -122,6 +122,67 @@ priv fn abrir(datos: Vec<u8>, corto: str) -> Vec<(str, Vec<u8>)> fails { Falla }
     out
 }
 
+/// El `curl` del sistema, solo por HTTPS y sin pasar de lo que dice la lista.
+priv fn curl(q: Paquete, parcial: str) -> std.sys.Command {
+    let c = std.sys.command(if std.os.target() is .Windows { "C:/Windows/System32/curl.exe" } else { "/usr/bin/curl" })
+    // Sin -q leería la configuración de quien lo usa.
+    c.args = ["-q", "--proto", "=https", "--proto-redir", "=https", "--location", "--max-redirs", "5", "--fail", "--silent", "--show-error", "--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "30", "--max-filesize", "${q.bytes}", "--output", parcial.clone(), q.url.clone()]
+    c
+}
+
+/// Si el paquete no está en la carpeta y la lista dice de dónde bajarlo.
+pub fn se_baja(fuente: str, m: Modulo, para: str) -> bool needs { std.sys.Fs } {
+    let .Some(q) = m.paquete(para) else { return false }
+    q.url.len > 0 && !(try { std.sys.Fs.exists("$fuente/${q.archivo}")? } catch { _ => false })
+}
+
+/// Revisa lo descargado. La huella viene con la app y no con la descarga: lo que llegue distinto se borra.
+pub fn recibir(fuente: str, m: Modulo, para: str) needs { std.sys.Fs } fails { Falla } {
+    let .Some(q) = m.paquete(para) else { return }
+    let destino = "$fuente/${q.archivo}"
+    let parcial = "$destino.parcial"
+    let datos = traer(parcial, PAQUETE_MAX)?
+    if datos.len() != q.bytes || std.enc.hex_32(std.crypto.sha256(datos.view_of())) != std.text.ascii_lower_str(q.sha256) {
+        let _ = try std.sys.Fs.remove(parcial)
+        fail Falla { por: "lo que se descargó de «${m.nombre}» no es lo que dice la lista: se borró y no se instaló" }
+    }
+    try { std.sys.Fs.rename(parcial, destino)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$destino: ${que_paso(kind)}" } }
+}
+
+/// Trae el paquete de internet si no está en la carpeta y espera. Dice si lo descargó.
+pub fn bajar(fuente: str, m: Modulo, para: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { Falla } {
+    if !se_baja(fuente, m, para) { return false }
+    let .Some(q) = m.paquete(para) else { return false }
+    let parcial = "$fuente/${q.archivo}.parcial"
+    let c = curl(q, parcial)
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let bien = try { std.sys.Process.run_status(c)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => fail Falla { por: "no se pudo abrir curl para descargar; baja ${q.archivo} a mano y ponlo en $fuente" } }
+    if !bien { let _ = try std.sys.Fs.remove(parcial); fail Falla { por: "no se pudo descargar «${m.nombre}»; revisa tu conexión y repite la orden" } }
+    recibir(fuente, m, para)?
+    true
+}
+
+/// Empieza a bajarlo sin esperar, para que una ventana siga respondiendo. Luego se mira con `llegado` y se revisa con `recibir`.
+pub fn empezar(fuente: str, m: Modulo, para: str) needs { std.sys.Fs, std.sys.Process } fails { Falla } {
+    let .Some(q) = m.paquete(para) else { fail Falla { por: "«${m.nombre}» no tiene paquete para este sistema" } }
+    let parcial = "$fuente/${q.archivo}.parcial"
+    let _ = try std.sys.Fs.remove(parcial)
+    try {
+        let hijo = std.sys.spawn_io(curl(q, parcial), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        match move hijo.detach() {
+            .Ok(_) => {}
+            .Err(e) => { let std.sys.IoDetachError { child, error } = move e; let _ = try std.sys.IoChild.close_exit(move child); fail error }
+        }
+    } catch { std.sys.IoError { .. } => fail Falla { por: "no se pudo abrir curl para descargar; baja ${q.archivo} a mano y ponlo en $fuente" } }
+}
+
+/// Cuántos bytes van y cuántos son.
+pub fn llegado(fuente: str, m: Modulo, para: str) -> (u64, u64) needs { std.sys.Fs } {
+    let .Some(q) = m.paquete(para) else { return (0, 0) }
+    (try { std.sys.Fs.stat("$fuente/${q.archivo}.parcial")?.len } catch { _ => 0u64 }, q.bytes)
+}
+
 /// Comprueba el paquete antes de escribir y cambia la versión anterior de una sola vez: si algo falla, queda la que había.
 pub fn instalar(carpeta: str, fuente: str, m: Modulo, para: str) -> Puesto needs { std.sys.Fs } fails { Falla } {
     revisar_nombre(m.nombre)?
