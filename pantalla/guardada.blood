@@ -1,0 +1,137 @@
+/// Luz que llega del segundo rebote en adelante, antes de teñirla en el primero.
+namespace pantalla
+
+const RUMBOS_LUZ: u64 = 64
+const NEGRO_LUZ: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+@derive(Copy)
+struct RedLuz { inicio: u64 = 0, lado: u64 = 0 }
+
+@derive(Copy)
+struct CeldaLuz {
+    punto: motor.V3, normal: motor.V3
+    luz: motor.V3 = NEGRO_LUZ, alcance: f64 = 0.0
+    semilla: u64
+}
+
+struct Guardada { redes: Vec<RedLuz> = [], celdas: Vec<CeldaLuz> = [] }
+
+/// Se pliega un cuadrado de n por n sobre el triángulo. Cada mitad de una casilla
+/// cortada en diagonal tiene su propio centro, incluso dentro de la misma pieza.
+fn RedLuz.indice(red: RedLuz, b: f64, c: f64) -> u64 {
+    let n = red.lado
+    let u = b * n.to_f64()
+    let v = c * n.to_f64()
+    let x = std.num.min(u.to_u64(), n - 1)
+    let y = std.num.min(v.to_u64(), n - 1 - x)
+    let i = y * n + x
+    if x + y + 1 < n && u + v > (x + y + 1).to_f64() { return red.inicio + n * n - 1 - i }
+    red.inicio + i
+}
+
+fn centro_luz(i: u64, n: u64) -> (f64, f64) {
+    let u = ((i % n).to_f64() + 1.0 / 3.0) / n.to_f64()
+    let v = ((i / n).to_f64() + 1.0 / 3.0) / n.to_f64()
+    if u + v > 1.0 { (1.0 - u, 1.0 - v) } else { (u, v) }
+}
+
+/// Área en reposo para que girar una pieza no cambie el reparto por redondeo.
+priv fn Plato.area_luz(s: Plato, tri: u64) -> f64 {
+    if s.efectos.vuela(s.pieza[tri].to_u64()) { return 0.0 }
+    let t = s.pintadas[s.tinta[tri].to_u64()]
+    if t.lustre > 0 || t.materia.clase == .Planeta || t.base.metal > 0.0 || t.base.aspereza < 0.6 || brillo(t.luz) > 0.0 { return 0.0 }
+    let a = amplio(s.puntos[s.solido.corners[tri * 3].p.to_u64()])
+    let b = amplio(s.puntos[s.solido.corners[tri * 3 + 1].p.to_u64()])
+    let c = amplio(s.puntos[s.solido.corners[tri * 3 + 2].p.to_u64()])
+    b.sub(a).cross(c.sub(a)).len()
+}
+
+priv fn CeldaLuz.medir(mut celda: CeldaLuz, s: Plato, mut mesa: Mesa) {
+    let (x, y) = ejes(celda.normal)
+    let vacia = Guardada {}
+    let partes: Vec<motor.V3> = []
+    let suma = NEGRO_LUZ
+    let cuadrados: f64 = 0.0
+    let inversas: f64 = 0.0
+    for k in 0..RUMBOS_LUZ {
+        let r = Reparto { punto: celda.semilla, muestra: k.to_u32(), suelto: s.suelto }
+        let (u, v) = r.par(HEMISFERIO_LUZ)
+        let (a, b) = disco(u, v)
+        let d = x.mul(a).add(y.mul(b)).add(celda.normal.mul(std.f64.sqrt(1.0 - u))).unit()
+        let camino = s.camino(celda.punto, d, r, mut mesa, mut partes, vacia, 2)
+        if !std.f64.is_finite(camino.luz.dot(camino.luz)) || !(camino.lejos > 0.0) { return }
+        suma = suma.add(camino.luz)
+        cuadrados += camino.luz.dot(camino.luz)
+        inversas += 1.0 / camino.lejos
+    }
+    let n = RUMBOS_LUZ.to_f64()
+    let media = suma.mul(1.0 / n)
+    // Si dominan unos pocos caminos, repartirlos pintaría una mancha de su color.
+    let error2 = (cuadrados / n - media.dot(media)) / (n - 1.0)
+    if !(media.dot(media) > 0.0) || error2 > 0.04 * media.dot(media) { return }
+    celda.luz = media
+    // La media armónica acorta el alcance junto a esquinas y objetos cercanos.
+    celda.alcance = 0.25 * n / inversas
+}
+
+fn Plato.guardar_luz(s: Plato, ancho: u64, alto: u64, cada: u64) -> Guardada needs { std.tasks.Tasks } {
+    let tabla = Guardada {}
+    if s.imagen.guardada == 0 || s.imagen.rebotes < 2 || s.efectos.medios.len() > 0 { return tabla }
+    // El mismo presupuesto en todas las franjas, incluida la última. A lo sumo
+    // una trayectoria auxiliar por dieciséis de cámara en una franja completa.
+    let limite = std.num.min(4096u64, ancho * std.num.min(alto, FILAS_VIDEO) * cada / (16 * RUMBOS_LUZ))
+    if limite == 0 { return tabla }
+    let total: f64 = 0.0
+    for tri in 0..s.tinta.len() { total += s.area_luz(tri) }
+    if !(total > 0.0) { return tabla }
+    for tri in 0..s.tinta.len() {
+        let n = std.f64.sqrt(s.area_luz(tri) * limite.to_f64() / total).to_u64()
+        tabla.redes.push(RedLuz { inicio: tabla.celdas.len(), lado: n })
+        if n == 0 { continue }
+        let (a, b, c) = s.solido.triangle(tri)
+        let p = amplio(a)
+        let ab = amplio(b).sub(p)
+        let ac = amplio(c).sub(p)
+        let normal = ab.cross(ac).unit()
+        for i in 0..n * n {
+            let (u, v) = centro_luz(i, n)
+            let punto = p.add(ab.mul(u)).add(ac.mul(v))
+            tabla.celdas.push(CeldaLuz { punto, normal, semilla: revolver(revolver(tri) ^ i) })
+        }
+    }
+    if tabla.celdas.len() == 0 { return Guardada {} }
+    std.tasks.par_for_chunks_mut<CeldaLuz>(mut tabla.celdas.view_of_mut(), 8, |_: u64, mut lote: [CeldaLuz]| -> () {
+        let mesa = s.mesa()
+        for i in 0..lote.len() { lote[i].medir(s, mut mesa) }
+    })
+    tabla
+}
+
+/// Incluso un mismo triángulo del piso puede continuar detrás de un tabique.
+fn Plato.visible_luz(s: Plato, p: motor.V3, q: motor.V3, normal: motor.V3, mut paso: trazo.arbol.Paso) -> bool {
+    let delta = q.sub(p)
+    let largo = delta.len()
+    if largo == 0.0 { return true }
+    // El árbol solo ve el frente. Una lámina de una cara también debe tapar desde atrás.
+    let alza = normal.mul(2.0 * std.f64.max(margen(p), margen(q)))
+    let d = delta.mul(1.0 / largo)
+    let ida = trazo.arbol.Rayo { o: trazo.dibujo.narrow(p.add(alza)), d: trazo.dibujo.narrow(d), near: 0.0f32, far: largo.to_f32() }
+    if s.arbol.tapa(ida, s.luces.len(), mut paso) { return false }
+    let vuelta = trazo.arbol.Rayo { o: trazo.dibujo.narrow(q.add(alza)), d: trazo.dibujo.narrow(d.mul(-1.0)), near: 0.0f32, far: largo.to_f32() }
+    !s.arbol.tapa(vuelta, s.luces.len(), mut paso)
+}
+
+fn Guardada.leer(t: Guardada, s: Plato, tri: u64, c: Choque, lejos: f64, r: Reparto, mut paso: trazo.arbol.Paso) -> Option<motor.V3> {
+    let red = t.redes[tri]
+    if red.lado == 0 { return .None }
+    let celda = t.celdas[red.indice(c.wb, c.wc)]
+    if celda.alcance <= 0.0 || c.n.dot(celda.normal) < 0.9999 { return .None }
+    let distancia = c.p.sub(celda.punto).len()
+    let radio = std.f64.min(celda.alcance, lejos * 0.25)
+    if distancia >= radio { return .None }
+    // Se vuelve al trazado completo gradualmente al acercarse al límite.
+    let (u, _) = r.par(ALCANCE_LUZ)
+    if 2.0 * distancia > (1.0 + u) * radio { return .None }
+    if !s.visible_luz(c.p, celda.punto, celda.normal, mut paso) { return .None }
+    .Some(celda.luz)
+}

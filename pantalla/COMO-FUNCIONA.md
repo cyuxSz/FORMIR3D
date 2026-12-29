@@ -273,6 +273,37 @@ El `bisel` de la parte recorre las dos caras y los huecos. En lugar de las orill
 `radio` exterior, radios de `raiz` y `agujero`, y `rayos` (0 para disco). La raíz y los anchos `ancho_rayo`, `ancho_aro` y
 `ancho_cubo` se calculan si faltan. `formir-pantalla proyecto.formir perfiles.3mf` o `perfiles.stl` guarda solo las partes con perfil.
 
+### Luz indirecta guardada (experimental)
+
+`"guardada": 1` en `pantalla.imagen.TOMA` activa la caché en el procesador. El valor de fábrica es 0.
+Se controla con `formir hacer mi.formir "efecto sala guardada encender"` y con `apagar`.
+Por MCP, la herramienta `hacer` recibe `{"ordenes":["efecto sala guardada encender"]}`.
+`--sin guardada` la omite al filmar. `--revisar` avisa del paso al procesador y si faltan rebotes.
+La tarjeta está pendiente. Este cambio no requiere regenerar shaders.
+
+Con dos o más rebotes, tras una primera dispersión mate se puede sustituir la continuación difusa
+por una media de 64 caminos. La directa y el reflejo se calculan en el punto del golpe.
+Los centros y las semillas se fijan al triángulo. Cada instante del obturador vuelve a medir la luz.
+Se usan hasta 4096 centros y un índice por triángulo. Las franjas de vídeo repiten la preparación.
+No se reutiliza luz en medios volumétricos, en metales, en brillos especiales ni en ángulos rasantes.
+Si cambia la normal, la estimación varía demasiado, el centro queda lejos o algo tapa el segmento
+hasta él, se sigue trazando. La media local y el Fresnel difuso aproximado pueden sesgar la luz.
+
+Desde la raíz, con NumPy y Pillow instalados, se mide con
+`python pantalla/medir_guardada.py salida/formir-pantalla`. Se puede añadir
+`--anterior ruta/al/ejecutable/anterior` para cotejar los píxeles con la caché apagada.
+El guion usa copias temporales y compara una sala quieta, un tabique de 1 mm con cámara y luz
+en movimiento y la pieza de `tarjeta/medir.formir`. En cada toma filma cuatro cuadros a 160×96
+(`--tamano` cambia ambos modos y la referencia). Conserva los efectos y mide el tiempo completo
+de tres ejecuciones alternadas por modo a 64, 128 y 256 muestras.
+
+La referencia común usa 2048 muestras, otra semilla y la caché apagada. Se mide el error cuadrático
+medio con raíz (RMSE) de los RGB finales entre 0 y 1, de sus cambios entre cuadros y de los promedios
+en bloques de 8×8 para detectar manchas. El cambio se compara con el de la referencia para descontar
+el movimiento real. Se interpola en escala logarítmica al tiempo mediano de 128 muestras sin caché,
+sin extrapolar. Los porcentajes positivos son mejoras. Dejar fuera hasta que el error de imagen
+baje al menos un 3 % en una toma y ninguna de las tres medidas empeore más del 1 % en ninguna toma.
+
 ## Piezas que se mueven
 
 Para saber qué toca un rayo, las piezas quietas comparten un árbol de cajas y cada una que se mueve lleva el suyo. Entre un cuadro y
