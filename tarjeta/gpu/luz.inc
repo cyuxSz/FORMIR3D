@@ -21,6 +21,10 @@ static struct {
     uint64_t cuentas[8], con_ser;
     // Las variantes del programa sencillo se crean una vez y solo si hacen falta: general, sin niebla, sin relieve y lisa.
     Paso especiales[4][2];
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+    Paso parejas[3][2];
+    bool pide_pareja;
+#endif
     // `reserva_vecinos`: lo que ocupan las copias de otros cuadros del vídeo. `vecinos`: cuántas se permiten (FORMIR_VECINOS).
     uint64_t reserva_video, reserva_vecinos, pico_video, subidos[LISTAS];
     uint32_t vecinos;
@@ -107,6 +111,9 @@ void ft_luz_cerrar(void) {
     for (int i = 0; i < LISTAS; i++) g_soltar(&L.lista[i]);
     g_soltar(&L.suma);
     for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) g_soltar_paso(&L.especiales[i][j]);
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) g_soltar_paso(&L.parejas[i][j]);
+#endif
     g_soltar_paso(&L.paso);
     g_soltar_paso(&L.completo);
     g_soltar_paso(&L.rapida);
@@ -395,7 +402,25 @@ uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 
 // Las estrellas y la nebulosa no dependen de una pieza: las piden los ajustes de cada cuadro.
 static bool va_completo(void) { return L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+static Paso *paso_pareja(bool unidad) {
+    unsigned tipo = L.pide_rapida ? 2 : va_completo() ? 1 : 0;
+    Paso *p = &L.parejas[tipo][unidad];
+    if (!p->paso) {
+        const Codigo codigos[3][2] = {
+            {CODIGO(pareja_exponer), CODIGO(pareja_exponer_tarjeta)},
+            {CODIGO(pareja_exponer_completo), CODIGO(pareja_exponer_tarjeta_completo)},
+            {CODIGO(pareja_exponer_rapida), CODIGO(pareja_exponer_tarjeta_rapida)}
+        };
+        if (!paso_luz(p, unidad ? "exponer_tarjeta" : "exponer", codigos[tipo][unidad])) return NULL;
+    }
+    return p;
+}
+#endif
 static Paso *paso_a_mano(void) {
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+    if (L.pide_pareja) return paso_pareja(false);
+#endif
     if (L.pide_rapida) {
         if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CIELO, PLANETA, caminos[10]))) return NULL;
         return &L.rapida;
@@ -406,6 +431,9 @@ static Paso *paso_a_mano(void) {
 }
 #ifdef _WIN32
 static Paso *con_unidad(void) {
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+    if (L.pide_pareja) return paso_pareja(true);
+#endif
     if (L.pide_rapida) {
         if (!R.rapida.paso && !paso_luz(&R.rapida, "exponer_tarjeta", CODIGO(exponer_tarjeta_rapida))) return NULL;
         return &R.rapida;
@@ -420,10 +448,15 @@ static Paso *con_unidad(void) {
 static bool falta_arbol(void) { return L.directa || (L.sin_arbol && !L.lista[0].r); }
 #endif
 // FORMIR_BREVE, SOMBRAS, CONTAR, ESCENA y SER salen del programa sencillo y suman 13 números por punto.
-// Con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales.
+// Con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales, 6 las parejas.
 static Paso *variante(Paso *base, Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
     cajas[4] = &L.lista[4];
     L.escena = 0;
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+    // Las variantes y SER se generan sin parejas: con ellas se usa su propio programa.
+    if (L.pide_pareja) { if (L.apartada != 4) L.apartada = 6; return base; }
+    if (L.apartada == 6) L.apartada = 0;
+#endif
     if (!L.breve && !L.contar && !L.especializar && (!L.pide_ser || L.apartada == 4)) return base;
     L.apartada = video ? 2 : L.pide_rapida ? 5 : va_completo() ? 1 : 0;
     if (L.apartada) return base;
@@ -454,13 +487,19 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
 #if defined(_WIN32) && !defined(FORMIR_MUESTREO_GPU)
     if ((a[27] >> 8) != 0u) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh"); return 0; }
 #endif
+#if defined(_WIN32) && (!defined(FORMIR_PAREJA_GPU) || !defined(FORMIR_PAREJA_DXR))
+    if (a[27] & (192u << 8)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
+#endif
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // `sin_mezcla` lleva en el bit 0 los reflejos sin mezcla, en 1 y 2 el modo de vídeo, en 3 a 5 los interruptores de los materiales y en 8 a 12 los del muestreo.
+    // `sin_mezcla` lleva en el bit 0 los reflejos sin mezcla, en 1 y 2 el modo de vídeo, en 3 a 5 los interruptores de los materiales y en 8 a 12 y 14 a 15 los del muestreo.
     L.pide_rapida = (a[27] & 16u) != 0;
-    a[27] = (a[27] & (1u | 31u << 8)) | (video << 1);
+#if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
+    L.pide_pareja = (a[27] & (192u << 8)) != 0;
+#endif
+    a[27] = (a[27] & (1u | (31u | 192u) << 8)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32

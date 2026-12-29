@@ -576,6 +576,36 @@ var<private> cruzadas: array<Prueba, 8>;
 TEXTO(
 fn topar(c: vec3f) -> vec3f { let m = max(c.x, max(c.y, c.z)); if (m > aj.tope) { return c * (aj.tope / m); } return c; }
 fn aporta(c: vec3f, b: u32) -> vec3f { if (b == 0u) { return c; } return topar(c); }
+)
+#ifndef SIN_PAREJAS
+TEXTO(
+// Misma permutación que pareja en trazador.blood. Las pruebas tapadas también cuentan.
+fn pareja(q: vec2f) -> vec2f {
+  return vec2f(select(1.0 - q.x, 0.0, q.x == 0.0), select(q.y - 0.5, q.y + 0.5, q.y < 0.5));
+}
+fn otra_luz(l: Lampara, p: vec3f, cara: vec3f, sup: Superficie, paso: vec3f, azar: vec2f) -> vec3f {
+  let x = desde_luz(l, p, pareja(azar));
+  if (dot(sup.n, x.mira) <= 0.0 || dot(cara, x.mira) <= 0.0 || brillo(x.tono) <= 0.0 || !libre(p, x.mira, x.largo)) { return vec3f(0.0); }
+  let sale = manda(sup, x.mira, 1.0);
+  return topar(paso * (sale.mate + sale.reflejo) * x.tono * peso_lampara(l, p, sale.seguido, false, false));
+}
+fn otro_cruce(l: Lampara, p: vec3f, cara: vec3f, sup: Superficie, paso: vec3f, rumbo: vec3f, corta: f32) -> vec3f {
+  if (dot(sup.n, rumbo) <= 0.0 || dot(cara, rumbo) <= 0.0) { return vec3f(0.0); }
+  let distancia = cruza(l, p, rumbo);
+  if (distancia < 0.0) { return vec3f(0.0); }
+  let sale = manda(sup, rumbo, 1.0);
+  if (!(sale.seguido > 0.0)) { return vec3f(0.0); }
+  let factor = paso * (sale.mate + sale.reflejo);
+  let peso = factor / sale.seguido;
+  let sigue = clamp(4.0 * max(peso.x, max(peso.y, peso.z)), 0.05, 1.0);
+  if (corta > sigue || !libre(p, rumbo, distancia)) { return vec3f(0.0); }
+  let centro = length(l.lugar - p);
+  let tono = factor * manda_luz(l, rumbo, centro, ancho_luz(l, centro)) * peso_lampara(l, p, sale.seguido, false, true);
+  return topar(tono / sigue);
+}
+)
+#endif
+TEXTO(
 fn par_azul(punto: vec2u, muestra: u32, cual: u32, tabla_par: vec2u) -> vec2f {
   var m = muestra;
   if (cual < 8u) {
@@ -590,6 +620,11 @@ fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32, azul_par: vec2u) -> Cami
   var s = Camino(vec3f(0.0), 0.0, vec3f(1.0), -hacia, 0u, 0u, vec3f(0.0));
   var sigue_reflejo = false;
 )
+#ifndef SIN_PAREJAS
+TEXTO(
+  var doble_cruce = false;
+)
+#endif
 #ifdef BREVE
 TEXTO(
   var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true;
@@ -653,7 +688,17 @@ TEXTO(
         let centro = length(l.lugar - o);
         let tono = factor * manda_luz(l, d, centro, ancho_luz(l, centro)) * peso_lampara(l, o, dens, directo_antes, true);
         if (brillo(tono) > 0.0) {
+)
+#ifndef SIN_PAREJAS
+TEXTO(
+          luz += aporta(tono / compensa, b - 1u) * select(1.0, 0.5, doble_cruce);
+)
+#else
+TEXTO(
           luz += aporta(tono / compensa, b - 1u);
+)
+#endif
+TEXTO(
           if (lejos - hasta < l.radio * 2.0) { es_foco = true; }
         }
       }
@@ -664,7 +709,17 @@ TEXTO(
     for (var i = 0u; i < cuantas_cruza; i++) {
       let x = cruzadas[i];
       if (hay && lejos <= x.hasta - margen(o)) { continue; }
+)
+#ifndef SIN_PAREJAS
+TEXTO(
+      luz += aporta(x.tono, b - 1u) * select(1.0, 0.5, doble_cruce);
+)
+#else
+TEXTO(
       luz += aporta(x.tono, b - 1u);
+)
+#endif
+TEXTO(
       if (lejos - x.hasta < x.peso) { es_foco = true; }
     }
     cuantas_cruza = 0u;
@@ -750,6 +805,18 @@ TEXTO(
     let directo_mate = b == 0u && parte < 0.5;
     let primera_otra = select(0u, 1u, b == 0u);
 )
+#ifndef SIN_PAREJAS
+TEXTO(
+    var doble = false;
+    if (pide_muestreo(192u) && b > 0u && mezcla && n == 1u && c.t.metal == 1.0 @si && pintadas[triangulos[golpe.k].x].m.n0 == 0u @fin) {
+      let l = lamparas[0];
+      doble = l.sol == 0u && l.radio > 0.0 && dot(c.n, l.lugar - p) > 0.0;
+    }
+    let doble_luz = doble && pide_muestreo(64u);
+    doble_cruce = doble && pide_muestreo(128u);
+    if (doble_luz) { luz += otra_luz(lamparas[0], p, c.cara, sup, paso, otras) * 0.5; }
+)
+#endif
 #ifdef BREVE
 TEXTO(
     if (b == 0u && n > 0u) {
@@ -773,7 +840,17 @@ TEXTO(
           if (cae <= 0.0) { elegida = probar(i, p, otras, c, sup, parte, paso, mezcla, directo_mate); break; }
         }
       }
+)
+#ifndef SIN_PAREJAS
+TEXTO(
+      luz += sombra(p, elegida, aporta(elegida.tono * (total / elegida.peso), b), h, k, toca_par, false) * select(1.0, 0.5, doble_luz);
+)
+#else
+TEXTO(
       luz += sombra(p, elegida, aporta(elegida.tono * (total / elegida.peso), b), h, k, toca_par, false);
+)
+#endif
+TEXTO(
     }
 )
 #else
@@ -810,7 +887,17 @@ TEXTO(
     if (total > 0.0) {
       var cae = decide.x * total; var cual = n;
       for (var i = primera_otra; i < n; i++) { let peso = pruebas[i].peso; if (peso > 0.0) { cual = i; cae -= peso; if (cae <= 0.0) { break; } } }
+)
+#ifndef SIN_PAREJAS
+TEXTO(
+      if (cual < n) { let x = pruebas[cual]; if ( @si (lejano && lamparas[cual].sol != 0u) || @fin libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b) * select(1.0, 0.5, doble_luz); } }
+)
+#else
+TEXTO(
       if (cual < n) { let x = pruebas[cual]; if ( @si (lejano && lamparas[cual].sol != 0u) || @fin libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
+)
+#endif
+TEXTO(
     }
 )
 #endif
@@ -833,6 +920,19 @@ TEXTO(
     @fin
     if (espejo) {
       let ve = vec3f(dot(e.a, v), dot(e.b, v), nv);
+)
+#ifndef SIN_PAREJAS
+TEXTO(
+      if (doble_cruce) {
+        var h2: vec3f;
+        if (pide_muestreo(1u)) { h2 = cara_vista_acotada(ve, r * r, pareja(azar)); } else { h2 = cara_vista(ve, r * r, pareja(azar)); }
+        let m2 = h2 * (2.0 * dot(ve, h2)) - ve;
+        let otro = normalize(e.a * m2.x + e.b * m2.y + c.n * m2.z);
+        luz += otro_cruce(lamparas[0], p, c.cara, sup, paso, otro, par(h, k, toca_par + 4u).x) * 0.5;
+      }
+)
+#endif
+TEXTO(
       var cara: vec3f;
       if (pide_muestreo(1u)) { cara = cara_vista_acotada(ve, r * r, azar); } else { cara = cara_vista(ve, r * r, azar); }
       let m = cara * (2.0 * dot(ve, cara)) - ve;
