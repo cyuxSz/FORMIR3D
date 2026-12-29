@@ -1,0 +1,149 @@
+/// La escultura en memoria: partes fundidas o malla base, trazos aplicados e historia para deshacer.
+namespace escultura
+
+/// Lo que hizo un trazo.
+@derive(Copy, Eq, Show)
+pub struct Huella {
+    /// Puntos que movió y triángulos que agregó.
+    pub movidos: u64 = 0, pub nuevos: u64 = 0
+}
+
+pub struct Obra {
+    escrita: Escrita
+    m: Malla
+    op: u32
+    tope: u64
+    trabajo: Trabajo = Trabajo {}
+    historia: Vec<Cambio> = []
+}
+
+priv fn volumen_malla(m: Malla) -> f64 {
+    let o = pos(m, 0)
+    let sum = 0.0f64
+    for i in 0..m.zona.len() {
+        let e = i * 3
+        let a = en(m, e).sub(o)
+        let b = en(m, e + 1).sub(o)
+        let c = en(m, e + 2).sub(o)
+        sum += a.dot(b.cross(c))
+    }
+    sum / 6.0
+}
+
+priv fn aviso_base(sup: f64, inicio: u64, lado: f64, tope: u64) -> str {
+    let meta = 0.4330127 * lado * lado
+    let estimados = if meta > 0.0 { std.f64.min(sup / meta + 0.999, 1.0e12).to_u64() } else { tope + 1 }
+    let pedidos = if estimados > tope { estimados } else { tope + 2 }
+    if inicio + 2 >= tope {
+        return "la malla base supera el tope de $tope triángulos (ya tiene $inicio); sube tope"
+    }
+    let libres = (tope - inicio).to_f64()
+    let factor = std.f64.sqrt((pedidos - inicio).to_f64() / libres) * 1.15
+    let cabe = std.text.fmt_f64_fixed(lado * factor, 3)
+    "la malla base pide unos $pedidos triángulos, tope $tope; cabe con detalle=$cabe"
+}
+
+priv fn desde_base(b: motor.Mesh, detalle: f64, tope: u64) -> Malla fails { Falla } {
+    if b.faces() == 0 { fail Falla { por: "la malla base está vacía" } }
+    for p in b.pts {
+        if !std.f64.is_finite(p.x + p.y + p.z) { fail Falla { por: "la malla base tiene puntos sin valor" } }
+    }
+    let tris: Vec<u32> = []
+    b.triangles(mut tris)
+    let ntris = tris.len() / 3
+    if ntris == 0 { fail Falla { por: "la malla base no tiene triángulos" } }
+    if ntris > tope { fail Falla { por: "la malla base tiene $ntris triángulos, tope $tope" } }
+    let mapa = std.Vec.filled<u32>(b.pts.len(), 4294967295u32)
+    let m = Malla {}
+    for t in 0..ntris {
+        let ia = tris[t * 3].to_u64()
+        let ib = tris[t * 3 + 1].to_u64()
+        let ic = tris[t * 3 + 2].to_u64()
+        if mapa[ia] == 4294967295u32 { mapa[ia] = punto(mut m, b.pts[ia]) }
+        if mapa[ib] == 4294967295u32 { mapa[ib] = punto(mut m, b.pts[ib]) }
+        if mapa[ic] == 4294967295u32 { mapa[ic] = punto(mut m, b.pts[ic]) }
+        triangulo(mut m, mapa[ia], mapa[ib], mapa[ic], 0u32)
+    }
+    coser(mut m)?
+    if !(volumen_malla(m) > 0.0) { fail Falla { por: "la malla base tiene las caras al revés" } }
+    let caras: Vec<u64> = []
+    let sup = 0.0f64
+    for i in 0..m.zona.len() {
+        caras.push(i)
+        sup += 0.5 * cara(m, i * 3).len()
+    }
+    let inicio = m.zona.len()
+    let sin_historia = Cambio {}
+    if !refinar(mut m, mut sin_historia, caras, cero(), 0.0, detalle, tope) {
+        fail Falla { por: aviso_base(sup, inicio, detalle, tope) }
+    }
+    move m
+}
+
+/// Parte de `base` si la hay, le suma las partes y repite los trazos. `detalle` es el lado de los triángulos antes de esculpir.
+/// Cada cara sale con `op`, `kind` curvo y `part` = número de su parte + 1, o 0 si viene de `base`.
+pub fn Obra.abrir(base: Option<motor.Mesh>, e: Escrita, detalle: f64, op: u32) -> Obra fails { Falla } {
+    let pega = e.pega()
+    if pega.len > 0 { fail Falla { por: pega } }
+    if !std.f64.is_finite(detalle) || !(detalle > 0.0) { fail Falla { por: "detalle debe ser mayor que 0" } }
+    let tope = if e.tope > 0 { e.tope } else { TOPE }
+    let hay_partes = e.partes.len() > 0
+    let m = if base is .Some(b) {
+        if hay_partes { fail Falla { por: "esculpe la pieza como está, o haz la escultura solo con partes" } }
+        desde_base(b, detalle, tope)?
+    } else {
+        if !hay_partes { fail Falla { por: "la escultura no tiene de dónde salir: agrega una parte" } }
+        fundir(e.partes, detalle, tope)?
+    }
+    let trabajo = Trabajo {}
+    for t in e.trazos {
+        let sin_historia = Cambio {}
+        let _ = aplicar_trazo(mut m, mut sin_historia, mut trabajo, e, t, tope)?
+    }
+    Obra { escrita: e.clone(), m: move m, op, tope, trabajo: move trabajo }
+}
+
+/// Aplica un trazo y lo agrega al final. Si falla, la obra queda como estaba.
+pub fn Obra.trazar(mut o: Obra, t: Trazo) -> Huella fails { Falla } {
+    let pega = t.pega()
+    if pega.len > 0 { fail Falla { por: pega } }
+    if o.escrita.trazos.len() >= 4096 { fail Falla { por: "caben 4096 trazos" } }
+    for antes in o.escrita.trazos {
+        if antes.id == t.id { fail Falla { por: "se repite el trazo #${t.id}" } }
+    }
+    if t.zona.len > 0 && o.escrita.zona(t.zona).is_none() { fail Falla { por: "no hay una zona «${t.zona}»" } }
+    let h = Cambio { puntos: o.m.p.len(), caras: o.m.zona.len() }
+    let huella = aplicar_trazo(mut o.m, mut h, mut o.trabajo, o.escrita, t, o.tope)?
+    o.escrita.trazos.push(t.clone())
+    o.historia.push(move h)
+    huella
+}
+
+/// Quita el último trazo que se dio con `trazar`. Los que ya venían en el archivo se quitan volviendo a abrir.
+pub fn Obra.deshacer(mut o: Obra) -> bool {
+    if o.historia.len() == 0 { return false }
+    let n = o.historia.len() - 1
+    restaurar(mut o.m, o.historia[n])
+    o.historia.truncate(n)
+    o.escrita.trazos.truncate(o.escrita.trazos.len() - 1)
+    true
+}
+
+pub fn Obra.escrita(o: Obra) -> Escrita { o.escrita.clone() }
+pub fn Obra.triangulos(o: Obra) -> u64 { o.m.zona.len() }
+
+pub fn Obra.malla(o: Obra) -> motor.Mesh {
+    let out = motor.Mesh {}
+    out.pts.reserve(o.m.p.len())
+    for p in o.m.p { out.pts.push(largo(p)) }
+    out.idx.reserve(o.m.v.len())
+    for i in o.m.v { out.idx.push(i) }
+    let n = o.m.zona.len()
+    out.ends.reserve(n)
+    out.tags.reserve(n)
+    for i in 0..n {
+        out.ends.push(((i + 1) * 3).to_u32())
+        out.tags.push(motor.Tag { op: o.op, part: o.m.zona[i], kind: .Round })
+    }
+    out
+}
