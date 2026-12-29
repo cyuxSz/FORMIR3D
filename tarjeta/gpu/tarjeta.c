@@ -10,7 +10,13 @@
 
 #define TEXTO(...) #__VA_ARGS__
 #include "rayos.inc"
+#include "modo.inc"
 #include "materia.inc"
+#include "materia_rapida.inc"
+#include "brillos.inc"
+#include "procesos.inc"
+#include "cielo.inc"
+#include "planeta.inc"
 #include "camino.inc"
 
 typedef struct {
@@ -86,6 +92,19 @@ static Tarjeta *abrir(void) {
     t->cola = wgpuDeviceGetQueue(t->disp);
     return t;
 }
+// Deja del texto lo que le toca al programa: ver `modo.inc`.
+static size_t elegir_modo(char *s, size_t n) {
+    bool completo = strstr(s, "const COMPLETO") != NULL, va = true;
+    size_t j = 0;
+    for (size_t i = 0; i < n;) {
+        if (!strncmp(s + i, "@si ", 4)) { va = completo; i += 4; }
+        else if (!strncmp(s + i, "@no ", 4)) { va = !completo; i += 4; }
+        else if (!strncmp(s + i, "@fin", 4)) { va = true; i += 4; }
+        else { if (va) s[j++] = s[i]; i++; }
+    }
+    s[j] = 0;
+    return j;
+}
 // Junta los textos en un programa.
 static WGPUShaderModule programa(Tarjeta *t, const char *const *textos, int n) {
     size_t largo = 0, va = 0;
@@ -93,6 +112,8 @@ static WGPUShaderModule programa(Tarjeta *t, const char *const *textos, int n) {
     char *todo = malloc(largo + 1);
     if (!todo) return NULL;
     for (int i = 0; i < n; i++) { size_t m = strlen(textos[i]); memcpy(todo + va, textos[i], m); va += m; todo[va++] = '\n'; }
+    todo[va] = 0;
+    va = elegir_modo(todo, va);
     WGPUShaderSourceWGSL w = WGPU_SHADER_SOURCE_WGSL_INIT;
     w.code = (WGPUStringView){todo, va};
     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;

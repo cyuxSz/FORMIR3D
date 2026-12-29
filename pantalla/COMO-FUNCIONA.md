@@ -92,7 +92,7 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
-  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (planetas, roca, paneles, estrellas, capas,
+  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (capas, relieve lejano en un planeta,
   ruido por zonas o más de 8 lámparas), lo hace el procesador y el mensaje final dice por qué.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
@@ -103,6 +103,9 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - El reflejo de una lámpara se busca desde la lámpara y desde la superficie, y cada camino pesa según qué tan bien la encuentra. Un
   foco dibujado justo detrás de su lámpara ya no se suma otra vez en los reflejos. `--sin reflejos` lo busca solo desde la lámpara y
   `--sin tope` deja pasar los rebotes con muchísima luz; los dos son para comparar.
+- `"relieve_lejos": { "fuerza": 1, "puntos": 4 }` pasa a la aspereza el relieve que ya no cabe en un punto de la imagen: una pieza rayada
+  brilla igual de lejos que de cerca. Viene apagado. `puntos` va de 2 a 32; con más, menos grano y más tiempo. Se compara con
+  `--sin relieve_lejos`, se ve solo con la capa `relieve_lejos` y en la tarjeta sirve con todo menos los planetas.
 - `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
 - El mismo proyecto da siempre los mismos cuadros.
 - El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
@@ -139,11 +142,49 @@ otros archivos.
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
 
+**Planeta de cine.** Un material `planeta` con `"cine": true` lleva costas, mar que refleja el sol, ciclones y la sombra de sus nubes, con el
+detalle que cabe en la imagen: ni parpadea de lejos ni se queda corto de cerca. `--sin planeta` vuelve al de antes.
+
 ```json
 "materiales": { "Mesa": { "tipo": "madera", "escala": 60, "otro": "#c79a6b", "desgaste": 0.6, "polvo": 0.2, "relieve": 1, "semilla": 3 } }
 ```
 
 El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
+
+**Materiales con historia.** `acero_torneado`, `aluminio_fresado`, `pintura_descascarada`, `hierro_fundido`, `madera_de_banco` y `goma` se
+calculan paso por paso: la pieza se fabrica, se pinta, se usa y envejece. La raya cruza la pintura, asoma el metal y solo ahí se oxida.
+
+```json
+"materiales": { "Caja": { "tipo": "pintura_descascarada", "tinta": "#1f6f8b", "etapas": { "fabricar": 1, "pintar": 1, "usar": 0.5, "envejecer": 1 } } }
+```
+
+- Cada etapa va de 0 a 1. Deja una sola encendida para ver qué pone; con las cuatro en 0 queda el material de fábrica, igual que con
+  `--sin procesos`.
+- Traen su propio color y acabado: el color de la pieza no los cambia. `tinta` es el color de la pintura o del anodizado. `escala` 50 es el
+  tamaño real, `eje` es el del torno o de la veta, y `polvo` agrega más.
+- `--revisar` dice si se pidió algo que ese material no usa. Por ahora los calcula el procesador.
+
+**Brillos propios.** `brillos` cambia cómo refleja una pieza: `cepillado`, `raso`, `tela` o `cera`. Va aparte de su material y se suman.
+
+```json
+"brillos": {
+  "Perilla": { "tipo": "cepillado", "hilo": 0.8, "eje": [0, 0, 1], "vuelta": true },
+  "Vela": { "tipo": "cera", "alcance": [3, 1.5, 0.8] },
+  "Forro": { "tipo": "raso", "tono": "#ffe9d0", "parte": 0.6 },
+  "Funda": { "tipo": "tela", "parte": 0.4, "barniz": 0.2 } }
+```
+
+- `fuerza` va de 0, apagado, a 1. `--sin brillos` los apaga todos y la capa `brillos` deja ver solo la luz de esas piezas.
+- `cepillado` estira el reflejo a lo ancho del `hilo`, que corre hacia `eje` o, con `vuelta`, lo rodea. Solo cuenta donde hay metal.
+- En `raso`, `tono` es el color del reflejo y `parte`, cuánta luz se lleva; en `tela`, `parte` es la pelusa que brilla de canto.
+- En `cera` la luz entra por un punto y sale por otro de la misma pieza. `alcance` son los milímetros que caminan el rojo, el verde y el azul.
+- `barniz` pone encima una capa transparente de esa aspereza. En negativo no lleva.
+- Por ahora los calcula el procesador.
+
+**Medir un material.** `--vara Caja` da una tabla de su material: si se repite y cada cuánto, si su color y su brillo son creíbles, si el
+color acompaña al relieve y cuánto detalle tiene a cada tamaño. `--vara Caja,Tapa` compara dos; `--lado` son los puntos del cuadro, `--mide`
+sus milímetros y `--json` lo da para otro programa. Un tejido o un torneado se repiten porque así son: el número solo dice cuánto.
+`--revisar` avisa si uno que no debería se repite; `revision.materiales` en `false` lo calla.
 
 **Tallas.** Cada parte de `tallas` lleva `puntos` para envolver un bloque o `perfil` para estirar un `contorno` de pares x, y con
 `huecos` opcionales. El `grueso` se reparte a ambos lados de `centro`, la cara mira hacia `eje` y `gira` va en grados.
@@ -167,7 +208,7 @@ formir-pantalla proyecto.formir --toma abrir salida --capas todas
 ```
 
 La primera orden escribe `cuadro-0012.png`, `cuadro-0012-directa.png` y `cuadro-0012-rebotes.png`.
-La segunda guarda las doce capas de cada cuadro.
+La segunda guarda todas las capas de cada cuadro.
 
 - `directa` es la luz de las lámparas en la primera superficie. `rebotes` recoge lo que llega después, incluidos los reflejos.
 - `niebla` incluye el aire de los planetas. `emision` es la luz propia que ve la cámara y `fondo`, el entorno que ve directamente.
@@ -177,6 +218,8 @@ La segunda guarda las doce capas de cada cuadro.
 - `color` es el color del material sin iluminación.
 - `profundidad` va del blanco en la superficie más cercana del cuadro al negro en la más lejana. `normales` guarda
   las direcciones X, Y y Z en rojo, verde y azul, con cada componente en `0.5 + 0.5 n`.
+- `aspereza` va del negro, un espejo, al blanco, mate. `relieve_lejos` es lo que le sumó el relieve que ya no se distingue.
+- `brillos` es la luz de las piezas con un brillo propio; lo demás queda negro.
 - `objeto` da un color fijo a cada pieza. `profundidad`, `normales` y `objeto` usan la primera muestra de cada punto y dejan el fondo negro.
 
 ## Cómo se apoya una textura

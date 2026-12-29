@@ -1,7 +1,7 @@
 // Lo que pide `luz.inc`, con wgpu: cajas de memoria y pasos de cómputo. Cada paso se espera hasta que acaba.
 typedef struct { void *r; uint64_t bytes; } Caja;
 typedef struct { WGPUShaderModule codigo; WGPUComputePipeline paso; bool mapa; } Paso;
-typedef struct { const char *textos[4]; int n; } Codigo;
+typedef struct { const char *textos[12]; int n; } Codigo;
 #define CODIGO(nombre, ...) ((Codigo){{__VA_ARGS__}, (int)(sizeof((const char *const[]){__VA_ARGS__}) / sizeof(char *))})
 static Tarjeta *G;
 static WGPUBuffer g_ajustes, g_baja;
