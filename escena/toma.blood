@@ -54,7 +54,18 @@ pub struct Caja { pub nombre: str, pub bajo: motor.V3, pub alto: motor.V3 }
 @derive(Copy, Eq, Show)
 pub enum Curva { Suave, Recta, Quieta, Arranca, Llega }
 
-struct Movimiento { tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], lugares: Vec<Lugar> = [] }
+struct Movimiento {
+    tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], lugares: Vec<Lugar> = []
+    /// Lo que salió de simularla. Si está, manda sobre las claves.
+    grabada: Option<fisica.Pista> = .None
+    /// Qué hace en un andar, si es parte de uno, y la caja que recorre entonces.
+    papel: Option<(u64, Papel)> = .None
+    cubre: Option<(motor.V3, motor.V3)> = .None
+}
+
+/// Lo que se le agrega a las claves de la cámara. Los estados del brazo se guardan cada `CADA` pasos: ningún cuadro depende del anterior.
+struct Brio { peso: f64 = 0.0, pieza: Option<u64> = .None, vibracion: f64 = 0.0, estados: Vec<EstadoBrazo> = [] }
+const CADA: u64 = 8
 struct Foco { luz: Luz, tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], fuerzas: Vec<f64> = [] }
 
 pub struct Toma {
@@ -64,6 +75,11 @@ pub struct Toma {
     cajas: Vec<Caja> = [], movimientos: Vec<Movimiento> = [], focos: Vec<Foco> = []
     /// Si las luces se escribieron en el proyecto o son las de siempre.
     propias: bool = false
+    brio: Brio = Brio {}
+    empalme: Option<Empalme> = .None
+    marchas: Vec<Marcha> = []
+    /// La simulación de esta toma, para saber en qué segundo va si hay cámara lenta.
+    simulacion: Option<fisica.Simulacion> = .None
 }
 
 @derive(Eq, Show)
@@ -196,7 +212,8 @@ fn Toma.nivelar(mut t: Toma, donde: str) fails { Falla } {
     }
 }
 
-fn Toma.vista(t: Toma, s: f64) -> Camara {
+/// La cámara de las claves, tal como se escribió: sin peso, sin temblor y, si va montada, vista desde su pieza.
+pub fn Toma.vista(t: Toma, s: f64) -> Camara {
     let k = tramo(t.tiempos, s, t.curvas, t.rectos)
     let b = t.camaras[k.i]
     if k.u == 0.0 { return b }
@@ -206,6 +223,98 @@ fn Toma.vista(t: Toma, s: f64) -> Camara {
     let r = Camara { desde: k.punto(a.desde, b.desde, c.desde, d.desde), hacia: k.punto(a.hacia, b.hacia, c.hacia, d.hacia), abertura: k.valor(a.abertura, b.abertura, c.abertura, d.abertura), derecha: b.derecha }
     if !t.rectos[k.i] { if horizonte(r.frente()) is .Some(x) { if horizonte(b.frente()) is .Some(y) { r.derecha = if y.dot(b.derecha) < 0.0 { x.mul(-1.0) } else { x } } } }
     r
+}
+
+/// Lo mismo en el lugar de la escena donde está la pieza que la lleva.
+fn Toma.montada(t: Toma, s: f64) -> Camara {
+    let c = t.vista(s)
+    let .Some(i) = t.brio.pieza else { return c }
+    let l = t.pieza_en(i, s)
+    Camara { desde: l.punto(c.desde), hacia: l.punto(c.hacia), derecha: l.girar(c.derecha), abertura: c.abertura }
+}
+
+fn Toma.pesar(mut t: Toma) {
+    t.brio.estados = []
+    if t.brio.peso <= 0.0 { return }
+    let e = brazo(t.brio.peso).reposo(t.montada(0.0))
+    let estados: Vec<EstadoBrazo> = [e]
+    let n = std.f64.ceil(t.segundos * PASOS_BRAZO).to_u64() / CADA
+    for k in 1..n + 1 {
+        // A medio paso: así se completan justo los anteriores.
+        let _ = e.hasta(((k * CADA).to_f64() + 0.5) / PASOS_BRAZO, |s: f64| -> Camara { t.montada(s) })
+        estados.push(e)
+    }
+    t.brio.estados = estados
+}
+
+/// La cámara que filma: la de las claves con su montura, su peso y su temblor.
+fn Toma.camara_en(t: Toma, s: f64) -> Camara {
+    let c = t.montada(s)
+    if t.brio.estados.len() > 0 {
+        let k = std.num.min(std.f64.floor(motor.most(s, 0.0) * PASOS_BRAZO).to_u64() / CADA, t.brio.estados.len() - 1)
+        let e = t.brio.estados[k]
+        let v = e.hasta(s, |u: f64| -> Camara { t.montada(u) })
+        // Lo que se enfoca sigue siendo lo que piden las claves.
+        v.hacia = v.desde.add(v.frente().mul(c.hacia.sub(c.desde).len()))
+        c = v
+    }
+    if t.brio.vibracion > 0.0 { c = Vibracion { mm: t.brio.vibracion, grados: t.brio.vibracion * 0.3 }.en(c, s, |_: f64| -> f64 { 1.0 }) }
+    if t.empalme is .Some(e) { c = empalmar(e.fin, e.inicio, Muestra { segundo: s, camara: c }, e.dura).camara }
+    c
+}
+
+/// Cómo entra la cámara cuando la toma continúa otra.
+@derive(Copy)
+struct Empalme { fin: Muestra, inicio: Muestra, dura: f64 }
+
+/// La cámara en ese segundo, con su velocidad medida hacia `paso` segundos después, o antes si es negativo.
+pub fn Toma.muestra(t: Toma, s: f64, paso: f64) -> Muestra {
+    Muestra { segundo: s, camara: t.camara_en(s) }.con_vecino(Muestra { segundo: s + paso, camara: t.camara_en(s + paso) })
+}
+
+/// Desde el segundo `entra`, la cámara empieza donde y como iba `fin`, y en `dura` segundos llega a la suya.
+pub fn Toma.continuar(mut t: Toma, fin: Muestra, entra: f64, dura: f64) {
+    t.empalme = .None
+    t.empalme = .Some(Empalme { fin, inicio: t.muestra(entra, 1.0 / PASOS_BRAZO), dura })
+}
+
+/// Si la cámara lleva peso o tiembla: si alguien la sostiene.
+pub fn Toma.viva(t: Toma) -> bool { t.brio.peso > 0.0 || t.brio.vibracion > 0.0 }
+
+/// Apaga lo que se le agrega a una toma: `peso` y `vibracion` de la cámara, y `andar`.
+pub fn Toma.apagar(mut t: Toma, que: str) {
+    if que == "peso" { t.brio.peso = 0.0 }
+    if que == "vibracion" { t.brio.vibracion = 0.0 }
+    if que == "andar" { for i in 0..t.marchas.len() { t.marchas[i].apagada = true } }
+    if que == "peso" || que == "andar" { t.pesar() }
+}
+
+pub fn Toma.cual_pieza(t: Toma, nombre: str) -> Option<u64> {
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == nombre { return .Some(i) } }
+    .None
+}
+
+/// Dónde la ponen sus claves, sin contar los pasos ni lo que la lleva.
+pub fn Toma.escrito(t: Toma, pieza: u64, s: f64) -> Lugar { t.movimientos[pieza].en(s) }
+
+/// Dónde deja la pieza una pista grabada.
+fn lugar_de(p: fisica.Pista, segundo: f64) -> Lugar {
+    let (q, centro) = p.donde(segundo)
+    let (eje, gira) = q.gira.eje()
+    Lugar { mueve: q.mueve, gira, eje, centro }
+}
+
+/// El segundo de la simulación que se ve en ese segundo de la toma.
+pub fn Toma.reloj(t: Toma, s: f64) -> f64 { if t.simulacion is .Some(x) { x.reloj(s) } else { s } }
+
+pub fn Toma.semilla_viento(t: Toma, propia: u64) -> u64 {
+    if t.simulacion is .Some(x) { x.semilla } else { propia }
+}
+
+fn Toma.pieza_en(t: Toma, i: u64, s: f64) -> Lugar {
+    if t.movimientos[i].grabada is .Some(p) { return lugar_de(p, t.reloj(s)) }
+    if t.movimientos[i].papel is .Some((m, papel)) { return t.marchas[m].lugar(papel, t.movimientos[i], s) }
+    t.movimientos[i].en(s)
 }
 
 fn Movimiento.en(m: Movimiento, s: f64) -> Lugar {
@@ -221,9 +330,24 @@ fn Movimiento.en(m: Movimiento, s: f64) -> Lugar {
         eje: k.punto(b.eje, b.eje, c.eje, c.eje).unit(), centro: k.punto(a.centro, b.centro, c.centro, d.centro) }
 }
 
+/// Agrega una pieza que no se mueve.
+pub fn Toma.agregar_caja(mut t: Toma, nombre: str, bajo: motor.V3, alto: motor.V3) { t.cajas.push(Caja { nombre: nombre.clone(), bajo, alto }); t.movimientos.push(Movimiento {}) }
+
+/// Si la persona le puso claves a esa pieza.
+pub fn Toma.se_mueve(t: Toma, pieza: str) -> bool {
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].tiempos.len() > 0 } }
+    false
+}
+
+/// Dónde va la pieza por sus claves, sin contar lo simulado.
+pub fn Toma.a_mano(t: Toma, pieza: str, segundo: f64) -> Lugar {
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].en(segundo) } }
+    Lugar {}
+}
+
 pub fn Toma.en(t: Toma, segundo: f64) -> Instante {
-    let out = Instante { camara: t.vista(segundo) }
-    for m in t.movimientos { out.piezas.push(m.en(segundo)) }
+    let out = Instante { camara: t.camara_en(segundo) }
+    for i in 0..t.movimientos.len() { out.piezas.push(t.pieza_en(i, segundo)) }
     for f in t.focos {
         let luz = f.luz
         if f.tiempos.len() > 0 {

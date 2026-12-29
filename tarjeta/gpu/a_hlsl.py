@@ -6,7 +6,7 @@ AYUDAS = """
 template<typename T> T val(T x) { return x; }
 float2 vec2f_(float a, float b) { return float2(a, b); } float2 vec2f_(float a) { return float2(a, a); } float2 vec2f_(uint2 a) { return float2(a); }
 float3 vec3f_(float a) { return float3(a, a, a); } float3 vec3f_(float a, float b, float c) { return float3(a, b, c); } float3 vec3f_(float2 a, float b) { return float3(a, b); }
-float4 vec4f_(float a) { return float4(a, a, a, a); }
+float4 vec4f_(float a) { return float4(a, a, a, a); } float4 vec4f_(float a, float b, float c, float d) { return float4(a, b, c, d); }
 uint2 vec2u_(uint a) { return uint2(a, a); } uint2 vec2u_(uint a, uint b) { return uint2(a, b); }
 uint4 vec4u_(uint2 a, uint2 b) { return uint4(a, b); }
 float elige(float f, float t, bool c) { return c ? t : f; } uint elige(uint f, uint t, bool c) { return c ? t : f; }
@@ -14,24 +14,48 @@ float3 elige(float3 f, float3 t, bool c) { return c ? t : f; } uint2 elige(uint2
 float3 elige(float3 f, float3 t, bool3 c) { return float3(c.x ? t.x : f.x, c.y ? t.y : f.y, c.z ? t.z : f.z); }
 cbuffer Cuantos : register(b7) { uint cuantos_hay; }
 """
-FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2), UAV(u6), UAV(u7), CBV(b8), RootConstants(num32BitConstants=1, b7), DescriptorTable(SRV(t3, space=1)), StaticSampler(s4, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT)"'
+FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2), UAV(u6), UAV(u7), CBV(b8), RootConstants(num32BitConstants=1, b7), DescriptorTable(SRV(t3, space=1)), SRV(t9), StaticSampler(s4, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT)"'
 TIPOS = {"f32": "float", "u32": "uint", "bool": "bool", "vec2f": "float2", "vec3f": "float3", "vec4f": "float4", "vec2u": "uint2", "vec3u": "uint3", "vec4u": "uint4"}
 tipo = lambda t: TIPOS.get(t.strip(), t.strip())
+
+def camino(s, variante):
+    # Las mismas secciones que selecciona el preprocesador de tarjeta.c.
+    rapida = variante == 10
+    if rapida: variante = 0
+    contar = variante >= 8
+    if contar: variante = (variante - 8) * 4
+    pila = [True]
+    salida = []
+    for l in s.splitlines():
+        if l == "#ifdef BREVE": pila.append(bool(variante & 4))
+        elif l == "#ifdef CONTAR": pila.append(contar)
+        elif l == "#ifdef RAPIDA": pila.append(rapida)
+        elif l.startswith("#if ESCENA < "): pila.append(variante % 4 < int(l.split()[-1]))
+        elif l == "#else": pila[-1] = not pila[-1]
+        elif l == "#endif": pila.pop()
+        elif l.startswith("#"): raise ValueError(l)
+        elif all(pila) and l not in ("TEXTO(", ")"): salida.append(l)
+    assert pila == [True]
+    return "\n".join(salida)
 
 def texto(ruta):
     ruta, _, nombre = ruta.partition(":")
     s = open(ruta, encoding="utf8").read()
+    if ruta == "camino.inc": return camino(s, int(nombre or 0))
     return "\n".join(m[2] for m in re.finditer(r"const (\w+) = TEXTO\(\n(.*?)\n\);", s, re.S) if not nombre or m[1] == nombre)
 
 def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
 
 def traduce(s):
     s = re.sub(r"//[^\n]*", "", s)
+    # Ver `modo.inc`: qué partes son del programa completo y cuáles del sencillo.
+    parte = 1 if "const COMPLETO" in s else 2
+    s = re.sub(r"@si\b(.*?)(?:@no\b(.*?))?@fin\b", lambda m: m[parte] or "", s, flags=re.S)
     estructuras = re.findall(r"struct (\w+) \{", s)
     for n in estructuras: s = re.sub(rf"(?<!struct )(?<!\w)\b{n}\(", f"hace_{n}(", s)
     s = re.sub(r"\b(vec[234][fu])\(", r"\1_(", s)
     s = re.sub(r"(?<![\w.])(\d+\.\d+(?:e-?\d+)?)", r"\1f", s)
-    s = s.replace("(o >= lo) & (o <= hi)", "and(o >= lo, o <= hi)").replace("bitcast<u32>(", "asuint(")
+    s = s.replace("(o >= lo) & (o <= hi)", "and(o >= lo, o <= hi)").replace("bitcast<u32>(", "asuint(").replace("bitcast<f32>(", "asfloat(")
     s = re.sub(r"\bselect\(", "elige(", s); s = re.sub(r"\bmix\(", "lerp(", s); s = s.replace("reverseBits(", "reversebits(")
     s = re.sub(r"arrayLength\(&\w+\)", "cuantos_hay", s)
     s = re.sub(r"textureSampleLevel\((\w+), (\w+), ", r"\1.SampleLevel(\2, ", s)
@@ -53,6 +77,8 @@ def traduce(s):
         return f"[RootSignature({FIRMA})]\n[numthreads({', '.join(lados[:3])})]\nvoid {m[2]}(uint3 {m[3]} : SV_DispatchThreadID) {{"
     s = re.sub(r"@compute @workgroup_size\(([\d, ]+)\)\s*fn (\w+)\(@builtin\(global_invocation_id\) (\w+): vec3u\) \{", entrada, s)
     s = re.sub(r"\bfn (\w+)\(([^)]*)\)(?: -> (\w+))? \{", lambda m: f"{tipo(m[3] or 'void')} {m[1]}(" + ", ".join(f"{tipo(t)} {a.strip()}" for a, t in campos(m[2])) + ") {", s)
+    # Lo que se cuenta con `vuelta` no se copia una vez por vuelta: con cuerpos grandes el programa crecería sin fin.
+    s = s.replace("for (var vuelta =", "[loop] for (uint vuelta =")
     s = re.sub(r"for \(var (\w+) =", r"for (uint \1 =", s)
     s = re.sub(r"\bvar (\w+): (\w+)", lambda m: f"{tipo(m[2])} {m[1]}", s)
     s = re.sub(r"\b(let|var) (\w+) = ([^;]*);", lambda m: f"{'const ' if m[1] == 'let' else ''}__decltype(val({m[3]})) {m[2]} = {m[3]};", s)
@@ -65,15 +91,36 @@ def traduce(s):
         out.append(l + (" break;" if dentro and l == "    }" else ""))
     return "\n".join(out)
 
+def raygen(s):
+    # DispatchRays toma las dimensiones exactas, incluida la última franja.
+    entrada = f"[RootSignature({FIRMA})]\n[numthreads(8, 8, 1)]\nvoid exponer(uint3 id : SV_DispatchThreadID) {{"
+    punto = "const __decltype(val(golpe.id != NADA)) hay = golpe.id != NADA;"
+    assert s.count(entrada) == s.count(punto) == 1
+    s = s.replace(entrada, '[shader("raygeneration")]\nvoid ordenar() {\n  uint3 id = DispatchRaysIndex();')
+    return s.replace(punto, punto + """
+    if (b != 0u) {
+      uint material = 0u;
+      if (hay) material = triangulos[golpe.k].x;
+      uint octante = uint(d.x < 0) | (uint(d.y < 0) << 1) | (uint(d.z < 0) << 2);
+      uint finaliza = uint(!hay || b == aj.rebotes);
+      dx::MaybeReorderThread((finaliza << 11) | ((material & 255u) << 3) | octante, 12u);
+    }""")
+
 if __name__ == "__main__":
     programa = "// Generado por a_hlsl.py. No editar." + AYUDAS
-    if sys.argv[2] in ("--rayquery", "--contrastar"):
+    if sys.argv[2] in ("--rayquery", "--contrastar", "--ser"):
         fuentes = [texto(r) for r in sys.argv[3:]]
         fuentes.insert(1, "#include_consulta")
         consulta = open("consulta.hlsl", encoding="utf8").read()
         if sys.argv[2] == "--contrastar":
             programa += f"#define FIRMA {FIRMA}\n#define COMPARAR\n"
-        programa += traduce("\n".join(fuentes)).replace("#include_consulta", consulta)
+        cuerpo = traduce("\n".join(fuentes)).replace("#include_consulta", consulta)
+        programa += raygen(cuerpo) if sys.argv[2] == "--ser" else cuerpo
     else:
         programa += traduce("\n".join(texto(r) for r in sys.argv[2:]))
+    if sys.argv[2] == "--rayquery":
+        # Las tarjetas con unidad de rayos multiplican 64 bits de una vez. Da los mismos números y las vetas cuestan casi la mitad.
+        directo = "uint2 por64(uint2 a, uint2 b) { uint64_t p = (uint64_t(a.x) | (uint64_t(a.y) << 32)) * (uint64_t(b.x) | (uint64_t(b.y) << 32)); return uint2(uint(p), uint(p >> 32)); }"
+        programa, veces = re.subn(r"uint2 por64\([^\n]*", lambda m: directo, programa)
+        assert veces == 1, "por64 debe estar una vez y en una sola línea"
     open(sys.argv[1], "w", encoding="utf8", newline="\n").write(programa + "\n")

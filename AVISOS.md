@@ -31,6 +31,19 @@ SOFTWARE.
 (`simulacion/terceros/LICENSE`). Las licencias de sus dependencias están en `simulacion/terceros/LICENSES_THIRD_PARTY.md`.
 La biblioteca compilada no se incluye.
 
+## Jolt Physics
+
+`simulacion/jolt/armar.sh` baja **Jolt Physics 5.7.0** de https://github.com/jrouwe/JoltPhysics, comprueba que sea el commit
+`cf16769bb0ede9c45d57d06068ff0689e9702f5c` y lo compila junto con `simulacion/jolt/jolt.cpp`. Su código no se incluye aquí. Licencia MIT:
+
+Copyright 2021 Jorrit Rouwe
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## Blood
 
 Los archivos de `parches/` modifican código de **Blood** (https://github.com/anomalyco/blood), con licencia MIT:

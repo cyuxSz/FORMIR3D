@@ -2,11 +2,11 @@
 
 typedef struct { float p[3], b[3], c[3]; } Vertices;
 typedef struct { float p[3]; uint32_t id; float u[3]; uint32_t x; float v[3]; uint32_t y; } TrianguloPlano;
-enum { SIN_NIVEL = 1, SIN_MODELO, SIN_MEMORIA, SIN_PROGRAMA, SIN_MALLA };
+enum { SIN_NIVEL = 1, SIN_MODELO, SIN_MEMORIA, SIN_PROGRAMA, SIN_MALLA, SOLO_MANO, SIN_ENTEROS };
 static struct {
     ID3D12Device5 *disp;
     ID3D12GraphicsCommandList4 *lista;
-    Paso paso;
+    Paso paso, completo, rapida;
     Caja malla, mundo;
     Vertices *vertices;
     size_t n;
@@ -15,10 +15,14 @@ static struct {
     unsigned nota;
 } R;
 
+static void piezas_soltar(void);
 static void dxr_soltar(void) {
+    piezas_soltar();
     g_soltar(&R.malla);
     g_soltar(&R.mundo);
     g_soltar_paso(&R.paso);
+    g_soltar_paso(&R.completo);
+    g_soltar_paso(&R.rapida);
     SUELTA(R.lista);
     SUELTA(R.disp);
     free(R.vertices);
@@ -30,10 +34,13 @@ static void dxr_soltar(void) {
 static bool dxr_mano(unsigned causa) {
     if (mal(ID3D12Device_GetDeviceRemovedReason(G.disp), "la tarjeta dejó de responder")) return false;
     dxr_soltar();
+    // A mano un empate puede salir distinto: no se mezclan cuadros de los dos modos.
+    olvidar_vecinos();
     R.nota = causa;
     return true;
 }
 static bool dxr_memoria(void) {
+    if (en_vuelo) { snprintf(motivo, sizeof motivo, "sin memoria para los rayos"); return false; }
     return R.disp && dxr_mano(SIN_MEMORIA);
 }
 // Si falló Close, la orden nunca salió y la lista ya no se puede reusar.
@@ -51,6 +58,9 @@ static bool dxr_abrir(void) {
         opciones.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) return dxr_mano(SIN_NIVEL);
     if (FAILED(ID3D12Device_CheckFeatureSupport(G.disp, D3D12_FEATURE_SHADER_MODEL, &modelo, sizeof modelo)) ||
         modelo.HighestShaderModel < D3D_SHADER_MODEL_6_5) return dxr_mano(SIN_MODELO);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 enteros = {0};
+    if (FAILED(ID3D12Device_CheckFeatureSupport(G.disp, D3D12_FEATURE_D3D12_OPTIONS1, &enteros, sizeof enteros)) ||
+        !enteros.Int64ShaderOps) return dxr_mano(SIN_ENTEROS);
     if (FAILED(ID3D12Device_QueryInterface(G.disp, &IID_ID3D12Device5, (void **)&R.disp)) ||
         FAILED(ID3D12GraphicsCommandList_QueryInterface(G.lista, &IID_ID3D12GraphicsCommandList4, (void **)&R.lista)) ||
         !g_paso(&R.paso, "exponer_tarjeta", CODIGO(exponer_tarjeta))) return dxr_mano(SIN_PROGRAMA);
@@ -99,6 +109,8 @@ static void dxr_construir(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS e
         .DestAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)destino.r),
         .ScratchAccelerationStructureData = temporal ? ID3D12Resource_GetGPUVirtualAddress(temporal) : 0
     };
+    if (entrada.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
+        d.SourceAccelerationStructureData = d.DestAccelerationStructureData;
     ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(R.lista, &d, 0, NULL);
     // Ordena tanto el resultado como la reutilización del temporal.
     D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {NULL}};
@@ -125,14 +137,16 @@ static bool dxr_armar(void) {
     ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(R.disp, &malla, &a);
     ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(R.disp, &mundo, &b);
     if (!a.ResultDataMaxSizeInBytes || !b.ResultDataMaxSizeInBytes) return dxr_mano(SIN_MALLA);
+    R.temporal = alinear_as(a.ScratchDataSizeInBytes > b.ScratchDataSizeInBytes ? a.ScratchDataSizeInBytes : b.ScratchDataSizeInBytes);
+    uint64_t bytes = sizeof(D3D12_RAYTRACING_INSTANCE_DESC) + R.n * sizeof(Vertices);
+    if (!cabe_video(0, alinear_as(a.ResultDataMaxSizeInBytes) + alinear_as(b.ResultDataMaxSizeInBytes) +
+                       R.temporal + bytes)) return dxr_memoria();
     if (!dxr_resultado(&R.malla, a.ResultDataMaxSizeInBytes) || !dxr_resultado(&R.mundo, b.ResultDataMaxSizeInBytes)) return dxr_memoria();
 
     D3D12_RAYTRACING_INSTANCE_DESC instancia = {
         .Transform = {{1,0,0,0},{0,1,0,0},{0,0,1,0}}, .InstanceMask = 255,
         .AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)R.malla.r)
     };
-    uint64_t bytes = sizeof instancia + R.n * sizeof(Vertices);
-    R.temporal = alinear_as(a.ScratchDataSizeInBytes > b.ScratchDataSizeInBytes ? a.ScratchDataSizeInBytes : b.ScratchDataSizeInBytes);
     ID3D12Resource *sube = reservar(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *temporal = R.temporal ? reservar(R.temporal, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : NULL;
     void *p = NULL;
@@ -155,12 +169,14 @@ static bool dxr_armar(void) {
     R.veces++;
     return true;
 }
+#include "piezas.inc"
+
 static bool dxr_preparar(void) {
     if (!R.disp) return true;
     if (!R.n) return dxr_mano(SIN_MALLA);
     if (!R.pendiente) return true;
     uint64_t inicio = ahora();
-    bool bien = dxr_armar();
+    bool bien = P.n ? piezas_armar() : dxr_armar();
     R.armar_us += ahora() - inicio;
     return bien;
 }

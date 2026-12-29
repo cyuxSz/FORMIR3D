@@ -26,12 +26,19 @@ priv struct Lampara {
     color: str = "#ffffff", fuerza: f64 = 1.0, tamano: f64 = 0.0, cono: f64 = 0.0, claves: Vec<Intensidad> = []
 }
 
+/// Cómo se siente la cámara. `peso` va de 0 a 1, `vibracion` en milímetros. Con `pieza`, las claves van en el lugar de esa pieza y viajan con ella.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Viva { pub peso: f64 = 0.0, pub pieza: str = "", pub vibracion: f64 = 0.0 }
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct Escrita {
     id: u64 = 0, nombre: str, segundos: f64, camara: Vec<Vista> = []
     @std.Json(default: true) piezas: std.Map<str, Vec<Paso>>
     luces: Vec<Lampara> = []
+    @std.Json(omit_empty: true, default: true) viva: Option<Viva>
+    @std.Json(omit_empty: true) andares: Vec<Andar> = []
 }
 
 @derive(std.Json)
@@ -42,11 +49,11 @@ priv struct Datos {
     tomas: Vec<Escrita>
 }
 
-priv fn rango(x: f64, a: f64, b: f64, donde: str) fails { Falla } {
+fn rango(x: f64, a: f64, b: f64, donde: str) fails { Falla } {
     if !std.f64.is_finite(x) || x < a || x > b { fail Falla { por: "$donde debe ser un número finito entre $a y $b" } }
 }
 
-priv fn vector(v: Vec<f64>, donde: str) -> motor.V3 fails { Falla } {
+fn vector(v: Vec<f64>, donde: str) -> motor.V3 fails { Falla } {
     if v.len() != 3 { fail Falla { por: "$donde lleva tres números" } }
     for x in v { rango(x, -10000000.0, 10000000.0, donde)? }
     motor.v3(v[0], v[1], v[2])
@@ -146,19 +153,33 @@ priv fn movimiento(pasos: Vec<Paso>, fin: f64, donde: str) -> Movimiento fails {
     m
 }
 
+fn sitio_de(cajas: Vec<Caja>, nombre: str, donde: str) -> u64 fails { Falla } {
+    for i in 0..cajas.len() { if cajas[i].nombre == nombre { return i } }
+    fail Falla { por: "$donde: no existe la pieza «$nombre»" }
+}
+
 priv fn toma(e: Escrita, cajas: Vec<Caja>, aspecto: f64, donde: str) -> Toma fails { Falla } {
     rango(e.segundos, 0.001, 600.0, "$donde.segundos")?
     if e.luces.len() > 32 { fail Falla { por: "$donde supera las 32 luces" } }
     let t = Toma { id: e.id, nombre: e.nombre.clone(), segundos: e.segundos, cajas: cajas.clone() }
     for c in cajas { t.movimientos.push(Movimiento {}) }
     for (nombre, pasos) in e.piezas.entries() {
-        let i: u64 = 0
-        while i < cajas.len() && cajas[i].nombre != nombre { i += 1 }
-        if i == cajas.len() { fail Falla { por: "$donde.piezas: no existe la pieza «$nombre»" } }
+        let i = sitio_de(cajas, nombre, "$donde.piezas")?
         t.movimientos[i] = movimiento(pasos, e.segundos, "$donde.piezas.$nombre")?
     }
+    for i in 0..e.andares.len() { t.andar(e.andares[i], "$donde.andares[$i]")? }
     for i in 0..e.camara.len() { camara(mut t, e.camara[i], "$donde.camara[$i]")? }
     if t.camaras.len() == 0 { t.encuadrar(aspecto) } else { t.nivelar(donde)? }
+    if e.viva is .Some(v) {
+        rango(v.peso, 0.0, 1.0, "$donde.viva.peso")?
+        rango(v.vibracion, 0.0, 100.0, "$donde.viva.vibracion")?
+        t.brio = Brio { peso: v.peso, vibracion: v.vibracion }
+        if v.pieza.len() > 0 {
+            if e.camara.len() == 0 { fail Falla { por: "$donde.viva: una cámara montada necesita al menos una clave" } }
+            t.brio.pieza = .Some(sitio_de(cajas, v.pieza, "$donde.viva")?)
+        }
+        t.pesar()
+    }
     for i in 0..e.luces.len() { t.focos.push(foco(e.luces[i], e.segundos, "$donde.luces[$i]")?) }
     t.propias = t.focos.len() > 0
     if !t.propias {
@@ -230,16 +251,32 @@ pub fn cual(fichas: Vec<Ficha>, id: u64, nombre: str) -> Option<u64> {
     .None
 }
 
+/// Pone lo simulado en sus piezas. Una que ya no está en el proyecto se ignora: `--revisar` lo dice.
+pub fn Toma.grabar(mut t: Toma, s: fisica.Simulacion) {
+    for i in 0..t.movimientos.len() { t.movimientos[i].grabada = .None }
+    t.simulacion = .None
+    let .Some(g) = s.grabado else { t.pesar(); return }
+    if s.apagada { t.pesar(); return }
+    let sitio = std.Map.new<str, u64>()
+    for i in 0..t.cajas.len() { sitio.insert_str_view(t.cajas[i].nombre, i) }
+    for p in g.pistas() { if sitio.lookup(p.nombre) is .Some(i) { t.movimientos[i].grabada = .Some(p.clone()) } }
+    t.simulacion = .Some(fisica.Simulacion { grabado: .None, ..s.clone() })
+    t.pesar()
+}
+
 /// Con los límites de las piezas ya construidas, en el orden en que se van a dibujar.
 pub fn leer(p: proyecto.Proyecto, cajas: Vec<Caja>, aspecto: f64) -> Vec<Toma> fails { Falla } {
     let out: Vec<Toma> = []
     let .Some(texto) = p.modulo("escena") else { return out }
     rango(aspecto, 0.001, 1000.0, "escena: ancho entre alto")?
-    if cajas.len() > 1024 { fail Falla { por: "escena supera las 1024 piezas" } }
+    if cajas.len() > 24576 { fail Falla { por: "escena supera las 24576 piezas" } }
     let datos = datos_de(texto)?
+    let simulado = try { fisica.leer(p)? } catch { f => fail Falla { por: f.por } }
     for i in 0..datos.tomas.len() {
         let e = datos.tomas[i]
-        out.push(toma(e, cajas, aspecto, "escena.tomas[$i] «${e.nombre}»")?)
+        let t = toma(e, cajas, aspecto, "escena.tomas[$i] «${e.nombre}»")?
+        if simulado.de_toma(e.nombre) is .Some(k) { t.grabar(simulado.simulaciones[k]) }
+        out.push(move t)
     }
     out
 }

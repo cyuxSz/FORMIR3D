@@ -23,7 +23,7 @@ priv fn pick(name: str) -> str needs { ui.desktop.Host } fails { ui.desktop.Erro
 
 /// El proyecto que se quiere abrir; vacío si se canceló.
 priv fn pick_project() -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
-    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Abrir proyecto"), allowed_extensions: ["formir"] })?
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Abrir proyecto o corto"), allowed_extensions: ["formir", "corto"] })?
     if got is .Some(paths) { if paths.len() > 0 { return paths[0].clone() } }
     ""
 }
@@ -39,10 +39,34 @@ const HEAVY: u64 = 16777216
 
 /// Abre un proyecto en la ventana. Si no se puede, dice por qué y deja lo que estaba.
 pub fn open(mut app: visor.vista.App, path: str) needs { std.sys.Fs } {
+    if std.text.ends_with(std.text.ascii_lower_str(path), ".corto") {
+        try {
+            let d = visor.edicion.abrir_corto(path)?
+            let revision = app.linea.revision + 1
+            app.linea = visor.linea.Panel { revision }
+            app.doc = move d
+            app.linea.elegir(app.doc.montaje, 0)
+            app.forget()
+            app.wanted = 0
+            app.save = false
+            app.build = false
+            app.dirty = false
+            app.stale = true
+            app.note = ""
+        } catch {
+            std.sys.IoError { kind, .. } => { app.note = "No se abrió: ${proyecto.reason(kind)}" },
+            corto.Falla { por } => { app.note = "No se abrió: $por" },
+            escena.Falla { por } => { app.note = "No se abrió: $por" },
+            f => { app.note = "No se abrió: ${f.texto()}" },
+        }
+        return
+    }
     try {
         if std.sys.Fs.stat(path)?.len > HEAVY { app.note = "No se abrió: es demasiado grande para ser un proyecto"; return }
         let p = proyecto.historia.abrir(path)?
         app.doc = visor.edicion.Abierto.de(path, p)
+        app.com.avisado = false
+        app.linea.corre = false
         app.build = true
         app.fit = true
         app.note = ""
@@ -54,7 +78,23 @@ pub fn open(mut app: visor.vista.App, path: str) needs { std.sys.Fs } {
 
 /// Guarda el proyecto y una versión suya. Devuelve si quedó guardado.
 pub fn keep(mut app: visor.vista.App, now: i64) -> bool needs { std.sys.Fs } {
-    try { let _ = proyecto.historia.guardar(app.doc.ruta, app.doc.copia(), "", now)? } catch {
+    // Lo que cambió una orden mientras tanto no se pisa sin decirlo.
+    if !app.doc.video && !app.com.avisado && ajeno(app).is_some() {
+        app.com.avisado = true
+        app.note = "No se guardó: una orden cambió el archivo. Guarda otra vez para dejar lo tuyo; lo otro queda en el historial"
+        return false
+    }
+    app.com.avisado = false
+    try {
+        if app.doc.video {
+            app.doc.guardar_corto(now)?
+            app.note = "Corto guardado"
+            return true
+        }
+        app.doc.firmar()
+        let _ = proyecto.historia.guardar(app.doc.ruta, app.doc.copia(), "", now)?
+    } catch {
+        corto.Falla { por } => { app.note = "No se guardó: $por"; return false },
         std.sys.IoError { kind, .. } => { app.note = "No se guardó: ${proyecto.reason(kind)}"; return false },
         versiones.Falla.Lleno => { app.note = "No se guardó: las versiones con nombre ya ocupan todo el espacio"; return false },
         versiones.Falla.Ocupado => { app.note = "No se guardó: otra ventana está guardando este proyecto"; return false },
@@ -138,7 +178,21 @@ const TIMES: u64 = 9
 priv fn middle(mut took: Vec<u64>) -> u64 { took.sort_u64(); took[took.len() / 2] }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, visor.gpu.Puente, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, visor.gpu.Puente, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Threads.Live, std.os.Libc, std.tasks.PoolTasks, tarjeta.Luz } {
+        // La vista previa se dibuja en otro hilo: así la ventana sigue respondiendo.
+        let pedidos = std.sync.Channel.new<visor.proyeccion.Pedido>(2)
+        let enviar = pedidos.sink()
+        let fotos = std.sync.Channel.new<visor.proyeccion.Foto>(1)
+        let trabajo = visor.proyeccion.Trabajo { pedidos: move pedidos, fotos: fotos.sink() }
+        let hilo: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move trabajo, std.sys.Thread.Options {}, visor.proyeccion.atender) {
+            .Ok(h) => .Some(move h),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                visor.proyeccion.liberar(move arg)
+                .None
+            }
+        }
+        let disponible = hilo.is_some()
         let mesh = motor.Mesh.new()
         let asked = visor.vista.start(std.os.args())
         let app = visor.vista.App { solid: trazo.dibujo.Solid.of(mesh), piece: asked.piece, wanted: asked.piece, still: asked.still }
@@ -149,10 +203,23 @@ pub fn main() -> u8 {
         let parts: Vec<motor.Part> = []
         let letter = motor.Letter {}
         let lettered = false
+        let intento = false
         // Un proyecto conserva la opacidad que ya hay, así que la pedida se pone antes de construirlo.
         if asked.alpha < 100 { visor.vista.update(mut app, .Fade { alpha: asked.alpha.to_f32() / 100.0 }) }
         if asked.open.len > 0 { open(mut app, asked.open); if app.doc.hay() { app.wanted = 0; if asked.step > 0 { app.doc.elegir(0, .Some(asked.step - 1)) } } else { std.sys.Stdio.eprintln("${asked.open}: ${app.note}") } }
-        let captura = asked.open.len > 0
+        let captura = asked.open.len > 0 && !app.doc.video
+        let pendiente = false
+        let enviada: u64 = 0
+        let textura = ui.ImageId.none()
+        let carpeta = letters_home()
+        let mirado = std.perf.now_ns()
+        app.com.panel = asked.panel
+        app.com.abierto = asked.efecto.clone()
+        let casa = lugares()
+        app.menu = asked.menu
+        app.oscuro = if asked.tema.len > 0 { asked.tema == "oscuro" } else { recordado(casa) }
+        if app.doc.hay() && !app.doc.video { retomar(mut app, std.sys.Clock.wall().ns) }
+        if asked.panel == 2 { app.com.pide = .Mirar }
         let picture = trazo.dibujo.Picture {}
         visor.gpu.plain_letters()
         let r = ui.app.Runner.open<ui.app.Main, visor.vista.Msg>()
@@ -172,26 +239,45 @@ pub fn main() -> u8 {
             { s, mut sh =>
                 sh.window_with(ui.app.MAIN, "FORMIR3D", ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.app.Size { w: visor.vista.MIN_W, h: visor.vista.MIN_H }) }
-                    theme: .Light
+                    theme: if s.oscuro { .Dark } else { .Light }
                     capacity: NODES
                 })
                 // Con cambios sin guardar, cerrar pregunta antes.
                 sh.on_close(.Quit)
                 // Solo mientras falta mostrar algo; quieta, la ventana no gasta.
-                if s.dirty || s.stale || s.wanted != 0 || s.build { sh.every("reloj", std.time.millis(16), .Tick) }
+                if s.dirty || s.stale || s.wanted != 0 || s.build || (s.doc.video && (s.linea.corre || s.linea.falta)) { sh.every("reloj", std.time.millis(16), .Tick) }
+                // Una mirada al archivo cada tres segundos, para ver lo que cambie una orden. Cada pulso repinta la ventana: más seguido gasta.
+                if s.doc.hay() && !s.doc.video { sh.every("archivo", std.time.millis(3000), .Comodo { que: .Latir }) }
+                // El avance se lee del disco: con dos veces por segundo basta.
+                if s.com.filma { sh.every("render", std.time.millis(500), .Comodo { que: .Leer }) }
             },
             { _, s, mut v => points = ui.Size { w: v.width(), h: v.height() }; visor.vista.draw(s, mut v) },
             visor.vista.on) {
+            if app.recuerda { app.recuerda = false; recordar(casa, app.oscuro) }
             if app.keep {
                 app.keep = false
                 // Si no se pudo guardar, no se cierra ni se abre otro.
                 if !keep(mut app, std.sys.Clock.wall().ns) { app.next = .None }
                 app.stale = true
             }
+            if app.doc.hay() && !app.doc.video && std.perf.now_ns() - mirado >= 900000000 { mirado = std.perf.now_ns(); vigilar(mut app) }
+            if !(app.com.pide is .Nada) { cumplir(mut app, casa) }
+            if app.com.png.len() > 0 {
+                let datos = app.com.png.clone()
+                app.com.png = []
+                try {
+                    let m = image.png_decode(datos, image.Caps { max_pixels: 33554432 }, .Libpng)?
+                    let vieja = app.com.foto
+                    let _ = r.with_window(ui.app.MAIN) { mut win => app.com.foto = win.replace_image(vieja, m.pixels.view_of(), m.w.to_u64(), m.h.to_u64()) }
+                    app.com.foto_w = m.w.to_f32()
+                    app.com.foto_h = m.h.to_f32()
+                } catch { _ => {} }
+                app.stale = true
+            }
             if app.next is .Quit { break }
             if app.next is .Open {
                 app.next = .None
-                try { let path = pick_project()?; if path.len > 0 { open(mut app, path) } } catch { _ => { app.note = "No se pudo abrir la ventana para elegir el archivo" } }
+                try { let path = pick_project()?; if path.len > 0 { open(mut app, path); if !app.doc.video { retomar(mut app, std.sys.Clock.wall().ns) } } } catch { _ => { app.note = "No se pudo abrir la ventana para elegir el archivo" } }
                 app.stale = true
             }
             if app.next is .New {
@@ -199,12 +285,91 @@ pub fn main() -> u8 {
                 try { let path = pick_new()?; if path.len > 0 { let _ = create(mut app, path, std.sys.Clock.wall().ns) } } catch { _ => { app.note = "No se pudo abrir la ventana para elegir el archivo" } }
                 app.stale = true
             }
+            if pendiente {
+                if fotos.try_recv() is .Ok(foto) {
+                    pendiente = false
+                    if app.doc.video && enviada == app.linea.revision && (foto.error.len > 0 || app.linea.corre || foto.k == app.linea.k) {
+                        if foto.plano == .Some(app.linea.plano) && app.linea.faltan_pistas {
+                            app.linea.pistas = foto.pistas.clone()
+                            app.linea.faltan_pistas = false
+                        }
+                        if foto.error.len > 0 {
+                            app.note = "No se vio el cuadro: ${foto.error}"
+                            app.linea.corre = false
+                            if app.linea.faltan_pistas { app.linea.elegir(app.doc.montaje, app.linea.plano) }
+                            app.linea.falta = false
+                            app.linea.imagen = ui.ImageId.none()
+                            app.linea.muestra = .None
+                            enviada = 0
+                        } else {
+                            let c = app.doc.montaje.c
+                            let _ = r.with_window(ui.app.MAIN) { mut win => textura = win.replace_image(textura, foto.rgba.view_of(), c.ancho, c.alto) }
+                            app.linea.imagen = textura
+                            app.linea.muestra = .Some(foto.k)
+                            if textura.is_none() { app.note = "No se pudo mostrar el cuadro" }
+                        }
+                        app.stale = true
+                    }
+                }
+            }
+            if app.doc.video {
+                if !lettered && !intento && app.doc.montaje.fuentes.len() > 0 {
+                    intento = true
+                    try { letter = motor.Letter.read(std.sys.Fs.read("$carpeta/Barlow-SemiBold.ttf")?)?; lettered = true } catch { _ => {} }
+                }
+                if app.linea.revision != enviada && !pendiente { app.linea.letra = letter.clone() }
+                if app.linea.corre { app.linea.pulso(app.doc.montaje, std.perf.now_ns()) }
+                let fila = app.linea.arriba
+                let desde = app.linea.escala.desde
+                app.linea.encuadrar(points.w, points.h)
+                if fila != app.linea.arriba || desde != app.linea.escala.desde { app.stale = true }
+                if !pendiente && app.linea.falta {
+                    app.linea.falta = false
+                    if app.doc.montaje.c.cuadros() == 0 {
+                        app.linea.imagen = ui.ImageId.none()
+                        app.linea.muestra = .None
+                        app.stale = true
+                    } else if disponible {
+                        let pedido = visor.proyeccion.Pedido { k: app.linea.k }
+                        if app.linea.faltan_pistas { pedido.pistas = .Some(app.linea.plano) }
+                        if enviada != app.linea.revision {
+                            pedido.material = .Some(visor.proyeccion.Material { montaje: app.doc.montaje.clone(), dir: visor.edicion.base(app.doc.ruta), letras: carpeta.clone() })
+                        }
+                        match enviar.try_send(move pedido) {
+                            .Ok(_) => { pendiente = true; enviada = app.linea.revision }
+                            .Err(e) => {
+                                if e is .Full { app.linea.falta = true } else {
+                                    app.linea.corre = false
+                                    app.note = "Se interrumpió la vista previa"
+                                    app.stale = true
+                                }
+                            }
+                        }
+                    } else {
+                        app.note = "No se pudo iniciar la vista previa"
+                        if app.linea.faltan_pistas { app.linea.elegir(app.doc.montaje, app.linea.plano) }
+                        app.linea.corre = false
+                        app.stale = true
+                    }
+                }
+                if pendiente || app.linea.corre { app.stale = true }
+                continue
+            }
+            if pendiente { app.stale = true }
+            if !pendiente && enviada != 0 {
+                let _ = enviar.try_send(visor.proyeccion.Pedido { k: 0, soltar: true })
+                enviada = 0
+            }
+            if !textura.is_none() {
+                let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(textura) }
+                textura = ui.ImageId.none()
+            }
             if app.build {
                 app.build = false
                 app.stale = true
                 parts.truncate(0)
                 try {
-                    if app.doc.p.lleva_texto() && !lettered { letter = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)?; lettered = true }
+                    if app.doc.p.lleva_texto() && !lettered { letter = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)?; lettered = true; app.com.letra = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)? }
                 } catch { _ => {} }
                 let t0 = std.perf.now_ns()
                 try {
@@ -279,7 +444,7 @@ pub fn main() -> u8 {
             // Tras un cuadro así no se prueba la tarjeta mientras se arrastra: sería dibujar dos veces cada uno.
             if use_gpu && !(crowded && (!app.dirty || !(app.drag is .None))) {
                 let state = visor.gpu.Shown.Same
-                let _ = r.with_window(ui.app.MAIN) { mut win => state = gpu.show(mut win, app.solid, app.cam, w, h, app.dirty, trazo.tema.Look {}, scale) }
+                let _ = r.with_window(ui.app.MAIN) { mut win => state = gpu.show(mut win, app.solid, app.cam, w, h, app.dirty, visor.tinta.vista(app.oscuro), scale) }
                 if state is .Lost && lost < 60 { lost += 1; app.dirty = true; app.stale = true; continue }
                 if state is .New || state is .Same {
                     lost = 0
@@ -287,7 +452,7 @@ pub fn main() -> u8 {
                     if state is .New && asked.timed {
                         let took: Vec<u64> = [gpu.micros]
                         for _ in 1..TIMES {
-                            let _ = r.with_window(ui.app.MAIN) { mut win => let _ = gpu.show(mut win, app.solid, app.cam, w, h, true, trazo.tema.Look {}, scale) }
+                            let _ = r.with_window(ui.app.MAIN) { mut win => let _ = gpu.show(mut win, app.solid, app.cam, w, h, true, visor.tinta.vista(app.oscuro), scale) }
                             took.push(gpu.micros)
                         }
                         std.sys.Stdio.eprintln("tarjeta gráfica: ${w}x$h, ${app.solid.triangles()} triángulos × ${app.solid.places.len()}, ${middle(mut took)} us, ${gpu.bytes()} bytes de video")
@@ -309,7 +474,7 @@ pub fn main() -> u8 {
             let took: Vec<u64> = []
             for _ in 0..(if asked.timed { TIMES } else { 1 }) {
                 let t0 = std.perf.now_ns()
-                picture.draw(app.solid, app.cam, w, h, trazo.tema.Look {}, scale)
+                picture.draw(app.solid, app.cam, w, h, visor.tinta.vista(app.oscuro), scale)
                 took.push((std.perf.now_ns() - t0) / 1000)
             }
             if asked.timed { std.sys.Stdio.eprintln("procesador: ${w}x$h, ${app.solid.triangles()} triángulos × ${app.solid.places.len()}, ${middle(mut took)} us") }
@@ -327,6 +492,10 @@ pub fn main() -> u8 {
             // Mientras se arrastra se conserva para no pedirla en cada cuadro.
             if sent && app.drag is .None { picture.rest() }
         }
+        enviar.close()
+        match move hilo { .Some(h) => { std.sys.Thread.join(move h) }, .None => {} }
+        std.sync.Sink.release(move enviar)
+        std.sync.Channel.release(move fotos)
         0u8
     }
 }

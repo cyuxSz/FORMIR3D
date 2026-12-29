@@ -1,0 +1,147 @@
+namespace escena
+
+/// Punto, dirección y derecha en coordenadas de la pieza.
+@derive(Copy, Eq, Show)
+pub struct Montura {
+    pub punto: motor.V3, pub direccion: motor.V3, pub derecha: motor.V3 = O, pub abertura: f64 = 40.0
+}
+
+pub fn Montura.fija(m: Montura, pieza: Lugar) -> Camara {
+    let desde = pieza.punto(m.punto)
+    let frente = m.direccion.unit()
+    let derecha = frente.cross(m.derecha.cross(frente))
+    if derecha.len() < VERTICAL { derecha = frente.cross(Z) }
+    if derecha.len() < VERTICAL { derecha = frente.cross(motor.v3(0.0, 1.0, 0.0)) }
+    Camara { desde, hacia: desde.add(pieza.girar(m.direccion)), derecha: pieza.girar(derecha.unit()), abertura: m.abertura }
+}
+
+/// Masa en kg, rigidez en N/m y freno en N·s/m.
+@derive(Copy, Eq, Show)
+pub struct Brazo { pub masa: f64, pub rigidez: f64, pub freno: f64 }
+
+pub fn brazo(peso: f64) -> Brazo {
+    let p = std.f64.clamp(peso, 0.0, 1.0)
+    let masa = 4.0 * p
+    let frecuencia = 32.0 - 23.0 * p
+    Brazo { masa, rigidez: masa * frecuencia * frecuencia, freno: 1.4 * masa * frecuencia }
+}
+
+/// Vector de rotación en grados, con eje en coordenadas del mundo.
+fn rotacion_entre(a: Camara, b: Camara) -> motor.V3 {
+    let x = a.derecha
+    let y = a.frente()
+    let z = a.arriba()
+    let u = b.derecha
+    let v = b.frente()
+    let w = b.arriba()
+    let coseno = std.f64.clamp((x.dot(u) + y.dot(v) + z.dot(w) - 1.0) * 0.5, -1.0, 1.0)
+    let eje = x.cross(u).add(y.cross(v)).add(z.cross(w))
+    if coseno > 0.99999999 { return eje.mul(0.5 / RAD) }
+    // A media vuelta desaparece el seno. Un par de ejes sumados da el eje de giro.
+    if eje.len() < 0.00000001 {
+        eje = x.add(u)
+        if y.add(v).len() > eje.len() { eje = y.add(v) }
+        if z.add(w).len() > eje.len() { eje = z.add(w) }
+    }
+    eje.unit().mul(std.f64.acos(coseno) / RAD)
+}
+
+fn girar_vista(c: Camara, desde: motor.V3, giro: motor.V3, abertura: f64) -> Camara {
+    let l = Lugar { gira: giro.len(), eje: giro.unit() }
+    let direccion = l.girar(c.hacia.sub(c.desde))
+    let frente = direccion.unit()
+    let derecha = frente.cross(l.girar(c.derecha).cross(frente)).unit()
+    Camara { desde, hacia: desde.add(direccion), derecha, abertura }
+}
+
+const PASOS_BRAZO: f64 = 240.0
+
+@derive(Copy)
+struct EstadoBrazo {
+    camara: Camara, paso: u64 = 0
+    velocidad: motor.V3 = O, giro: motor.V3 = O, zoom: f64 = 0.0
+    retencion: f64, respuesta: f64
+}
+
+fn Brazo.reposo(b: Brazo, camara: Camara) -> EstadoBrazo {
+    let h = 1.0 / PASOS_BRAZO
+    // Punto medio implícito: v final = retención * v inicial + respuesta * error.
+    let k = motor.most(0.0, b.rigidez)
+    let resistencia = h * (motor.most(0.0, b.freno) + k * h * 0.5) * 0.5
+    EstadoBrazo { camara, retencion: (b.masa - resistencia) / (b.masa + resistencia), respuesta: h * k / (b.masa + resistencia) }
+}
+
+fn EstadoBrazo.hasta(mut e: EstadoBrazo, s: f64, pedido: |f64| -> Camara) -> Camara {
+    let h = 1.0 / PASOS_BRAZO
+    let pasos = motor.most(0.0, s) * PASOS_BRAZO
+    let n = std.f64.floor(pasos).to_u64()
+    while e.paso <= n {
+        let u = if e.paso == n { pasos - n.to_f64() } else { 1.0 }
+        if u == 0.0 { return e.camara }
+        let meta = pedido((e.paso.to_f64() + 0.5) * h)
+        let c = e.camara
+        let v = e.velocidad.mul(e.retencion).add(meta.desde.sub(c.desde).mul(e.respuesta))
+        let g = e.giro.mul(e.retencion).add(rotacion_entre(c, meta).mul(e.respuesta))
+        let z = e.zoom * e.retencion + (meta.abertura - c.abertura) * e.respuesta
+        let fin = h * u * u * 0.5
+        let inicio = h * u - fin
+        let desde = c.desde.add(e.velocidad.mul(inicio)).add(v.mul(fin))
+        let abertura = c.abertura + inicio * e.zoom + fin * z
+        let parcial = girar_vista(c, c.desde, e.giro.mul(inicio), c.abertura)
+        let salida = girar_vista(parcial, desde, g.mul(fin), abertura)
+        // Solo un paso entero puede ser el origen de otro cuadro.
+        if e.paso == n { return salida }
+        e.camara = salida
+        e.velocidad = v
+        e.giro = g
+        e.zoom = z
+        e.paso += 1
+    }
+    e.camara
+}
+
+/// Recorrido en segundos absolutos. Se parte del reposo en la primera pose.
+pub fn Brazo.en(b: Brazo, s: f64, pedido: |f64| -> Camara) -> Camara {
+    if b.masa <= 0.0 { return pedido(s) }
+    let e = b.reposo(pedido(0.0))
+    e.hasta(s, |t: f64| -> Camara { pedido(t) })
+}
+
+/// Reutiliza los pasos completos. Si se vuelve atrás, reinicia en cero.
+pub fn Brazo.serie(b: Brazo, segundos: Vec<f64>, pedido: |f64| -> Camara) -> Vec<Camara> {
+    let cuadros: Vec<Camara> = []
+    if segundos.len() == 0 { return cuadros }
+    if b.masa <= 0.0 {
+        for s in segundos { cuadros.push(pedido(s)) }
+        return cuadros
+    }
+    let e = b.reposo(pedido(0.0))
+    for s in segundos {
+        if s * PASOS_BRAZO < e.paso.to_f64() { e = b.reposo(pedido(0.0)) }
+        cuadros.push(e.hasta(s, |t: f64| -> Camara { pedido(t) }))
+    }
+    cuadros
+}
+
+pub fn Montura.en(m: Montura, s: f64, b: Brazo, pieza: |f64| -> Lugar) -> Camara {
+    b.en(s, |t: f64| -> Camara { m.fija(pieza(t)) })
+}
+
+/// Amplitudes máximas. Las fases fijas hacen de semilla.
+@derive(Copy, Eq, Show)
+pub struct Vibracion { pub mm: f64 = 0.08, pub grados: f64 = 0.025 }
+
+pub fn Vibracion.en(v: Vibracion, c: Camara, s: f64, motor_en: |f64| -> f64) -> Camara {
+    let paso = std.f64.floor(s * 60.0)
+    let u = s * 60.0 - paso
+    let a = std.f64.clamp(motor_en(paso / 60.0), 0.0, 1.0)
+    let b = std.f64.clamp(motor_en((paso + 1.0) / 60.0), 0.0, 1.0)
+    let fuerza = a + (b - a) * u * u * (3.0 - 2.0 * u)
+    if fuerza == 0.0 || (v.mm == 0.0 && v.grados == 0.0) { return c }
+    let t = s * 6.283185307179586
+    let x = std.f64.sin(7.3 * t + 0.38) * 0.5
+    let y = std.f64.sin(11.7 * t + 2.17) * 0.3
+    let z = std.f64.sin(17.1 * t + 4.53) * 0.2
+    let desde = c.desde.add(motor.v3(x + y, z, y - x).mul(v.mm * fuerza))
+    girar_vista(c, desde, motor.v3(y + z, x, y - z).mul(v.grados * fuerza), c.abertura)
+}

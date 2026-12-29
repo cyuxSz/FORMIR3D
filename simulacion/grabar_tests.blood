@@ -1,0 +1,433 @@
+namespace simulacion
+
+priv fn di(t: str) needs { std.os.Libc } { let _ = try std.os.print("$t\n") }
+
+priv fn caja_de(nombre: str, l: motor.V3, c: motor.V3) -> Armada { Armada { nombre: nombre.clone(), malla: motor.box(l.x, l.y, l.z, c) } }
+priv fn toma_de(armadas: Vec<Armada>, segundos: f64) -> escena.Toma {
+    let t = escena.Toma { nombre: "t", segundos }
+    for a in armadas { let (bajo, alto) = a.malla.bounds(); t.agregar_caja(a.nombre, bajo, alto) }
+    t
+}
+priv fn pista(g: fisica.Grabado, nombre: str) -> fisica.Pista { for p in g.pistas() { if p.nombre == nombre { return p.clone() } }; fisica.Pista {} }
+
+/// La mesa y seis tornillos, como en `ejemplos/tornillos-caen.formir`.
+priv fn tornillos() -> (Vec<Armada>, fisica.Simulacion) fails { proyecto.Falla, Falla } {
+    let p = proyecto.Proyecto.nuevo()
+    let mesa = p.pieza("Mesa")
+    let _ = p.paso(mesa, "caja", .Unir, [400.0, 300.0, 20.0], motor.v3(0.0, 0.0, -20.0))?
+    let s = fisica.Simulacion { toma: "t", grabado: .None, cuerpos: [fisica.Cuerpo { pieza: "Mesa", tipo: "fijo", roce: 0.4 }] }
+    for i in 0..6u64 {
+        let n = "Tornillo ${i + 1}"
+        let k = p.pieza(n)
+        p.piezas[i + 1].x = -60.0 + 24.0 * i.to_f64()
+        p.piezas[i + 1].y = if i % 2 == 0 { -20.0 } else { 18.0 }
+        p.piezas[i + 1].z = 70.0 + 17.0 * i.to_f64()
+        let _ = p.paso(k, "cilindro", .Unir, [4.0, 20.0], motor.v3(0.0, 0.0, 0.0))?
+        let _ = p.paso(k, "cilindro", .Unir, [8.0, 4.0], motor.v3(0.0, 0.0, 20.0))?
+        s.cuerpos.push(fisica.Cuerpo { pieza: n, materia: "acero", densidad: 7850.0, roce: 0.35, rebote: 0.35, giro: [150.0 - 60.0 * i.to_f64(), 90.0, 20.0 * i.to_f64()] })
+    }
+    (armar(p)?, move s)
+}
+
+test "seis tornillos caen en la mesa, quedan quietos y sale igual cada vez" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let (armadas, s) = tornillos()?
+        let toma = toma_de(armadas, 2.5)
+        let m = Medida {}
+        let g = grabar(armadas, s, toma, mut m)?
+        let otra = grabar(armadas, s, toma, mut m)?
+        assert g == otra
+        assert m.cuerpos == 6
+        let claves: u64 = 0
+        for i in 1..7u64 {
+            let p = pista(g, "Tornillo $i")
+            claves += p.claves.len()
+            // Quietos el último medio segundo, sobre la mesa.
+            let (fin, antes) = (p.en(2.5), p.en(2.0))
+            assert fin == antes
+            let z = p.centro.z + p.en(2.5).mueve.z
+            assert z > 1.5 && z < 8.0
+        }
+        for a in g.avisos { di(a.texto()) }
+        assert g.avisos.len() == 0
+        let golpes: u64 = 0
+        for c in g.contactos { if c.tipo == "golpe" { golpes += 1; assert c.impulso > 0.0 && c.b.starts_with("Tornillo") } }
+        assert golpes >= 6
+        di("tornillos: ${m.segundos} s, dt ${m.dt}, $claves claves, ${g.contactos.len()} contactos, encimado ${g.encimado} mm")
+    }
+}
+
+test "un cuadro fijado se cumple exacto y lo de después sigue desde ahí" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let (armadas, s) = tornillos()?
+        let toma = toma_de(armadas, 2.0)
+        let m = Medida {}
+        let sola = grabar(armadas, s, toma, mut m)?
+        let f = fisica.Fijada { id: 1, pieza: "Tornillo 2", segundo: 0.5, mueve: [40.0, 0.0, -30.0], gira: 90.0, eje: [1.0, 0.0, 0.0] }
+        s.fijadas = [f.clone()]
+        let g = grabar(armadas, s, toma, mut m)?
+        let p = pista(g, "Tornillo 2")
+        assert p.en(0.5).mueve.sub(motor.v3(40.0, 0.0, -30.0)).len() < 0.0002 && p.en(0.5).gira.lejos(f.postura().gira) < 0.00001
+        // Antes de acomodarse va como iba; después cae desde ahí.
+        assert p.en(0.2).mueve.sub(pista(sola, "Tornillo 2").en(0.2).mueve).len() < 0.05
+        assert p.en(0.7).mueve.z < -35.0 && p.en(2.0).mueve.x > 25.0
+        // Sin tirón: nada salta de un cuadro a otro.
+        for k in 1..240u64 { assert p.en(k.to_f64() / 120.0).mueve.sub(p.en((k - 1).to_f64() / 120.0).mueve).len() < 16.0 }
+        s.fijadas[0].pieza = "Nadie"
+        match (try grabar(armadas, s, toma, mut m)) { .Ok(_) => assert false, .Err(e) => assert e.por.contains("«Nadie»") }
+    }
+}
+
+test "sin gravedad ni aire, un choque conserva la masa, el impulso y las vueltas" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let armadas: Vec<Armada> = [caja_de("A", motor.v3(120.0, 80.0, 100.0), motor.v3(-150.0, 0.0, 0.0)), caja_de("B", motor.v3(60.0, 90.0, 70.0), motor.v3(150.0, 25.0, 12.0))]
+        let s = fisica.Simulacion { toma: "t", grabado: .None, gravedad: [0.0, 0.0, 0.0], cuerpos: [
+            fisica.Cuerpo { pieza: "A", densidad: 2700.0, velocidad: [500.0, 0.0, 0.0], giro: [20.0, 60.0, -30.0], rebote: 0.4 },
+            fisica.Cuerpo { pieza: "B", densidad: 2700.0, velocidad: [-900.0, 0.0, 0.0], giro: [-80.0, 10.0, 90.0], rebote: 0.4 },
+        ] }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 1.0), mut m)?
+        let medir: Vec<(f64, f64)> = [(0.0, 0.05), (0.8, 0.95)]
+        let impulso: Vec<motor.V3> = []
+        let vueltas: Vec<motor.V3> = []
+        for (a, b) in medir {
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            let gira = suma
+            for x in armadas {
+                let masa = fisica.Masa.de(x.malla, 2700.0)
+                let p = pista(g, x.nombre)
+                let u = p.en(a)
+                let v = p.en(b)
+                let vel = v.mueve.sub(u.mueve).mul(0.001 / (b - a))
+                let w = v.gira.por(u.gira.inverso()).vuelta().mul(1.0 / (b - a))
+                suma = suma.add(vel.mul(masa.kg))
+                gira = gira.add(masa.centro.add(u.mueve).mul(0.001).cross(vel).mul(masa.kg)).add(masa.momento(u.gira.hacia(v.gira, 0.5), w))
+            }
+            impulso.push(suma)
+            vueltas.push(gira)
+        }
+        assert g.contactos.len() > 0
+        let error = impulso[1].sub(impulso[0]).len() / 1.0
+        di("impulso antes ${impulso[0]} después ${impulso[1]}; vueltas ${vueltas[0]} y ${vueltas[1]}")
+        assert error < 0.001 * 3.0
+        assert vueltas[1].sub(vueltas[0]).len() < vueltas[0].len() * 0.02
+    }
+}
+
+test "dos rocas chocan, se rompen y nada se pierde: ni masa, ni impulso, ni vueltas" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let armadas: Vec<Armada> = [Armada { nombre: "A", malla: motor.roca(2000.0, 4, 30, 150.0) }, Armada { nombre: "B", malla: motor.roca(1500.0, 9, 30, 150.0) }]
+        armadas[1].malla.move_by(motor.v3(2600.0, 300.0, 100.0))
+        let s = fisica.Simulacion { toma: "t", gravedad: [0.0, 0.0, 0.0], grabado: .None }
+        s.cuerpos = [fisica.Cuerpo { pieza: "A", densidad: 2700.0, velocidad: [4000.0, 0.0, 0.0], giro: [0.0, 20.0, 10.0] }, fisica.Cuerpo { pieza: "B", densidad: 2700.0, velocidad: [-6000.0, 0.0, 0.0], giro: [15.0, 0.0, -30.0] }]
+        s.roturas = [fisica.Rotura { pieza: "A", trozos: 20, trocitos: 80 }, fisica.Rotura { pieza: "B", trozos: 15, trocitos: 80, semilla: 2 }]
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 1.0), mut m)?
+        assert g.quiebres.len() == 2 && m.granos >= 100 && m.cuerpos >= 25
+        let (a, d) = (m.antes, m.despues)
+        di("choque: masa ${d.kg / a.kg - 1.0}, impulso ${d.impulso.sub(a.impulso).len() / a.impulso.len()}, vueltas ${d.vueltas.sub(a.vueltas).len() / a.vueltas.len()}, energia ${d.energia / a.energia}, ${m.segundos} s, encimado ${g.encimado} mm")
+        assert std.f64.abs(d.kg / a.kg - 1.0) < 0.000000001
+        assert d.impulso.sub(a.impulso).len() < a.impulso.len() * 0.000001
+        assert d.vueltas.sub(a.vueltas).len() < a.vueltas.len() * 0.01
+        // Romper gasta energía; nunca la inventa.
+        assert d.energia < a.energia
+        assert grabar(armadas, s, toma_de(armadas, 1.0), mut m)? == g
+        // Los trozos existen al dibujar y antes del golpe van pegados a su pieza.
+        let f = fisica.Fisica {}
+        f.simulaciones = [fisica.Simulacion { grabado: .Some(g.clone()), ..s.clone() }]
+        let mallas: Vec<motor.Mesh> = []
+        for x in armadas { mallas.push(x.malla.clone_flat()) }
+        let rotas = f.rotas(["A", "B"], mallas, "t")?
+        assert rotas.len() == 2 && rotas[0].trozos.len() + rotas[1].trozos.len() == g.pistas().len() - 2
+        let (junto, c1) = pista(g, "A").donde(0.05)
+        for p in g.pistas() { if p.nombre.starts_with("A#") { let (q, c) = p.donde(0.05); assert q == junto && c == c1 } }
+        // El golpe que rompió dice en cuántos trozos acabó cada una.
+        let (na, nb) = (0u64, 0u64)
+        for c in g.contactos { na += c.trozos_a; nb += c.trozos_b }
+        assert na >= 5 && nb >= 5 && na + nb == m.cuerpos
+        // La grieta sale del golpe: lo de junto se suelta en ese cuadro y lo del otro lado, al final.
+        for r in g.quiebres {
+            let golpe = motor.v3(r.punto[0], r.punto[1], r.punto[2])
+            let (cerca, lejos) = ((1.0e300f64, 0u64), (0.0f64, 0u64))
+            let (fondo, hondo) = (fisica.Pista {}, 0.0f64)
+            for p in g.pistas() {
+                if !p.nombre.starts_with("${r.pieza}#") { continue }
+                let l = p.centro.sub(golpe).len()
+                if p.vuelo.is_none() { if l > hondo { hondo = l; fondo = p.clone() }; continue }
+                if l < cerca.0 { cerca = (l, p.cuando) }
+                if l > lejos.0 { lejos = (l, p.cuando) }
+                // No brinca al soltarse.
+                let c = p.cuando.to_f64() / g.cps
+                let paso = p.en(c + 0.0001).mueve.sub(p.en(c - 0.0001).mueve).len()
+                assert paso < 40.0
+            }
+            di("grieta de ${r.pieza}: del cuadro ${cerca.1} al ${lejos.1}, golpe en ${r.cuadro}")
+            assert cerca.1 == r.cuadro && lejos.1 >= r.cuadro + 4 && lejos.1 <= r.cuadro + 24
+            // El fondo de la roca no se entera al instante: sigue como venía.
+            let t = r.cuadro.to_f64() / g.cps
+            let antes = fondo.en(t).mueve.sub(fondo.en(t - 0.02).mueve).len()
+            let luego = fondo.en(t + 0.025).mueve.sub(fondo.en(t + 0.005).mueve).len()
+            di("  el fondo avanzaba $antes mm y sigue con $luego mm en el mismo tiempo")
+            assert std.f64.abs(luego / antes - 1.0) < 0.15
+        }
+    }
+}
+
+test "una roca que cae al piso se aplasta, no se mete en él y se queda quieta" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let armadas: Vec<Armada> = [caja_de("Piso", motor.v3(20000.0, 20000.0, 200.0), motor.v3(0.0, 0.0, -100.0)), Armada { nombre: "Roca", malla: motor.roca(1000.0, 4, 30, 150.0) }]
+        armadas[1].malla.move_by(motor.v3(0.0, 0.0, 1500.0))
+        let s = fisica.Simulacion { toma: "t", grabado: .None }
+        s.cuerpos = [fisica.Cuerpo { pieza: "Roca", densidad: 2700.0, rebote: 0.1, roce: 0.7, velocidad: [0.0, 0.0, -10000.0] }]
+        s.roturas = [fisica.Rotura { pieza: "Roca", trozos: 24, trocitos: 80 }]
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 3.0), mut m)?
+        for a in g.avisos { di("  ${a.texto()}") }
+        assert g.quiebres.len() == 1
+        let r = g.quiebres[0]
+        let t = r.cuadro.to_f64() / g.cps
+        // El trozo más alto sigue bajando cuando abajo ya chocó.
+        let (alto, cual) = (-1.0e30f64, 0u64)
+        let pistas = g.pistas()
+        for i in 0..pistas.len() { if pistas[i].nombre.starts_with("Roca#") && pistas[i].vuelo.is_none() && pistas[i].centro.z > alto { alto = pistas[i].centro.z; cual = i } }
+        let antes = pistas[cual].en(t - 0.01).mueve.z - pistas[cual].en(t - 0.002).mueve.z
+        let luego = pistas[cual].en(t + 0.004).mueve.z - pistas[cual].en(t + 0.012).mueve.z
+        di("roca al piso: el de arriba bajaba $antes mm y sigue con $luego; encimado ${g.encimado} mm, ${m.segundos} s")
+        assert luego > antes * 0.85
+        let (hondo, corre) = (0.0f64, 0.0f64)
+        for x in pistas {
+            if !x.nombre.starts_with("Roca#") || x.vuelo.is_some() { continue }
+            hondo = motor.least(hondo, x.en(3.0).mueve.z + x.centro.z)
+            corre = motor.most(corre, x.en(3.0).mueve.sub(x.en(2.9).mueve).len())
+        }
+        di("  el centro más bajo acaba en $hondo; en la última décima lo más que se corre algo son $corre mm")
+        assert hondo > -1.0
+        // Los trocitos se quedan arriba del piso, y al final quietos.
+        let (hundido, sueltos, andan) = (1.0e30f64, 0u64, 0u64)
+        for x in pistas {
+            if x.vuelo.is_none() { continue }
+            sueltos += 1
+            let q = x.en(3.0).mueve.add(x.centro)
+            if std.f64.abs(q.x) < 9900.0 && std.f64.abs(q.y) < 9900.0 { hundido = motor.least(hundido, q.z); if x.en(3.0).mueve.sub(x.en(2.95).mueve).len() > 1.0 { andan += 1 } }
+        }
+        di("  $sueltos trocitos: el más bajo queda a $hundido mm del piso y $andan todavía se mueven")
+        assert sueltos > 20 && hundido > 0.0 && andan * 10 < sueltos
+        for a in g.avisos { assert a.tipo != "vuela" && a.tipo != "atraviesa" }
+    }
+}
+
+test "una roca partida que nadie toca no se abre sola" {
+    provide { Puente, std.os.Libc } {
+        open_library(lib())?
+        let roca = motor.roca(2000.0, 4, 30, 150.0)
+        let p = Plan { solidos: [], quien: [], sueltos: [], gravedad: motor.v3(0.0, 0.0, 0.0), dt: 0.0005, cada: 17, cps: 120.0 }
+        for t in fisica.romper(roca, fisica.Corte { trozos: 30, punto: motor.v3(1000.0, 0.0, 0.0) })? {
+            let masa = fisica.Masa.de(malla_de(t), 2700.0)
+            p.sueltos.push(p.solidos.len())
+            p.quien.push(fisica.Quien { nombre: "t", kg: masa.kg })
+            p.solidos.push(Solido { nombre: "t", partes: [envoltura(t, masa.centro)], masa, empieza: fisica.Estado { p: masa.centro.mul(MM) }, tamano: 300.0 })
+        }
+        apartar(mut p.solidos, p.sueltos.clone())
+        let v = correr(p, [], 60)?
+        let mayor: f64 = 0.0
+        for e in v.ahora { mayor = motor.most(mayor, e.v.len()) }
+        di("partida: lo más rápido $mayor m/s, encimado ${v.escucha.encimado} mm")
+        assert mayor < 0.2
+    }
+}
+
+test "con Jolt el mismo choque tampoco pierde nada y sale igual cada vez" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let armadas: Vec<Armada> = [Armada { nombre: "A", malla: motor.roca(2000.0, 4, 30, 150.0) }, Armada { nombre: "B", malla: motor.roca(1500.0, 9, 30, 150.0) }]
+        armadas[1].malla.move_by(motor.v3(2600.0, 300.0, 100.0))
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", gravedad: [0.0, 0.0, 0.0], grabado: .None }
+        s.cuerpos = [fisica.Cuerpo { pieza: "A", densidad: 2700.0, velocidad: [4000.0, 0.0, 0.0], giro: [0.0, 20.0, 10.0] }, fisica.Cuerpo { pieza: "B", densidad: 2700.0, velocidad: [-6000.0, 0.0, 0.0], giro: [15.0, 0.0, -30.0] }]
+        s.roturas = [fisica.Rotura { pieza: "A", trozos: 20, trocitos: 80 }, fisica.Rotura { pieza: "B", trozos: 15, trocitos: 80, semilla: 2 }]
+        let m = Medida {}
+        let g = try { grabar(armadas, s, toma_de(armadas, 1.0), mut m)? } catch { f => { di("no se pudo: ${f.por}"); fail f } }
+        let (a, d) = (m.antes, m.despues)
+        di("choque con jolt: masa ${d.kg / a.kg - 1.0}, impulso ${d.impulso.sub(a.impulso).len() / a.impulso.len()}, vueltas ${d.vueltas.sub(a.vueltas).len() / a.vueltas.len()}, energia ${d.energia / a.energia}, ${m.segundos} s, encimado ${g.encimado} mm")
+        assert g.quiebres.len() == 2 && std.f64.abs(d.kg / a.kg - 1.0) < 0.000000001
+        // Jolt guarda las velocidades con siete cifras.
+        assert d.impulso.sub(a.impulso).len() < a.impulso.len() * 0.0001
+        assert d.vueltas.sub(a.vueltas).len() < a.vueltas.len() * 0.02
+        assert d.energia < a.energia
+        assert grabar(armadas, s, toma_de(armadas, 1.0), mut m)? == g
+    }
+}
+
+test "una caja cae y se queda quieta con cualquiera de los dos motores" {
+    provide { Puente, std.os.Libc } {
+        for con in fisica.MOTORES {
+            abrir_motor(con, lib())?
+            let armadas: Vec<Armada> = [caja_de("Piso", motor.v3(2000.0, 2000.0, 40.0), motor.v3(0.0, 0.0, -20.0)), caja_de("Caja", motor.v3(100.0, 80.0, 60.0), motor.v3(0.0, 0.0, 330.0))]
+            let s = fisica.Simulacion { toma: "t", motor: con.clone(), cuerpos: [fisica.Cuerpo { pieza: "Caja" }], grabado: .None }
+            let m = Medida {}
+            let g = grabar(armadas, s, toma_de(armadas, 1.5), mut m)?
+            let z = pista(g, "Caja").en(1.5).mueve.z
+            di("$con: queda en $z, ${g.contactos.len()} contactos, ${m.segundos} s")
+            assert std.f64.abs(z + 300.0) < 1.0 && g.avisos.len() == 0 && g.contactos.len() > 0
+        }
+    }
+}
+
+test "un mantel cae sobre la mesa: cuelga, no la atraviesa, no se estira y no tiembla" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let armadas: Vec<Armada> = [caja_de("Mesa", motor.v3(600.0, 600.0, 40.0), motor.v3(0.0, 0.0, 480.0)), caja_de("Mantel", motor.v3(900.0, 900.0, 2.0), motor.v3(0.0, 0.0, 540.0))]
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", telas: [fisica.Tela { pieza: "Mantel" }], grabado: .None }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 4.0), mut m)?
+        assert g.telas.len() == 1
+        let t = g.telas[0].abrir()?
+        let p = t.en(4.0)
+        let medio = p[(t.alto / 2) * t.ancho + t.ancho / 2]
+        let bajo: f64 = 1.0e30
+        for x in p { bajo = motor.least(bajo, x.z) }
+        let largo: f64 = 0.0
+        for i in 1..t.ancho { largo += p[(t.alto / 2) * t.ancho + i].sub(p[(t.alto / 2) * t.ancho + i - 1]).len() }
+        di("mantel: medio ${medio.z}, orilla $bajo, renglon $largo, ${m.segundos} s, ${std.json.encode<fisica.Grabado>(g).len()} letras")
+        for a in g.avisos { di("  ${a.texto()}") }
+        assert medio.z > 500.0 && medio.z < 506.0
+        assert bajo < 420.0
+        // El sonido sabe cuándo cayó, en qué y con cuánta fuerza.
+        assert g.contactos.len() > 0 && g.contactos[0].tipo == "golpe" && (g.contactos[0].a == "Mantel" || g.contactos[0].b == "Mantel")
+        di("  toca: ${g.contactos.len()}, el primero a los ${g.contactos[0].desde} s, ${g.contactos[0].choca} m/s, ${g.contactos[0].fuerza} N")
+        assert g.contactos[0].choca > 0.3 && g.contactos[0].choca < 1.5
+        assert largo > 890.0 && largo < 925.0
+        assert g.avisos.len() == 0
+        assert grabar(armadas, s, toma_de(armadas, 4.0), mut m)? == g
+    }
+}
+
+test "una bandera agarrada de un lado ondea con el viento y no se suelta" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let armadas: Vec<Armada> = [caja_de("Bandera", motor.v3(900.0, 2.0, 600.0), motor.v3(450.0, 0.0, 1500.0))]
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", telas: [fisica.Tela { pieza: "Bandera", sujeta: "izquierda", viento: [9000.0, 1500.0, 0.0], gramos: 120.0 }], grabado: .None }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 3.0), mut m)?
+        let t = g.telas[0].abrir()?
+        let (antes, luego) = (t.en(2.0), t.en(2.5))
+        let mueve: f64 = 0.0
+        let punta: f64 = 0.0
+        for i in 0..antes.len() {
+            let d = luego[i].sub(antes[i]).len()
+            if i % t.ancho == 0 { assert d < 0.5 } else { mueve = motor.most(mueve, d) }
+            punta = motor.most(punta, luego[i].x)
+        }
+        di("bandera: se mueve $mueve mm, llega a $punta, ${m.segundos} s")
+        assert mueve > 20.0 && punta > 500.0 && punta < 950.0
+    }
+}
+
+test "las telas comparten el viento: juntas ondean igual y a la de más lejos le llega después" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let armadas: Vec<Armada> = []
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", grabado: .None }
+        // La segunda va arriba, a la misma altura del viento; la tercera, medio segundo más adelante.
+        let sitios: Vec<(str, f64, f64)> = [("A", 0.0, 0.0), ("B", 0.0, 1500.0), ("C", 4500.0, 0.0)]
+        for (n, x, z) in sitios {
+            armadas.push(caja_de(n.clone(), motor.v3(900.0, 2.0, 600.0), motor.v3(450.0 + x, 0.0, 1500.0 + z)))
+            s.telas.push(fisica.Tela { pieza: n.clone(), sujeta: "izquierda", viento: [9000.0, 1500.0, 0.0], rafagas: 1.0, gramos: 120.0 })
+        }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 1.0), mut m)?
+        let (ta, tb, tc) = (g.telas[0].abrir()?, g.telas[1].abrir()?, g.telas[2].abrir()?)
+        // Al principio: después, el ondeo agranda hasta el redondeo.
+        let bien = false
+        for k in 1..10u64 {
+            let t = k.to_f64() / 30.0
+            let (a, b, c) = (ta.en(t), tb.en(t), tc.en(t))
+            let (juntas, lejos) = (0.0f64, 0.0f64)
+            for i in 0..a.len() {
+                juntas = motor.most(juntas, b[i].sub(a[i]).sub(motor.v3(0.0, 0.0, 1500.0)).len())
+                lejos = motor.most(lejos, c[i].sub(a[i]).sub(motor.v3(4500.0, 0.0, 0.0)).len())
+            }
+            di("viento en $t s: las juntas se apartan $juntas mm y la de lejos $lejos mm")
+            if k == 3 { bien = juntas < 0.5 && lejos > juntas * 10.0 }
+        }
+        assert bien
+    }
+}
+
+test "una tela que se desploma se dobla sobre sí misma sin cruzarse" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let armadas: Vec<Armada> = [caja_de("Piso", motor.v3(2000.0, 2000.0, 40.0), motor.v3(0.0, 0.0, -20.0)), caja_de("Trapo", motor.v3(500.0, 2.0, 700.0), motor.v3(0.0, 0.0, 400.0))]
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", telas: [fisica.Tela { pieza: "Trapo", lado: 20.0, tiesa: 0.0 }], grabado: .None }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 2.0), mut m)?
+        di("trapo: ${m.segundos} s")
+        for a in g.avisos { di("  ${a.texto()}") }
+        for a in g.avisos { assert a.tipo != "cruza" && a.tipo != "atraviesa" }
+    }
+}
+
+test "el viento inclina un cable lo que dice la cuenta, y si no puede con él avisa" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        // Dos iguales, uno cien veces más pesado. Sopla parejo y de lado.
+        let armadas: Vec<Armada> = [caja_de("Ligero", motor.v3(1000.0, 16.0, 16.0), motor.v3(0.0, 0.0, 1000.0)), caja_de("Pesado", motor.v3(1000.0, 16.0, 16.0), motor.v3(0.0, 0.0, 3000.0))]
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", grabado: .None }
+        for a in armadas { s.telas.push(fisica.Tela { pieza: a.nombre.clone(), forma: "cuerda", gramos: if a.nombre == "Ligero" { 150.0 } else { 15000.0 }, estira: 0.8, tiesa: 0.0, sujeta: "izquierda,derecha", freno: 3.0, viento: [0.0, 9000.0, 0.0], rafagas: 0.0 }) }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 4.0), mut m)?
+        let t = g.telas[0].abrir()?
+        let p = t.en(4.0)[t.ancho / 2]
+        let mide = std.f64.atan2(p.y, 1000.0 - p.z) * 57.29577951308232
+        let debe = s.telas[0].inclina(16.0, 9.81)
+        di("cable al viento: se inclina $mide grados y la cuenta dice $debe; baja ${1000.0 - p.z} mm, ${m.segundos} s")
+        for a in g.avisos { di("  ${a.texto()}") }
+        assert debe > 25.0 && debe < 35.0 && std.f64.abs(mide - debe) < 2.0
+        assert t.en(4.0)[0].sub(t.en(0.0)[0]).len() < 0.5
+        let calma: Vec<str> = []
+        for a in g.avisos { if a.tipo == "calma" { calma.push(a.pieza.clone()) } }
+        assert calma == ["Pesado"]
+    }
+}
+
+test "una goma cae, se aplasta, conserva su volumen y se calma; un cable cuelga de sus puntas" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let armadas: Vec<Armada> = [caja_de("Piso", motor.v3(3000.0, 3000.0, 40.0), motor.v3(0.0, 0.0, -20.0)), caja_de("Goma", motor.v3(160.0, 160.0, 160.0), motor.v3(0.0, 0.0, 280.0)), caja_de("Cable", motor.v3(1000.0, 12.0, 12.0), motor.v3(0.0, 600.0, 700.0))]
+        let s = fisica.Simulacion { toma: "t", motor: "jolt", telas: [fisica.Tela { pieza: "Goma", forma: "blando", gramos: 1000.0, tiesa: 0.25, lado: 20.0, freno: 1.0 }, fisica.Tela { pieza: "Cable", forma: "cuerda", gramos: 100.0, estira: 0.6, tiesa: 0.0, sujeta: "izquierda,derecha", freno: 4.0 }], grabado: .None }
+        let m = Medida {}
+        let g = grabar(armadas, s, toma_de(armadas, 3.0), mut m)?
+        di("goma y cable: ${m.segundos} s")
+        for a in g.avisos { di("  ${a.texto()}") }
+        let goma = g.telas[0].abrir()?
+        let r = s.telas[0].armar(armadas[1].malla)?
+        let menor: f64 = 1.0e300
+        let alto: f64 = 0.0
+        for k in 0..61u64 {
+            let p = goma.en(k.to_f64() * 0.05)
+            let v: f64 = 0.0
+            for i in 0..r.cuartos.len() / 4 { let a = p[r.cuartos[i * 4].to_u64()]; v += p[r.cuartos[i * 4 + 1].to_u64()].sub(a).cross(p[r.cuartos[i * 4 + 2].to_u64()].sub(a)).dot(p[r.cuartos[i * 4 + 3].to_u64()].sub(a)) / 6.0 }
+            menor = std.f64.min(menor, v / 4096000.0)
+            alto = 0.0
+            for q in p { alto = std.f64.max(alto, q.z) }
+        }
+        // Cayó derecha: arriba no se corre de lado respecto de abajo.
+        let fin = goma.en(3.0)
+        let (arriba, abajo) = (motor.v3(0.0, 0.0, 0.0), motor.v3(0.0, 0.0, 0.0))
+        let (na, nb) = (0.0f64, 0.0f64)
+        for i in 0..fin.len() { if r.puntos[i].z > 359.0 { arriba = arriba.add(fin[i]); na += 1.0 } else if r.puntos[i].z < 201.0 { abajo = abajo.add(fin[i]); nb += 1.0 } }
+        let ladea = arriba.mul(1.0 / na).sub(abajo.mul(1.0 / nb))
+        di("  goma: se ladea ${ladea.x}, ${ladea.y}")
+        assert std.f64.abs(ladea.x) < 3.0 && std.f64.abs(ladea.y) < 3.0
+        let cable = g.telas[1].abrir()?
+        let medio = cable.en(3.0)[cable.ancho / 2].z
+        di("  goma: volumen mínimo $menor, alto final $alto; cable: su mitad queda a $medio")
+        assert menor > 0.9 && alto > 80.0 && alto < 165.0
+        assert medio < 690.0 && medio > 300.0
+        for a in g.avisos { assert a.tipo != "atraviesa" && a.tipo != "vuela" && a.tipo != "tiembla" }
+    }
+}
