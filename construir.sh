@@ -1,12 +1,12 @@
 #!/bin/sh
 # Copia el código al árbol de Blood y lo revisa, prueba o compila. La primera vez prepara Blood.
-# Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|paquetes|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.24)
+# Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|sonido|estudio|paquetes|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.24)
 set -e
 AQUI="$(cd "$(dirname "$0")" && pwd)"
-case "$1" in revisar | probar | compilar | orden | pantalla | puente | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
+case "$1" in revisar | probar | compilar | orden | pantalla | puente | sonido | estudio | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|sonido|estudio|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
 if [ "$1" = revisar ]; then
   # Estos paquetes se usan sin ventana. Conserva las cadenas al quitar los comentarios.
-  (cd "$AQUI" && find biblioteca corto modulos orden escena pantalla proyecto puente revisor tarjeta trazo -name '*.blood' -type f -exec awk '
+  (cd "$AQUI" && find fisica sonido espacio biblioteca brillos corto filtro modulos orden escena particulas terreno pantalla procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
     /\/\// {
       pos = 1
       while (match(substr($0, pos), /"([^"\\]|\\.)*"|\/\//)) {
@@ -22,27 +22,60 @@ if [ "$1" = revisar ]; then
     END { if (fallo) exit 1 }
   ' {} +) >&2
 fi
-if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in motor trazo tarjeta visor simulacion versiones proyecto biblioteca revisor modulos orden escena corto pantalla puente; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
+PAQUETES_BASE="motor trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla puente sonido espacio estudio"
+if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in $PAQUETES_BASE simulacion; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
 BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 # Usa este compilador y no otro que haya instalado en la cuenta.
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
-for p in motor trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden escena corto pantalla puente; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+for p in $PAQUETES_BASE; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+cp -r "$AQUI/estudio/oye" "$BLOOD_DIR/apps/estudio/"
 cp -r "$AQUI/visor/gpu" "$AQUI/visor/recursos/letras" "$BLOOD_DIR/apps/visor/"
 cp -r "$AQUI/tarjeta/gpu" "$BLOOD_DIR/apps/tarjeta/"
 # Los programas buscan las letras en una carpeta junto a ellos.
 letras() { mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$AQUI/salida/letras/"; }
+copiar_simulacion() {
+    mkdir -p "$BLOOD_DIR/apps/simulacion"
+    cp -r "$AQUI"/simulacion/*.blood "$AQUI/simulacion/c" "$AQUI/simulacion/terceros" "$BLOOD_DIR/apps/simulacion/"
+}
 cd "$BLOOD_DIR"
 case "$1" in
-  revisar) "$BLOOD" check --all-errors apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
-  probar)
-    cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
-    "$BLOOD" test apps/motor/ apps/trazo/ apps/tarjeta/ apps/visor/ apps/versiones/ apps/proyecto/ apps/biblioteca/ apps/revisor/ apps/modulos/ apps/orden/ apps/escena/ apps/corto/ apps/pantalla/ apps/puente/ ;;
+  revisar | probar)
+    seleccion="$PAQUETES_BASE materiales simulacion"
+    if [ "$1" = probar ]; then
+      if [ "$(uname -s)" = Linux ]; then
+        (
+          prueba="$(mktemp)"
+          trap 'rm -f "$prueba"' EXIT
+          cc -std=gnu17 -Wall -Wextra -Werror -pthread "$AQUI/tarjeta/probar-calor.c" -o "$prueba"
+          timeout 10 "$prueba"
+        )
+      fi
+      cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
+      seleccion="${PAQUETES:-$seleccion}"
+      # Esta prueba de Blood solo vale si ningún otro paquete usa ui.app, y aquí la ventana lo usa.
+      rm -f pkg/ui/app/guide_tests.blood
+      set -- test
+    else
+      set -- check --all-errors
+    fi
+    for p in $seleccion; do
+      case "$p" in
+        materiales) sh "$AQUI/materiales/armar.sh" "$BLOOD_DIR" ;;
+        simulacion) copiar_simulacion ;;
+      esac
+      set -- "$@" "apps/$p/"
+    done
+    "$BLOOD" "$@" ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   pantalla) letras; "$BLOOD" build --release pantalla.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  sonido) mkdir -p "$AQUI/salida"; "$BLOOD" build --release sonido.main -o "$(ruta "$AQUI")/salida/formir-sonido$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  estudio)
+    letras; SALIDA="$(ruta "$AQUI")/salida/formir-estudio$(case "$BLOOD" in *.exe) echo .exe ;; esac)"; "$BLOOD" build --release estudio.main -o "$SALIDA"
+    case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" "$(ruta "$AQUI")/visor/recursos/formir3d.ico" ;; esac ;;
   puente) mkdir -p "$AQUI/salida"; "$BLOOD" build --release puente.main -o "$(ruta "$AQUI")/salida/formir-puente$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   paquetes)
     # Empaca los módulos que ya se compilaron. Los deja junto a `formir`, listos para `formir modulos instalar`.
@@ -50,6 +83,21 @@ case "$1" in
     SISTEMA="$(case "$(uname -s)" in Darwin) echo macos ;; Linux) echo linux ;; *) echo windows ;; esac)"
     if [ -f "salida/formir-pantalla$EXE" ]; then
       "$PY" modulos/empacar.py pantalla/modulo.json "$SISTEMA" salida/paquetes "salida/formir-pantalla$EXE=formir-pantalla$EXE" \
+        visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
+    fi
+    if [ -f "salida/formir-sonido$EXE" ]; then
+      "$PY" modulos/empacar.py sonido/modulo.json "$SISTEMA" salida/paquetes "salida/formir-sonido$EXE=formir-sonido$EXE" AVISOS.md=AVISOS.md
+    fi
+    if [ -f "salida/formir-estudio$EXE" ]; then
+      set -- "salida/formir-estudio$EXE=formir-estudio$EXE" AVISOS.md=AVISOS.md
+      for f in visor/recursos/letras/*; do set -- "$@" "$f=letras/$(basename "$f")"; done
+      "$PY" modulos/empacar.py estudio/modulo.json "$SISTEMA" salida/paquetes "$@"
+    fi
+    if [ -f "salida/formir-fisica$EXE" ]; then
+      MOTOR=libmujoco.so; OTRO=libjolt.so; [ "$EXE" ] && MOTOR=mujoco.dll && OTRO=jolt.dll
+      set --; [ -f "simulacion/terceros/$OTRO" ] && set -- "simulacion/terceros/$OTRO=$OTRO"
+      "$PY" modulos/empacar.py simulacion/modulo.json "$SISTEMA" salida/paquetes "salida/formir-fisica$EXE=formir-fisica$EXE" \
+        "simulacion/terceros/$MOTOR=$MOTOR" "$@" simulacion/terceros/LICENSE=LICENSE-MuJoCo simulacion/terceros/LICENSES_THIRD_PARTY.md=LICENSES-MuJoCo.md \
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
     if [ -f "salida/formir-puente$EXE" ]; then
@@ -63,7 +111,9 @@ case "$1" in
     letras
     case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" "$(ruta "$AQUI")/visor/recursos/formir3d.ico" ;; esac ;;
   fisica)
-    mkdir -p "$BLOOD_DIR/apps/simulacion"
-    cp -r "$AQUI"/simulacion/*.blood "$AQUI/simulacion/c" "$AQUI/simulacion/terceros" "$BLOOD_DIR/apps/simulacion/"
-    "$BLOOD" test apps/simulacion/ ;;
+    copiar_simulacion
+    "$BLOOD" test apps/simulacion/
+    letras; EXE="$(case "$BLOOD" in *.exe) echo .exe ;; esac)"
+    "$BLOOD" build --release simulacion.main -o "$(ruta "$AQUI")/salida/formir-fisica$EXE"
+    for f in mujoco.dll libmujoco.so jolt.dll libjolt.so; do if [ -f "$AQUI/simulacion/terceros/$f" ]; then cp "$AQUI/simulacion/terceros/$f" "$AQUI/salida/"; fi; done ;;
 esac

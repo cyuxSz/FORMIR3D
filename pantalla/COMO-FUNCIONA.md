@@ -74,6 +74,23 @@ Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en
 - `tamano` es lo que mide la lámpara: radio en milímetros para un punto, grados para un sol. `cono` son los grados que abre un punto
   que solo alumbra hacia `direccion`. El tamaño solo suaviza sombras en una toma con imagen final.
 
+**Cámara con peso.** `"viva": {"peso": 0.5, "vibracion": 0.1, "pieza": "Nave"}` en la toma. Las claves dicen a dónde quiere ir la cámara; con peso llega
+tarde y se asienta, como si alguien la cargara. `vibracion` son milímetros de pulso y `pieza` la monta en algo que se mueve. Cada segundo se
+puede pedir solo y siempre da lo mismo. `--sin peso` y `--sin vibracion` la apagan.
+
+**Caminar.** `andares` hace que un cuerpo camine con sus patas. La persona solo mueve el cuerpo; de ahí salen los apoyos, las rodillas y las
+antenas, que llegan tarde. Las patas van en dos grupos que se turnan, y un pie apoyado no se mueve.
+
+```json
+"andares": [{ "cuerpo": "Cuerpo", "paso": 15, "alto": 7, "lleva": ["Cabeza"],
+  "patas": [{ "tramos": ["Muslo", "Canilla", "Pie"], "cadera": [5, 6, 20], "rodilla": [11, 22, 27], "pie": [22, 30, 1], "grupo": 0 }] }]
+```
+
+- Los puntos van con la pata en reposo. `paso` es lo que avanza entre un apoyo y el siguiente; debe caber en lo que miden las patas.
+- `--revisar` mide las piezas ya puestas: avisa si un pie resbala o se hunde más de 0.1 mm, o si una pata no alcanza. `--sin andar` lo apaga.
+- `--toma paseo --recorrido va.png` dibuja sin filmar por dónde va la cámara, la pedida y la real, dónde pisa cada pie y cuándo.
+- `--toma paseo --lamina hoja.png --instantes 0,1.5,3` junta esos momentos en una sola imagen, para revisarlos de un vistazo.
+
 ## Imagen final
 
 Una toma con su nombre en `imagen`, dentro del módulo `pantalla`, se calcula siguiendo la luz: sale de la cámara, rebota y llega a las
@@ -92,8 +109,16 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
-  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe (planetas, roca, paneles, estrellas, capas,
-  ruido por zonas o más de 8 lámparas), lo hace el procesador y el mensaje final dice por qué.
+  color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe, lo hace el procesador y el mensaje final
+  dice por qué. `--revisar` lo avisa antes de filmar, con todas las causas y sus piezas: «La toma espacio irá al procesador: semilla muy grande en
+  Asteroide A, capas». Es un aviso, no una falla. La lista está en `escena/tarjeta.blood`; un material, un ambiente o un efecto
+  nuevo empieza fuera de ella y no se da por terminado hasta que entra.
+- En una toma o un corto, `--tarjeta` con `limpiar` positivo y al menos dos muestras activa la limpieza en la tarjeta.
+  Con capas, el procesador traza las muestras y planifica las franjas. La tarjeta limpia con hasta dos cuadros a cada
+  lado de la misma toma. Cada cuadro trazado se guarda en la tarjeta mientras otro lo use, así que en orden se traza una sola vez;
+  la nota dice cuántos trazó y cuántos reutilizó. Si no cabe, se traza de nuevo y sale igual. Admite hasta 1920×1080 y 16384 piezas. En Windows hay que generar los programas antes de compilar
+  con `sh tarjeta/gpu/generar.sh`. En Linux usa wgpu. Si falla, el mensaje final lo indica y el procesador repite el cuadro.
+  Sin limpieza temporal, `--tarjeta` intenta trazar el cuadro en la tarjeta con las limitaciones del trazador de fotos.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
@@ -103,9 +128,64 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - El reflejo de una lámpara se busca desde la lámpara y desde la superficie, y cada camino pesa según qué tan bien la encuentra. Un
   foco dibujado justo detrás de su lámpara ya no se suma otra vez en los reflejos. `--sin reflejos` lo busca solo desde la lámpara y
   `--sin tope` deja pasar los rebotes con muchísima luz; los dos son para comparar.
+- `"relieve_lejos": { "fuerza": 1, "puntos": 4 }` pasa a la aspereza el relieve que ya no cabe en un punto de la imagen: una pieza rayada
+  brilla igual de lejos que de cerca. Viene apagado. `puntos` va de 2 a 32; con más, menos grano y más tiempo. Se compara con
+  `--sin relieve_lejos`, se ve solo con la capa `relieve_lejos` y en la tarjeta sirve con todo menos los planetas.
 - `apertura` es el diámetro de la lente en milímetros; `distancia` 0 enfoca a donde mira la cámara. `obturador` va en segundos.
 - El mismo proyecto da siempre los mismos cuadros.
+- Las vetas, las manchas y el contorno de los ladrillos salen de números de 32 bits, que cuestan menos. Un proyecto hecho antes conserva
+  sus vetas con `"dibujo": "antes"` en el módulo `pantalla`, para todas sus tomas: `formir hacer mi.formir "dibujo antes"`, igual por MCP.
+  `"dibujo nuevo"` vuelve al de fábrica. `FORMIR_MATERIA_AZAR32=0` pide el de antes sin tocar el proyecto. Los planetas y los materiales
+  con historia no cambian. Lo ya filmado de un corto se vuelve a filmar una vez.
+- `FORMIR_MATERIA_DERIVADA=1` saca el relieve con una cuenta en vez de tres. Viene apagado: no ganó tiempo.
 - El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
+
+**Partículas.** `particulas`, en la imagen de la toma, lleva hasta 16 grupos. `tipo` da los valores de partida: `chispas`, `brasas`, `polvo`,
+`viruta`, `nieve` o `lluvia`; lo que escribas en `datos` manda.
+
+```json
+"particulas": [{ "nombre": "Esmeril", "alumbra": 1, "datos": { "tipo": "chispas", "emisor": { "lugar": [60, 0, 15] },
+  "direccion": [0, -0.4, 0.9], "velocidad": 1150, "por_segundo": 1500, "hasta": 2, "semilla": 5, "suelo": { "z": 0, "rebote": 0.35 } } }]
+```
+
+- Son triángulos como los demás: tapan, dan sombra, se reflejan y se enfocan. Salen igual en el procesador y en la tarjeta.
+- Con `obturador`, cada una se estira por donde pasa mientras la cámara está abierta y se adelgaza para no dar más luz.
+- Las que brillan alumbran con una lámpara por grupo, en el centro de su luz; `alumbra` la gradúa y 0 la quita. Caben 8 lámparas por toma.
+- `"pieza": "Tornillo"` reparte copias de esa pieza en vez de granos.
+- Cada cuadro sale de la semilla y del segundo, no del cuadro anterior.
+- `"activo": false` apaga un grupo, `--sin particulas` todos y `--solo particulas` los deja solos sobre negro.
+- `--revisar` avisa si no aparecen, si quedan fuera del cuadro, si miden menos que un punto o si son demasiadas.
+
+**Humo, vapor y polvo.** `volumenes`, en la imagen de la toma, lleva hasta 16 formas llenas de aire que se ve: `caja`, `bola` o `cono`, de
+`tipo` `humo`, `vapor`, `nube`, `gas` o `nebulosa`. La `niebla` sigue siendo pareja; esto tiene lugar y dibujo.
+
+```json
+"volumenes": [{ "nombre": "Hilo", "tipo": "vapor", "centro": [50, 0, 78], "tamano": [26, 22, 120], "densidad": 0.075,
+  "dispersion": 0.93, "hacia": 0.3, "escala": 15, "borde": 0.8, "remolino": 1, "mueve": [0, 0, 26], "semilla": 8 }]
+```
+
+- La luz choca dentro del volumen, rebota y sigue: de ahí salen los haces, su sombra en las piezas y la sombra sobre sí mismo.
+- `densidad` es cuánto tapa por milímetro: 0.01 en 100 mm deja pasar un tercio. `dispersion` 0 es hollín y 1, vapor blanco.
+- `hacia` de 0 a 0.95 brilla más a contraluz. `escala` son los mm del dibujo y `mueve`, su velocidad.
+- `"activo": false`, `--sin volumenes` y `--solo volumenes` lo apagan o lo dejan solo. `--revisar` avisa si no se ve o si es carísimo.
+- Va solo en el procesador: con `--tarjeta`, una toma con volúmenes lo dice y usa el procesador.
+
+**Viento.** `"viento": { "va": [900, 0, 0], "rafagas": 0.4, "semilla": 2 }`, en la imagen de la toma, empuja con las mismas ráfagas las partículas
+y el dibujo del humo. `va` son mm/s y la ráfaga llega después a lo que está más lejos. `--sin viento` lo apaga.
+
+**Planeta de cine.** Un material `planeta` con `"cine": true` lleva costas, mar que refleja el sol, ciclones y la sombra de sus nubes, con el
+detalle que cabe en la imagen: ni parpadea de lejos ni se queda corto de cerca. `--sin planeta` vuelve al de antes. Va solo en el procesador.
+
+**Terreno.** `terrenos`, junto a `tallas`, esculpe un suelo con pasadas de pincel y lo agrega como una pieza más, con luz suave.
+
+```json
+"terrenos": [{ "nombre": "Duna", "desde": [-400, -300], "tamano": [800, 600], "celda": 4, "pasadas": [
+  { "modo": "subir", "radio": 200, "fuerza": 60, "puntos": [[0, 0], [120, 40]] },
+  { "modo": "ruido", "capa": "detalle", "radio": 600, "fuerza": 6, "escala": 40, "semilla": 3, "puntos": [[0, 0]] }] }]
+```
+
+- `modo` es `subir`, `bajar`, `alisar`, `aplanar`, `ruido` o `terrazas`, y se aplican en orden. `capa` es `base`, `forma` o `detalle`.
+- `paso` es el cuadro de la malla; sin él usa `celda`. Caben 1 000 000 de cuadros. `grueso` lo cierra con paredes y base; sin él es una hoja y no se imprime.
 
 **Ambientes.** `"ambiente": "espacio"` dice dónde pasa la toma, y el motor aplica sus reglas al filmar. Hay `espacio`, `interior` y
 `exterior`; sin ambiente no hay reglas.
@@ -117,6 +197,10 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - `--toma abrir --ambiente espacio` pone los valores de ese ambiente. `--revisar` dice en una frase qué no cuadra y `--arreglar` lo corrige.
 - Para romper una regla a propósito, `--toma abrir --licencia estrellas`, que queda en `licencias`. Las reglas son `fondo`, `sol`,
   `relleno`, `sombras`, `niebla` y `estrellas`.
+
+**Movimiento poco natural.** `--revisar` avisa, y nunca detiene nada, de lo que arranca o frena de golpe (`salta`), una luz que tiembla (`parpadea`),
+polvo que cambia de lugar al inclinar la pieza (`desliza`), una cámara que se mueve sin peso (`peso`) y pies que patinan (`andar`).
+`--toma abrir --proposito salta,peso` calla esas reglas en esa toma. Lo que solo se ve en la imagen lo busca `formir revisar carpeta`.
 
 **Piezas encimadas o en el aire.** `--revisar` compara solas todas las piezas en 13 momentos de la toma: primero sus cajas y luego sus caras.
 Dice cuáles se enciman, cuántos milímetros, en qué segundo y cuánto moverlas; y cuáles no tocan nada que llegue a lo más bajo de la escena.
@@ -139,11 +223,49 @@ otros archivos.
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
 
+**Planeta de cine.** Un material `planeta` con `"cine": true` lleva costas, mar que refleja el sol, ciclones y la sombra de sus nubes, con el
+detalle que cabe en la imagen: ni parpadea de lejos ni se queda corto de cerca. `--sin planeta` vuelve al de antes.
+
 ```json
 "materiales": { "Mesa": { "tipo": "madera", "escala": 60, "otro": "#c79a6b", "desgaste": 0.6, "polvo": 0.2, "relieve": 1, "semilla": 3 } }
 ```
 
 El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
+
+**Materiales con historia.** `acero_torneado`, `aluminio_fresado`, `pintura_descascarada`, `hierro_fundido`, `madera_de_banco` y `goma` se
+calculan paso por paso: la pieza se fabrica, se pinta, se usa y envejece. La raya cruza la pintura, asoma el metal y solo ahí se oxida.
+
+```json
+"materiales": { "Caja": { "tipo": "pintura_descascarada", "tinta": "#1f6f8b", "etapas": { "fabricar": 1, "pintar": 1, "usar": 0.5, "envejecer": 1 } } }
+```
+
+- Cada etapa va de 0 a 1. Deja una sola encendida para ver qué pone; con las cuatro en 0 queda el material de fábrica, igual que con
+  `--sin procesos`.
+- Traen su propio color y acabado: el color de la pieza no los cambia. `tinta` es el color de la pintura o del anodizado. `escala` 50 es el
+  tamaño real, `eje` es el del torno o de la veta, y `polvo` agrega más.
+- `--revisar` dice si se pidió algo que ese material no usa. Por ahora los calcula el procesador.
+
+**Brillos propios.** `brillos` cambia cómo refleja una pieza: `cepillado`, `raso`, `tela` o `cera`. Va aparte de su material y se suman.
+
+```json
+"brillos": {
+  "Perilla": { "tipo": "cepillado", "hilo": 0.8, "eje": [0, 0, 1], "vuelta": true },
+  "Vela": { "tipo": "cera", "alcance": [3, 1.5, 0.8] },
+  "Forro": { "tipo": "raso", "tono": "#ffe9d0", "parte": 0.6 },
+  "Funda": { "tipo": "tela", "parte": 0.4, "barniz": 0.2 } }
+```
+
+- `fuerza` va de 0, apagado, a 1. `--sin brillos` los apaga todos y la capa `brillos` deja ver solo la luz de esas piezas.
+- `cepillado` estira el reflejo a lo ancho del `hilo`, que corre hacia `eje` o, con `vuelta`, lo rodea. Solo cuenta donde hay metal.
+- En `raso`, `tono` es el color del reflejo y `parte`, cuánta luz se lleva; en `tela`, `parte` es la pelusa que brilla de canto.
+- En `cera` la luz entra por un punto y sale por otro de la misma pieza. `alcance` son los milímetros que caminan el rojo, el verde y el azul.
+- `barniz` pone encima una capa transparente de esa aspereza. En negativo no lleva.
+- Por ahora los calcula el procesador.
+
+**Medir un material.** `--vara Caja` da una tabla de su material: si se repite y cada cuánto, si su color y su brillo son creíbles, si el
+color acompaña al relieve y cuánto detalle tiene a cada tamaño. `--vara Caja,Tapa` compara dos; `--lado` son los puntos del cuadro, `--mide`
+sus milímetros y `--json` lo da para otro programa. Un tejido o un torneado se repiten porque así son: el número solo dice cuánto.
+`--revisar` avisa si uno que no debería se repite; `revision.materiales` en `false` lo calla.
 
 **Tallas.** Cada parte de `tallas` lleva `puntos` para envolver un bloque o `perfil` para estirar un `contorno` de pares x, y con
 `huecos` opcionales. El `grueso` se reparte a ambos lados de `centro`, la cara mira hacia `eje` y `gira` va en grados.
@@ -167,7 +289,7 @@ formir-pantalla proyecto.formir --toma abrir salida --capas todas
 ```
 
 La primera orden escribe `cuadro-0012.png`, `cuadro-0012-directa.png` y `cuadro-0012-rebotes.png`.
-La segunda guarda las doce capas de cada cuadro.
+La segunda guarda todas las capas de cada cuadro.
 
 - `directa` es la luz de las lámparas en la primera superficie. `rebotes` recoge lo que llega después, incluidos los reflejos.
 - `niebla` incluye el aire de los planetas. `emision` es la luz propia que ve la cámara y `fondo`, el entorno que ve directamente.
@@ -177,6 +299,8 @@ La segunda guarda las doce capas de cada cuadro.
 - `color` es el color del material sin iluminación.
 - `profundidad` va del blanco en la superficie más cercana del cuadro al negro en la más lejana. `normales` guarda
   las direcciones X, Y y Z en rojo, verde y azul, con cada componente en `0.5 + 0.5 n`.
+- `aspereza` va del negro, un espejo, al blanco, mate. `relieve_lejos` es lo que le sumó el relieve que ya no se distingue.
+- `brillos` es la luz de las piezas con un brillo propio; lo demás queda negro.
 - `objeto` da un color fijo a cada pieza. `profundidad`, `normales` y `objeto` usan la primera muestra de cada punto y dejan el fondo negro.
 
 ## Cómo se apoya una textura

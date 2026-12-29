@@ -1,0 +1,212 @@
+/// Unir tomas, seguir donde se cortó, textos encima y avisos.
+namespace pantalla_montaje_tests
+
+const W: u64 = 64
+const H: u64 = 32
+
+priv fn clave(s: str, x: str, y: str) -> str { "{\"segundo\":$s,\"desde\":[$x,$y,60],\"hacia\":[0,0,5],\"abertura\":40}" }
+
+/// Una caja y dos tomas: la cámara de la segunda empieza en otro lado.
+priv fn preparar(extra: str = "") needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla } {
+    let p = proyecto.Proyecto.nuevo()
+    let caja = p.pieza("Caja")
+    p.paso(caja, "caja", .Unir, [40.0, 30.0, 10.0], motor.v3(0.0, 0.0, 0.0))?
+    p.poner("escena", "{\"tomas\":[{\"nombre\":\"una\",\"segundos\":2,\"camara\":[${clave("0", "-120", "-90")},${clave("2", "40", "-150")}]},{\"nombre\":\"dos\",\"segundos\":2,\"camara\":[${clave("0", "70", "-140")},${clave("2", "150", "-40")}]$extra}]}")?
+    std.sys.Fs.make_dir_all("v")?
+    std.sys.Fs.write("v/caja.formir", std.bytes.of_str(p.a_texto()))?
+}
+
+priv fn toma(nombre: str) -> corto.Capa { corto.Capa { tipo: "toma", archivo: "caja.formir", toma: nombre.clone() } }
+
+priv fn dos_planos(tipo: str, cuadros: u64) -> corto.Corto fails { corto.Falla } {
+    let c = corto.Corto { ancho: W, alto: H, cuadros_por_segundo: 8 }
+    let _ = c.agregar(corto.Plano { nombre: "a", sale: 8, capas: [toma("una")] })?
+    let _ = c.agregar(corto.Plano { nombre: "b", sale: 16, capas: [toma("dos")], transicion: corto.Transicion { tipo: tipo.clone(), cuadros } })?
+    c
+}
+
+priv fn guardar(c: corto.Corto) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("v/a.corto", std.bytes.of_str(c.a_texto()))? }
+priv fn va(args: Vec<str>) -> pantalla.Salida needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } { pantalla.correr(args, "letras") }
+
+test "una toma que sigue a otra entra con su cámara y su velocidad y llega a la suya" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        preparar()?
+        let v = escena.de(proyecto.historia.abrir("v/caja.formir")?, 2.0)?
+        let (a, b) = (v[0].clone(), v[1].clone())
+        let fin = a.muestra(1.0, -1.0 / 240.0)
+        let sola = b.clone()
+        b.continuar(fin, 0.0, 1.0)
+        assert escena.Union { numero: 1, anterior: "a", siguiente: "b" }.revisar(fin, b.muestra(0.0, 1.0 / 240.0), escena.Diferencias {}).len() == 0
+        assert escena.Union { numero: 1, anterior: "a", siguiente: "b" }.revisar(fin, sola.muestra(0.0, 1.0 / 240.0), escena.Diferencias {}).len() > 0
+        assert b.en(1.0).camara == sola.en(1.0).camara && b.en(1.7).camara == sola.en(1.7).camara
+        let antes = b.en(0.0).camara.desde
+        for k in 1..241u64 { let c = b.en(k.to_f64() / 240.0).camara; assert c.desde.sub(antes).len() < 2.0 && std.f64.abs(c.derecha.dot(c.frente())) < 0.000001; antes = c.desde }
+    }
+}
+
+test "el corto seguido se revisa, se filma y un corte que tropieza se avisa" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        guardar(dos_planos("sigue", 8)?)?
+        let s = va(["v/a.corto", "--revisar"])
+        assert s.codigo == 0u8 && s.texto.contains("Sin avisos")
+        assert va(["v/a.corto", "sale"]).codigo == 0u8
+        // El primer cuadro del segundo plano es el que le tocaba al primero.
+        let otra = corto.Corto { ancho: W, alto: H, cuadros_por_segundo: 8 }
+        let _ = otra.agregar(corto.Plano { sale: 16, capas: [toma("una")] })?
+        std.sys.Fs.write("v/b.corto", std.bytes.of_str(otra.a_texto()))?
+        assert va(["v/b.corto", "una"]).codigo == 0u8
+        assert std.sys.Fs.read("sale/cuadro-0008.png")? == std.sys.Fs.read("una/cuadro-0008.png")?
+        assert std.sys.Fs.read("sale/cuadro-0012.png")? != std.sys.Fs.read("una/cuadro-0012.png")?
+        // El mismo par con un corte apenas distinto.
+        let c = dos_planos("corte", 0)?
+        c.planos[1].capas = [corto.Capa { id: c.planos[1].capas[0].id, ..toma("una") }]
+        c.planos[1].entra = 10
+        guardar(c)?
+        assert va(["v/a.corto", "--revisar"]).texto.contains("el corte parece un tropiezo")
+        c.planos[1].a_proposito = ["corte"]
+        guardar(c)?
+        assert va(["v/a.corto", "--revisar"]).codigo == 0u8
+        // Sin toma detrás no hay a quién seguir.
+        let m = dos_planos("sigue", 4)?
+        m.planos[0].capas = []
+        guardar(m)?
+        assert va(["v/a.corto", "sale"]).texto.contains("los dos necesitan una toma")
+    }
+}
+
+test "un corto sigue donde se cortó y repite solo lo que cambió" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        let c = dos_planos("corte", 0)?
+        guardar(c)?
+        assert va(["v/a.corto", "sale", "--hasta", "4"]).codigo == 0u8
+        let s = va(["v/a.corto", "sale"])
+        assert s.codigo == 0u8 && s.texto.contains("5 ya estaban hechos")
+        assert va(["v/a.corto", "junto"]).codigo == 0u8
+        for k in 0..24u64 { let n = if k < 10 { "0$k" } else { "$k" }; assert std.sys.Fs.read("sale/cuadro-00$n.png")? == std.sys.Fs.read("junto/cuadro-00$n.png")? }
+        // Un cuadro dañado se rehace.
+        std.sys.Fs.write("sale/cuadro-0003.png", [1u8, 2])?
+        assert va(["v/a.corto", "sale"]).texto.contains("23 ya estaban hechos")
+        assert std.sys.Fs.read("sale/cuadro-0003.png")? == std.sys.Fs.read("junto/cuadro-0003.png")?
+        // Un cambio en el segundo plano no toca al primero.
+        let _ = c.encimar(c.planos[1].id, corto.Capa { tipo: "dibujo", rotulo: .Some(corto.Rotulo { trazos: [corto.Trazo { puntos: [-0.2, 0.0, 0.2, 0.0] }], aparece: "nada" }) })?
+        guardar(c)?
+        assert va(["v/a.corto", "sale"]).texto.contains("8 ya estaban hechos")
+        assert !va(["v/a.corto", "sale", "--rehacer"]).texto.contains("ya estaban")
+        // Otro proyecto con el mismo nombre rehace todo.
+        preparar(",\"viva\":{\"peso\":0.6}")?
+        assert !va(["v/a.corto", "sale"]).texto.contains("ya estaban")
+    }
+}
+
+priv fn luz(v: Vec<u8>, x: u64, y: u64) -> u8 { v[(y * W + x) * 4] }
+
+priv fn q(x: f64, y: f64) -> motor.P2 { motor.P2 { x, y } }
+
+test "una forma tapa justo su área y dos partes encimadas no se restan" {
+    let caja = pantalla.cubrir([[q(2.5, 2.0), q(6.0, 2.0), q(6.0, 4.5), q(2.5, 4.5)]], 10, 8)
+    let suma: f64 = 0.0
+    for v in caja { suma += v.to_f64() }
+    assert std.f64.abs(suma - 8.75) < 0.001 && caja[2 * 10 + 2] == 0.5f32 && caja[2 * 10 + 4] == 1.0f32 && caja[4 * 10 + 4] == 0.5f32
+    let doble = pantalla.cubrir([[q(1.0, 1.0), q(5.0, 1.0), q(5.0, 3.0), q(1.0, 3.0)], [q(3.0, 1.0), q(8.0, 1.0), q(8.0, 3.0), q(3.0, 3.0)]], 10, 8)
+    for x in 1..8u64 { assert doble[10 + x] > 0.999f32 }
+    // Un hueco va al revés.
+    let aro = pantalla.cubrir([[q(0.0, 0.0), q(8.0, 0.0), q(8.0, 8.0), q(0.0, 8.0)], [q(2.0, 2.0), q(2.0, 6.0), q(6.0, 6.0), q(6.0, 2.0)]], 10, 8)
+    assert aro[3 * 10 + 3] == 0.0f32 && aro[1 * 10 + 1] > 0.999f32
+}
+
+priv fn dibujar(r: corto.Rotulo, k: u64) -> Vec<u8> fails { pantalla.Falla } {
+    let v = std.Vec.filled<u8>(W * H * 4, 0u8)
+    pantalla.pintar(mut v, r, k, 1.0, (0.5, 0.5), motor.Letter {}, W, H)?
+    v
+}
+
+test "un dibujo se traza poco a poco, se va y no se deforma con el tamaño" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let r = corto.Rotulo { trazos: [corto.Trazo { puntos: [-0.6, 0.0, 0.6, 0.0] }], grosor: 0.2, aparece: "traza", entra: 9, sale: 3, desde: 2, dura: 20 }
+        assert luz(dibujar(r, 1)?, 20, 16) == 0u8 && luz(dibujar(r, 6)?, 16, 16) == 255u8 && luz(dibujar(r, 6)?, 48, 16) == 0u8 && luz(dibujar(r, 12)?, 48, 16) == 255u8
+        assert luz(dibujar(r, 21)?, 32, 16) < 80u8 && luz(dibujar(r, 22)?, 32, 16) == 0u8
+        // Con un punto detrás de la cámara no hay dónde ponerlo; con uno al frente queda donde se ve.
+        preparar()?
+        let t = escena.de(proyecto.historia.abrir("v/caja.formir")?, 2.0)?[0].clone()
+        let pega = corto.Rotulo { punto: [0.0, 0.0, 5.0] }
+        assert pantalla.en_cuadro(t, pega, 0.0, 2.0)? is .Some((x, y)) && std.f64.abs(x - 0.5) < 0.0001 && std.f64.abs(y - 0.5) < 0.0001
+        assert pantalla.en_cuadro(t, corto.Rotulo { punto: [-240.0, -180.0, 115.0] }, 0.0, 2.0)?.is_none()
+        assert pantalla.en_cuadro(t, corto.Rotulo { punto: [0.0, 0.0, 9.0], pieza: "Caja" }, 0.0, 2.0)? is .Some((_, y)) && y < 0.49
+    }
+}
+
+test "el texto se dibuja con la letra, y se avisa si no cabe o no da tiempo de leerlo" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let letra = motor.Letter.read(std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?)?
+        let r = corto.Rotulo { texto: "HOLA\nÑ", alto: 0.2, aparece: "nada" }
+        let v = std.Vec.filled<u8>(W * H * 4, 0u8)
+        pantalla.pintar(mut v, r, 0, 1.0, (0.5, 0.5), letra, W, H)?
+        let hay: u64 = 0
+        for i in 0..W * H { if v[i * 4] > 128u8 { hay += 1 } }
+        assert hay > 40 && hay < 400 && luz(v, 1, 1) == 0u8
+        let (x0, y0, x1, y1) = pantalla.ocupa(letra, r, 2.0)?
+        assert std.f64.abs(x0 + x1 - 1.0) < 0.0001 && std.f64.abs(y0 + y1 - 1.0) < 0.0001 && x1 - x0 > 0.2 && x1 - x0 < 0.6
+        assert (try { let _ = pantalla.renglones(letra, corto.Rotulo { texto: "漢" }, 100.0)?; false } catch { _ => true })
+        let datos = std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?
+        provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+            preparar()?
+            std.sys.Fs.make_dir_all("letras")?
+            std.sys.Fs.write("letras/Barlow-SemiBold.ttf", datos)?
+            let c = dos_planos("sigue", 8)?
+            let id = c.encimar(c.planos[0].id, corto.Capa { tipo: "texto", rotulo: .Some(corto.Rotulo { texto: "UNA FRASE MUY LARGA QUE NO CABE", alto: 0.2 }) })?
+            guardar(c)?
+            let s = va(["v/a.corto", "--revisar"])
+            assert s.codigo == 1u8 && s.texto.contains("se sale del cuadro") && s.texto.contains("para leerlo")
+            assert va(["v/a.corto", "sale", "--hasta", "0"]).codigo == 0u8
+            c.quitar(id)?
+            let _ = c.encimar(c.planos[0].id, corto.Capa { tipo: "texto", rotulo: .Some(corto.Rotulo { texto: "SÍ" }) })?
+            guardar(c)?
+            assert va(["v/a.corto", "--revisar"]).codigo == 0u8
+        }
+    }
+}
+
+test "lo que delata a una animación se avisa y se puede dejar a propósito" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar(",\"piezas\":{\"Caja\":[{\"segundo\":0},{\"segundo\":0.5,\"curva\":\"recta\"},{\"segundo\":1.5,\"mueve\":[200,0,0]}]},\"luces\":[{\"tipo\":\"sol\",\"direccion\":[0,0,1],\"fuerza\":1,\"claves\":[{\"segundo\":0,\"fuerza\":1},{\"segundo\":0.2,\"fuerza\":0.2},{\"segundo\":0.4,\"fuerza\":1},{\"segundo\":0.6,\"fuerza\":0.2},{\"segundo\":0.8,\"fuerza\":1},{\"segundo\":1,\"fuerza\":0.2},{\"segundo\":1.2,\"fuerza\":1}]}]")?
+        let s = va(["v/caja.formir", "--revisar", "--toma", "dos"]).texto
+        assert s.contains("«Caja» arranca de golpe en el segundo 0.5") && s.contains("La luz 1 parpadea") && s.contains("sin que nadie la cargue")
+        assert va(["v/caja.formir", "--toma", "dos", "--proposito", "salta,parpadea,peso"]).codigo == 0u8
+        let q = va(["v/caja.formir", "--revisar", "--toma", "dos"]).texto
+        assert !q.contains("de golpe") && !q.contains("parpadea") && !q.contains("la cargue")
+        assert va(["v/caja.formir", "--toma", "dos", "--proposito", "nada"]).codigo == 1u8
+        // Una curva suave y una cámara con peso no se avisan.
+        preparar(",\"viva\":{\"peso\":0.5},\"piezas\":{\"Caja\":[{\"segundo\":0},{\"segundo\":1.8,\"mueve\":[60,0,0]}]}")?
+        let b = va(["v/caja.formir", "--revisar", "--toma", "dos"]).texto
+        assert !b.contains("golpe") && !b.contains("en seco") && !b.contains("la cargue")
+    }
+}
+
+test "el recorrido se guarda en una imagen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar(",\"viva\":{\"peso\":0.8}")?
+        let s = va(["v/caja.formir", "--toma", "dos", "--recorrido", "va.png", "--tamano", "320x240"])
+        assert s.codigo == 0u8
+        let m = image.png_decode(std.sys.Fs.read("va.png")?, image.Caps { max_pixels: 76800 }, .Libpng)?
+        let ambar: u64 = 0
+        for i in 0..320u64 * 240 { if m.pixels[i * 4] > 200u8 && m.pixels[i * 4 + 2] < 90u8 { ambar += 1 } }
+        assert ambar > 100
+        assert va(["v/caja.formir", "--toma", "dos", "--recorrido", "va.jpg"]).codigo == 2u8
+    }
+}
+
+test "varios momentos de una toma caben en una hoja" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        assert va(["v/caja.formir", "--toma", "dos", "--lamina", "hoja.png", "--instantes", "0,1,2", "--tamano", "128x64"]).codigo == 0u8
+        assert va(["v/caja.formir", "--toma", "dos", "sola", "--cps", "1", "--cuadro", "1", "--tamano", "64x32"]).codigo == 0u8
+        let hoja = image.png_decode(std.sys.Fs.read("hoja.png")?, image.Caps { max_pixels: 8192 }, .Libpng)?
+        let sola = image.png_decode(std.sys.Fs.read("sola/cuadro-0001.png")?, image.Caps { max_pixels: 8192 }, .Libpng)?
+        assert hoja.w == 128u32 && hoja.h == 64u32
+        for y in 0..32u64 { for x in 0..256u64 { assert hoja.pixels[y * 512 + 256 + x] == sola.pixels[y * 256 + x] } }
+        assert va(["v/caja.formir", "--toma", "dos", "--lamina", "hoja.png", "--instantes", "9"]).codigo == 1u8
+        assert va(["v/caja.formir", "--toma", "dos", "--lamina", "hoja.png"]).codigo == 2u8
+    }
+}

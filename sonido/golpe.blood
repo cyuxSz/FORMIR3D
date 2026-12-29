@@ -1,0 +1,349 @@
+/// De un contacto a la onda. Todo se suma en una pista de dos canales a 48 kHz.
+namespace sonido
+
+pub const HZ: f64 = 48000.0
+
+pub struct Pista { pub izq: Vec<f64>, pub der: Vec<f64> }
+
+pub fn Pista.de(segundos: f64) -> Pista {
+    let n = (segundos * HZ + 0.5).to_u64()
+    Pista { izq: Vec.filled(n, 0.0), der: Vec.filled(n, 0.0) }
+}
+
+pub fn Pista.largo(p: Pista) -> u64 { p.izq.len() }
+
+/// Un contacto. `dura` es lo que las piezas pasan tocándose: corto suena brillante y largo suena sordo. `raspa` es el ruido de las
+/// superficies y `hasta`, cuándo la pieza vuelve a tocar algo y se apaga; 0 la deja sonar.
+@derive(Copy)
+pub struct Golpe {
+    pub en: f64
+    pub fuerza: f64
+    pub dura: f64
+    pub raspa: f64 = 0.0
+    pub hasta: f64 = 0.0
+    /// De -1, izquierda, a 1, derecha.
+    pub lado: f64 = 0.0
+}
+
+fn reparto(lado: f64) -> (f64, f64) {
+    let x = (std.num.clamp(lado, -1.0, 1.0) + 1.0) * std.f64.PI / 4.0
+    (std.f64.cos(x), std.f64.sin(x))
+}
+
+/// Cuánta fuerza cae en cada muestra. Se promedia dentro de la muestra: un choque de metal dura menos que dos.
+/// Aprieta más rápido de lo que suelta; una curva pareja dejaría tonos mudos.
+priv fn empuje(en: f64, dura: f64) -> (u64, Vec<f64>) {
+    let desde = en * HZ
+    let ancho = std.num.max(dura * HZ, 0.5)
+    let primera = std.f64.floor(desde)
+    let n = std.f64.ceil(desde + ancho - primera).to_u64() + 1
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let total = 0.0
+    for i in 0..n {
+        for j in 0..16u64 {
+            let u = (primera + i.to_f64() + (j.to_f64() + 0.5) / 16.0 - desde) / ancho
+            if u > 0.0 && u < 1.0 {
+                let s = std.f64.sin(std.f64.PI * std.f64.pow(u, 0.7))
+                out[i] += s * std.f64.sqrt(s)
+            }
+        }
+        total += out[i]
+    }
+    if total > 0.0 { for i in 0..n { out[i] = out[i] / total } }
+    (primera.to_u64(), out)
+}
+
+/// Golpea un cuerpo. Cada vez pega en otro punto, así que cambia cuánto suena cada tono: dos golpes seguidos nunca son copia.
+pub fn Pista.golpear(mut p: Pista, c: Cuerpo, g: Golpe, mut a: Azar) {
+    if g.en < 0.0 || !(g.fuerza > 0.0) { return }
+    let (inicio, fuerza) = empuje(g.en, g.dura)
+    let total = p.largo()
+    let corta = if g.hasta > g.en { (g.hasta * HZ).to_u64() } else { total }
+    for m in c.modos {
+        let punto = std.f64.cos(std.f64.TAU * a.uno())
+        let (gi, gd) = reparto(g.lado + 0.22 * a.lado())
+        let nivel = g.fuerza * m.peso * punto
+        let w = std.f64.TAU * m.hz / HZ
+        let r = std.f64.exp(-6.9078 / (m.calla * HZ))
+        // Al volver a tocar la mesa se apaga en unos 6 ms, sin cortarse de golpe.
+        let r2 = r * std.f64.exp(-6.9078 / (0.045 * HZ))
+        let giro = 2.0 * std.f64.cos(w)
+        let entra = std.f64.sin(w)
+        let y1 = 0.0
+        let y2 = 0.0
+        let i = inicio
+        while i < total {
+            let k = i - inicio
+            let x = if k < fuerza.len() { fuerza[k] * entra } else { 0.0 }
+            let q = if i < corta { r } else { r2 }
+            let y = q * giro * y1 - q * q * y2 + x
+            y2 = y1
+            y1 = y
+            p.izq[i] += y * nivel * gi
+            p.der[i] += y * nivel * gd
+            if k > fuerza.len() && k % 64 == 0 && (y1.abs() + y2.abs()) * nivel.abs() < 0.0000005 { break }
+            i += 1
+        }
+    }
+    if g.raspa > 0.0 { p.chasquido(g, mut a) }
+}
+
+/// Un cuerpo que no se deja de tocar: `mueve` es la fuerza de cada muestra, y cada tono responde a ella.
+pub fn Pista.frotar(mut p: Pista, c: Cuerpo, mueve: Vec<f64>, nivel: f64, mut a: Azar) {
+    let n = std.num.min(p.largo(), mueve.len())
+    for m in c.modos {
+        let (gi, gd) = reparto(0.3 * a.lado())
+        let g = nivel * m.peso
+        let w = std.f64.TAU * m.hz / HZ
+        let r = std.f64.exp(-6.9078 / (m.calla * HZ))
+        let giro = 2.0 * std.f64.cos(w) * r
+        let entra = std.f64.sin(w)
+        let y1 = 0.0
+        let y2 = 0.0
+        for i in 0..n {
+            let y = giro * y1 - r * r * y2 + mueve[i] * entra
+            y2 = y1
+            y1 = y
+            p.izq[i] += y * g * gi
+            p.der[i] += y * g * gd
+        }
+    }
+}
+
+/// Un toque dentro de un roce: se suma a la fuerza que mueve al cuerpo.
+pub fn tocar(mut mueve: Vec<f64>, en: f64, dura: f64, fuerza: f64) {
+    let (inicio, curva) = empuje(en, dura)
+    for i in 0..curva.len() { if inicio + i < mueve.len() { mueve[inicio + i] += curva[i] * fuerza } }
+}
+
+/// El ruido corto de dos superficies que se tocan. Más agudo cuanto más corto es el contacto.
+priv fn Pista.chasquido(mut p: Pista, g: Golpe, mut a: Azar) {
+    let centro = std.num.clamp(0.9 / g.dura, 500.0, 9000.0)
+    let f = audio.CytomicSvf.new(centro.to_f32(), 0.8)
+    let (gi, gd) = reparto(g.lado)
+    let baja = std.num.clamp(g.dura * 2.5, 0.0007, 0.012)
+    let sube = std.num.max(g.dura * 0.5, 0.0001)
+    let n = ((sube + baja * 9.0) * HZ).to_u64()
+    let inicio = (g.en * HZ).to_u64()
+    for k in 0..n {
+        if inicio + k >= p.largo() { break }
+        let t = k.to_f64() / HZ
+        let forma = if t < sube { t / sube } else { std.f64.exp((sube - t) / baja) }
+        let y = f.step(audio.SvfMode.BandPass, a.lado().to_f32()).to_f64() * forma * g.fuerza * g.raspa
+        p.izq[inicio + k] += y * gi
+        p.der[inicio + k] += y * gd
+    }
+}
+
+/// Un contacto que no se suelta: arrastrar, girar o frotar. `grano` va de 0, parejo, a 1, a tirones.
+@derive(Copy)
+pub struct Roce {
+    pub en: f64
+    pub dura: f64
+    pub fuerza: f64
+    pub grave: f64
+    pub agudo: f64
+    pub grano: f64 = 0.5
+    /// Qué tan rápido cambian los tirones, por segundo.
+    pub paso: f64 = 60.0
+    pub entra: f64 = 0.08
+    pub sale: f64 = 0.15
+    pub lado: f64 = 0.0
+}
+
+/// Sube y baja en curva, sin esquinas: una esquina se oye como clic.
+pub fn suave(u: f64) -> f64 { let x = std.num.clamp(u, 0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+
+pub fn Pista.rozar(mut p: Pista, r: Roce, mut a: Azar) {
+    let hp_i = audio.CytomicSvf.new(r.grave.to_f32(), 0.7)
+    let hp_d = hp_i
+    let lp_i = audio.CytomicSvf.new(r.agudo.to_f32(), 0.7)
+    let lp_d = lp_i
+    let (gi, gd) = reparto(r.lado)
+    let inicio = (r.en * HZ).to_u64()
+    let n = (r.dura * HZ).to_u64()
+    let tramo = std.num.max((HZ / r.paso).to_u64(), 8u64)
+    let de = a.uno()
+    let hacia = a.uno()
+    for k in 0..n {
+        if inicio + k >= p.largo() { break }
+        if k % tramo == 0 { de = hacia; let u = a.uno(); hacia = u * u * 1.7 }
+        let tiron = de + (hacia - de) * suave((k % tramo).to_f64() / tramo.to_f64())
+        let t = k.to_f64() / HZ
+        let forma = suave(t / r.entra) * suave((r.dura - t) / r.sale) * r.fuerza * (1.0 - r.grano + r.grano * tiron)
+        let comun = a.lado()
+        let x = (comun * 0.8 + a.lado() * 0.5).to_f32()
+        let y = (comun * 0.8 + a.lado() * 0.5).to_f32()
+        let xi = lp_i.step(audio.SvfMode.LowPass, hp_i.step(audio.SvfMode.HighPass, x)).to_f64()
+        let xd = lp_d.step(audio.SvfMode.LowPass, hp_d.step(audio.SvfMode.HighPass, y)).to_f64()
+        p.izq[inicio + k] += xi * forma * gi
+        p.der[inicio + k] += xd * forma * gd
+    }
+}
+
+/// El peso de un golpe enorme: un tono que cae de `de` a `a` hercios en unos `cae` segundos y se calla en `calla`.
+@derive(Copy)
+pub struct Hundido { pub en: f64, pub fuerza: f64, pub de: f64, pub a: f64, pub cae: f64, pub calla: f64 }
+
+pub fn Pista.hundir(mut p: Pista, h: Hundido) {
+    let inicio = (h.en * HZ).to_u64()
+    let fase = 0.0
+    for i in inicio..p.largo() {
+        let t = (i - inicio).to_f64() / HZ
+        let nivel = h.fuerza * suave(t / 0.003) * std.f64.exp(-6.9078 * t / h.calla)
+        if t > 0.01 && nivel < 0.000001 { break }
+        fase += std.f64.TAU * (h.a + (h.de - h.a) * std.f64.exp(-t / h.cae)) / HZ
+        let y = std.f64.sin(fase) * nivel
+        p.izq[i] += y
+        p.der[i] += y
+    }
+}
+
+/// El aire de una explosión: ruido que se cierra de `de` a `a` hercios en unos `cierra` segundos y se calla en `calla`.
+@derive(Copy)
+pub struct Estallido { pub en: f64, pub fuerza: f64, pub de: f64, pub a: f64, pub cierra: f64, pub calla: f64 }
+
+pub fn Pista.estallar(mut p: Pista, e: Estallido, mut a: Azar) {
+    let inicio = (e.en * HZ).to_u64()
+    let (i1, i2, d1, d2): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in inicio..p.largo() {
+        let t = (i - inicio).to_f64() / HZ
+        let nivel = e.fuerza * suave(t / 0.004) * std.f64.exp(-6.9078 * t / e.calla)
+        if t > 0.01 && nivel < 0.000001 { break }
+        let hz = e.a + (e.de - e.a) * std.f64.exp(-t / e.cierra)
+        let k = std.num.min(std.f64.TAU * hz / HZ, 0.9)
+        // Al cerrarse pierde ruido; esto le devuelve su fuerza para que lo grave no se quede atrás.
+        let sube = nivel * 1.6 / std.f64.sqrt(k)
+        let comun = a.lado()
+        i1 += k * (0.8 * comun + 0.5 * a.lado() - i1)
+        i2 += k * (i1 - i2)
+        d1 += k * (0.8 * comun + 0.5 * a.lado() - d1)
+        d2 += k * (d1 - d2)
+        p.izq[i] += i2 * sube
+        p.der[i] += d2 * sube
+    }
+}
+
+/// Junta lo fuerte y lo débil como una cinta muy cargada: el golpe se oye más grande sin subir su pico. `carga` va de 1, casi nada, a 6.
+pub fn Pista.apretar(mut p: Pista, carga: f64) {
+    let pico = 0.0
+    for i in 0..p.largo() { pico = std.num.max(pico, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+    if !(pico > 0.0) { return }
+    let k = 2.0 * carga / pico
+    for i in 0..p.largo() {
+        p.izq[i] = 1.0 - 2.0 / (std.f64.exp(k * p.izq[i]) + 1.0)
+        p.der[i] = 1.0 - 2.0 / (std.f64.exp(k * p.der[i]) + 1.0)
+    }
+}
+
+/// Una bocina chica no da los graves hondos, pero el oído los completa si oye sus múltiplos. Esto los agrega; deja el pico en 1.
+pub fn Pista.calentar(mut p: Pista, carga: f64) {
+    let pico = 0.0
+    for i in 0..p.largo() { pico = std.num.max(pico, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+    if !(pico > 0.0) { return }
+    // Va cargado hacia un lado: parejo solo daría los múltiplos impares.
+    let base = doblar(0.45)
+    let k = 1.0 / (doblar(carga + 0.45) - base)
+    for i in 0..p.largo() {
+        p.izq[i] = (doblar(p.izq[i] / pico * carga + 0.45) - base) * k
+        p.der[i] = (doblar(p.der[i] / pico * carga + 0.45) - base) * k
+    }
+}
+
+priv fn doblar(x: f64) -> f64 { 1.0 - 2.0 / (std.f64.exp(2.0 * x) + 1.0) }
+
+/// Un pliegue de cartón o papel que truena: ruido de unos milisegundos alrededor de un tono.
+pub fn Pista.tronar(mut p: Pista, en: f64, dura: f64, hz: f64, fuerza: f64, lado: f64, mut a: Azar) {
+    let f = audio.CytomicSvf.new(hz.to_f32(), 1.3)
+    let (gi, gd) = reparto(lado)
+    let inicio = (en * HZ).to_u64()
+    for k in 0..(dura * HZ).to_u64() {
+        if inicio + k >= p.largo() { break }
+        let u = k.to_f64() / HZ / dura
+        let y = f.step(audio.SvfMode.BandPass, a.lado().to_f32()).to_f64() * suave(u * 10.0) * (1.0 - u) * (1.0 - u) * fuerza
+        p.izq[inicio + k] += y * gi
+        p.der[inicio + k] += y * gd
+    }
+}
+
+/// La fuerza de algo que se rompe en muchos pedazos: casi todos truenan bajito y unos pocos, fuerte. Va de 0.05 a 1.
+pub fn pedazo(mut a: Azar) -> f64 {
+    std.f64.sqrt(std.num.min(400.0, std.f64.pow(std.num.max(a.uno(), 0.000001), -1.0 / 0.45)) / 400.0)
+}
+
+/// Lo que llega a través de algo grueso: quita lo agudo desde `hz`.
+pub fn Pista.tapar(mut p: Pista, hz: f64) {
+    let fi = audio.CytomicSvf.new(hz.to_f32(), 0.6)
+    let fd = fi
+    for i in 0..p.largo() {
+        p.izq[i] = fi.step(audio.SvfMode.LowPass, p.izq[i].to_f32()).to_f64()
+        p.der[i] = fd.step(audio.SvfMode.LowPass, p.der[i].to_f32()).to_f64()
+    }
+}
+
+/// Quita lo grave hasta `hz`.
+pub fn Pista.adelgazar(mut p: Pista, hz: f64) {
+    let fi = audio.CytomicSvf.new(hz.to_f32(), 0.707)
+    let fd = fi
+    for i in 0..p.largo() {
+        p.izq[i] = fi.step(audio.SvfMode.HighPass, p.izq[i].to_f32()).to_f64()
+        p.der[i] = fd.step(audio.SvfMode.HighPass, p.der[i].to_f32()).to_f64()
+    }
+}
+
+/// Pone al centro lo que está por debajo de `hz`: el grave abierto se pierde en una bocina.
+pub fn Pista.centrar(mut p: Pista, hz: f64) {
+    let f = audio.CytomicSvf.new(hz.to_f32(), 0.707)
+    for i in 0..p.largo() {
+        // Lo que sobra a un lado y falta al otro.
+        let abre = 0.5 * f.step(audio.SvfMode.LowPass, (p.izq[i] - p.der[i]).to_f32()).to_f64()
+        p.izq[i] -= abre
+        p.der[i] += abre
+    }
+}
+
+/// Suma otra pista desde `en` segundos.
+pub fn Pista.sumar(mut p: Pista, otra: Pista, en: f64, nivel: f64) {
+    let inicio = (en * HZ + 0.5).to_u64()
+    for k in 0..otra.largo() {
+        if inicio + k >= p.largo() { break }
+        p.izq[inicio + k] += otra.izq[k] * nivel
+        p.der[inicio + k] += otra.der[k] * nivel
+    }
+}
+
+/// El cuarto donde suena. `nivel` es cuánto rebote se oye contra el sonido directo.
+pub fn Pista.sala(mut p: Pista, calla: f64, nivel: f64) {
+    let s = audio.HouseholderFdnReverb.new(calla.to_f32(), 4.0, 0.6)
+    s.set_size(0.5)
+    s.set_early_level(0.7)
+    s.set_input_hpf_hz(120.0)
+    s.set_mod_depth(0.0)
+    for i in 0..p.largo() {
+        let (x, y) = s.step(p.izq[i].to_f32(), p.der[i].to_f32(), (i & 1) == 0)
+        p.izq[i] += x.to_f64() * nivel
+        p.der[i] += y.to_f64() * nivel
+    }
+}
+
+/// Quita lo que no se oye por debajo de 28 Hz y cierra las orillas en silencio.
+pub fn Pista.cerrar(mut p: Pista, sale: f64) {
+    let fi = audio.CytomicSvf.new(28.0, 0.707)
+    let fd = fi
+    let n = p.largo()
+    for i in 0..n {
+        let queda = (n - 1 - i).to_f64() / HZ
+        let g = suave(i.to_f64() / HZ / 0.002) * suave(queda / sale)
+        p.izq[i] = fi.step(audio.SvfMode.HighPass, p.izq[i].to_f32()).to_f64() * g
+        p.der[i] = fd.step(audio.SvfMode.HighPass, p.der[i].to_f32()).to_f64() * g
+    }
+}
+
+pub fn Pista.a_buffer(p: Pista, nivel: f64) -> audio.Buffer {
+    let b = audio.Buffer.silent(audio.SR, p.largo())
+    for i in 0..p.largo() {
+        b.samples[i * 2] = (p.izq[i] * nivel).to_f32()
+        b.samples[i * 2 + 1] = (p.der[i] * nivel).to_f32()
+    }
+    b
+}

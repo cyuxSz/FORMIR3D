@@ -1,0 +1,59 @@
+# Muestreo de luz
+
+Las cuatro mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defecto para conservar la imagen idéntica byte por byte. Cada interruptor se lee una sola vez en `main()` (`pantalla/pantalla.blood`) y se pasa como dato hasta el trazador en procesador y en tarjeta (`Ajustes.sin_mezcla`, desde el bit 8; los bits 0 a 5 llevan otros interruptores).
+
+| Variable | Valor | Bit en tarjeta (sobre el 8) | Efecto |
+| --- | --- | --- | --- |
+| `FORMIR_REFLEJO` | `acotado` | `1` | Muestreo acotado de caras visibles (Eto y Tokuyoshi, SIGGRAPH Asia 2023) con densidad especular corregida en rebote y en mezcla con lámparas (MIS). |
+| `FORMIR_PISO` | `0.02` | `2` | Baja el piso del reparto entre reflejo y mate de `0.12` a `0.02` (mantiene el techo `0.9`). |
+| `FORMIR_SOMBRA_CARAS` | `correlada` | `4` | Sombra y ocultación correlacionadas en altura de Smith (Heitz, JCGT 2014, ec. 99). Es corrección física: sube el brillo rasante. |
+| `FORMIR_AZUL` | `1` | `8` | Claves de ordenación de ruido azul entre píxeles (`64×64`, 8 pares primarios, 32 KB) sobre el Sobol+Owen actual. Cada bloque de 64×64 y cada cuadro corren la tabla distinto (`lugar_azul`), para que el ruido no se repita. |
+| `FORMIR_AZUL` | `fijo` | `8` y `16` | Lo mismo, igual en todos los cuadros: una toma quieta no parpadea, pero con movimiento el ruido se queda pegado a la pantalla. |
+| `FORMIR_REFERENCIA` | `1` | — | Cambia la semilla de la secuencia para generar una referencia independiente de 2048 muestras. |
+| `FORMIR_ZONAS` | `1` | — | Imprime las 16 medias lineales (`zona x y valor`, rejilla 4×4) antes de limpiar, revelar o añadir grano, sin alterar el PNG. |
+| `FORMIR_CRUDO` | `1` | — | Guarda junto a cada cuadro su luz lineal sin limpiar ni revelar (`cuadro-0000.luz`: ancho y alto en `u32`, luego RGB en `f32`). |
+
+## Con las demás funciones
+
+- `FORMIR_ZONAS` y `FORMIR_CRUDO` leen un cuadro solo. Con la limpieza de vídeo, ese cuadro se traza aparte después del final: la imagen no cambia, pero tarda más: ese trazado aparte suelta también las copias de `FORMIR_VECINOS`, así que el cuadro siguiente vuelve a trazar sus vecinos. No se enciman cuadros mientras se mide y, con `FORMIR_SOLAPE=1`, una nota `solape:` lo dice.
+- En un `.corto` valen todos menos `FORMIR_CRUDO`, que se aparta con un aviso. Los que cambian la imagen cuentan como cambio y vuelven a filmar los cuadros guardados. `FORMIR_ZONAS` solo mide los cuadros que se filman: para medir los que ya estaban hace falta `--rehacer`.
+- Los brillos propios (tela, barniz, metal cepillado) conservan su muestreo y su sombra; `FORMIR_REFLEJO` y `FORMIR_SOMBRA_CARAS` valen en la parte de abajo.
+- Se pueden pedir a la vez que `FORMIR_MATERIA_*`, `FORMIR_PIEZAS`, `FORMIR_CONTINUA`, `FORMIR_VECINOS` y las variantes del programa.
+
+No se usan reservorios entre píxeles ni entre cuadros (ReSTIR): las escenas de FORMIR tienen pocas lámparas (hasta 8 en tarjeta), donde el coste de gestión temporal no compensa y el método está cubierto por patentes.
+
+## Qué regenerar con `generar.sh`
+
+En Linux (`wgpu`) los programas WGSL se compilan al abrir y no requieren regeneración. En Windows (`d3d12`), tras compilar con `dxc` 1.9 (SDK de Windows 26100), hay que ejecutar desde la raíz:
+
+```sh
+sh tarjeta/gpu/generar.sh
+```
+
+Esto regenera los cuatro encabezados binarios porque la firma de `tarjeta/gpu/a_hlsl.py` añade `SRV(t9)` (slot 13) para la tabla de ruido azul:
+
+- `tarjeta/gpu/programas.inc` (emite además `#define FORMIR_MUESTREO_GPU 1`)
+- `tarjeta/gpu/unidad.inc`
+- `tarjeta/gpu/contraste.inc`
+- `materiales/programas-materia.inc` (comparte la misma `RootSignature` al abrir `materiales/gpu.c`)
+
+Si solo se va a correr `formir-pantalla` y `probar-rayos`, basta `sh tarjeta/gpu/generar.sh luz` (regenera los tres primeros). Antes de regenerar, con los interruptores apagados Windows sigue funcionando igual; si se enciende alguno, `ft_luz_trazar` avisa que falta regenerar.
+
+## Generación, verificación y medida
+
+- Regenerar la tabla propia de ruido azul (`pantalla/azul.blood` y `tarjeta/gpu/azul.inc`, 32 KB): `python tarjeta/generar-azul.py`.
+- Verificación matemática, paridad `f64`/`f32`, horno blanco (`< 0.5 %`) y prueba contra referencia de 2048 muestras sin compilar: `python tarjeta/probar-muestreo.py`.
+- Medida real con `formir-pantalla` compilado. Traza cada modo con varias cantidades de muestras y compara el error en el mismo tiempo, en luz lineal sin limpiar, contra una referencia de 4096 muestras. Se conserva lo que gana 3 % o más sin que ninguna escena empeore más de 1 %; `--anterior` comprueba que apagado salga idéntico:
+
+```sh
+python tarjeta/medir-muestreo.py --anterior ruta/a/formir-pantalla-de-antes
+python tarjeta/medir-muestreo.py --con-g2 --parpadeo
+```
+
+## Referencias oficiales
+
+- K. Eto y Y. Tokuyoshi, *Bounded VNDF Sampling for Smith-GGX Reflections*, SIGGRAPH Asia 2023 Technical Communications (ec. 5, ec. 8, listado 1).
+- J. Dupuy y A. Benyoub, *Sampling Visible GGX Normals with Spherical Caps*, HPG 2023.
+- E. Heitz, *Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs*, JCGT 3(2), 2014 (ec. 99).
+- E. Heitz, L. Belcour, V. Ostromoukhov, D. Coeurjolly y J.-C. Iehl, *A Low-Discrepancy Sampler that Distributes Monte Carlo Errors as a Blue Noise in Screen Space*, SIGGRAPH 2019 Talks.
+- L. Belcour y E. Heitz, *Lessons Learned and Improvements when Building Screen-Space Samplers with Blue-Noise Error Distribution*, SIGGRAPH 2021 Talks.

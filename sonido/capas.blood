@@ -1,0 +1,421 @@
+/// Un sonido armado por capas, como en el cine: grabaciones y recetas, cada una a su tono, en su momento y con su tratamiento.
+/// Es un archivo de texto que se corrige a mano o por una IA. Cada renglón es una cosa; lo que empieza con # no cuenta:
+///   armado dura= contacto= meta= sala= rebote= aprieta= semilla=
+///   grupo NOMBRE [grave= agudo= calla= carga= nivel= seco=si]
+///   capa GRUPO de=NOMBRE[,NOMBRE...] | hace=RECETA,CON,COMAS [en= desde= hasta= tono= nivel= lado= cuantos= dura=]
+/// `en` cuenta desde el contacto y puede ser negativo. `tono` va en octavas: -1 es el doble de grande y de lento; -0.5~-2 lo sortea.
+namespace sonido
+
+/// Lo que se trata junto: se corta entre `grave` y `agudo`, se apaga en `calla` segundos y se distorsiona con `carga`.
+@derive(Eq, Show)
+pub struct Grupo {
+    pub nombre: str
+    pub grave: f64 = 0.0
+    pub agudo: f64 = 0.0
+    pub calla: f64 = 0.0
+    pub carga: f64 = 0.0
+    pub nivel: f64 = 1.0
+    /// No pasa por la sala.
+    pub seco: bool = false
+}
+
+/// `de` son nombres del banco o archivos WAV del proyecto; de varios, cada vez se sortea uno. Con `cuantos`, la capa se riega en `dura`
+/// segundos: muchos chicos y pocos grandes, más graves.
+@derive(Eq, Show)
+pub struct Capa {
+    pub grupo: str
+    pub de: Vec<str> = []
+    pub hace: str = ""
+    pub en: f64 = 0.0
+    pub desde: f64 = 0.0
+    pub hasta: f64 = 0.0
+    pub tono: f64 = 0.0
+    pub tono_b: f64 = 0.0
+    pub nivel: f64 = 1.0
+    pub lado: f64 = 0.0
+    pub cuantos: u64 = 1
+    pub dura: f64 = 0.0
+}
+
+/// `contacto` es el segundo en que pega; `aprieta` junta lo fuerte y lo débil al final.
+@derive(Eq, Show)
+pub struct Armado {
+    pub dura: f64
+    pub contacto: f64 = 0.0
+    pub meta: f64 = -20.0
+    pub sala: f64 = 0.0
+    pub rebote: f64 = 0.16
+    pub aprieta: f64 = 0.0
+    pub semilla: u64 = 1
+    pub grupos: Vec<Grupo> = []
+    pub capas: Vec<Capa> = []
+}
+
+const CAPAS: u64 = 200
+const REGADAS: u64 = 1000
+
+priv fn tres(x: f64) -> str { std.text.fmt_f64_fixed(x, 3) }
+priv fn pon(mut s: str, campo: str, v: f64, falta: f64) { if v != falta { s.push(" $campo=${tres(v)}") } }
+
+/// El texto que `leer_armado` vuelve a leer.
+pub fn Armado.a_texto(a: Armado) -> str {
+    let s = "armado dura=${tres(a.dura)} contacto=${tres(a.contacto)} meta=${tres(a.meta)} sala=${tres(a.sala)} rebote=${tres(a.rebote)} aprieta=${tres(a.aprieta)} semilla=${a.semilla}\n"
+    for g in a.grupos {
+        s.push("\ngrupo ${g.nombre}")
+        pon(mut s, "grave", g.grave, 0.0); pon(mut s, "agudo", g.agudo, 0.0); pon(mut s, "calla", g.calla, 0.0); pon(mut s, "carga", g.carga, 0.0); pon(mut s, "nivel", g.nivel, 1.0)
+        if g.seco { s.push(" seco=si") }
+        s.push("\n")
+        for c in a.capas {
+            if c.grupo != g.nombre { continue }
+            s.push("capa ${c.grupo} ")
+            if c.hace.len() > 0 { s.push("hace=${c.hace}") } else { s.push("de="); for i in 0..c.de.len() { if i > 0 { s.push(",") }; s.push(c.de[i]) } }
+            pon(mut s, "en", c.en, 0.0); pon(mut s, "desde", c.desde, 0.0); pon(mut s, "hasta", c.hasta, 0.0)
+            if c.tono != c.tono_b { s.push(" tono=${tres(c.tono)}~${tres(c.tono_b)}") } else { pon(mut s, "tono", c.tono, 0.0) }
+            pon(mut s, "nivel", c.nivel, 1.0); pon(mut s, "lado", c.lado, 0.0)
+            if c.cuantos > 1 { s.push(" cuantos=${c.cuantos} dura=${tres(c.dura)}") }
+            s.push("\n")
+        }
+    }
+    s
+}
+
+pub fn leer_armado(texto: str) -> Armado fails { Falla } {
+    let a = Armado { dura: 0.0 }
+    let van: u64 = 0
+    for entero in std.text.split(texto, "\n") {
+        van += 1
+        let r = if entero.ends_with("\r") { entero[0..entero.len() - 1].clone() } else { entero.clone() }
+        if r.starts_with("#") { continue }
+        try { a.renglon(r)? } catch { x => fail Falla { por: "renglón $van: ${x.por}" } }
+    }
+    if a.dura == 0.0 { fail Falla { por: "falta el renglón «armado dura=»" } }
+    if a.capas.len() == 0 { fail Falla { por: "no tiene capas" } }
+    a
+}
+
+priv fn Armado.renglon(mut a: Armado, r: str) fails { Falla } {
+    let (v, d) = campos_de(r)?
+    if v.len() == 0 { if d.campos.len() > 0 { fail Falla { por: "empieza con armado, grupo o capa" } }; return }
+    let sabe = match v[0] {
+        "armado" => "dura contacto meta sala rebote aprieta semilla",
+        "grupo" => "grave agudo calla carga nivel seco",
+        "capa" => "de hace en desde hasta tono nivel lado cuantos dura",
+        _ => fail Falla { por: "no conozco «${v[0]}»; usa armado, grupo o capa" },
+    }
+    for (n, _) in d.campos { if !std.text.split(sabe, " ").contains(n) { fail Falla { por: "${v[0]} no lleva «$n»" } } }
+    if v.len() != (if v[0] == "armado" { 1u64 } else { 2u64 }) { fail Falla { por: if v[0] == "armado" { "armado solo lleva campo=valor" } else { "escribe ${v[0]} y un nombre de grupo" } } }
+    if v[0] == "armado" {
+        if a.dura > 0.0 { fail Falla { por: "«armado» va una sola vez" } }
+        a.dura = d.real("dura", 0.0, 0.05, 60.0)?
+        if a.dura == 0.0 { fail Falla { por: "falta dura" } }
+        a.contacto = d.real("contacto", 0.0, 0.0, a.dura)?
+        a.meta = d.real("meta", -20.0, -60.0, -8.0)?
+        a.sala = d.real("sala", 0.0, 0.0, 12.0)?
+        a.rebote = d.real("rebote", 0.16, 0.0, 2.0)?
+        a.aprieta = d.real("aprieta", 0.0, 0.0, 8.0)?
+        a.semilla = d.real("semilla", 1.0, 0.0, 1000000000.0)?.to_u64()
+        return
+    }
+    if v[0] == "grupo" {
+        for g in a.grupos { if g.nombre == v[1] { fail Falla { por: "se repite el grupo «${v[1]}»" } } }
+        let seco = d.texto("seco", "no")
+        if seco != "si" && seco != "no" { fail Falla { por: "seco es si o no" } }
+        a.grupos.push(Grupo { nombre: v[1].clone(), grave: d.real("grave", 0.0, 0.0, 15000.0)?, agudo: d.real("agudo", 0.0, 0.0, 20000.0)?, calla: d.real("calla", 0.0, 0.0, 60.0)?, carga: d.real("carga", 0.0, 0.0, 12.0)?, nivel: d.real("nivel", 1.0, 0.0, 20.0)?, seco: seco == "si" })
+        return
+    }
+    let hay = false
+    for g in a.grupos { if g.nombre == v[1] { hay = true } }
+    if !hay { fail Falla { por: "no hay un grupo «${v[1]}» antes de esta capa" } }
+    if a.capas.len() >= CAPAS { fail Falla { por: "llega a $CAPAS capas" } }
+    let c = Capa { grupo: v[1].clone(), hace: d.texto("hace", ""), en: d.real("en", 0.0, -60.0, 60.0)?, desde: d.real("desde", 0.0, 0.0, LARGO)?, hasta: d.real("hasta", 0.0, 0.0, LARGO)?, nivel: d.real("nivel", 1.0, 0.0, 20.0)?, lado: d.real("lado", 0.0, -1.0, 1.0)?, cuantos: d.real("cuantos", 1.0, 1.0, REGADAS.to_f64())?.to_u64(), dura: d.real("dura", 0.0, 0.0, 60.0)? }
+    for x in std.text.split(d.texto("de", ""), ",") { if x.len() > 0 { c.de.push(x.clone()) } }
+    if (c.de.len() > 0) == (c.hace.len() > 0) { fail Falla { por: "una capa lleva de o hace, uno de los dos" } }
+    if c.hasta > 0.0 && c.hasta <= c.desde { fail Falla { por: "hasta va después de desde" } }
+    let t = std.text.split(d.texto("tono", "0"), "~")
+    if t.len() > 2 { fail Falla { por: "tono es uno, o dos separados por ~" } }
+    c.tono = numero(t[0], "tono", -5.0, 3.0)?
+    c.tono_b = if t.len() == 2 { numero(t[1], "tono", -5.0, 3.0)? } else { c.tono }
+    a.capas.push(c)
+}
+
+/// Dónde se buscan las grabaciones: junto al proyecto y en el banco de la PC. El banco es una carpeta con `banco.lista`, un renglón por
+/// sonido: nombre|archivo|licencia. Ninguno de los dos viaja con la app.
+pub struct Fuentes { pub base: str = "", pub banco: str = "", lista: Vec<(str, str)> = [], leida: bool = false, listos: Vec<(str, Pista)> = [] }
+
+pub fn Fuentes.de(base: str, banco: str) -> Fuentes {
+    Fuentes { base: base.clone(), banco: if banco.len() == 0 || banco.ends_with("/") { banco.clone() } else { "$banco/" } }
+}
+
+/// Los nombres del banco. Sin banco no hay ninguno.
+pub fn Fuentes.nombres(mut f: Fuentes) -> Vec<str> needs { std.sys.Fs } {
+    if !f.leida {
+        f.leida = true
+        if f.banco.len() > 0 {
+            let texto = try { if std.sys.Fs.stat("${f.banco}banco.lista")?.len > 4194304 { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read("${f.banco}banco.lista")?.view_of()) } } catch { _ => "" }
+            for r in std.text.split(texto, "\n") {
+                let v = std.text.split(r, "|")
+                if v.len() >= 2 && v[0].len() > 0 && corto.ruta_sirve(v[1]) { f.lista.push((v[0].clone(), v[1].clone())) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for (n, _) in f.lista { out.push(n.clone()) }
+    out
+}
+
+priv fn Fuentes.traer(mut f: Fuentes, nombre: str) needs { std.sys.Fs } fails { Falla } {
+    for (n, _) in f.listos { if n == nombre { return } }
+    if std.text.ascii_lower_str(nombre).ends_with(".wav") {
+        if !corto.ruta_sirve(nombre) { fail Falla { por: "$nombre: debe estar dentro de la carpeta del proyecto" } }
+        let p = de_archivo(f.base, nombre)?
+        f.listos.push((nombre.clone(), move p))
+        return
+    }
+    let _ = f.nombres()
+    for (n, ruta) in f.lista {
+        if n != nombre { continue }
+        let p = de_archivo(f.banco, ruta)?
+        f.listos.push((nombre.clone(), move p))
+        return
+    }
+    fail Falla { por: if f.lista.len() == 0 { "no hay banco de grabaciones y falta «$nombre»" } else { "el banco no tiene «$nombre»" } }
+}
+
+/// Trae todo lo que usa un armado, sea grabado o por receta.
+pub fn Fuentes.reunir(mut f: Fuentes, a: Armado) needs { std.sys.Fs } fails { Falla } {
+    for c in a.capas {
+        for n in c.de { f.traer(n)? }
+        if c.hace.len() == 0 { continue }
+        let ya = false
+        for (n, _) in f.listos { if n == c.hace { ya = true } }
+        if ya { continue }
+        let h = receta(std.text.replace(c.hace, ",", " "))?
+        f.listos.push((c.hace.clone(), move h.pista))
+    }
+}
+
+/// Un pedazo de grabación a otro tono y con pico 1. Sin `desde`, empieza donde de verdad suena.
+priv fn cortar(p: Pista, desde: f64, hasta: f64, tono: f64, cabe: u64) -> Pista {
+    let n = p.largo()
+    let a = std.num.min((desde * HZ).to_u64(), n)
+    let b = if hasta > 0.0 { std.num.min((hasta * HZ).to_u64(), n) } else { n }
+    if desde == 0.0 {
+        let pico = 0.0
+        for i in 0..b { pico = std.num.max(pico, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+        while a < b && std.num.max(p.izq[a].abs(), p.der[a].abs()) < 0.04 * pico { a += 1 }
+        a = if a > 60 { a - 60 } else { 0u64 }
+    }
+    let k = std.f64.pow(2.0, tono)
+    let largo = if b > a + 2 { std.num.min(((b - a - 2).to_f64() / k).to_u64(), cabe) } else { 0u64 }
+    let o = Pista { izq: Vec.filled(largo, 0.0), der: Vec.filled(largo, 0.0) }
+    let sale = std.num.min(largo / 4, 12000u64)
+    let pico = 0.0
+    for i in 0..largo {
+        let x = i.to_f64() * k
+        let j = x.to_u64()
+        let u = x - j.to_f64()
+        let g = suave(i.to_f64() / 48.0)
+        if largo - 1 - i < sale { g = g * suave((largo - 1 - i).to_f64() / sale.to_f64()) }
+        o.izq[i] = (p.izq[a + j] + (p.izq[a + j + 1] - p.izq[a + j]) * u) * g
+        o.der[i] = (p.der[a + j] + (p.der[a + j + 1] - p.der[a + j]) * u) * g
+        pico = std.num.max(pico, std.num.max(o.izq[i].abs(), o.der[i].abs()))
+    }
+    if pico > 0.0 { for i in 0..largo { o.izq[i] = o.izq[i] / pico; o.der[i] = o.der[i] / pico } }
+    o
+}
+
+/// Lo deja en un punto entre izquierda y derecha.
+priv fn Pista.poner(mut p: Pista, lado: f64) {
+    let (gi, gd) = reparto(lado)
+    for i in 0..p.largo() { let x = 0.5 * (p.izq[i] + p.der[i]); p.izq[i] = x * gi; p.der[i] = x * gd }
+}
+
+priv fn Pista.pico(p: Pista) -> f64 {
+    let x = 0.0
+    for i in 0..p.largo() { x = std.num.max(x, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+    x
+}
+
+/// Hace el sonido con lo que `reunir` ya trajo.
+pub fn Fuentes.armar(f: Fuentes, a: Armado) -> Pista {
+    let azar = Azar.de(a.semilla)
+    let todo = Pista.de(a.dura)
+    let secos = Pista.de(a.dura)
+    let n = todo.largo()
+    for g in a.grupos {
+        let p = Pista.de(a.dura)
+        for c in a.capas {
+            if c.grupo != g.nombre { continue }
+            let nombres = c.de.clone()
+            if c.hace.len() > 0 { nombres.push(c.hace.clone()) }
+            for j in 0..c.cuantos {
+                let cual = nombres[std.num.min((azar.uno() * nombres.len().to_f64()).to_u64(), nombres.len() - 1)]
+                let tono = c.tono + (c.tono_b - c.tono) * azar.uno()
+                let en = a.contacto + c.en
+                let nivel = c.nivel
+                let lado = c.lado
+                if c.cuantos > 1 {
+                    let u = (j.to_f64() + azar.uno()) / c.cuantos.to_f64()
+                    let grande = pedazo(mut azar)
+                    en += c.dura * u * std.f64.sqrt(u)
+                    tono -= 1.5 * grande
+                    nivel = nivel * (0.25 + 0.75 * grande) * (1.0 - 0.7 * u)
+                    lado = std.num.clamp(lado + 0.8 * azar.lado(), -1.0, 1.0)
+                }
+                if en < 0.0 || en >= a.dura { continue }
+                for (nombre, q) in f.listos {
+                    if nombre != cual { continue }
+                    let x = cortar(q, c.desde, c.hasta, tono, n - (en * HZ).to_u64())
+                    if c.cuantos > 1 || lado != 0.0 { x.poner(lado) }
+                    p.sumar(x, en, nivel)
+                }
+            }
+        }
+        if g.grave > 0.0 { p.adelgazar(g.grave) }
+        if g.agudo > 0.0 { p.tapar(g.agudo) }
+        if g.calla > 0.0 {
+            let c = (a.contacto * HZ).to_u64()
+            for i in c..n { let k = std.f64.exp(-6.9 * (i - c).to_f64() / HZ / g.calla); p.izq[i] = p.izq[i] * k; p.der[i] = p.der[i] * k }
+        }
+        if g.carga > 0.0 { p.calentar(g.carga) }
+        let pico = p.pico()
+        if !(pico > 0.0) { continue }
+        if g.seco { secos.sumar(p, 0.0, g.nivel / pico) } else { todo.sumar(p, 0.0, g.nivel / pico) }
+    }
+    if a.sala > 0.0 && a.rebote > 0.0 { todo.sala(a.sala, a.rebote) }
+    todo.sumar(secos, 0.0, 1.0)
+    todo.centrar(250.0)
+    if a.aprieta > 0.0 { todo.apretar(a.aprieta) }
+    todo.cerrar(std.num.min(0.5, a.dura / 4.0))
+    todo
+}
+
+/// Los grabados que usa `choque_grabado`: rocas chicas para los escombros.
+const ROCAS: [str; 6] = ["oga-piedra-rompe-01", "oga-piedra-rompe-02", "oga-piedra-rompe-03", "oga-piedra-cae-01", "oga-piedra-cae-02", "oga-piedra-cae-03"]
+
+priv fn trata(nombre: str, grave: f64, agudo: f64, calla: f64, carga: f64, nivel: f64) -> Grupo { Grupo { nombre: nombre.clone(), grave, agudo, calla, carga, nivel } }
+priv fn una(grupo: str, de: str, en: f64, tono: f64, nivel: f64, desde: f64, hasta: f64) -> Capa { Capa { grupo: grupo.clone(), de: [de.clone()], en, tono, tono_b: tono, nivel, desde, hasta } }
+
+/// El choque de rocas elegido al calificar los paquetes de prueba: tambores de orquesta muy bajados para la masa, piedra grabada para lo que se
+/// rompe y nuestra llegada por código. Sale como capas para poder corregirlo.
+pub fn choque_grabado(c: Choque, semilla: u64) -> Armado {
+    let v = std.num.clamp(c.velocidad, 0.0, 1.0)
+    let d = std.num.clamp(c.destruccion, 0.0, 1.0)
+    let t = std.num.clamp(c.tamano, 0.0, 1.0)
+    // Más grande, más grave: 0.62 baja un tercio de octava.
+    let o = (t - 0.5) * 2.9
+    let x = c.antes()
+    let a = Armado { dura: x + 4.7 + 2.6 * d, contacto: x, meta: -15.0 + v, sala: 2.2 + 0.8 * d, rebote: 0.16, aprieta: 2.2, semilla }
+    a.grupos = [trata("filo", 90.0, 6000.0, 0.21, 3.0, 1.6 + 0.4 * v), trata("masa", 26.0, 700.0, 1.9 + 0.7 * d, 2.2, 1.0), trata("aire", 30.0, 500.0, 2.6 + d, 2.0, 0.15 + 0.1 * d), trata("grietas", 110.0, 7000.0, 0.0, 2.0, 0.7), trata("sordo", 28.0, 900.0, 0.0, 1.8, 0.8), trata("rotura", 28.0, 4500.0, 0.0, 1.6, 0.75), trata("escombros", 0.0, 0.0, 0.0, 0.0, 0.34 + 0.16 * d), trata("derrumbe", 120.0, 0.0, 0.0, 0.0, 0.18 + 0.25 * d)]
+    a.capas = [
+        una("filo", "timbal-seco", 0.0, -0.6, 0.8, 0.0, 0.0), una("filo", "tambor-gigante-2", 0.0, -0.4, 1.0, 0.0, 0.0),
+        una("masa", "bombo-3", 0.010, -0.9 - o, 1.0, 0.0, 0.0), una("masa", "bombo-1", 0.026, -1.45 - o, 0.9, 0.0, 0.0), una("masa", "tambor-gigante-1", 0.0, -1.2 - o, 0.9, 0.0, 0.0), una("masa", "bombo-2", 0.085, -1.1 - o, 0.7, 0.0, 0.0), una("masa", "bombo-sordo", 0.21, -0.7 - o, 0.7 - 0.5 * v, 0.0, 0.0),
+        una("aire", "bombo-frotado", 0.12, -0.8 - o, 1.0, 0.0, 0.0), una("aire", "bombo-redoble", 0.12, -1.6 - o, 0.6, 0.0, 0.0),
+        una("grietas", "oga-piedra-rompe-01", 0.0, -2.0 - 0.5 * o, 1.0, 0.0, 0.0),
+        una("sordo", "piedra-golpe-sordo", 0.004, -0.9 - 0.6 * o, 1.0, 5.83, 6.53), una("sordo", "piedra-golpe-sordo", 0.05, -1.3 - 0.6 * o, 0.9, 4.53, 5.23), una("sordo", "piedra-golpe-sordo", 0.16, -0.6 - 0.6 * o, 0.5, 0.64, 1.34),
+        una("rotura", "piedra-se-destruye", 0.0, -0.9 - o, 1.0, 0.05, 3.0), una("rotura", "concreto-revienta", 0.012, -0.7 - o, 0.8, 0.06, 1.2), una("rotura", "piedra-golpe-escombros", 0.09, -1.0 - o, 0.16, 0.001, 0.85), una("rotura", "piedra-golpe-escombros", 0.24, -1.3 - o, 0.4 * d + 0.1, 4.0, 4.6),
+        una("derrumbe", "piedra-derrumbe", 0.30, -0.7, 0.8, 25.28, 28.0), una("derrumbe", "piedra-golpe-escombros", 0.55, -0.5, 0.6, 8.0, 12.0), una("derrumbe", "piedra-derrumbe", 1.0, -0.9, 0.5 * d, 15.2, 16.1), una("derrumbe", "piedra-golpe-escombros", 1.5, -0.6, 0.45 * d, 4.65, 6.9), una("derrumbe", "piedra-derrumbe", 2.1, -0.4, 0.5 * d, 1.2, 4.0),
+    ]
+    let rocas: Vec<str> = []
+    for r in ROCAS { rocas.push(r.clone()) }
+    a.capas.push(Capa { grupo: "grietas", de: rocas.clone(), en: 0.03, tono: -0.4 - 0.5 * o, tono_b: -1.4 - 0.5 * o, nivel: 0.42, cuantos: 4 + (12.0 * d).to_u64(), dura: 0.30 })
+    a.capas.push(Capa { grupo: "escombros", de: rocas, en: 0.16, tono: -0.3, tono_b: -1.0, cuantos: 30 + (110.0 * d).to_u64(), dura: 1.8 + 2.4 * d })
+    let nuestro = "choque,velocidad=${tres(v)},destruccion=${tres(d)},tamano=${tres(t)},espera=${if c.espera { "si" } else { "no" }},semilla=$semilla"
+    a.grupos.push(Grupo { nombre: "llegada", nivel: 0.046, seco: true })
+    a.grupos.push(Grupo { nombre: "fondo", nivel: 0.33, seco: true })
+    a.capas.push(Capa { grupo: "llegada", hace: nuestro.clone(), en: -x, desde: 0.001, hasta: x - 0.003 })
+    a.capas.push(Capa { grupo: "fondo", hace: nuestro, desde: x })
+    a
+}
+
+/// Hace una receta con las grabaciones que haya. La piedra las usa si el banco las tiene; si no, sale por código y lo avisa.
+///   musica ARCHIVO.musica     armado ARCHIVO.capas [fondo=]     choque ... [con=codigo]     piedra ... [con=natural|cine|codigo]
+pub fn Fuentes.sonar(mut f: Fuentes, texto: str, cabe: f64, mut avisos: Vec<str>) -> Hecho needs { std.sys.Fs } fails { Falla } {
+    let (v, d) = campos_de(texto)?
+    if v.len() == 0 { return receta(texto, cabe)? }
+    if v[0] == "musica" {
+        if v.len() != 2 || d.campos.len() > 0 || !v[1].ends_with(".musica") { fail Falla { por: "escribe musica ARCHIVO.musica; lo demás va en su archivo" } }
+        if !corto.ruta_sirve(v[1]) { fail Falla { por: "${v[1]}: debe estar dentro de la carpeta del proyecto" } }
+        let m = leer_musica(texto_de("${f.base}${v[1]}", 1048576)?)?
+        return Hecho { pista: f.tocar(m, mut avisos)?, meta: m.meta }
+    }
+    if v[0] == "armado" {
+        for (n, _) in d.campos { if n != "fondo" { fail Falla { por: "armado no lleva «$n»; cámbialo en su archivo" } } }
+        if v.len() != 2 || !v[1].ends_with(".capas") { fail Falla { por: "escribe armado ARCHIVO.capas" } }
+        if !corto.ruta_sirve(v[1]) { fail Falla { por: "${v[1]}: debe estar dentro de la carpeta del proyecto" } }
+        let a = leer_armado(texto_de("${f.base}${v[1]}", 1048576)?)?
+        f.reunir(a)?
+        return Hecho { pista: f.armar(a), ancla: (a.contacto * HZ).to_u64(), meta: a.meta, fondo: d.real("fondo", 0.0, 0.0, 40.0)? }
+    }
+    if d.texto("con", "") == "codigo" { return receta(texto, cabe)? }
+    let .Some(a) = grabado_de(v, d)? else { return receta(texto, cabe)? }
+    let falta = ""
+    try { f.reunir(a)? } catch { x => falta = x.por.clone() }
+    if falta.len() > 0 {
+        let aviso = if f.banco.len() == 0 { "la piedra sale por código: no hay banco de grabaciones; pon su carpeta en FORMIR_BANCO" } else { "la piedra sale por código: $falta" }
+        if !avisos.contains(aviso) { avisos.push(aviso) }
+        let codigo = "${v[0]}"
+        for i in 1..v.len() { codigo.push(" ${v[i]}") }
+        for (n, x) in d.campos { if n != "con" { codigo.push(" $n=$x") } }
+        return receta(codigo, cabe)?
+    }
+    Hecho { pista: f.armar(a), ancla: (a.contacto * HZ).to_u64(), meta: a.meta, fondo: fondo_de(texto) }
+}
+
+/// Las capas de una receta que tiene versión grabada: un choque, una piedra, o un golpe de piedra contra piedra.
+fn grabado_de(v: Vec<str>, d: Datos) -> Option<Armado> fails { Falla } {
+    if v.len() == 0 { return .None }
+    if v[0] == "choque" && v.len() == 1 {
+        let (c, semilla) = choque_de(d)?
+        let _ = d.real("fondo", 9.0, 0.0, 40.0)?
+        return .Some(choque_grabado(c, semilla))
+    }
+    let semilla = d.real("semilla", 1.0, 0.0, 1000000000.0)?.to_u64()
+    if v[0] == "piedra" {
+        let (mm, fuerza, cine) = piedra_de(v, d)?
+        return .Some(piedra_grabada(v[1], mm, cine, -18.0 + 20.0 * std.f64.log10(fuerza), semilla))
+    }
+    if golpe_de_piedra(v, d)? is .Some(x) { return .Some(piedra_grabada("golpe", x.0, x.2, x.1, semilla)) }
+    .None
+}
+
+/// Dónde empieza cada golpe suelto y sordo en su grabación, y cuál rotura y caída toca. Cada semilla da otro, como en la vida.
+const SUELTOS: [f64; 6] = [12.38, 16.57, 1.54, 28.88, 30.49, 27.43]
+const SORDOS: [f64; 3] = [5.83, 4.53, 0.64]
+const ROTAS: [str; 3] = ["oga-piedra-rompe-02", "oga-piedra-rompe-01", "oga-piedra-rompe-03"]
+const CAIDAS: [str; 4] = ["oga-piedra-cae-03", "oga-piedra-cae-01", "oga-piedra-cae-05", "oga-piedra-cae-08"]
+
+/// Las piedras chicas y medianas elegidas al calificar. La natural es una grabación sola; la de cine lleva golpe sordo y trozos debajo.
+/// El doble de grande baja media octava: las grabaciones son de piedras de unos 10 cm.
+pub fn piedra_grabada(que: str, mm: f64, cine: bool, meta: f64, semilla: u64) -> Armado {
+    let azar = Azar.de(semilla)
+    let t = std.num.clamp(-0.5 * std.f64.log2(mm / 100.0), -2.0, 1.0) + 0.08 * azar.lado()
+    let a = Armado { dura: 1.0, contacto: ANTES, meta, semilla }
+    if que == "golpe" {
+        let en = SUELTOS[semilla % 6]
+        if !cine {
+            a.dura = 0.8
+            a.grupos = [trata("golpe", 0.0, 0.0, 0.0, 0.0, 1.0)]
+            a.capas = [una("golpe", "piedra-golpes", 0.0, t, 1.0, en, en + 0.52)]
+            return a
+        }
+        let s = SORDOS[semilla % 3]
+        a.dura = 1.6
+        a.grupos = [trata("golpe", 0.0, 0.0, 0.0, 1.3, 1.0)]
+        a.capas = [una("golpe", "piedra-golpes", 0.0, t - 0.25, 1.0, en, en + 0.52), una("golpe", "piedra-golpe-sordo", 0.001, t, 0.75, s, s + 0.67), una("golpe", "piedra-golpe-escombros", 0.004, t - 0.3, 0.45, 0.001, 0.8)]
+        return a
+    }
+    a.dura = 3.4
+    a.grupos = [trata("piedra", 0.0, 0.0, 0.0, 0.0, 1.0)]
+    a.capas = [if que == "rompe" { if cine { una("piedra", "piedra-se-destruye", 0.0, t, 1.0, 0.05, 2.2) } else { una("piedra", ROTAS[semilla % 3], 0.0, t, 1.0, 0.0, 0.0) } } else if cine { una("piedra", "piedra-derrumbe", 0.0, t, 1.0, 25.28, 28.0) } else { una("piedra", CAIDAS[semilla % 4], 0.0, t, 1.0, 0.0, 0.0) }]
+    // Más grave es más largo, y el final no se corta.
+    a.dura = a.dura * std.f64.pow(2.0, std.num.max(-t, 0.0))
+    a
+}
+
+fn texto_de(ruta: str, tope: u64) -> str needs { std.sys.Fs } fails { Falla } {
+    try {
+        if std.sys.Fs.stat(ruta)?.len > tope { fail Falla { por: "$ruta: es demasiado grande" } }
+        std.text.from_utf8_lossy(std.sys.Fs.read(ruta)?.view_of())
+    } catch { Falla { por } => fail Falla { por }, _ => fail Falla { por: "$ruta: no se pudo leer" } }
+}

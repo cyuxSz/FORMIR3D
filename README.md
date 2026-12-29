@@ -22,7 +22,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 - **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
 - **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación. Abre, cambia y guarda proyectos.
 - **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
-- **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+- **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Se simula una vez y queda como movimiento en el proyecto. Los resultados son estimados.
 - **Juegos y video:** un `.glb` con color, material y textura por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
   o la vuelta completa en imágenes. También figuras que se funden como barro, que solo se ven y no se imprimen.
 
@@ -30,12 +30,12 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 
 ```
 ┌───────────────────────────────────────────────┐
-│ FORMIR3D   pieza abierta              paneles │
+│ FORMIR3D  ☰ guardar  proyecto    modo paneles │
 ├──────────┬───────────────────────┬────────────┤
-│ Piezas   │ Vista 3D              │ Propiedades│
-│          │                       │  Medidas   │
-│          │                       │  Vista     │
-│          │ ejes             nota │  Exportar  │
+│ Piezas   │ ojo                   │ Pieza      │
+│          │       Vista 3D        │ Imagen     │
+│          │                       │ Módulos    │
+│ agregar… │ ejes             nota │            │
 └──────────┴───────────────────────┴────────────┘
 ```
 
@@ -60,18 +60,18 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 | `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
 | `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
 | `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
-| `Esc` | Cancela el arrastre o suelta la selección |
+| `Esc` | Cierra el menú, cancela el arrastre o suelta la selección |
 | `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
 
 Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir.
-Debajo de la lista se agregan piezas, cajas, cajas redondeadas, cilindros, barras redondas o rectangulares y torneados.
-Elige **Unir** o **Quitar** antes de agregar el cuerpo. En Propiedades, pulsa el número del punto o pasa con **<** y **>**.
+Debajo de la lista, **Agregar** abre un menú con cajas, cajas redondeadas, cilindros, barras redondas o rectangulares y torneados.
+Elige ahí **Unir** o **Quitar** antes de agregar el cuerpo. En Propiedades, pulsa el número del punto o pasa con **<** y **>**.
 **+ Punto** inserta después del elegido y **− Punto** lo borra. Los campos del perfil son radio y altura.
 
 Al arrastrar, la marca y las medidas anticipan el cambio en milímetros. El salto es de 1 mm o de 0.1 mm con Mayús.
 Soltar aplica el cambio y se deshace de una vez. Perder el ratón cancela el cambio. Los acabados se quedan en su sitio.
 
-Un clic junto a una arista muestra las dos caras que separa. **Bisel** y **Redondeo** trabajan esa arista.
+Un clic junto a una arista muestra las dos caras que separa. En **Acabado**, **Biselar** y **Redondear** trabajan esa arista.
 Para cambiar la lista, elige el acabado, pulsa otra arista y usa **Agregar o quitar arista**. También puedes quitar una
 desde la lista del acabado. Lejos del borde se elige la cara. Dos clics en caras o esquinas permiten medir.
 
@@ -79,10 +79,12 @@ Un agujero para tornillo, un texto,
 un redondeo, un bisel o un vaciado van en la cara elegida con un clic; sin cara, el agujero y el texto van arriba. Un paso del que depende otro no
 se borra hasta quitar ese otro. Si hay cambios sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
 
-La tira **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
+El **ojo** sobre la vista abre las vistas fijas, el corte y la opacidad.
+
+La **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
 más cercana, aunque sea transparente.
 
-La tira **Corte**, sobre la vista, parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
+El **Corte** parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
 último botón quita el otro lado. La sección se ve rayada. Lo cortado no se puede elegir, y cortar no cambia lo que se guarda.
 
 Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un corte (`x`, `y` o `z`), hasta
@@ -93,6 +95,24 @@ Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un
 ./salida/formir3d --proyecto ejemplos/caja.formir
 ./salida/formir3d --proyecto ejemplos/etiqueta.formir --paso 3
 ```
+
+Un clic en una arista dice su largo y el ángulo que forman sus caras; en una redonda, su diámetro.
+
+Con un proyecto abierto, el panel derecho tiene tres pestañas:
+
+| Pestaña | Qué hay |
+|---|---|
+| Pieza | Medidas del paso elegido y medir |
+| Imagen | La toma, su ambiente (espacio, interior o exterior), cada efecto con su interruptor y sus ajustes, y el render |
+| Módulos | Instalar, encender, apagar y quitar lo que va aparte. Descargar de internet está apagado |
+
+El menú ☰ crea, abre, guarda y exporta. La luna cambia a modo oscuro y el sol vuelve al claro; se recuerda para la próxima vez.
+
+**Ver solo este efecto** filma un cuadro con ese efecto y sin los demás. Mientras se filma, sobre la vista se ve cuántos cuadros van, cuánto
+falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`; los cuadros quedan en `<proyecto>.cuadros`.
+
+`--panel imagen` o `--panel modulos` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
+`--tema claro` u `--tema oscuro` elige el modo y `--menu archivo`, `agregar`, `acabado` o `ver` abre ese menú.
 
 Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
 `--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.
@@ -107,6 +127,25 @@ Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.a
 
 Cada llamada guarda todos sus cambios juntos y conserva la versión anterior. Consulta las
 [órdenes y medidas](proyecto/FORMATO.md#editar-sin-ventana) o usa `formir --ayuda`.
+
+## Con una IA, o con tres órdenes
+
+```sh
+./salida/formir buscar mi.formir              # resumen corto, con ids
+./salida/formir hacer mi.formir "medir Caja/base ancho=80" "efecto abrir niebla densidad=0.4" "ambiente abrir exterior"
+./salida/formir hacer mi.formir deshacer      # deshace el grupo entero
+./salida/formir ver mi.formir Caja            # números; agrega --imagen caja.png si hace falta verla
+./salida/formir ver mi.formir abrir segundos=0,1,2 angulos=camara,arriba --imagen lamina.png   # todo en una imagen
+./salida/formir --mcp mi.formir               # las tres por MCP, para ese proyecto
+```
+
+`hacer` aplica todas las órdenes o ninguna. `arreglar` solo aplica lo que no cambia la imagen; lo demás lo propone. Lo que se
+cambia en la ventana queda marcado como hecho a mano al guardar: ninguna orden lo cambia, y si lo intenta dice qué era. Se
+suelta en la pestaña Imagen.
+
+Con la ventana abierta en el mismo proyecto, lo que hace una orden aparece ahí en unos tres segundos y `Ctrl+Z` lo deshace entero. Si hay
+cambios sin guardar no se toca nada y al guardar se avisa. Las medidas van en milímetros y los ángulos, en grados. `ver` no
+escribe sobre una imagen que ya existe sin `--reemplazar`.
 
 ## Cómo funciona
 
@@ -141,10 +180,16 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 - `puente/` y `puentes/` ponen las piezas y arman escenas en un Godot abierto. Es un módulo aparte. [Cómo funciona](puentes/COMO-FUNCIONA.md).
 - `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
 - `revisor/` busca destellos, saltos y ruido en los cuadros de un video. [Cómo funciona](revisor/COMO-FUNCIONA.md).
+- `sonido/` hace por código los sonidos de un corto y los mezcla. Se instala aparte. [Cómo funciona](sonido/COMO-FUNCIONA.md).
+- `estudio/` es la ventana para oír, cambiar y revisar esos sonidos. Se instala aparte.
+- `espacio/` lleva esos sonidos a un lugar: distancia, paredes, rebotes y sala, para bocinas o audífonos. [Cómo se usa](espacio/README.md).
 - `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
   detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
 - `escena/` guarda las tomas: qué hacen la cámara, las piezas y las luces en cada segundo. No depende de la ventana ni del dibujo.
+  `escena/efectos.blood` es la única lista de efectos y ajustes: de ahí salen la ventana, las órdenes y el MCP.
 - `corto/` guarda los planos, las capas, las transiciones y los sonidos de un video. [Cómo funciona](corto/COMO-FUNCIONA.md).
+- `fisica/` guarda en el proyecto qué piezas se mueven, su movimiento cuadro a cuadro y lo que se tocó. No necesita ningún motor para
+  verse. [Cómo funciona](fisica/COMO-FUNCIONA.md).
 - `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
 
 ## Usarlo
@@ -160,6 +205,8 @@ Python, con el comando `python` disponible.
 ./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
 ./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
 ./construir.sh pantalla   # crea ./salida/formir-pantalla, para juegos y video
+./construir.sh sonido   # crea ./salida/formir-sonido, los sonidos de un corto
+./construir.sh estudio  # crea ./salida/formir-estudio, su ventana
 ./salida/formir biblioteca poner perilla mi.formir --con diametro=30   # una pieza lista, a la medida
 ./salida/formir-pantalla ejemplos/etiqueta.formir etiqueta.glb --triangulos 2000
 ./salida/formir-pantalla ejemplos/soporte.formir soporte.glb --lejos 2 --choque   # además, soporte-lejos1.glb y soporte-lejos2.glb
@@ -170,6 +217,8 @@ Python, con el comando `python` disponible.
 ./salida/formir revisar vuelta --cps 30 --cuadros 120
 ./salida/formir funciones
 ./salida/formir funcion revisar
+./construir.sh fisica     # crea ./salida/formir-fisica, con MuJoCo a su lado
+./salida/formir-fisica ejemplos/tornillos-caen.formir --simular --revisar
 ./construir.sh paquetes   # arma ./salida/paquetes con los módulos ya compilados
 ./salida/formir modulos instalar pantalla
 ./salida/formir pantalla ejemplos/etiqueta.formir --giro vuelta

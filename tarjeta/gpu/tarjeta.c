@@ -6,12 +6,74 @@
 #include <string.h>
 #include <time.h>
 #include "abrir.h"
+#include "calor.inc"
+#if HAY_TARJETA || defined(_WIN32)
+// De la valla observada en CPU al siguiente submit dentro de la misma tanda.
+static struct {
+    bool medir;
+    uint64_t fin, hueco, pausas, pausa, entre, puntos, llamadas;
+} envios;
+// Dos marcas por envío. Un bloque por tanda, con la alineación de WebGPU.
+#define MAX_MARCAS 4096u
+#define PASO_MARCA 256u
+static struct {
+    bool pedir;
+    unsigned n;
+    double activo, huecos;
+    uint64_t medidos;
+} reloj;
+static void sumar_marcas(const uint64_t *p, double us) {
+    uint64_t fin = 0;
+    for (unsigned i = 0; i < reloj.n; i++, p += PASO_MARCA / 8) {
+        if (p[1] < p[0] || p[0] < fin) break;
+        if (i) reloj.huecos += (p[0] - fin) * us;
+        reloj.activo += (p[1] - p[0]) * us;
+        reloj.medidos++;
+        fin = p[1];
+    }
+}
+static uint64_t ahora(void);
+static void al_enviar(void) {
+    if (!envios.medir) return;
+    if (envios.fin) {
+        envios.hueco += ahora() - envios.fin;
+        envios.pausas += envios.pausa;
+        envios.entre++;
+    }
+    envios.fin = 0;
+}
+#endif
 #if HAY_TARJETA
 
 #define TEXTO(...) #__VA_ARGS__
 #include "rayos.inc"
+#include "modo.inc"
 #include "materia.inc"
+#include "materia_rapida.inc"
+#include "brillos.inc"
+#include "procesos.inc"
+#include "cielo.inc"
+#include "planeta.inc"
+static const char *const caminos[] = {
+#include "escenas.inc"
+#define BREVE
+#include "escenas.inc"
+#undef BREVE
+#define CONTAR
+#define ESCENA 0
 #include "camino.inc"
+,
+#define BREVE
+#include "camino.inc"
+#undef BREVE
+#undef CONTAR
+,
+// El completo con los interruptores de los materiales.
+#define RAPIDA
+#include "camino.inc"
+#undef RAPIDA
+#undef ESCENA
+};
 
 typedef struct {
     WGPUInstance instancia; WGPUAdapter adaptador; WGPUDevice disp; WGPUQueue cola;
@@ -76,7 +138,15 @@ static Tarjeta *abrir(void) {
     wgpuAdapterGetLimits(t->adaptador, &lim);
     WGPULimits quiere = WGPU_LIMITS_INIT;
     quiere.maxStorageBufferBindingSize = lim.maxStorageBufferBindingSize; quiere.maxBufferSize = lim.maxBufferSize;
+    // El programa de luz lee nueve listas y lo de fábrica son ocho.
+    quiere.maxStorageBuffersPerShaderStage = lim.maxStorageBuffersPerShaderStage;
     WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+    WGPUFeatureName marcas = WGPUFeatureName_TimestampQuery;
+    if (reloj.pedir && p_wgpuAdapterHasFeature && p_wgpuDeviceCreateQuerySet && p_wgpuQuerySetRelease &&
+        p_wgpuCommandEncoderResolveQuerySet && p_wgpuQueueGetTimestampPeriod && p_wgpuAdapterHasFeature(t->adaptador, marcas)) {
+        dd.requiredFeatureCount = 1;
+        dd.requiredFeatures = &marcas;
+    } else reloj.pedir = false;
     dd.requiredLimits = &quiere; dd.uncapturedErrorCallbackInfo.callback = al_error;
     WGPURequestDeviceCallbackInfo cd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     cd.mode = WGPUCallbackMode_AllowSpontaneous; cd.callback = al_dispositivo; cd.userdata1 = &t->disp;
@@ -86,6 +156,19 @@ static Tarjeta *abrir(void) {
     t->cola = wgpuDeviceGetQueue(t->disp);
     return t;
 }
+// Deja del texto lo que le toca al programa: ver `modo.inc`.
+static size_t elegir_modo(char *s, size_t n) {
+    bool completo = strstr(s, "const COMPLETO") != NULL, va = true;
+    size_t j = 0;
+    for (size_t i = 0; i < n;) {
+        if (!strncmp(s + i, "@si ", 4)) { va = completo; i += 4; }
+        else if (!strncmp(s + i, "@no ", 4)) { va = !completo; i += 4; }
+        else if (!strncmp(s + i, "@fin", 4)) { va = true; i += 4; }
+        else { if (va) s[j++] = s[i]; i++; }
+    }
+    s[j] = 0;
+    return j;
+}
 // Junta los textos en un programa.
 static WGPUShaderModule programa(Tarjeta *t, const char *const *textos, int n) {
     size_t largo = 0, va = 0;
@@ -93,6 +176,8 @@ static WGPUShaderModule programa(Tarjeta *t, const char *const *textos, int n) {
     char *todo = malloc(largo + 1);
     if (!todo) return NULL;
     for (int i = 0; i < n; i++) { size_t m = strlen(textos[i]); memcpy(todo + va, textos[i], m); va += m; todo[va++] = '\n'; }
+    todo[va] = 0;
+    va = elegir_modo(todo, va);
     WGPUShaderSourceWGSL w = WGPU_SHADER_SOURCE_WGSL_INIT;
     w.code = (WGPUStringView){todo, va};
     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -204,12 +289,32 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
     return cual < 6 ? v[cual] : 0;
 }
 
+#include "video.inc"
+#include "azul.inc"
 #include "wgpu.inc"
+#include "solape.inc"
+#include "sensor.inc"
+static void soltar_video(void);
+static bool ceder_vecino(void);
 #include "luz.inc"
 #elif defined(_WIN32)
+#include "azul.inc"
 #include "d3d12.inc"
+static bool cabe_video(uint64_t crecimiento, uint64_t extra);
 #include "dxr.inc"
+#include "solape.inc"
+#include "sensor.inc"
+static void soltar_video(void);
+#if __has_include("ordenar.inc")
+#define HAY_SER 1
+#include "ser.inc"
+#endif
+#if __has_include("variantes.inc")
+#include "variantes.inc"
+#endif
 #include "luz.inc"
 #else
 #include "sin.inc"
+#include "solape.inc"
 #endif
+#include "limpiar.inc"

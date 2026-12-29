@@ -7,6 +7,16 @@
 
 static enum { NORMAL, NIVEL, MODELO, MEMORIA } simula;
 static unsigned reservas;
+static unsigned fallo_al_cerrar, para_al_cerrar;
+static BOOL WINAPI interrumpir(DWORD tipo);
+static HRESULT cerrar_prueba(ID3D12GraphicsCommandList *lista) {
+    HRESULT hr = lista->lpVtbl->Close(lista);
+    if (para_al_cerrar && !--para_al_cerrar) interrumpir(CTRL_BREAK_EVENT);
+    if (fallo_al_cerrar && !--fallo_al_cerrar) return E_OUTOFMEMORY;
+    return hr;
+}
+#undef ID3D12GraphicsCommandList_Close
+#define ID3D12GraphicsCommandList_Close(l) cerrar_prueba(l)
 #undef ID3D12Device_CheckFeatureSupport
 #define ID3D12Device_CheckFeatureSupport(d,f,p,n) \
     ((simula == NIVEL && (f) == D3D12_FEATURE_D3D12_OPTIONS5) || \
@@ -82,7 +92,7 @@ static void comprobar_muestra(unsigned van, float esperado) {
 }
 
 static void sin_unidad(unsigned causa) {
-    EXIGE(ft_luz_abrir() && ft_luz_empezar(1, 1));
+    EXIGE(ft_luz_abrir(0) && ft_luz_empezar(1, 1));
     escena(0);
     comprobar_muestra(0, 1);
     EXIGE(!ft_luz_medida(9) && !ft_luz_medida(11) && !ft_luz_medida(12));
@@ -90,8 +100,103 @@ static void sin_unidad(unsigned causa) {
     ft_luz_cerrar();
 }
 
+static void probar_piezas(void) {
+    EXIGE(!_putenv_s("FORMIR_PIEZAS", "1"));
+    EXIGE(ft_luz_abrir(0) && ft_luz_empezar(1, 1));
+    EXIGE(ft_luz_medida(60)); // generar.sh luz debe haber incluido el índice de instancia
+    Local v[] = {{{{0,0,-1},{1,0,-1},{0,1,-1}},0}, {{{0,0,0},{1,0,0},{0,1,0}},1}};
+    float m[2][20] = {0};
+    for (int i = 0; i < 2; i++) m[i][0] = m[i][5] = m[i][10] = 1;
+    EXIGE(ft_luz_locales(v, 2) && ft_luz_marcos(m, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(61) == 2 && ft_luz_medida(65) >= ft_luz_medida(14) && ft_luz_medida(14));
+    EXIGE(ft_luz_empezar(1, 1) && ft_luz_marcos(m, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(12) == 1 && !ft_luz_medida(66));
+    for (int i = 1; i <= 8; i++) {
+        m[1][12] = (float)i;
+        EXIGE(ft_luz_marcos(m, 2) && dxr_preparar());
+    }
+    EXIGE(ft_luz_medida(61) == 2 && !ft_luz_medida(62) && ft_luz_medida(63) == 8);
+    EXIGE(ft_luz_medida(66) == 8 * 2 * sizeof(Instancia));
+    TrianguloPlano caras[] = {cara(0,-1,0), cara(8,0,1)};
+    Hijo rama[] = {{{0,0,-1},0,{1,1,-1},1}, {{8,0,0},1,{9,1,0},1}};
+    Rayo rayos[] = {{{0.25f,0.25f,1},0,{0,0,-1},3}, {{8.25f,0.25f,1},0,{0,0,-1},3}};
+    Par pares[2];
+    EXIGE(llenar(0, rama, 1) && ft_luz_triangulos(caras, 2));
+    comparar(rayos, 2, pares);
+    EXIGE(pares[0].tarjeta == 0 && pares[1].tarjeta == 1);
+    v[1].v.b[0] += 0.01f;
+    EXIGE(ft_luz_locales(v, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(61) == 2 && ft_luz_medida(62) == 1);
+    v[1].v.b[0] += 1;
+    EXIGE(ft_luz_locales(v, 2) && dxr_preparar());
+    EXIGE(ft_luz_medida(61) == 3 && ft_luz_medida(62) == 1);
+    ft_luz_cerrar();
+}
+
+static void probar_residencia(void) {
+    EXIGE(!_putenv_s("FORMIR_RESIDENTE", "1"));
+    EXIGE(ft_luz_abrir(0) && ft_luz_empezar(1, 1));
+    escena(0);
+    EXIGE(ft_luz_medida(71) == 5 * 48 && ft_luz_medida(73) == 112);
+    EXIGE(ft_luz_empezar(1, 1));
+    escena(0);
+    for (unsigned i = 70; i <= 76; i++) EXIGE(!ft_luz_medida(i));
+    TrianguloPlano otra = cara(2,0,3);
+    EXIGE(ft_luz_cambia_triangulos(1, &otra, 1) && ft_luz_cambia_triangulos(1, &otra, 1));
+    EXIGE(ft_luz_medida(71) == 48);
+    escena(0);
+    EXIGE(ft_luz_medida(71) == 96 && !ft_luz_medida(73));
+    ft_luz_cerrar();
+    EXIGE(!_putenv_s("FORMIR_RESIDENTE", ""));
+}
+
+static void probar_continua(bool dxr) {
+    enum { ANCHO = 65, ALTO = 137, N = ANCHO * ALTO, M = 19 };
+    struct { float camara[16]; uint32_t ancho, alto, van, cuantas, resto[28]; } a = {
+        .camara = {0.25f,0.25f,1,0, 0,0,-1}, .ancho = ANCHO, .alto = ALTO, .cuantas = M
+    };
+    static float suma[N * 13 + 1];
+    suma[N * 13] = -1;
+    EXIGE(!_putenv_s("FORMIR_RAYOS", dxr ? "tarjeta" : "mano"));
+    EXIGE(!_putenv_s("FORMIR_CONTINUA", "1") && !_putenv_s("FORMIR_RITMO", "1"));
+    EXIGE(!_putenv_s("FORMIR_COPIA", "1") && !_putenv_s("FORMIR_DIRECTA", "1"));
+    EXIGE(!_putenv_s("FORMIR_MEDIR", "1"));
+    EXIGE(ft_luz_abrir(0) && ft_luz_empezar(ANCHO, ALTO));
+    EXIGE(vuelo.base && copia.cola && ft_luz_medida(26) == 140000);
+    escena(0);
+    L.por_envio = 4096;
+    if (dxr) {
+        EXIGE(ft_luz_ramas(NULL, 0) && !ft_luz_medida(46) && dxr_preparar());
+        fallo_al_cerrar = 2;
+        EXIGE(!ft_luz_trazar(&a, 1) && ft_luz_medida(45));
+        EXIGE(!vuelo.pendientes && L.muestra == 0 && L.fila == 56);
+        escena(0);
+    }
+    EXIGE(ft_luz_trazar(&a, 1) && !vuelo.pendientes && !ft_luz_medida(45));
+    EXIGE(ft_luz_medida(25) == N * M && ft_luz_medida(5) > TURNOS);
+    if (ft_luz_medida(7) < ft_tibia()) {
+        EXIGE(ft_luz_medida(42) == TURNOS && ft_luz_medida(49) == 1 + dxr);
+        EXIGE(ft_luz_medida(50) + TURNOS + dxr == ft_luz_medida(5));
+    }
+    EXIGE(ft_luz_bajar(suma, N * 13) && suma[N * 13] == -1);
+    EXIGE(ft_luz_medida(47) && ft_luz_medida(48) == 1);
+    for (unsigned i = 0; i < N; i++) EXIGE(suma[i * 13 + 9] == M);
+    EXIGE(ft_luz_empezar(ANCHO, ALTO));
+    fallo_al_cerrar = 1;
+    escena(0);
+    EXIGE(!copia.cola && !ft_luz_medida(47));
+    L.por_envio = 4096;
+    para_al_cerrar = 2;
+    EXIGE(!ft_luz_trazar(&a, 1) && ft_luz_medida(43));
+    EXIGE(ft_luz_medida(5) == 2 && !vuelo.pendientes);
+    ft_luz_cerrar();
+}
+
 int main(void) {
+    EXIGE(!_putenv_s("FORMIR_CONTINUA", "") && !_putenv_s("FORMIR_RITMO", ""));
+    EXIGE(!_putenv_s("FORMIR_COPIA", "") && !_putenv_s("FORMIR_DIRECTA", ""));
     EXIGE(!_putenv_s("FORMIR_RAYOS", "mano"));
+    probar_residencia();
     sin_unidad(0);
     EXIGE(!_putenv_s("FORMIR_RAYOS", "tarjeta"));
     simula = NIVEL;
@@ -100,10 +205,11 @@ int main(void) {
     EXIGE(!_putenv_s("FORMIR_RAYOS", ""));
     sin_unidad(SIN_NIVEL);
     simula = NORMAL;
-    EXIGE(ft_luz_abrir());
+    EXIGE(ft_luz_abrir(0));
     if (ft_luz_medida(13) == SIN_NIVEL || ft_luz_medida(13) == SIN_MODELO) {
         puts("Sin nivel 1.1 o modelo 6.5. Solo se comprobó la vuelta a mano.");
         sin_unidad((unsigned)ft_luz_medida(13));
+        probar_continua(false);
         return 0;
     }
     EXIGE(ft_luz_medida(9));
@@ -113,7 +219,7 @@ int main(void) {
     simula = MEMORIA;
     sin_unidad(SIN_MEMORIA);
     simula = NORMAL;
-    EXIGE(ft_luz_abrir() && ft_luz_empezar(1, 1));
+    EXIGE(ft_luz_abrir(0) && ft_luz_empezar(1, 1));
     escena(0);
     comprobar_muestra(0, 1);
     EXIGE(ft_luz_medida(9) && ft_luz_medida(11) && ft_luz_medida(12) == 1);
@@ -154,6 +260,15 @@ int main(void) {
     EXIGE(ft_luz_medida(18) == 1);
     EXIGE(!ft_luz_medida(9) && !ft_luz_medida(11) && ft_luz_medida(12) == 3 && ft_luz_medida(13) == SIN_MEMORIA);
     ft_luz_cerrar();
+    simula = NORMAL;
+#ifdef DXR_INDICE_POR_INSTANCIA
+    probar_piezas();
+    EXIGE(!_putenv_s("FORMIR_PIEZAS", ""));
+#else
+    puts("Falta generar.sh luz para probar instancias.");
+#endif
+    probar_continua(false);
+    probar_continua(true);
     puts("Pruebas de rayos correctas.");
     return 0;
 }
