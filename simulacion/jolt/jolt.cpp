@@ -340,6 +340,29 @@ struct Red {
         for (uint32_t i = 0; i < caras * 3; i++) de_cada[va[esquinas[i]]++] = i / 3;
         for (const auto &l : lados) if (l.second == 1) orilla[l.first.first] = orilla[l.first.second] = 1;
     }
+    // Hacia dónde mira la tela en ese lugar de una cara. En un doblez se juntan varias, y una sola engaña sobre el lado: cada una cuenta
+    // según el ángulo con que llega.
+    Vec3 mira(const SoftBodyMotionProperties *t, uint32_t cual, const float *b) const {
+        const auto &v = t->GetVertices();
+        const auto &caras = t->GetFaces();
+        const uint32_t *q = caras[cual].mVertex;
+        uint32_t en[3], n = 0;
+        for (int k = 0; k < 3; k++) if (b[k] > 0.001f) en[n++] = q[k];
+        const auto normal = [&](const uint32_t *w) { return (v[w[1]].mPosition - v[w[0]].mPosition).Cross(v[w[2]].mPosition - v[w[0]].mPosition).NormalizedOr(Vec3::sZero()); };
+        if (n != 1 && n != 2) return normal(q);
+        Vec3 suma = Vec3::sZero();
+        for (uint32_t k = desde[en[0]]; k < desde[en[0] + 1]; k++) {
+            const uint32_t *w = caras[de_cada[k]].mVertex;
+            if (n == 2) {
+                if (w[0] == en[1] || w[1] == en[1] || w[2] == en[1]) suma += normal(w);
+                continue;
+            }
+            const int e = w[0] == en[0] ? 0 : w[1] == en[0] ? 1 : 2;
+            const Vec3 x = (v[w[(e + 1) % 3]].mPosition - v[en[0]].mPosition).NormalizedOr(Vec3::sZero()), y = (v[w[(e + 2) % 3]].mPosition - v[en[0]].mPosition).NormalizedOr(Vec3::sZero());
+            suma += normal(w) * std::acos(std::min(std::max(x.Dot(y), -1.0f), 1.0f));
+        }
+        return suma.NormalizedOr(normal(q));
+    }
     void punta(const SoftBodyMotionProperties *t, uint64_t llave, Body *c, Vec3 x, Vec3 r, float radio, float dt) {
         const auto &v = t->GetVertices();
         const auto &caras = t->GetFaces();
@@ -362,12 +385,13 @@ struct Red {
         });
         if (cual == UINT32_MAX) { lado.erase(llave); return; }
         const uint32_t *q = caras[cual].mVertex;
-        const Vec3 a = v[q[0]].mPosition - x, b = v[q[1]].mPosition - x, d = v[q[2]].mPosition - x, cara = (b - a).Cross(d - a).NormalizedOr(Vec3::sZero());
+        const Vec3 a = v[q[0]].mPosition - x, b = v[q[1]].mPosition - x, d = v[q[2]].mPosition - x;
+        Pega y{c, r, Vec3::sZero(), {q[0], q[1], q[2], 0}, {0, 0, 0}, 0, 0, Vec3::sZero(), x + en, Vec3::sZero()};
+        if (!ClosestPoint::GetBaryCentricCoordinates(a - en, b - en, d - en, y.b[0], y.b[1], y.b[2])) return;
+        const Vec3 cara = mira(t, cual, y.b);
         const float s = -en.Dot(cara), lejos = std::sqrt(mejor);
         const auto ya = lado.find(llave);
         const float signo = ya != lado.end() ? ya->second : (s >= 0 ? 1.0f : -1.0f);
-        Pega y{c, r, Vec3::sZero(), {q[0], q[1], q[2], 0}, {0, 0, 0}, 0, 0, Vec3::sZero(), x + en, Vec3::sZero()};
-        if (!ClosestPoint::GetBaryCentricCoordinates(a - en, b - en, d - en, y.b[0], y.b[1], y.b[2])) return;
         // Ya se salió por la orilla de la tela: no hay nada que lo detenga.
         bool fuera = true;
         for (int k = 0; k < 3; k++) if (y.b[k] > 0.001f && !orilla[q[k]]) fuera = false;
