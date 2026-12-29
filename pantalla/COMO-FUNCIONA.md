@@ -237,6 +237,7 @@ que escribas manda. `"cine": true` conserva el dibujo anterior cuando falta `mun
   `lava`, `volcanes`, `ciudades`, `aurora`, `anillo`, `forma`, `largo` y `aire`. Sin escribirlas, o con -1, toca lo de la familia.
 - Colores: `mar`, `costa`, `verde`, `seco`, `roca`, `nieve`, `nube`, `brasa` y `color_aire`.
 - Las nubes y las tormentas avanzan solas; `ritmo` las acelera y 0 las detiene.
+- En un `volcanico`, `lava` dice cuánta hay: ríos por lo bajo y cuencas con costra partida en placas; donde ya se enfrió, queda oscura.
 - Un `gaseoso_vivo` es un gas rizado que se enciende: `vida` dice cuánto se riza, `lava` la luz que sube de adentro (color `brasa`) y
   `volcanes` sus relámpagos.
 - Un `asteroide` deja de ser bola: su forma sale de la semilla.
@@ -244,6 +245,8 @@ que escribas manda. `"cine": true` conserva el dibujo anterior cuando falta `mun
 **Cielo lejano.** `entorno.cosmos` pone una `nebulosa`, un `velo`, la `via_lactea`, una `burbuja`, unas `alas`, una `mano`, una `bruma` que
 llena todo de color, o solo `estrellas`. `entorno.objetos` lleva hasta seis entre `galaxia`, `galaxia_barrada`, `agujero_negro` y `cometa`. También salen de una semilla. `hacia` dice dónde queda su
 centro en el cielo; sin él, lo elige la semilla. Se quitan con `--sin cosmos` y `--sin objetos`.
+En un `agujero_negro`, `halo` (0 a 10) es el resplandor alrededor y `contraste` (0 a 1) cuánto más brilla el lado del disco que viene
+hacia la cámara: 0 deja los dos lados parejos. `ladeo` cerca de 0 lo pone de canto.
 
 Cada cielo elige sus estrellas: `chispas` (cuántas, de 0 a 1), `brillo`, `picos` (lo largo de las puntas) y `tinte` (un solo color).
 El agujero negro dobla cada mirada con la gravedad de uno sin giro: el arco, el anillo de luz y el lado más brillante salen de esa cuenta.

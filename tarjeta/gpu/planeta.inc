@@ -171,7 +171,17 @@ fn piedras(p: vec3f, frecuencia: f32, s: u32, parte: f32, pixel: f32) -> vec2f {
   }
   return vec2f(alto, tono);
 }
-struct Corteza { nivel: f32, tierra: f32, monte: f32, alto: f32, claro: f32, grieta: f32 }
+// Placas de costra: qué tan lejos queda la junta más cercana entre dos placas.
+fn placas(p: vec3f, s: u32) -> f32 {
+  let base = floor(p); var uno = 9.0; var dos = 9.0;
+  for (var i = 0u; i < 27u; i++) {
+    let c = base + vec3f(f32(i % 3u) - 1.0, f32(i / 3u % 3u) - 1.0, f32(i / 9u) - 1.0); let h = grano_orbe(u32(i32(c.x) + 4096), u32(i32(c.y) + 4096), u32(i32(c.z) + 4096), s);
+    let v = p - c - vec3f(0.5) - pendiente_orbe(h) * 0.45; let l = length(v);
+    if (l < uno) { dos = uno; uno = l; } else { dos = min(dos, l); }
+  }
+  return dos - uno;
+}
+struct Corteza { nivel: f32, tierra: f32, monte: f32, alto: f32, claro: f32, grieta: f32, calor: f32, costra: f32 }
 fn corteza(d: vec3f, m: Orbe, pixel: f32) -> Corteza {
   let s = m.semilla;
   let q = fluir(d, s + 300u, 1.7, 0.13, 3u, 0.0, pixel);
@@ -179,7 +189,7 @@ fn corteza(d: vec3f, m: Orbe, pixel: f32) -> Corteza {
   let forma = monton(q * 1.6, 1.6, s, 3u, 0.55, pixel) * 1.5; let rota = 0.55 + 0.9 * escalar(-0.3, 0.3, onda(d * 3.7, s + 31u).x);
   let nivel = forma + rota * (0.3 * monton(d * 7.0, 7.0, s + 33u, 9u, 0.6, pixel) + 0.1 * (crestas(d * 9.0, 9.0, s + 45u, 6u, pixel) - 0.32)) + 0.42 - m.agua;
   let ancho = 0.004 + 0.8 * pixel;
-  var c = Corteza(nivel, select(1.0, escalar(-ancho, ancho, nivel), m.agua > 0.0), 0.0, 0.0, 0.0, 0.0);
+  var c = Corteza(nivel, select(1.0, escalar(-ancho, ancho, nivel), m.agua > 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   let dentro = select(1.0, escalar(0.0, 0.16, nivel), m.agua > 0.0);
   if (m.montes > 0.0 && dentro > 0.0) {
     let cinta = escalar(0.02, 0.3, monton(q * 2.3, 2.3, s + 40u, 3u, 0.5, pixel) + 0.12);
@@ -196,13 +206,27 @@ fn corteza(d: vec3f, m: Orbe, pixel: f32) -> Corteza {
       f *= 1.87;
     }
   }
-  if (m.grietas > 0.0 || m.lava > 0.0) {
-    var t = fluir(d, s + 340u, 2.0, 0.07 + 0.06 * m.lava, 3u, 0.0, pixel); var f = 1.9;
+  if (m.grietas > 0.0) {
+    var t = fluir(d, s + 340u, 2.0, 0.07, 3u, 0.0, pixel); var f = 1.9;
     for (var vuelta = 0u; vuelta < 7u; vuelta++) {
-      t = vuelca(t); c.grieta = max(c.grieta, raya(t, f, s + 200u + vuelta, (0.0032 + 0.002 * m.lava) / (1.0 + 0.45 * f32(vuelta)), pixel) * (1.0 - 0.13 * f32(vuelta)));
+      t = vuelca(t); c.grieta = max(c.grieta, raya(t, f, s + 200u + vuelta, 0.0032 / (1.0 + 0.45 * f32(vuelta)), pixel) * (1.0 - 0.13 * f32(vuelta)));
       f *= 1.45;
     }
-    c.alto += 0.0006 * c.grieta * step(m.lava, 0.0);
+    c.grieta *= min(1.0, 2.0 * m.grietas); c.alto += 0.0006 * c.grieta;
+  }
+  // La lava corre por lo bajo: ríos que serpentean entre cerros y cuencas con costra partida en placas. Lo que está quieto ya se enfrió.
+  if (m.lava > 0.0) {
+    let viva = escalar(-0.3, 0.3, monton(d * 2.2, 2.2, s + 215u, 4u, 0.55, pixel) + 0.9 * (m.lava - 0.4));
+    let cauce = abs(monton(d * 3.6 + vec3f(4.0), 3.6, s + 210u, 9u, 0.54, pixel)); let ancho_rio = (0.012 + 0.05 * viva) * escalar(0.5, 0.2, c.monte);
+    let rio = escalar(ancho_rio + 1.5 * pixel, 0.0, cauce);
+    let cuenca = escalar(0.02, -0.1, forma + 0.2 * monton(d * 8.0, 8.0, s + 218u, 6u, 0.6, pixel) + 0.42 - 0.6 * m.lava);
+    var junta = 0.0;
+    if (cuenca > 0.0) {
+      let p = d + 0.012 * onda(d * 21.0, s + 219u).yzw;
+      junta = max(escalar(0.16, 0.0, placas(p * 13.0, s + 221u)) * cabe(26.0 * pixel), 0.7 * escalar(0.2, 0.0, placas(p * 37.0, s + 222u)) * cabe(74.0 * pixel)) * (0.25 + 0.75 * viva);
+    }
+    c.calor = max(rio * (0.25 + 0.75 * viva), cuenca * junta); c.costra = max(cuenca, escalar(ancho_rio * 4.0 + 0.03, ancho_rio, cauce));
+    c.alto += 0.0016 * c.costra * (1.0 - cuenca) - 0.0035 * cuenca - 0.0022 * c.calor;
   }
   return c;
 }
@@ -227,7 +251,7 @@ fn suelo_de_mundo(d: vec3f, m: Orbe, c: Corteza, pixel: f32) -> Toca {
   piso = piso * (1.0 + 0.55 * c.claro);
   let helado = escalar(-0.03, 0.05, m.hielo + lat - 1.0 + 0.13 * veta + 0.1 * clima + 0.05 * (c.tierra - 1.0));
   var color = mix(mix(hondo, piso, c.tierra), m.nieve * (0.93 + 0.18 * veta), helado);
-  color = mix(color, m.brasa, c.grieta * step(m.lava, 0.0) * 0.8 + 0.55 * min(m.grietas, 1.0) * escalar(0.05, 0.4, clima + 0.5 * veta));
+  color = mix(color, m.brasa, c.grieta * 0.8 + 0.55 * min(m.grietas, 1.0) * escalar(0.05, 0.4, clima + 0.5 * veta));
   var aspereza = 1.0;
   let agua = (1.0 - c.tierra) * (1.0 - helado);
   if (agua > 0.0) {
@@ -290,7 +314,8 @@ fn gas_de_mundo(d: vec3f, m: Orbe, pixel: f32) -> vec3f {
   let a = r.q; let corre = m.instante * 0.004 * sin(a.z * m.bandas * 2.1);
   let g = vec3f(a.x * cos(corre) - a.y * sin(corre), a.x * sin(corre) + a.y * cos(corre), a.z);
   let q = fluir(g, s, 4.6, m.turbulencia * (0.26 + 0.75 * polo), 8u, m.instante, ancho);
-  let z = mix(a.z, q.z, 0.17 + 0.75 * polo) + 0.02 * monton(vec3f(q.xy * 3.0, q.z * 9.0), 9.0, s + 20u, 3u, 0.5, ancho);
+  let roce = rizada(rizada(q, d, 7.0, s + 110u, 0.4 * m.turbulencia, m.instante), d, 17.0, s + 120u, 0.3 * m.turbulencia, m.instante);
+  let z = mix(a.z, q.z, 0.17 + 0.75 * polo) + (roce.z - q.z) * 0.32 + 0.02 * monton(vec3f(q.xy * 3.0, q.z * 9.0), 9.0, s + 20u, 3u, 0.5, ancho);
   let b1 = onda(vec3f(0.37, 2.1, z * m.bandas), s + 30u).x; let b2 = onda(vec3f(5.2, 0.8, z * m.bandas * 2.7), s + 31u).x;
   let b3 = onda(vec3f(1.9, 7.7, z * m.bandas * 8.0), s + 32u).x * cabe(m.bandas * 8.0 * ancho);
   let hilo = monton(vec3f(q.xy * 4.0, mix(z, q.z, 0.35) * 34.0), 34.0, s + 40u, 6u, 0.64, ancho);
@@ -301,7 +326,7 @@ fn gas_de_mundo(d: vec3f, m: Orbe, pixel: f32) -> vec3f {
   let rizo = monton(vec3f(q.xy * 7.0, z * 16.0), 16.0, s + 60u, 6u, 0.62, ancho);
   color = mix(color, m.roca * (1.0 + 1.1 * rizo), polo * 0.85);
   color = mix(color, m.brasa * (1.0 + 0.9 * rizo), r.mancha * 0.9);
-  color = color * (1.0 + 0.5 * hilo + 0.25 * rizo);
+  color = color * (1.0 + 0.6 * hilo + 0.45 * rizo) * mix(0.62, 1.04, escalar(-0.7, 0.35, tono));
   // Nubes claras y sueltas, estiradas por el viento.
   let suelta = monton(vec3f(q.xy * 3.0, z * 26.0), 26.0, s + 80u, 6u, 0.6, ancho) + 0.35 * onda(q * 2.6, s + 90u).x;
   return mix(color, m.nube, 0.85 * escalar(0.36 - 0.5 * m.nubes, 0.85 - 0.5 * m.nubes, suelta) * step(0.001, m.nubes));
@@ -411,8 +436,9 @@ fn cara_de_mundo(m: Orbe, d: vec3f, astro: Astro, solo: bool) -> Faz {
   t.aspereza = mix(t.aspereza, 1.0, escalar(0.0, 0.25, max(max(cielo.x, sombra), m.calina)));
   let noche = escalar(0.05, -0.12, h); var luz = nada; let tapa = (1.0 - 0.9 * cielo.x) * (1.0 - m.calina);
   if (m.lava > 0.0) {
-    let calor = escalar(-0.12, 0.42, monton(d * 3.0, 3.0, m.semilla + 220u, 5u, 0.6, pixel) + (m.lava - 0.5));
-    luz += m.brasa * ((c.grieta * (0.03 + 1.5 * calor * calor) + 0.12 * calor * calor * calor * escalar(0.35, 0.1, c.monte)) * 2.4 * tapa);
+    // Del amarillo en el centro al rojo oscuro en la orilla, sobre una costra casi negra.
+    t.color = t.color * (1.0 - 0.72 * c.costra * tapa); let k = c.calor;
+    luz += m.brasa * vec3f(1.0, 0.3 + 1.0 * k, 0.15 + 1.6 * k * k) * ((k * k * 3.2 + 0.008 * c.costra) * tapa);
   }
   if (m.volcanes > 0.0) {
     let g = golpes(d, 5.0, m.semilla + 240u, m.volcanes * 0.6, pixel); let boca = escalar(-0.002, -0.012, g.x + 0.006 * onda(d * 31.0, m.semilla).x);
