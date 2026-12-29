@@ -453,6 +453,8 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     std::vector<float> migas;
     // A qué velocidad iba lo más rápido que tocó cada trocito en este paso.
     std::vector<float> topes;
+    // Qué tanto está metido cada trocito en algo fijo, en partes de su tamaño: en este paso y en el anterior.
+    std::vector<float> hunde, hundia;
     // Las puntas de lo prestado, desde su centro, y lo que mide la más lejana.
     std::vector<std::vector<Vec3>> puntas;
     std::vector<Vec3> sueltas; // las del último cuerpo que se puso
@@ -553,6 +555,10 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
         // Un trocito nace apretado entre los demás: lo que está muy encimado se deja salir en vez de aventarlo.
         const float chico = x > 0 && y > 0 ? std::min(x, y) : std::max(x, y);
         if (!a.IsStatic() && !b.IsStatic() && m.mPenetrationDepth > 0.15f * chico) { s.mIsSensor = true; return; }
+        // Uno que quedó debajo de un trozo pesado: si ya se hundió en el piso, el trozo deja de empujarlo y el piso lo saca.
+        const size_t cual = size_t((x > 0 ? a : b).GetUserData());
+        if (a.IsStatic() || b.IsStatic()) hunde[cual] = std::max(hunde[cual], m.mPenetrationDepth / chico);
+        else if ((x > 0 ? b : a).GetObjectLayer() == PRESTADO && hundia[cual] > 0.15f) { s.mIsSensor = true; return; }
         // El otro motor no se entera de los trocitos, así que aquí tampoco mueven a lo prestado.
         if (a.GetObjectLayer() == PRESTADO) s.mInvMassScale1 = s.mInvInertiaScale1 = 0.0f;
         if (b.GetObjectLayer() == PRESTADO) s.mInvMassScale2 = s.mInvInertiaScale2 = 0.0f;
@@ -730,6 +736,7 @@ SALE int32_t jf_miga(void *h, const double *puntos, uint32_t n, const double *es
     m->migas.resize(m->ids.size() + 1, 0.0f);
     m->migas.back() = float(mide);
     m->topes.resize(m->ids.size() + 1, 0.0f);
+    m->hunde.resize(m->ids.size() + 1, 0.0f);
     m->ids.push_back(id);
     return int32_t(m->ids.size() - 1);
 }
@@ -1087,6 +1094,8 @@ SALE int32_t jf_paso(void *h) {
     }
     std::vector<Vec3> iban(m->migas.size(), Vec3::sZero());
     for (size_t i = 0; i < m->migas.size(); i++) if (m->migas[i] > 0) iban[i] = m->sistema.GetBodyInterfaceNoLock().GetLinearVelocity(m->ids[i]), m->topes[i] = 0;
+    m->hundia = m->hunde;
+    std::fill(m->hunde.begin(), m->hunde.end(), 0.0f);
     std::vector<RVec3> centro;
     for (const auto &p : m->pliegues) centro.push_back(m->sistema.GetBodyInterfaceNoLock().GetCenterOfMassPosition(m->ids[p.cuerpo]));
     const int32_t r = int32_t(m->sistema.Update(m->dt, 1, &m->memoria, &m->trabajos));
