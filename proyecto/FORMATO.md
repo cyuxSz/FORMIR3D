@@ -30,6 +30,10 @@ ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z ap
 Los `datos` de un módulo son JSON de cualquier forma. Quien no usa ese módulo no los interpreta: los conserva tal cual, letra
 por letra, al guardar.
 
+El módulo `comodo` lo escribe la app. `manos` lista lo que la persona cambió en la ventana: `#7` es una pieza o un paso por su id,
+`imagen/noche/lente` un ajuste de una toma y `toma/noche` su cámara y sus luces. Ninguna orden cambia lo que está en esa lista.
+`apagados` conserva los valores de un efecto apagado para devolverlos al encenderlo.
+
 ## Pieza
 
 | Campo | Qué es |
@@ -58,6 +62,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `caja` | `ancho` (X), `fondo` (Y), `alto` (Z) |
 | `caja redondeada` | `ancho`, `fondo`, `alto`, `radio`. El doble del radio debe ser menor que las otras tres |
 | `cilindro` | `diametro`, `alto`. Queda parado sobre Z |
+| `roca` | `diametro` de lado a lado, `semilla` entera, `crateres` hasta 400 y `detalle`, el tamaño de sus triángulos. Queda centrada en su punto |
 | `texto` | `alto` de las mayúsculas y `grueso`. Lo que dice va en el campo `texto`, con ñ y acentos. Para grabarlo, `quitar` |
 | `agujero` | `hondo`. Lleva `tornillo` (`M2`, `M2.5`, `M3`, `M4`), `boca` (`simple` si se omite, `avellanada`, `cilindrica`, `tuerca` o `inserto`) y `hacia`, el lado al que mira la boca (`arriba` si se omite). `x`, `y`, `z` es el centro de la boca |
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |

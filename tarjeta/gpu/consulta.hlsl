@@ -22,7 +22,7 @@ Golpe elegir_tarjeta(Rayo r) {
     q.TraceRayInline(mundo, RAY_FLAG_NONE, 255, segmento(r));
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return nada;
-    uint k = q.CommittedPrimitiveIndex();
+    uint k = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
     float t = toca(r, k);
     // Un borde redondeado puede estar dentro solo para la unidad de rayos.
     return hace_Golpe(triangulos[k].id, t < LEJOS ? t : q.CommittedRayT(), k);

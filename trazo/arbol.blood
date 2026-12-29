@@ -74,9 +74,9 @@ priv fn caja_de(s: trazo.dibujo.Solid, i: u64) -> Cubo {
 }
 
 pub fn Arbol.nuevo(s: trazo.dibujo.Solid) -> Arbol {
-    let ids: Vec<u32> = []
-    for i in 0..s.triangles() { ids.push(i.to_u32()) }
-    Arbol.con(s, ids)
+    let cajas = std.Vec.with_capacity<Cubo>(s.triangles())
+    for i in 0..s.triangles() { cajas.push(caja_de(s, i)) }
+    crecer(cajas, HOJA)
 }
 
 /// El árbol de unos triángulos de la pieza.
@@ -91,14 +91,20 @@ priv fn Arbol.con(s: trazo.dibujo.Solid, ids: Vec<u32>) -> Arbol {
 /// Reparte las cajas en ramas. Cada hoja lleva hasta `hoja` y `orden` dice cuáles.
 priv fn crecer(cajas: Vec<Cubo>, hoja: u32) -> Arbol {
     let n = cajas.len()
-    let a = Arbol {}
+    let a = Arbol { orden: std.Vec.with_capacity<u32>(n) }
     if n == 0 { return a }
     for i in 0..n { a.orden.push(i.to_u32()) }
+    completar(mut a, cajas, hoja, 0u32, HONDO + 64)
+    a
+}
+
+priv fn completar(mut a: Arbol, cajas: Vec<Cubo>, hoja: u32, nivel: u32, limite: u32) {
+    let n = a.orden.len()
     let cubos = std.Vec.filled<Cubo>(CUBOS, vacio())
     let derecha = std.Vec.filled<f32>(CUBOS, 0.0)
     let cero = trazo.dibujo.f3(0.0, 0.0, 0.0)
     a.nodos.push(Nodo { lo: cero, hi: cero, inicio: 0, cuantos: n.to_u32() })
-    let faltan: Vec<[u32; 2]> = [[0u32, 0u32]]
+    let faltan: Vec<[u32; 2]> = [[0u32, nivel]]
     while faltan.len() > 0 {
         let hecho = faltan[faltan.len() - 1]
         faltan.truncate(faltan.len() - 1)
@@ -116,7 +122,7 @@ priv fn crecer(cajas: Vec<Cubo>, hoja: u32) -> Arbol {
         }
         a.nodos[k].lo = todo.lo
         a.nodos[k].hi = todo.hi
-        if cuantos <= hoja { continue }
+        if cuantos <= hoja || hecho[1] == limite { continue }
         let d = sub(centros.hi, centros.lo)
         let e: u64 = if d.x >= d.y && d.x >= d.z { 0 } else if d.y >= d.z { 1 } else { 2 }
         let largo = eje(d, e)
@@ -162,6 +168,71 @@ priv fn crecer(cajas: Vec<Cubo>, hoja: u32) -> Arbol {
         a.nodos[k].cuantos = 0
         faltan.push([hijo, hecho[1] + 1])
         faltan.push([hijo + 1, hecho[1] + 1])
+    }
+}
+
+const NIVEL: u32 = 6
+
+struct ParteArbol { raiz: u64, de: u32, local: Arbol }
+
+priv fn repartir(s: trazo.dibujo.Solid, mut a: Arbol) -> Vec<ParteArbol> needs { std.tasks.Tasks } {
+    let n = s.triangles()
+    let cajas = std.Vec.filled<Cubo>(n, vacio())
+    std.tasks.par_for_chunks_mut<Cubo>(mut cajas.view_of_mut(), 2048, |j: u64, mut grupo: [Cubo]| -> () {
+        for i in 0..grupo.len { grupo[i] = caja_de(s, j * 2048 + i) }
+    })
+    for i in 0..n { a.orden.push(i.to_u32()) }
+    completar(mut a, cajas, HOJA, 0u32, NIVEL)
+    let partes: Vec<ParteArbol> = []
+    for k in 0..a.nodos.len() {
+        let x = a.nodos[k]
+        if x.cuantos <= HOJA { continue }
+        let de = x.inicio.to_u64()
+        let local = Arbol { orden: a.orden.view_of()[de..de + x.cuantos.to_u64()].to_vec() }
+        partes.push(ParteArbol { raiz: k, de: x.inicio, local })
+    }
+    std.tasks.par_for_chunks_mut<ParteArbol>(mut partes.view_of_mut(), 1, |_: u64, mut grupo: [ParteArbol]| -> () {
+        completar(mut grupo[0].local, cajas, HOJA, NIVEL, HONDO + 64)
+    })
+    partes
+}
+
+priv fn paralelo(s: trazo.dibujo.Solid) -> Arbol needs { std.tasks.Tasks } {
+    if s.triangles() < 8192 { return Arbol.nuevo(s) }
+    let a = Arbol { orden: std.Vec.with_capacity<u32>(s.triangles()) }
+    let partes = repartir(s, mut a)
+    let total = a.nodos.len()
+    for p in partes { total += p.local.nodos.len() - 1 }
+    let cima = std.mem.replace(mut a.nodos, std.Vec.with_capacity<Nodo>(total))
+    a.nodos.push(cima[0])
+    // Mismo recorrido que completar: primero el hijo derecho.
+    let faltan: Vec<[u64; 2]> = [[0u64, 0u64]]
+    let prefijo: u32 = 1
+    while faltan.len() > 0 {
+        let par = faltan[faltan.len() - 1]
+        faltan.truncate(faltan.len() - 1)
+        let x = cima[par[0]]
+        if x.cuantos == 0 {
+            let hijo = x.inicio.to_u64()
+            a.nodos[par[1]].inicio = prefijo
+            for k in hijo..hijo + 2 {
+                a.nodos.push(cima[k])
+                faltan.push([k, prefijo.to_u64()])
+                prefijo += 1
+            }
+            continue
+        }
+        if x.cuantos <= HOJA { continue }
+        let i: u64 = 0
+        while partes[i].raiz != par[0] { i += 1 }
+        let p = std.mem.replace(mut partes[i], ParteArbol { raiz: 0, de: 0, local: Arbol {} })
+        for j in 0..p.local.orden.len() { a.orden[p.de.to_u64() + j] = p.local.orden[j] }
+        for j in 0..p.local.nodos.len() {
+            let nodo = p.local.nodos[j]
+            if nodo.cuantos == 0 { nodo.inicio += prefijo - 1 } else { nodo.inicio += p.de }
+            if j == 0 { a.nodos[par[1]] = nodo } else { a.nodos.push(nodo) }
+        }
+        prefijo += p.local.nodos.len().to_u32() - 1
     }
     a
 }
@@ -277,8 +348,16 @@ pub struct Bosque {
 
 /// `hasta` dice en qué triángulo termina cada pieza.
 pub fn Bosque.nuevo(s: trazo.dibujo.Solid, hasta: Vec<u64>) -> Bosque {
+    Bosque.con_arbol(s, hasta, Arbol.nuevo(s))
+}
+
+pub fn Bosque.rapido(s: trazo.dibujo.Solid, hasta: Vec<u64>) -> Bosque needs { std.tasks.Tasks } {
+    Bosque.con_arbol(s, hasta, paralelo(s))
+}
+
+fn Bosque.con_arbol(s: trazo.dibujo.Solid, hasta: Vec<u64>, move a: Arbol) -> Bosque {
     let b = Bosque { hasta: hasta.clone(), va: std.Vec.filled<u64>(hasta.len(), 0) }
-    b.plantar(Arbol.nuevo(s), s)
+    b.plantar(move a, s)
     b.coronar()
     b
 }

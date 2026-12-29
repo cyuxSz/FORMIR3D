@@ -1,0 +1,148 @@
+/// Interruptores y funciones del muestreo de luz. Todo parte apagado para conservar la imagen byte por byte.
+namespace pantalla
+
+/// Interruptores leídos a la entrada del programa y pasados como dato.
+@derive(Copy)
+pub struct OpcionesMuestreo {
+    acotado: bool = false
+    piso_bajo: bool = false
+    g2_correlada: bool = false
+    azul: bool = false
+    /// El mismo ruido azul en todos los cuadros: no parpadea, pero se queda pegado a la pantalla si algo se mueve.
+    azul_fijo: bool = false
+    referencia: bool = false
+    medir: bool = false
+    /// Guarda junto a cada cuadro su luz lineal, antes de limpiar y revelar.
+    crudo: bool = false
+}
+
+/// Si se pidió leer la luz de cada cuadro antes de limpiarla.
+fn OpcionesMuestreo.mide(m: OpcionesMuestreo) -> bool { m.medir || m.crudo }
+
+/// Máscara de bits que viaja en `Ajustes.sin_mezcla`, desde el bit 8, hacia la tarjeta gráfica.
+fn OpcionesMuestreo.mascara(m: OpcionesMuestreo) -> u32 {
+    (if m.acotado { 1u32 } else { 0u32 }) | (if m.piso_bajo { 2u32 } else { 0u32 }) | (if m.g2_correlada { 4u32 } else { 0u32 }) | (if m.azul { 8u32 } else { 0u32 }) | (if m.azul_fijo { 16u32 } else { 0u32 })
+}
+
+/// Qué celda de la tabla azul le toca a un punto. Cada bloque de 64x64 la corre distinto, y con `semilla` también cada cuadro:
+/// así el ruido no se repite cada 64 puntos ni de un cuadro a otro, y dentro del bloque sigue siendo azul.
+@inline
+fn lugar_azul(x: u64, fila: u64, semilla: u64) -> (u64, u64) {
+    let q = revolver(((x >> 6u64) | ((fila >> 6u64) << 32u64)).wrapping_mul(0x9e3779b97f4a7c15u64) ^ semilla.wrapping_mul(0xd1342543de82ef95u64))
+    ((x + (q & 63u64)) & 63u64, (fila + ((q >> 6u64) & 63u64)) & 63u64)
+}
+
+/// La luz media de cada punto, sin limpiar ni revelar: ancho y alto en 32 bits y luego rojo, verde y azul de cada punto en `f32`.
+fn luz_cruda(suma: Vec<f32>, ancho: u64, alto: u64, n: f64) -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(8 + ancho * alto * 12)
+    out.push_u32_le(ancho.to_u32())
+    out.push_u32_le(alto.to_u32())
+    for i in 0..ancho * alto { for k in 0..3u64 { out.push_u32_le(std.f32.to_bits((suma[i * CAMPOS + k].to_f64() / n).to_f32())) } }
+    out
+}
+
+/// La semilla de los caminos. El grano del revelado siempre usa la de siempre.
+fn Plato.semilla(s: Plato, segundo: f64) -> u64 {
+    let semilla = segundo.to_bits()
+    if s.muestreo.referencia { semilla ^ 0x873126b9u64 } else { semilla }
+}
+
+/// Lo que se pidió leer de la luz de un cuadro, antes de limpiarla.
+fn Plato.anotar_luz(mut s: Plato, suma: Vec<f32>, ancho: u64, alto: u64, n: f64, mut notas: Vec<str>) {
+    if s.muestreo.medir { zonas_muestreo(suma, ancho, alto, n, mut notas) }
+    if s.muestreo.crudo { s.cruda = luz_cruda(suma, ancho, alto, n) }
+}
+
+/// La limpieza de vídeo reparte cada cuadro en franjas y mezcla los de al lado. Para leer su luz se traza aparte y solo, y la imagen no cambia.
+fn Plato.medir_luz(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, en_tarjeta: bool, mut notas: Vec<str>) needs { std.tasks.Tasks, tarjeta.Luz } {
+    if en_tarjeta {
+        let preparada: Option<Pose> = .None
+        if s.exponer_en_tarjeta(toma, segundo, ancho, alto, Capas {}, mut notas, mut preparada, false, .None) is .Some(x) {
+            let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
+            if tarjeta.bajar(mut suma) { s.anotar_luz(suma, ancho, alto, x.muestras, mut notas); return }
+            s.soltar_foto(mut notas)
+        }
+        if tarjeta.parada() != 0 { return }
+    }
+    let (suma, n, _) = s.capturar(toma, segundo, ancho, alto, 0, alto, [], false)
+    s.anotar_luz(suma, ancho, alto, n, mut notas)
+}
+
+/// Media lineal por zonas de 4x4 antes de limpiar, revelar o añadir grano.
+fn zonas_muestreo(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, mut notas: Vec<str>) {
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let total: f64 = 0.0
+            let puntos: u64 = 0
+            for j in (y * alto / 4)..((y + 1) * alto / 4) {
+                for i in (x * ancho / 4)..((x + 1) * ancho / 4) {
+                    let k = (j * ancho + i) * CAMPOS
+                    total += brillo(motor.v3(suma[k].to_f64(), suma[k + 1].to_f64(), suma[k + 2].to_f64()))
+                    puntos += 1
+                }
+            }
+            if puntos > 0 {
+                let media = total / (puntos.to_f64() * n)
+                notas.push("zona $x $y $media")
+            }
+        }
+    }
+}
+
+/// Factor `k` del casquete acotado de caras visibles (Eto y Tokuyoshi, SIGGRAPH Asia 2023, ec. 5).
+fn factor_acotado(nv: f64, alfa2: f64) -> f64 {
+    if nv <= 0.0 { return 1.0 }
+    let a2 = std.f64.min(alfa2, 1.0)
+    let s = 1.0 + std.f64.sqrt(std.f64.max(1.0 - nv * nv, 0.0))
+    let s2 = s * s
+    (1.0 - a2) * s2 / (s2 + a2 * nv * nv)
+}
+
+/// Razón `(nv + t) / (k * nv + t)` que corrige la densidad especular del muestreo acotado (Eto y Tokuyoshi 2023, ec. 8).
+fn cota_acotada(nv: f64, alfa2: f64) -> f64 {
+    let k = factor_acotado(nv, alfa2)
+    let t = std.f64.sqrt(alfa2 + (1.0 - alfa2) * nv * nv)
+    (nv + t) / (k * nv + t)
+}
+
+/// Muestreo acotado de caras visibles para GGX isótropo (Eto y Tokuyoshi, SIGGRAPH Asia 2023, listado 1).
+fn cara_vista_acotada(v: motor.V3, alfa: f64, x: f64, y: f64) -> motor.V3 {
+    let e = motor.v3(v.x * alfa, v.y * alfa, v.z).unit()
+    let a = std.f64.min(alfa, 1.0)
+    let a2 = a * a
+    let s = 1.0 + std.f64.sqrt(v.x * v.x + v.y * v.y)
+    let s2 = s * s
+    let k = if v.z > 0.0 { (1.0 - a2) * s2 / (s2 + a2 * v.z * v.z) } else { 1.0 }
+    let b = k * e.z
+    let z = (1.0 - x) * (1.0 + b) - b
+    let r = std.f64.sqrt(std.f64.max(1.0 - z * z, 0.0))
+    motor.v3((r * std.f64.cos(2.0 * PI * y) + e.x) * alfa, (r * std.f64.sin(2.0 * PI * y) + e.y) * alfa, std.f64.max(z + e.z, 0.0)).unit()
+}
+
+/// Sombra y ocultación correlacionadas en altura de Smith para GGX (Heitz, JCGT 2014, ec. 99).
+fn smith_g2_correlada(nv: f64, nl: f64, alfa2: f64) -> f64 {
+    let tv = std.f64.sqrt(alfa2 + (1.0 - alfa2) * nv * nv)
+    let tl = std.f64.sqrt(alfa2 + (1.0 - alfa2) * nl * nl)
+    2.0 * nv * nl / (nl * tv + nv * tl)
+}
+
+/// Evaluación de la superficie con densidad especular acotada y sombra Smith G2 correlacionada opcionales.
+fn Superficie.manda_muestreo(s: Superficie, hacia: motor.V3, parte: f64, acotado: bool, cota: f64, correlada: bool) -> Manda {
+    if !acotado && !correlada { return s.manda(hacia, parte) }
+    let nl = s.n.dot(hacia)
+    if nl <= 0.0 { return Manda { mate: parejo(0.0), reflejo: parejo(0.0), seguido: 0.0 } }
+    let h = s.v.add(hacia).unit()
+    let nh = std.f64.clamp(s.n.dot(h), 0.0, 1.0)
+    let t = 1.0 - std.f64.clamp(s.v.dot(h), 0.0, 1.0)
+    let fresnel = s.f0.add(parejo(1.0).sub(s.f0).mul(t * t * t * t * t))
+    let d = 1.0 + (s.alfa2 - 1.0) * nh * nh
+    let ndf = s.alfa2 / (d * d)
+    let visto = ndf * s.sale / (4.0 * s.nv)
+    let pdf_reflejo = if acotado { visto * cota } else { visto }
+    let reflejo = if correlada { fresnel.mul(ndf * smith_g2_correlada(s.nv, nl, s.alfa2) / (4.0 * s.nv)) } else { fresnel.mul(visto * smith(nl, s.alfa2)) }
+    Manda { mate: por_canal(s.difusa, parejo(1.0).sub(fresnel)).mul(nl), reflejo, seguido: parte * pdf_reflejo + (1.0 - parte) * nl }
+}
+
+/// Lo mismo con las opciones que lleva la superficie. Apagadas, es `Superficie.manda`.
+@inline
+fn Superficie.manda_suya(s: Superficie, hacia: motor.V3, parte: f64) -> Manda { s.manda_muestreo(hacia, parte, s.acotado, s.cota, s.correlada) }

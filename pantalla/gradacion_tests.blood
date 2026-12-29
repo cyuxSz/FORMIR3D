@@ -1,0 +1,185 @@
+namespace pantalla_gradacion_tests
+
+priv fn preparar(texto: str) -> pantalla.Gradacion needs { std.sys.Fs } fails { std.json.Bad, pantalla.Falla } {
+    let g = std.json.decode<pantalla.GradacionEscrita>(texto)?
+    pantalla.Gradacion.de(g, "")?
+}
+
+priv fn con_lut(texto: str, mezcla: f64) -> pantalla.Gradacion needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, pantalla.Falla } {
+    std.sys.Fs.write("color.cube", std.bytes.of_str(texto))?
+    preparar("{\"lut\":{\"archivo\":\"color.cube\",\"mezcla\":${std.json.encode(mezcla)}}}")?
+}
+
+test "sin ajustes pasan los mismos bits" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let g = preparar("{}")?
+        let c = motor.v3(std.f64.from_bits(0x8000000000000000u64), 0.123456789012345, 1.0)
+        let v = g.aplicar(c)?
+        assert v.x.to_bits() == c.x.to_bits() && v.y.to_bits() == c.y.to_bits() && v.z.to_bits() == c.z.to_bits()
+        let recta = preparar("{\"curvas\":{\"general\":[[0,0],[0.3,0.3],[1,1]]}}")?
+        assert recta.aplicar(c)? == c
+        for x in [-0.01f64, 1.01, std.f64.from_bits(0x7ff8000000000000u64)] {
+            assert try { let _ = g.aplicar(motor.v3(0.5, x, 0.0))?; false } catch { _ => true }
+        }
+    }
+}
+
+test "los niveles y la curva general dejan gris el gris" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let g = preparar("{\"sombras\":{\"nivel\":0.2},\"medios\":{\"nivel\":0.1},\"luces\":{\"nivel\":-0.2},\"desfase\":0.05,\"curvas\":{\"general\":[[0,0],[0.5,0.4],[1,1]]}}")?
+        for i in 0..101u64 {
+            let x = i.to_f64() / 100.0
+            let c = g.aplicar(motor.v3(x, x, x))?
+            assert c.x == c.y && c.y == c.z && c.z >= 0.0 && c.z <= 1.0
+        }
+        let ruedas = preparar("{\"sombras\":{\"cantidad\":0.5},\"medios\":{\"tono\":120,\"cantidad\":0.5},\"luces\":{\"tono\":240,\"cantidad\":0.5}}")?
+        let a = ruedas.aplicar(motor.v3(0.0, 0.0, 0.0))?
+        let b = ruedas.aplicar(motor.v3(0.5, 0.5, 0.5))?
+        let c = ruedas.aplicar(motor.v3(1.0, 1.0, 1.0))?
+        assert a.x > a.y && a.y == a.z
+        assert b.y > b.x && b.x == b.z
+        assert c.z > c.x && c.x == c.y
+    }
+}
+
+test "la curva pasa por sus puntos sin rebasarlos ni dar la vuelta entre ellos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let g = preparar("{\"curvas\":{\"roja\":[[0,0.1],[0.125,0.8],[0.5,0.8],[0.75,0.9],[1,0.2]],\"verde\":[[0.25,1],[0.75,0]],\"azul\":[[0,0.5],[1,0.5]]}}")?
+        let anterior = motor.v3(0.1, 1.0, 0.5)
+        for i in 0..1025u64 {
+            let x = i.to_f64() / 1024.0
+            let c = g.aplicar(motor.v3(x, x, x))?
+            if i <= 128 { assert c.x >= anterior.x && c.x <= 0.8 }
+            if i >= 128 && i <= 512 { assert c.x == 0.8 }
+            if i >= 512 && i <= 768 { assert c.x >= anterior.x && c.x <= 0.9 }
+            if i == 768 { assert c.x == 0.9 }
+            if i > 768 { assert c.x <= anterior.x && c.x >= 0.2 }
+            assert c.y <= anterior.y && c.z == 0.5
+            if i <= 256 { assert c.y == 1.0 }
+            if i >= 768 { assert c.y == 0.0 }
+            anterior = c
+        }
+        assert anterior.x == 0.2
+    }
+}
+
+priv fn cubo(lado: u64, cambia: bool) -> str {
+    let texto = "TITLE \"Luz #1\" # color\r\nLUT_3D_SIZE $lado\r\n"
+    let valores: Vec<str> = []
+    for i in 0..lado { valores.push(std.json.encode(i.to_f64() / (lado - 1).to_f64())) }
+    for b in valores { for v in valores { for r in valores {
+        if cambia { texto.push("$b $v $r\n") } else { texto.push("$r $v $b\n") }
+    } } }
+    texto
+}
+
+test "las LUT de 2 y 17 mantienen el color en los seis tetraedros y los bordes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for n in [2u64, 17u64] {
+            let g = con_lut(cubo(n, false), 1.0)?
+            for x in [0.0f64, 0.125, 0.333, 0.731, 1.0] {
+                for y in [0.0f64, 0.21, 0.5, 0.88, 1.0] {
+                    for z in [0.0f64, 0.16, 0.25, 0.62, 1.0] {
+                        let c = motor.v3(x, y, z)
+                        let v = g.aplicar(c)?
+                        assert v.sub(c).len() < 1.0e-12
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "la LUT intercambia rojo y azul y la mezcla se mide desde el color de entrada" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let texto = cubo(2, true)
+        let c = motor.v3(0.125, 0.25, 0.875)
+        let toda = con_lut(texto, 1.0)?
+        let media = con_lut(texto, 0.5)?
+        let nada = con_lut(texto, 0.0)?
+        assert toda.aplicar(c)? == motor.v3(0.875, 0.25, 0.125)
+        assert media.aplicar(c)? == motor.v3(0.5, 0.25, 0.5)
+        assert nada.aplicar(c)? == c
+    }
+}
+
+test "primero se desplaza el color, luego van las curvas y al final la LUT" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("color.cube", std.bytes.of_str(cubo(2, true)))?
+        let g = preparar("{\"desfase\":0.125,\"curvas\":{\"general\":[[0,0],[1,0.5]],\"roja\":[[0,1],[1,0]]},\"lut\":{\"archivo\":\"color.cube\"}}")?
+        assert g.aplicar(motor.v3(0.125, 0.375, 0.625))? == motor.v3(0.375, 0.25, 0.875)
+    }
+}
+
+test "con una sola esquina blanca su peso es el menor de los tres restos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let g = con_lut("LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n1 1 1", 1.0)?
+        for c in [motor.v3(0.25, 0.5, 0.75), motor.v3(0.5, 0.25, 0.75), motor.v3(0.75, 0.5, 0.25)] {
+            assert g.aplicar(c)? == motor.v3(0.25, 0.25, 0.25)
+        }
+    }
+}
+
+test "una LUT de una dimensión lee cada canal en su dominio" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let g = con_lut("# canales\r\nDOMAIN_MIN -1 0 0.25\r\nLUT_1D_SIZE 3\r\nDOMAIN_MAX 1 0.5 0.75\r\n0\t1 0 # inicio\r\n0.5 0.5 1\r\n1 0 0", 1.0)?
+        assert g.aplicar(motor.v3(0.0, 0.125, 0.625))? == motor.v3(0.5, 0.75, 0.5)
+        assert g.aplicar(motor.v3(1.0, 1.0, 0.0))? == motor.v3(1.0, 0.0, 0.0)
+    }
+}
+
+test "la lectura señala el renglón de los datos malos o que faltan" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (texto, n) in [
+            ("", 1u64), ("TITLE \"sin cierre\n", 1), ("TITLE \"a\" otra\n", 1),
+            ("# sin tamaño\r\n0 0 0", 2), ("LUT_1D_SIZE 1", 1), ("LUT_3D_SIZE 66", 1),
+            ("LUT_1D_SIZE 2\nLUT_3D_SIZE 2", 2), ("LUT_3D_SIZE 2 extra", 1),
+            ("LUT_1D_SIZE 2\n0 0 0\n", 3), ("LUT_3D_SIZE 2\n0 0 0\n1 1 1", 4),
+            ("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n# fin\n0 0 0", 5),
+            ("LUT_1D_SIZE 2\n0 0\n1 1 1", 2), ("LUT_1D_SIZE 2\n0 0 0 0\n1 1 1", 2),
+            ("LUT_1D_SIZE 2\n0 0 0\n1 NaN 1", 3), ("LUT_1D_SIZE 2\n0 -1 0\n1 1 1", 2),
+            ("LUT_1D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 0 1\n0 0 0\n1 1 1", 3),
+            ("LUT_1D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0", 3),
+            ("LUT_1D_SIZE 2\n0 0 0\nDOMAIN_MAX 1 1 1", 3),
+            ("LUT_1D_SIZE 2\nDOMAIN_MAX 1 1 inf", 2)
+        ] {
+            let dice = try { let _ = pantalla.Lut.leer(std.bytes.of_str(texto).view_of())?; "" } catch { pantalla.Falla { por } => por }
+            assert dice.contains("renglón $n:")
+        }
+        let grande = std.Vec.filled<u8>(16777217, 32u8)
+        let dice = try { let _ = pantalla.Lut.leer(grande.view_of())?; "" } catch { pantalla.Falla { por } => por }
+        assert dice.contains("16 MB")
+    }
+}
+
+test "la curva admite dieciséis puntos y rechaza el siguiente" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let puntos = "[0,0]"
+        for i in 1..16u64 {
+            let x = std.json.encode(i.to_f64() / 16.0)
+            puntos.push(",[$x,$x]")
+        }
+        let g = preparar("{\"curvas\":{\"general\":[$puntos]}}")?
+        assert g.aplicar(motor.v3(1.0, 1.0, 1.0))? == motor.v3(0.9375, 0.9375, 0.9375)
+        let dice = try { let _ = preparar("{\"curvas\":{\"general\":[$puntos,[1,1]]}}")?; "" } catch { pantalla.Falla { por } => por, _ => "" }
+        assert dice.contains("16 puntos")
+    }
+}
+
+test "se revisan las ruedas, los puntos, la ruta y la mezcla antes de aplicar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("color.cube", std.bytes.of_str("LUT_1D_SIZE 2\n0 0 0\n1 1 1"))?
+        for texto in [
+            "{\"sombras\":{\"tono\":361}}", "{\"medios\":{\"cantidad\":-0.1}}", "{\"luces\":{\"nivel\":2}}", "{\"desfase\":-2}",
+            "{\"curvas\":{\"roja\":[]}}", "{\"curvas\":{\"general\":[[0,0]]}}", "{\"curvas\":{\"verde\":[[0],[1,1]]}}",
+            "{\"curvas\":{\"azul\":[[0,0],[0,1]]}}", "{\"curvas\":{\"roja\":[[1,0],[0,1]]}}",
+            "{\"curvas\":{\"general\":[[0,0],[1,1.1]]}}", "{\"curvas\":{\"azul\":[[-1,0],[1,1]]}}",
+            "{\"lut\":{\"archivo\":\"../color.cube\"}}", "{\"lut\":{\"archivo\":\"color.cube\",\"mezcla\":1.1}}"
+        ] {
+            assert try { let _ = preparar(texto)?; false } catch { pantalla.Falla { .. } => true, _ => false }
+        }
+        for texto in ["{\"otra\":1}", "{\"medios\":{\"otro\":1}}", "{\"curvas\":{\"otra\":[]}}", "{\"lut\":{\"archivo\":\"color.cube\",\"otra\":1}}"] {
+            assert try { let _ = std.json.decode<pantalla.GradacionEscrita>(texto)?; false } catch { _ => true }
+        }
+    }
+}

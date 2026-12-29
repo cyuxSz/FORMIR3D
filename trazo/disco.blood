@@ -1,0 +1,194 @@
+/// Malla situada y árbol inicial. Solo números, en bloques acotados.
+namespace trazo.arbol
+
+const BLOQUE_DISCO: u64 = 2048
+const MAX_DISCO: u64 = 536870912
+const FORMATO_DISCO: u32 = 1
+const PROGRAMA_DISCO: u32 = 1
+
+priv fn encadenar(antes: str, datos: [u8]) -> str {
+    let h = std.enc.hex_32(std.hash.blake3(datos))
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str("$antes$h").view_of()))
+}
+
+priv fn poner3(mut b: Vec<u8>, v: trazo.dibujo.F3) {
+    b.push_u32_le(std.f32.to_bits(v.x))
+    b.push_u32_le(std.f32.to_bits(v.y))
+    b.push_u32_le(std.f32.to_bits(v.z))
+}
+
+priv fn sacar3(b: [u8], i: u64) -> trazo.dibujo.F3 {
+    trazo.dibujo.f3(std.f32.from_bits(std.bytes.load_u32_le(b, i)), std.f32.from_bits(std.bytes.load_u32_le(b, i + 4)), std.f32.from_bits(std.bytes.load_u32_le(b, i + 8)))
+}
+
+/// La postura incluye los límites de cada pieza.
+pub fn clave_malla(s: trazo.dibujo.Solid, postura: str) -> str {
+    let h = "$FORMATO_DISCO/$PROGRAMA_DISCO/${s.pts.len()}/${s.normals.len()}/${s.corners.len()}/$postura"
+    let b = std.Vec.with_capacity<u8>(BLOQUE_DISCO * 12)
+    for v in s.pts { poner3(mut b, v); if b.len() == BLOQUE_DISCO * 12 { h = encadenar(h, b.view_of()); b.truncate(0) } }
+    h = encadenar(h, b.view_of())
+    b.truncate(0)
+    for v in s.normals { poner3(mut b, v); if b.len() == BLOQUE_DISCO * 12 { h = encadenar(h, b.view_of()); b.truncate(0) } }
+    h = encadenar(h, b.view_of())
+    b.truncate(0)
+    for c in s.corners {
+        b.push_u32_le(c.p)
+        b.push_u32_le(c.n)
+        if b.len() == BLOQUE_DISCO * 8 { h = encadenar(h, b.view_of()); b.truncate(0) }
+    }
+    encadenar(h, b.view_of())
+}
+
+priv fn valido_disco(a: Arbol) -> bool {
+    let pila: [u32; 96] = [0u32; 96]
+    let alto: u64 = 1
+    let van: u64 = 0
+    let vistos: u64 = 0
+    while alto > 0 {
+        alto -= 1
+        let k = pila[alto].to_u64()
+        let x = a.nodos[k]
+        vistos += 1
+        if vistos > a.nodos.len() { return false }
+        if x.cuantos == 0 {
+            if x.inicio.to_u64() <= k || x.inicio.to_u64() + 1 >= a.nodos.len() || alto + 2 > 96 { return false }
+            pila[alto] = x.inicio + 1
+            pila[alto + 1] = x.inicio
+            alto += 2
+        } else {
+            if x.inicio.to_u64() != van || x.cuantos > HOJA { return false }
+            van += x.cuantos.to_u64()
+        }
+    }
+    vistos == a.nodos.len() && van == a.orden.len()
+}
+
+/// Si falla, el llamador vuelve a situar todos los puntos desde los originales.
+priv fn recuperar(ruta: str, clave: str, mut s: trazo.dibujo.Solid, hasta: Vec<u64>) -> Option<Bosque> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(ruta, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.size(fd)?
+    let n = s.triangles()
+    let base = 64u64 + 12 * (s.pts.len() + s.normals.len()) + 4 * n
+    if bytes > MAX_DISCO || bytes <= base || (bytes - base) % 32 != 0 { return .None }
+    let nodos = (bytes - base) / 32
+    if nodos >= n * 2 { return .None }
+    let a = Arbol { orden: std.Vec.with_capacity<u32>(n), nodos: std.Vec.with_capacity<Nodo>(nodos) }
+    let h = clave.clone()
+    let pos: u64 = 0
+    for (tipo, total, paso) in [(0u64, s.pts.len(), 12u64), (1, s.normals.len(), 12), (2, n, 4), (3, nodos, 32)] {
+        let de: u64 = 0
+        while de < total {
+            let cuantos = std.num.min(total - de, BLOQUE_DISCO)
+            let b = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, pos, cuantos * paso, mut b)?
+            if b.len() != cuantos * paso { return .None }
+            pos += b.len()
+            h = encadenar(h, b.view_of())
+            for j in 0..cuantos {
+                let i = j * paso
+                if tipo == 0 { s.pts[de + j] = sacar3(b.view_of(), i) }
+                if tipo == 1 { s.normals[de + j] = sacar3(b.view_of(), i) }
+                if tipo == 2 {
+                    let id = std.bytes.load_u32_le(b.view_of(), i)
+                    if id.to_u64() >= n { return .None }
+                    a.orden.push(id)
+                }
+                if tipo == 3 {
+                    a.nodos.push(Nodo { lo: sacar3(b.view_of(), i), hi: sacar3(b.view_of(), i + 12), inicio: std.bytes.load_u32_le(b.view_of(), i + 24), cuantos: std.bytes.load_u32_le(b.view_of(), i + 28) })
+                }
+            }
+            de += cuantos
+        }
+    }
+    let fin = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, pos, 64, mut fin)?
+    if std.text.from_utf8_lossy(fin.view_of()) != h || !valido_disco(a) { return .None }
+    .Some(Bosque.con_arbol(s, hasta, move a))
+}
+
+priv fn escribir_malla(ruta: str, clave: str, s: trazo.dibujo.Solid, a: Arbol) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(ruta, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = clave.clone()
+    let b = std.Vec.with_capacity<u8>(BLOQUE_DISCO * 32)
+    for (tipo, total) in [(0u64, s.pts.len()), (1, s.normals.len()), (2, a.orden.len()), (3, a.nodos.len())] {
+        let de: u64 = 0
+        while de < total {
+            let fin = std.num.min(total, de + BLOQUE_DISCO)
+            b.truncate(0)
+            for i in de..fin {
+                if tipo == 0 { poner3(mut b, s.pts[i]) }
+                if tipo == 1 { poner3(mut b, s.normals[i]) }
+                if tipo == 2 { b.push_u32_le(a.orden[i]) }
+                if tipo == 3 {
+                    let x = a.nodos[i]
+                    poner3(mut b, x.lo)
+                    poner3(mut b, x.hi)
+                    b.push_u32_le(x.inicio)
+                    b.push_u32_le(x.cuantos)
+                }
+            }
+            h = encadenar(h, b.view_of())
+            std.sys.Fs.write_all(fd, b.view_of())?
+            de = fin
+        }
+    }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(h).view_of())?
+}
+
+priv fn serie_malla(nombre: str) -> u64 {
+    let p = std.text.split(nombre, ".")
+    if p.len() != 3 || p[2] != "malla" || p[1].len != 64 { return 0 }
+    for i in 0..64u64 {
+        let c = p[1].byte(i)
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return 0 }
+    }
+    let id = try { std.text.parse_u64(p[0])? } catch { _ => 0u64 }
+    if id < 1000000000000 { id } else { 0 }
+}
+
+pub fn buscar_malla(dir: str, clave: str, mut s: trazo.dibujo.Solid, hasta: Vec<u64>) -> Option<Bosque> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        if serie_malla(e.name) > 0 && e.name.ends_with(".$clave.malla") {
+            return recuperar("$dir/${e.name}", clave, mut s, hasta)?
+        }
+    }
+    .None
+}
+
+priv fn liberar_malla(move t: std.sys.Fs.Lock) needs { std.sys.Fs } { t.release() }
+
+/// Un solo escritor. El número de publicación da la antigüedad.
+pub fn Bosque.guardar_malla(b: Bosque, dir: str, clave: str, s: trazo.dibujo.Solid) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if b.arboles.len() != 1 || b.arboles[0].orden.len() != s.triangles() || s.triangles() == 0 { return }
+    let bytes = 64u64 + 12 * (s.pts.len() + s.normals.len()) + 4 * s.triangles() + 32 * b.arboles[0].nodos.len()
+    if bytes > MAX_DISCO { return }
+    std.sys.Fs.make_dir_all(dir)?
+    let .Some(t) = std.sys.Fs.try_lock_path("$dir/turno")? else { return }
+    defer liberar_malla(move t)
+    let tmp = "$dir/nueva.tmp"
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+    let nuevo: u64 = 1
+    loop {
+        let total = bytes
+        let viejo = ""
+        let menor_id: u64 = 1000000000000
+        let cantidad: u64 = 0
+        for e in std.sys.Fs.list(dir)? {
+            let id = serie_malla(e.name)
+            if id == 0 { continue }
+            if id >= nuevo { nuevo = id + 1 }
+            if e.name.ends_with(".$clave.malla") { std.sys.Fs.remove("$dir/${e.name}")?; continue }
+            if id < menor_id { menor_id = id; viejo = e.name.clone() }
+            total += std.sys.Fs.stat("$dir/${e.name}")?.len
+            cantidad += 1
+        }
+        if total <= MAX_DISCO && cantidad < 64 { break }
+        if viejo.len == 0 { return }
+        std.sys.Fs.remove("$dir/$viejo")?
+    }
+    if nuevo >= 1000000000000 { return }
+    escribir_malla(tmp, clave, s, b.arboles[0])?
+    std.sys.Fs.rename(tmp, "$dir/$nuevo.$clave.malla")?
+}

@@ -1,0 +1,128 @@
+namespace espacio
+
+struct Sala {
+    puntos: Vec<motor.V3> = []
+    nivel: f64 = 0.0
+    presencia: f64 = 0.0
+    libre: f64 = 0.0
+    calla: Bandas = Bandas { g: 0.1, m: 0.1, a: 0.1 }
+}
+
+priv fn tiempo(base: f64, perdida: f64) -> f64 {
+    std.num.clamp(base / std.num.max(0.01, perdida), 0.06, 8.0)
+}
+
+/// Integra por ángulo sólido la parte visible desde el oyente.
+/// Una abertura cuenta como absorción total. Con mucho cielo se desvanece la sala.
+fn medir(e: Escena, mundo: Mundo, o: motor.V3) -> Sala {
+    let puntos: Vec<motor.V3> = []
+    let volumen: f64 = 0.0
+    let superficie: f64 = 0.0
+    let perdida = CERO
+    let dentro: f64 = 0.0
+    let n = 192u64
+    for i in 0..n {
+        let z = (2.0 * i.to_f64() + 1.0) / n.to_f64() - 1.0
+        let r = std.f64.sqrt(1.0 - z * z)
+        let a = i.to_f64() * 2.399963229728653
+        let d = motor.v3(r * std.f64.cos(a), r * std.f64.sin(a), z)
+        let .Some((id, t)) = mundo.toca(o, d, 0.1, 40000000.0) else { continue }
+        if i % 4 == 0 { puntos.push(o.add(d.mul(0.95 * t.to_f64()))) }
+        let cara = e.caras[id]
+        let m = cara.material
+        let l = t.to_f64() * 0.001
+        let area = l * l / std.num.max(0.05, normal(cara).dot(d).abs())
+        superficie += area
+        perdida.g += area * m.graves
+        perdida.m += area * m.medios
+        perdida.a += area * m.agudos
+        volumen += l * l * l / 3.0
+        dentro += 1.0
+    }
+    let cubierto = dentro / n.to_f64()
+    if cubierto <= 0.72 || superficie <= 0.0 { return Sala {} }
+    let hueco = 1.0 - cubierto
+    let g = perdida.g / superficie * cubierto + hueco
+    let m = perdida.m / superficie * cubierto + hueco
+    let a = perdida.a / superficie * cubierto + hueco
+    // Sabine por banda. El factor común 4 pi / n se cancela entre volumen y superficie.
+    let base = 0.161 * volumen / superficie
+    let metros = volumen * 4.0 * std.f64.PI / n.to_f64()
+    let presencia = sonido.suave((cubierto - 0.72) / 0.24)
+    let nivel = presencia * (1.0 - (g + m + a) / 3.0) * std.f64.sqrt(4.0 / std.num.max(8.0, metros))
+    Sala {
+        puntos, nivel, presencia, libre: 4.0 * volumen / superficie
+        calla: Bandas { g: tiempo(base, g), m: tiempo(base, m), a: tiempo(base, a) }
+    }
+}
+
+const CERO: Bandas = Bandas { g: 0.0, m: 0.0, a: 0.0 }
+
+@derive(Copy)
+struct Entrada { bandas: Bandas, espera: f64 }
+
+/// Se promedia la transmisión hacia el interior visible, no solo hacia un oído.
+priv fn entrada(e: Escena, mundo: Mundo, f: Fuente, s: Sala, i: u64) -> Entrada {
+    let t = i.to_f64() / sonido.HZ
+    let o = lugar(e.oyente.posicion, e.oyente.recorrido, t)
+    let (d, x) = viaje(e, f, o, t)
+    let espera = d * sonido.HZ / (1000.0 * e.velocidad)
+    if s.nivel == 0.0 || s.puntos.len() == 0 { return Entrada { bandas: CERO, espera } }
+    let suma = CERO
+    for p in s.puntos {
+        let b = atravesar(e, mundo, p, x.sub(p))
+        suma.g += b.g
+        suma.m += b.m
+        suma.a += b.a
+    }
+    let k = s.nivel / s.puntos.len().to_f64()
+    Entrada { espera, bandas: Bandas { g: suma.g * k, m: suma.m * k, a: suma.a * k } }
+}
+
+@derive(Copy)
+struct Envio { desde: Entrada, grave: f64 = 0.0, medio: f64 = 0.0 }
+
+priv fn emitir(e: Escena, mundo: Mundo, s: Sala, inicio: u64, fin: u64, mut estados: Vec<Envio>, mut bloque: Vec<f64>) {
+    for i in 0..(fin - inicio) { bloque[i] = 0.0 }
+    for j in 0..e.fuentes.len() {
+        let f = e.fuentes[j]
+        if !via_aire(e, f) { continue }
+        let v = estados[j]
+        let a = v.desde
+        let b = if e.oyente.recorrido.len() == 0 && f.recorrido.len() == 0 { a } else { entrada(e, mundo, f, s, fin) }
+        let l = indice(a.espera)
+        for i in inicio..fin {
+            let u = (i - inicio).to_f64() / (fin - inicio).to_f64()
+            if a.espera != b.espera { l = indice(mezcla(a.espera, b.espera, u)) }
+            let x = leer(f.pista, mundo.tabla, i, l)
+            v.grave += 0.04 * (x - v.grave)
+            v.medio += 0.28 * (x - v.medio)
+            let y = v.grave * mezcla(a.bandas.g, b.bandas.g, u) + (v.medio - v.grave) * mezcla(a.bandas.m, b.bandas.m, u)
+            bloque[i - inicio] += y + (x - v.medio) * mezcla(a.bandas.a, b.bandas.a, u)
+        }
+        v.desde = b
+        estados[j] = v
+    }
+}
+
+fn cola(e: Escena, mundo: Mundo, mut p: sonido.Pista) {
+    if e.caras.len() == 0 { return }
+    let a = medir(e, mundo, lugar(e.oyente.posicion, e.oyente.recorrido, 0.0))
+    if a.nivel == 0.0 && e.oyente.recorrido.len() == 0 { return }
+    let red = nueva_red(a, e.velocidad)
+    let estados: Vec<Envio> = []
+    for f in e.fuentes {
+        let b = if via_aire(e, f) { entrada(e, mundo, f, a, 0) } else { Entrada { bandas: CERO, espera: 0.0 } }
+        estados.push(Envio { desde: b })
+    }
+    let bloque: Vec<f64> = Vec.filled(960, 0.0)
+    let inicio = 0u64
+    while inicio < p.largo() {
+        let fin = std.num.min(inicio + 960, p.largo())
+        let b = if e.oyente.recorrido.len() == 0 { a.clone() } else { medir(e, mundo, lugar(e.oyente.posicion, e.oyente.recorrido, fin.to_f64() / sonido.HZ)) }
+        emitir(e, mundo, b, inicio, fin, mut estados, mut bloque)
+        red.sonar(a, b, e.velocidad, inicio, fin, bloque, mut p)
+        a = b
+        inicio = fin
+    }
+}

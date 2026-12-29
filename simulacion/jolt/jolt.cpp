@@ -1,0 +1,803 @@
+// Jolt detrás de una interfaz C mínima. Todo entra y sale en metros, kilos y segundos.
+#include <Jolt/Jolt.h>
+#include <Jolt/RegisterTypes.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/SoftBody/SoftBodyContactListener.h>
+#include <Jolt/Physics/Collision/Shape/EmptyShape.h>
+#include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.h>
+#include <Jolt/Physics/SoftBody/SoftBodyManifold.h>
+#include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.h>
+#include <Jolt/Physics/SoftBody/SoftBodyShape.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#ifdef _WIN32
+#define SALE extern "C" __declspec(dllexport)
+#else
+#define SALE extern "C" __attribute__((visibility("default")))
+#endif
+
+using namespace JPH;
+
+namespace {
+constexpr ObjectLayer FIJO = 0, SUELTO = 1;
+
+struct Capas final : BroadPhaseLayerInterface {
+    uint GetNumBroadPhaseLayers() const override { return 2; }
+    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer l) const override { return BroadPhaseLayer(uint8(l)); }
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char *GetBroadPhaseLayerName(BroadPhaseLayer) const override { return "capa"; }
+#endif
+};
+struct ContraCapa final : ObjectVsBroadPhaseLayerFilter { bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return a == SUELTO || b.GetValue() == SUELTO; } };
+struct ContraCuerpo final : ObjectLayerPairFilter { bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override { return a == SUELTO || b == SUELTO; } };
+
+struct Toque { double v[10]; };
+
+// GCC no acepta una lambda con argumentos libres.
+void callar(const char *, ...) {}
+
+// Jolt no hace chocar una tela consigo misma. Aquí cada punto se frena antes de cruzar una cara cercana.
+struct Pliegue {
+    uint32_t cuerpo;
+    float hueco, celda;
+    uint32_t veces;
+    std::vector<Vec3> reposo;
+    std::vector<uint32_t> cabeza, sigue;
+    std::vector<uint8_t> junto;
+    std::vector<std::pair<uint32_t, uint32_t>> orillas;
+    std::vector<uint32_t> desde, de_cada; // las orillas de cada punto
+    std::vector<Vec3> previa; // antes del paso
+    std::vector<Vec3> base; // dónde estaba la tela al hacer las dos listas que siguen
+    std::vector<std::pair<uint32_t, uint32_t>> contra, cruzan;
+
+    bool cosido(uint32_t i, uint32_t j) const { return (reposo[i] - reposo[j]).LengthSq() < celda * celda * 1.02f; }
+    void coser(const std::vector<std::pair<uint32_t, uint32_t>> &hilos) {
+        orillas = hilos;
+        desde.assign(reposo.size() + 1, 0);
+        for (const auto &h : hilos) desde[h.first + 1]++, desde[h.second + 1]++;
+        for (size_t i = 1; i < desde.size(); i++) desde[i] += desde[i - 1];
+        de_cada.resize(hilos.size() * 2);
+        auto va = desde;
+        for (uint32_t e = 0; e < hilos.size(); e++) de_cada[va[hilos[e].first]++] = e, de_cada[va[hilos[e].second]++] = e;
+    }
+
+    static uint32_t llave(int x, int y, int z, uint32_t mascara) { return (uint32_t(x) * 73856093u ^ uint32_t(y) * 19349663u ^ uint32_t(z) * 83492791u) & mascara; }
+    int de(float v) const { return int(std::floor(v / celda)); }
+
+    void repartir(const Array<SoftBodyVertex> &v) {
+        uint32_t n = 64;
+        while (n < v.size()) n *= 2;
+        cabeza.assign(n, UINT32_MAX);
+        sigue.resize(v.size());
+        for (uint32_t i = 0; i < v.size(); i++) {
+            uint32_t &c = cabeza[llave(de(v[i].mPosition.GetX()), de(v[i].mPosition.GetY()), de(v[i].mPosition.GetZ()), n - 1)];
+            sigue[i] = c;
+            c = i;
+        }
+    }
+    // Llama a `f` con cada punto de la caja, una sola vez.
+    template <class F> void cerca(const Array<SoftBodyVertex> &v, Vec3 lo, Vec3 hi, F f) const {
+        const uint32_t n = uint32_t(cabeza.size()) - 1;
+        for (int x = de(lo.GetX()); x <= de(hi.GetX()); x++) for (int y = de(lo.GetY()); y <= de(hi.GetY()); y++) for (int z = de(lo.GetZ()); z <= de(hi.GetZ()); z++)
+            for (uint32_t i = cabeza[llave(x, y, z, n)]; i != UINT32_MAX; i = sigue[i]) {
+                const Vec3 p = v[i].mPosition;
+                if (de(p.GetX()) == x && de(p.GetY()) == y && de(p.GetZ()) == z) f(i);
+            }
+    }
+    bool vecino(uint32_t i, const SoftBodySharedSettings::Face &c) const {
+        for (int k = 0; k < 3; k++) if ((reposo[i] - reposo[c.mVertex[k]]).Length() < celda * 1.01f) return true;
+        return false;
+    }
+    // Marca los puntos que tienen cerca una parte de la tela que extendida les queda lejos. Donde no hay pliegues no hay nada que cuidar.
+    void marcar(const Array<SoftBodyVertex> &v, float lejos) {
+        junto.assign(v.size(), 0);
+        const Vec3 aire = Vec3::sReplicate(lejos);
+        for (uint32_t i = 0; i < v.size(); i++) cerca(v, v[i].mPosition - aire, v[i].mPosition + aire, [&](uint32_t j) {
+            const float d = (v[i].mPosition - v[j].mPosition).LengthSq();
+            if (d < lejos * lejos && d < 0.5f * (reposo[i] - reposo[j]).LengthSq()) junto[i] = 1;
+        });
+    }
+    // Quita a cuatro puntos la velocidad con que se juntarían de más. `b` dice cuánto pesa cada uno en los dos lugares que se acercan.
+    void apartar(Array<SoftBodyVertex> &v, const uint32_t *q, const float *b, Vec3 n, float d, float dt) const {
+        float peso = 0;
+        Vec3 r = Vec3::sZero();
+        for (int k = 0; k < 4; k++) peso += b[k] * b[k] * v[q[k]].mInvMass, r += v[q[k]].mVelocity * b[k];
+        if (peso <= 0) return;
+        const float va = r.Dot(n), quiere = d > hueco ? (0.5f * hueco - d) / dt : std::min(0.1f * (hueco - d) / dt, 0.15f);
+        if (va >= quiere) return;
+        Vec3 j = n * (quiere - va);
+        if (d < hueco) j -= (r - n * va) * 0.1f;
+        j /= peso;
+        for (int k = 0; k < 4; k++) v[q[k]].mVelocity += j * (b[k] * v[q[k]].mInvMass);
+    }
+    // Anota qué puntos y caras, y qué orillas, podrían encontrarse antes de que la tela se mueva `aire` / 2 por dentro.
+    void buscar(const SoftBodyMotionProperties *t, float aire) {
+        const auto &v = t->GetVertices();
+        repartir(v);
+        marcar(v, aire + celda * 1.3f);
+        base.resize(v.size());
+        for (size_t i = 0; i < v.size(); i++) base[i] = v[i].mPosition;
+        contra.clear(), cruzan.clear();
+        const Vec3 ancho = Vec3::sReplicate(aire);
+        const auto &caras = t->GetFaces();
+        for (uint32_t f = 0; f < caras.size(); f++) {
+            const auto &c = caras[f];
+            if (!junto[c.mVertex[0]] && !junto[c.mVertex[1]] && !junto[c.mVertex[2]]) continue;
+            const Vec3 a = v[c.mVertex[0]].mPosition, b = v[c.mVertex[1]].mPosition, d = v[c.mVertex[2]].mPosition;
+            const Vec3 n = (b - a).Cross(d - a).NormalizedOr(Vec3::sZero());
+            cerca(v, Vec3::sMin(a, Vec3::sMin(b, d)) - ancho, Vec3::sMax(a, Vec3::sMax(b, d)) + ancho, [&](uint32_t i) {
+                if (std::abs((v[i].mPosition - a).Dot(n)) < aire && !vecino(i, c)) contra.push_back({i, f});
+            });
+        }
+        const Vec3 mas = ancho + Vec3::sReplicate(celda * 0.51f);
+        for (uint32_t e = 0; e < orillas.size(); e++) {
+            const auto [i, j] = orillas[e];
+            if (!junto[i] && !junto[j]) continue;
+            const Vec3 a = v[i].mPosition, b = v[j].mPosition, lo = Vec3::sMin(a, b) - ancho, hi = Vec3::sMax(a, b) + ancho;
+            const size_t antes = cruzan.size();
+            cerca(v, lo + ancho - mas, hi - ancho + mas, [&](uint32_t k) {
+                for (uint32_t h = desde[k]; h < desde[k + 1]; h++) {
+                    const uint32_t o = de_cada[h];
+                    if (o <= e) continue;
+                    const auto [g, l] = orillas[o];
+                    const Vec3 c = v[g].mPosition, d = v[l].mPosition;
+                    if (Vec3::sLess(Vec3::sMax(c, d), lo).TestAnyXYZTrue() || Vec3::sGreater(Vec3::sMin(c, d), hi).TestAnyXYZTrue()) continue;
+                    if (cosido(i, g) || cosido(i, l) || cosido(j, g) || cosido(j, l)) continue;
+                    if (std::find(cruzan.begin() + antes, cruzan.end(), std::make_pair(e, o)) == cruzan.end()) cruzan.push_back({e, o});
+                }
+            });
+        }
+    }
+    bool movida(const Array<SoftBodyVertex> &v, float tope) const {
+        if (base.size() != v.size()) return true;
+        Vec3 va = Vec3::sZero();
+        for (size_t i = 0; i < v.size(); i++) va += v[i].mPosition - base[i];
+        va /= float(v.size());
+        for (size_t i = 0; i < v.size(); i++) if ((v[i].mPosition - base[i] - va).LengthSq() > tope * tope) return true;
+        return false;
+    }
+    // Antes de cada paso: cuida cada punto contra las caras y cada orilla contra las otras. Nunca mueve puntos, porque eso estira los
+    // hilos y al regresar la tela estalla.
+    void frenar(SoftBodyMotionProperties *t, float dt) {
+        auto &v = t->GetVertices();
+        const float ve = hueco + std::min(celda * 0.5f, 6.0f * dt), holgura = celda * 0.4f;
+        if (movida(v, holgura * 0.5f)) buscar(t, ve + holgura);
+        const auto &caras = t->GetFaces();
+        for (uint32_t vez = 0; vez < veces; vez++) {
+            for (const auto &[i, f] : contra) {
+                const uint32_t *q = caras[f].mVertex;
+                const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a, p = v[i].mPosition - a;
+                const Vec3 n = ab.Cross(ac);
+                const float nn = n.LengthSq(), h = p.Dot(n);
+                if (nn < 1.0e-16f || h * h > ve * ve * nn) continue;
+                const float u = p.Cross(ac).Dot(n) / nn, w = ab.Cross(p).Dot(n) / nn;
+                if (u < -0.05f || w < -0.05f || u + w > 1.05f) continue;
+                const uint32_t g[4] = {i, q[0], q[1], q[2]};
+                const float b[4] = {1, u + w - 1, -u, -w}, largo = std::sqrt(nn);
+                apartar(v, g, b, (h < 0 ? -n : n) / largo, std::abs(h) / largo, dt);
+            }
+            for (const auto &[e, o] : cruzan) {
+                const auto [i, j] = orillas[e];
+                const auto [g, l] = orillas[o];
+                const Vec3 a = v[i].mPosition, x = v[j].mPosition - a, c = v[g].mPosition, y = v[l].mPosition - c, z = a - c;
+                const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
+                if (den < 1.0e-4f * xx * yy) continue;
+                const float s = (xy * yz - xz * yy) / den, w = (xx * yz - xy * xz) / den;
+                if (s < 0 || s > 1 || w < 0 || w > 1) continue;
+                const Vec3 n = z + x * s - y * w;
+                const float d = n.Length();
+                if (d > ve || d < 1.0e-7f) continue;
+                const uint32_t q[4] = {i, j, g, l};
+                const float b[4] = {1 - s, s, w - 1, -w};
+                apartar(v, q, b, n / d, d, dt);
+            }
+        }
+    }
+    void recordar(const Array<SoftBodyVertex> &v) {
+        previa.resize(v.size());
+        for (size_t i = 0; i < v.size(); i++) previa[i] = v[i].mPosition;
+    }
+    // Después del paso: si algo alcanzó a cruzar, sus cuatro puntos avanzan juntos desde donde estaban, a la velocidad de todos.
+    void deshacer(SoftBodyMotionProperties *t, float dt) const {
+        auto &v = t->GetVertices();
+        const auto &caras = t->GetFaces();
+        const auto junta = [&](const uint32_t *q) {
+            Vec3 va = Vec3::sZero();
+            float masa = 0;
+            for (int k = 0; k < 4; k++) {
+                if (v[q[k]].mInvMass <= 0) { va = Vec3::sZero(), masa = 1; break; }
+                const float m = 1 / v[q[k]].mInvMass;
+                va += (v[q[k]].mPosition - previa[q[k]]) * m, masa += m;
+            }
+            va /= masa;
+            for (int k = 0; k < 4; k++) v[q[k]].mPosition = previa[q[k]] + va, v[q[k]].mVelocity = va / dt;
+        };
+        for (int vez = 0; vez < 8; vez++) {
+            bool hubo = false;
+            for (const auto &[i, f] : contra) {
+                const uint32_t *q = caras[f].mVertex;
+                const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a, p = v[i].mPosition - a, n = ab.Cross(ac);
+                const Vec3 z = previa[q[0]], m = (previa[q[1]] - z).Cross(previa[q[2]] - z);
+                if (p.Dot(n) * (previa[i] - z).Dot(m) >= 0) continue;
+                const float nn = n.LengthSq(), u = p.Cross(ac).Dot(n), w = ab.Cross(p).Dot(n);
+                if (u < -0.05f * nn || w < -0.05f * nn || u + w > 1.05f * nn) continue;
+                const uint32_t g[4] = {i, q[0], q[1], q[2]};
+                junta(g), hubo = true;
+            }
+            for (const auto &[e, o] : cruzan) {
+                const uint32_t q[4] = {orillas[e].first, orillas[e].second, orillas[o].first, orillas[o].second};
+                const Vec3 a = v[q[0]].mPosition, x = v[q[1]].mPosition - a, c = v[q[2]].mPosition, y = v[q[3]].mPosition - c, z = a - c;
+                const Vec3 a0 = previa[q[0]], c0 = previa[q[2]];
+                if (z.Dot(x.Cross(y)) * (a0 - c0).Dot((previa[q[1]] - a0).Cross(previa[q[3]] - c0)) >= 0) continue;
+                const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
+                const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
+                if (s < -0.02f * den || s > 1.02f * den || w < -0.02f * den || w > 1.02f * den) continue;
+                junta(q), hubo = true;
+            }
+            if (!hubo) return;
+        }
+    }
+    // Cuántas orillas de la tela pasan por en medio de otra de sus caras.
+    int cruces(const SoftBodyMotionProperties *t) {
+        const auto &v = t->GetVertices();
+        repartir(v);
+        std::vector<std::vector<uint32_t>> con(v.size());
+        for (const auto &c : t->GetFaces()) for (int k = 0; k < 3; k++) { const uint32_t x = std::min(c.mVertex[k], c.mVertex[(k + 1) % 3]), y = std::max(c.mVertex[k], c.mVertex[(k + 1) % 3]); if (std::find(con[x].begin(), con[x].end(), y) == con[x].end()) con[x].push_back(y); }
+        int n = 0;
+        const Vec3 aire = Vec3::sReplicate(celda);
+        for (const auto &c : t->GetFaces()) {
+            const Vec3 a = v[c.mVertex[0]].mPosition, ab = v[c.mVertex[1]].mPosition - a, ac = v[c.mVertex[2]].mPosition - a, m = ab.Cross(ac);
+            cerca(v, Vec3::sMin(a, Vec3::sMin(a + ab, a + ac)) - aire, Vec3::sMax(a, Vec3::sMax(a + ab, a + ac)) + aire, [&](uint32_t i) {
+                if (vecino(i, c)) return;
+                for (uint32_t j : con[i]) {
+                    if (vecino(j, c)) continue;
+                    const Vec3 p = v[i].mPosition - a, d = v[j].mPosition - v[i].mPosition;
+                    const float s = p.Dot(m), e = (p + d).Dot(m);
+                    if ((s > 0) == (e > 0)) continue;
+                    const Vec3 q = p + d * (s / (s - e));
+                    const float u = q.Cross(ac).Dot(m) / m.LengthSq(), w = ab.Cross(q).Dot(m) / m.LengthSq();
+                    if (u > 0 && w > 0 && u + w < 1) n++;
+                }
+            });
+        }
+        return n;
+    }
+};
+
+// Lo que una tela o un cuerpo blando toca en este paso, junto por cada cuerpo con el que choca.
+struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma; std::vector<Vec3> dibujo; };
+
+struct Mundo final : ContactListener, SoftBodyContactListener {
+    TempAllocatorImplWithMallocFallback memoria{16 * 1024 * 1024};
+    // Un solo hilo: el orden no cambia y el resultado tampoco.
+    JobSystemSingleThreaded trabajos{cMaxPhysicsJobs};
+    Capas capas;
+    ContraCapa contra_capa;
+    ContraCuerpo contra_cuerpo;
+    PhysicsSystem sistema;
+    std::vector<BodyID> ids;
+    std::vector<Toque> toques;
+    std::vector<Pliegue> pliegues;
+    std::vector<Blando> blandos;
+    float dt = 0.001f;
+    bool listo = false;
+
+    void anotar(const Body &a, const Body &b, const ContactManifold &m, const ContactSettings &s) {
+        if (m.mRelativeContactPointsOn1.empty()) return;
+        CollisionEstimationResult r;
+        EstimateCollisionResponse(a, b, m, r, s, 0.05f);
+        const uint n = m.mRelativeContactPointsOn1.size();
+        for (uint i = 0; i < n; i++) {
+            const RVec3 p = m.GetWorldSpaceContactPointOn1(i);
+            const Vec3 q = -m.mWorldSpaceNormal; // empuja al primero
+            const float j = i < r.mContactImpulse.size() ? r.mContactImpulse[i] : 0.0f;
+            const float hondo = m.mPenetrationDepth > 0.0f ? m.mPenetrationDepth : 0.0f;
+            toques.push_back({{double(a.GetUserData()), double(b.GetUserData()), double(p.GetX()), double(p.GetY()), double(p.GetZ()), q.GetX(), q.GetY(), q.GetZ(), j / dt, hondo}});
+        }
+    }
+    void OnSoftBodyContactAdded(const Body &a, const SoftBodyManifold &m) override {
+        for (auto &b : blandos) {
+            if (ids[b.cuerpo] != a.GetID()) continue;
+            const auto &v = m.GetVertices();
+            const Vec3 g = sistema.GetGravity();
+            for (size_t i = 0; i < v.size(); i++) {
+                if (!m.HasContact(v[i]) || v[i].mInvMass <= 0) continue;
+                const BodyID q = m.GetContactBodyID(v[i]);
+                const Vec3 n = -m.GetContactNormal(v[i]);
+                // Lo que lo frenó contra el otro cuerpo, sin contar lo que cae.
+                const float f = ((v[i].mVelocity - b.antes[i]) / dt - g).Dot(n) / v[i].mInvMass;
+                if (f <= 0) continue;
+                Blando::Con *c = nullptr;
+                for (auto &x : b.toca) if (x.quien == q) c = &x;
+                if (!c) { b.toca.push_back({q, Vec3::sZero(), Vec3::sZero(), Vec3::sZero(), 0}); c = &b.toca.back(); }
+                c->punto += m.GetLocalContactPoint(v[i]) * f;
+                c->normal += n * f;
+                c->lleva += b.antes[i] * f;
+                c->fuerza += f;
+            }
+        }
+    }
+    void OnContactAdded(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) override { anotar(a, b, m, s); }
+    void OnContactPersisted(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) override { anotar(a, b, m, s); }
+};
+
+int vivos = 0;
+
+Mat44 inercia(const double *n) {
+    return Mat44(Vec4(float(n[0]), float(n[3]), float(n[4]), 0), Vec4(float(n[3]), float(n[1]), float(n[5]), 0), Vec4(float(n[4]), float(n[5]), float(n[2]), 0), Vec4(0, 0, 0, 1));
+}
+Quat giro(const double *e) { return Quat(float(e[4]), float(e[5]), float(e[6]), float(e[3])).Normalized(); }
+} // namespace
+
+SALE const char *jf_version() { return "5.7.0"; }
+
+SALE void *jf_abrir(uint32_t cuerpos, const double *gravedad, double dt) {
+    if (!vivos++) {
+        RegisterDefaultAllocator();
+        Trace = callar;
+        Factory::sInstance = new Factory();
+        RegisterTypes();
+    }
+    auto *m = new Mundo;
+    m->dt = float(dt);
+    m->sistema.Init(cuerpos + 16, 0, 65536, 65536, m->capas, m->contra_capa, m->contra_cuerpo);
+    m->sistema.SetGravity(Vec3(float(gravedad[0]), float(gravedad[1]), float(gravedad[2])));
+    m->sistema.SetContactListener(m);
+    m->sistema.SetSoftBodyContactListener(m);
+    PhysicsSettings s = m->sistema.GetPhysicsSettings();
+    s.mPenetrationSlop = 0.0005f;
+    s.mSpeculativeContactDistance = 0.002f;
+    s.mNumVelocitySteps = 20;
+    s.mNumPositionSteps = 4;
+    s.mMinVelocityForRestitution = 0.05f;
+    m->sistema.SetPhysicsSettings(s);
+    return m;
+}
+
+SALE void jf_cerrar(void *h) {
+    delete static_cast<Mundo *>(h);
+    if (!--vivos) {
+        UnregisterTypes();
+        delete Factory::sInstance;
+        Factory::sInstance = nullptr;
+    }
+}
+
+// Cada parte es la envoltura de sus puntos. `kg` 0 lo deja fijo. Devuelve su número, o -1 si la forma no sirve.
+SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const double *puntos, const double *estado, double kg, const double *ejes, double roce, double rebote) {
+    auto *m = static_cast<Mundo *>(h);
+    StaticCompoundShapeSettings junta;
+    ShapeRefC forma;
+    for (uint32_t k = 0; k < partes; k++) {
+        Array<Vec3> v;
+        for (uint32_t i = 0; i < cuantos[k]; i++, puntos += 3) v.push_back(Vec3(float(puntos[0]), float(puntos[1]), float(puntos[2])));
+        ConvexHullShapeSettings s(v, 0.0f);
+        s.mHullTolerance = 1.0e-5f;
+        auto r = s.Create();
+        // Un trozo muy delgado no cierra con tanta precisión: con una décima de milímetro, sí.
+        if (r.HasError()) {
+            ConvexHullShapeSettings holgada(v, 0.0f);
+            holgada.mHullTolerance = 1.0e-4f;
+            r = holgada.Create();
+        }
+        if (r.HasError()) return -1;
+        forma = r.Get();
+        junta.AddShape(Vec3::sZero(), Quat::sIdentity(), forma);
+    }
+    // Sin forma solo lleva el movimiento: nadie la toca.
+    const bool vacia = partes == 0;
+    if (vacia) forma = new EmptyShape();
+    if (partes > 1) {
+        auto r = junta.Create();
+        if (r.HasError()) return -1;
+        forma = r.Get();
+    }
+    // La masa manda desde fuera y está en el origen: se corre el centro que calculó Jolt.
+    const Vec3 c = forma->GetCenterOfMass();
+    if (kg > 0 && c.Length() > 1.0e-7f) forma = OffsetCenterOfMassShapeSettings(-c, forma).Create().Get();
+    BodyCreationSettings b(forma, RVec3(estado[0], estado[1], estado[2]), giro(estado), kg > 0 ? EMotionType::Dynamic : EMotionType::Static, kg > 0 ? SUELTO : FIJO);
+    b.mFriction = float(roce);
+    b.mRestitution = float(rebote);
+    b.mUserData = m->ids.size();
+    b.mLinearDamping = b.mAngularDamping = 0.0f;
+    b.mMaxLinearVelocity = b.mMaxAngularVelocity = 1.0e5f;
+    b.mAllowSleeping = false;
+    b.mMotionQuality = vacia ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
+    if (kg > 0) {
+        b.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+        b.mMassPropertiesOverride.mMass = float(kg);
+        b.mMassPropertiesOverride.mInertia = inercia(ejes);
+    }
+    const BodyID id = m->sistema.GetBodyInterface().CreateAndAddBody(b, kg > 0 ? EActivation::Activate : EActivation::DontActivate);
+    if (id.IsInvalid()) return -1;
+    m->ids.push_back(id);
+    return int32_t(m->ids.size() - 1);
+}
+
+// Una pieza fija con huecos: choca con cada una de sus caras.
+SALE int32_t jf_hueca(void *h, const double *puntos, uint32_t n, const uint32_t *esquinas, uint32_t caras, double roce, double rebote) {
+    auto *m = static_cast<Mundo *>(h);
+    VertexList v;
+    IndexedTriangleList t;
+    for (uint32_t i = 0; i < n; i++) v.push_back(Float3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])));
+    for (uint32_t i = 0; i < caras; i++) t.push_back(IndexedTriangle(esquinas[i * 3], esquinas[i * 3 + 1], esquinas[i * 3 + 2], 0));
+    auto r = MeshShapeSettings(v, t).Create();
+    if (r.HasError()) return -1;
+    BodyCreationSettings b(r.Get(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, FIJO);
+    b.mFriction = float(roce);
+    b.mRestitution = float(rebote);
+    b.mUserData = m->ids.size();
+    const BodyID id = m->sistema.GetBodyInterface().CreateAndAddBody(b, EActivation::DontActivate);
+    if (id.IsInvalid()) return -1;
+    m->ids.push_back(id);
+    return int32_t(m->ids.size() - 1);
+}
+
+// `sujeto` dice qué puntos no se mueven. `cede` va de 0, que no se estira, hacia arriba; `dobla`, igual para el doblez.
+SALE int32_t jf_tela(void *h, const double *puntos, uint32_t n, const uint32_t *esquinas, uint32_t caras, const uint8_t *sujeto, double kg, double cede, double dobla, double roce, double freno, double grueso, uint32_t vueltas, uint32_t propia, double calma) {
+    auto *m = static_cast<Mundo *>(h);
+    Ref<SoftBodySharedSettings> s = new SoftBodySharedSettings;
+    const float cada = float(n / kg);
+    for (uint32_t i = 0; i < n; i++) s->mVertices.push_back(SoftBodySharedSettings::Vertex(Float3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])), Float3(0, 0, 0), sujeto[i] ? 0.0f : cada));
+    for (uint32_t i = 0; i < caras; i++) s->AddFace(SoftBodySharedSettings::Face(esquinas[i * 3], esquinas[i * 3 + 1], esquinas[i * 3 + 2]));
+    const SoftBodySharedSettings::VertexAttributes a(float(cede), float(cede), float(dobla), SoftBodySharedSettings::ELRAType::GeodesicDistance, 1.02f);
+    s->CreateConstraints(&a, 1, SoftBodySharedSettings::EBendType::Dihedral);
+    s->Optimize();
+    SoftBodyCreationSettings b(s, RVec3::sZero(), Quat::sIdentity(), SUELTO);
+    b.mFriction = float(roce);
+    b.mRestitution = 0.0f;
+    b.mLinearDamping = float(freno);
+    b.mVertexRadius = float(grueso);
+    b.mNumIterations = vueltas;
+    b.mFacesDoubleSided = true;
+    b.mAllowSleeping = false;
+    b.mUpdatePosition = false;
+    b.mUserData = m->ids.size();
+    const BodyID id = m->sistema.GetBodyInterface().CreateAndAddSoftBody(b, EActivation::Activate);
+    if (id.IsInvalid()) return -1;
+    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, float(calma), {}});
+    for (uint32_t i = 0; i < caras; i++) for (int k = 0; k < 3; k++) { const uint32_t x = esquinas[i * 3 + k], y = esquinas[i * 3 + (k + 1) % 3]; m->blandos.back().hilos.push_back({std::min(x, y), std::max(x, y)}); }
+    auto &hilos = m->blandos.back().hilos;
+    std::sort(hilos.begin(), hilos.end());
+    hilos.erase(std::unique(hilos.begin(), hilos.end()), hilos.end());
+    if (propia) {
+        Pliegue p{uint32_t(m->ids.size()), 0, 0, propia, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        for (uint32_t i = 0; i < n; i++) p.reposo.push_back(Vec3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])));
+        for (uint32_t i = 0; i < caras; i++) for (int k = 0; k < 3; k++) p.celda = std::max(p.celda, (p.reposo[esquinas[i * 3 + k]] - p.reposo[esquinas[i * 3 + (k + 1) % 3]]).Length());
+        p.hueco = std::max(float(grueso) * 1.5f, p.celda * 0.25f);
+        p.coser(hilos);
+        m->pliegues.push_back(std::move(p));
+    }
+    m->ids.push_back(id);
+    return int32_t(m->ids.size() - 1);
+}
+
+namespace {
+// Dónde se dibuja cada punto. Entre lo apoyado y lo que cuelga un hilo va recto y corta la esquina de lo que toca: se aparta lo justo.
+// La simulación no se entera, así que esto no la puede hacer temblar.
+const std::vector<Vec3> &acomodar(const Mundo &m, Blando &b, const Body &yo) {
+    const auto &v = static_cast<const SoftBodyMotionProperties *>(yo.GetMotionProperties())->GetVertices();
+    auto &p = b.dibujo;
+    if (p.size() == v.size()) return p;
+    for (const auto &x : v) p.push_back(x.mPosition);
+    const RMat44 a = yo.GetCenterOfMassTransform();
+    const IgnoreSingleBodyFilter otros(yo.GetID());
+    SphereShape bola(static_cast<const SoftBodyMotionProperties *>(yo.GetMotionProperties())->GetVertexRadius() * 0.5f);
+    bola.SetEmbedded();
+    const CollideShapeSettings como;
+    std::vector<uint8_t> movido(v.size(), 1), sigue(v.size());
+    std::vector<Vec3> corre(v.size());
+    std::vector<float> cuantos(v.size());
+    for (int vez = 0; vez < 24; vez++) {
+        // Cada punto se aparta distinto y el doblez quedaría con dientes: lo que se corrió uno lo comparte con sus vecinos.
+        if (vez == 6 || vez == 12) for (int k = 0; k < 4; k++) {
+            for (size_t i = 0; i < v.size(); i++) corre[i] = p[i] - v[i].mPosition, cuantos[i] = 1;
+            const auto era = corre;
+            for (const auto &[i, j] : b.hilos) corre[i] += era[j], corre[j] += era[i], cuantos[i]++, cuantos[j]++;
+            for (size_t i = 0; i < v.size(); i++) if (v[i].mInvMass > 0) p[i] = v[i].mPosition + corre[i] / cuantos[i], movido[i] |= corre[i].LengthSq() > 1.0e-12f;
+        }
+        bool hubo = false;
+        std::fill(sigue.begin(), sigue.end(), uint8_t(0));
+        for (const auto &[i, j] : b.hilos) {
+            if (!movido[i] && !movido[j]) continue;
+            for (const float u : {0.5f, 0.25f, 0.75f}) {
+                const RVec3 q = a * (p[i] + (p[j] - p[i]) * u);
+                ClosestHitCollisionCollector<CollideShapeCollector> c;
+                m.sistema.GetNarrowPhaseQuery().CollideShape(&bola, Vec3::sOne(), RMat44::sTranslation(q), como, q, c, {}, {}, otros);
+                if (!c.HadHit() || c.mHit.mPenetrationDepth < 1.0e-5f) continue;
+                const float x = v[i].mInvMass > 0 ? 1 - u : 0, y = v[j].mInvMass > 0 ? u : 0, peso = x * x + y * y;
+                if (peso <= 0) continue;
+                const Vec3 e = a.Multiply3x3Transposed(-c.mHit.mPenetrationAxis.NormalizedOr(Vec3::sZero())) * (c.mHit.mPenetrationDepth / peso);
+                p[i] += e * x, p[j] += e * y;
+                sigue[i] = sigue[j] = 1, hubo = true;
+            }
+        }
+        if (!hubo) { if (vez == 0 || vez >= 12) break; vez = vez < 6 ? 5 : 11; }
+        movido.swap(sigue);
+    }
+    return p;
+}
+// Pone a la tela como se dibuja mientras alguien la mide, y luego la deja como estaba.
+struct Vestida {
+    Array<SoftBodyVertex> *v = nullptr;
+    std::vector<Vec3> suyos;
+    Vestida(Mundo &m, int32_t i, const Body &yo) {
+        for (auto &b : m.blandos) {
+            if (int32_t(b.cuerpo) != i) continue;
+            const auto &p = acomodar(m, b, yo);
+            v = &const_cast<SoftBodyMotionProperties *>(static_cast<const SoftBodyMotionProperties *>(yo.GetMotionProperties()))->GetVertices();
+            for (size_t k = 0; k < p.size(); k++) suyos.push_back((*v)[k].mPosition), (*v)[k].mPosition = p[k];
+        }
+    }
+    ~Vestida() { for (size_t k = 0; k < suyos.size(); k++) (*v)[k].mPosition = suyos[k]; }
+};
+} // namespace
+
+// Un cuerpo blando de cuartitos o una cuerda. Lo que se estira y lo que se dobla cede distinto; el volumen se conserva.
+SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t *sujeto, const uint32_t *caras, uint32_t nc, const uint32_t *orillas, uint32_t no, const uint32_t *dobleces, uint32_t nd, const uint32_t *cuartos, uint32_t nq, double kg, double cede, double dobla, double roce, double freno, double radio, uint32_t vueltas) {
+    auto *m = static_cast<Mundo *>(h);
+    Ref<SoftBodySharedSettings> s = new SoftBodySharedSettings;
+    const float cada = float(n / kg);
+    // Se cuentan desde su centro: en pasos tan cortos lo que cae es tan poco que lejos del cero se pierde al redondear.
+    double c[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < n * 3; i++) c[i % 3] += puntos[i] / n;
+    for (uint32_t i = 0; i < n; i++) s->mVertices.push_back(SoftBodySharedSettings::Vertex(Float3(float(puntos[i * 3] - c[0]), float(puntos[i * 3 + 1] - c[1]), float(puntos[i * 3 + 2] - c[2])), Float3(0, 0, 0), sujeto[i] ? 0.0f : cada));
+    for (uint32_t i = 0; i < nc; i++) s->AddFace(SoftBodySharedSettings::Face(caras[i * 3], caras[i * 3 + 1], caras[i * 3 + 2]));
+    for (uint32_t i = 0; i < no; i++) s->mEdgeConstraints.push_back(SoftBodySharedSettings::Edge(orillas[i * 2], orillas[i * 2 + 1], float(cede)));
+    for (uint32_t i = 0; i < nd; i++) s->mEdgeConstraints.push_back(SoftBodySharedSettings::Edge(dobleces[i * 2], dobleces[i * 2 + 1], float(dobla)));
+    for (uint32_t i = 0; i < nq; i++) s->mVolumeConstraints.push_back(SoftBodySharedSettings::Volume(cuartos[i * 4], cuartos[i * 4 + 1], cuartos[i * 4 + 2], cuartos[i * 4 + 3], 0.0f));
+    s->CalculateEdgeLengths();
+    s->CalculateVolumeConstraintVolumes();
+    s->Optimize();
+    SoftBodyCreationSettings b(s, RVec3(c[0], c[1], c[2]), Quat::sIdentity(), SUELTO);
+    b.mFriction = float(roce);
+    b.mRestitution = 0.0f;
+    b.mLinearDamping = float(freno);
+    b.mVertexRadius = float(radio);
+    b.mNumIterations = vueltas;
+    b.mAllowSleeping = false;
+    b.mUpdatePosition = false;
+    b.mUserData = m->ids.size();
+    const BodyID id = m->sistema.GetBodyInterface().CreateAndAddSoftBody(b, EActivation::Activate);
+    if (id.IsInvalid()) return -1;
+    // La goma y la cuerda también rozan por dentro: sin eso vibran para siempre.
+    m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, nq ? 120.0f : 30.0f, {}});
+    for (uint32_t i = 0; i < no; i++) m->blandos.back().hilos.push_back({orillas[i * 2], orillas[i * 2 + 1]});
+    m->ids.push_back(id);
+    return int32_t(m->ids.size() - 1);
+}
+
+// Cuántas veces se cruza la tela consigo misma en este momento.
+SALE int32_t jf_cruces(void *h, int32_t i) {
+    auto *m = static_cast<Mundo *>(h);
+    for (auto &p : m->pliegues) {
+        if (int32_t(p.cuerpo) != i) continue;
+        const BodyLockRead l(m->sistema.GetBodyLockInterface(), m->ids[i]);
+        if (!l.Succeeded()) return 0;
+        const Vestida puesta(*m, i, l.GetBody());
+        return p.cruces(static_cast<const SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()));
+    }
+    return 0;
+}
+
+// Deja en `out` los puntos de la tela. Devuelve cuántos son.
+SALE int32_t jf_puntos(void *h, int32_t i, double *out, uint32_t caben) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size()) return 0;
+    const BodyLockRead l(m->sistema.GetBodyLockInterface(), m->ids[i]);
+    if (!l.Succeeded() || !l.GetBody().IsSoftBody()) return 0;
+    const Body &b = l.GetBody();
+    const Vestida puesta(*m, i, b);
+    const auto &v = static_cast<const SoftBodyMotionProperties *>(b.GetMotionProperties())->GetVertices();
+    for (size_t k = 0; k < v.size() && k < caben; k++) {
+        const RVec3 p = b.GetCenterOfMassTransform() * v[k].mPosition;
+        out[k * 3] = double(p.GetX()), out[k * 3 + 1] = double(p.GetY()), out[k * 3 + 2] = double(p.GetZ());
+    }
+    return int32_t(v.size());
+}
+
+// Lo más adentro de otro cuerpo que quedó un punto de la tela o el centro de una de sus caras, en metros.
+SALE double jf_hondo(void *h, int32_t i, int32_t *cual) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size()) return 0;
+    std::vector<RVec3> donde;
+    {
+        const BodyLockRead l(m->sistema.GetBodyLockInterface(), m->ids[i]);
+        if (!l.Succeeded() || !l.GetBody().IsSoftBody()) return 0;
+        const Vestida puesta(*m, i, l.GetBody());
+        const RMat44 a = l.GetBody().GetCenterOfMassTransform();
+        const auto *t = static_cast<const SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties());
+        const auto &v = t->GetVertices();
+        for (const auto &x : v) donde.push_back(a * x.mPosition);
+        for (const auto &f : t->GetFaces()) {
+            donde.push_back(a * ((v[f.mVertex[0]].mPosition + v[f.mVertex[1]].mPosition + v[f.mVertex[2]].mPosition) / 3.0f));
+            for (int k = 0; k < 3; k++) if (f.mVertex[k] < f.mVertex[(k + 1) % 3]) donde.push_back(a * ((v[f.mVertex[k]].mPosition + v[f.mVertex[(k + 1) % 3]].mPosition) / 2.0f));
+        }
+    }
+    const float r = 1.0e-4f;
+    const Ref<SphereShape> bola = new SphereShape(r);
+    CollideShapeSettings s;
+    s.mBackFaceMode = EBackFaceMode::IgnoreBackFaces;
+    const IgnoreSingleBodyFilter otros(m->ids[i]);
+    double peor = 0;
+    for (const RVec3 &p : donde) {
+        AllHitCollisionCollector<CollideShapeCollector> c;
+        m->sistema.GetNarrowPhaseQuery().CollideShape(bola, Vec3::sOne(), RMat44::sTranslation(p), s, p, c, {}, {}, otros);
+        for (const auto &x : c.mHits) {
+            if (double(x.mPenetrationDepth) - r <= peor) continue;
+            peor = double(x.mPenetrationDepth) - r;
+            for (size_t k = 0; k < m->ids.size(); k++) if (m->ids[k] == x.mBodyID2) *cual = int32_t(k);
+        }
+    }
+    return peor;
+}
+
+// El aire empuja cada cara de la tela según qué tan de frente le pega, en m/s. `aire` son kg por metro cúbico.
+// `v` trae el viento medio, a cuántos metros a lo largo de él empieza la primera ráfaga, cada cuántos va otra, y cuánto vale cada una.
+SALE void jf_viento(void *h, int32_t i, const double *v, uint32_t n, double aire) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size()) return;
+    const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[i]);
+    if (!l.Succeeded() || !l.GetBody().IsSoftBody()) return;
+    auto *t = static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties());
+    auto &p = t->GetVertices();
+    const Vec3 medio{float(v[0]), float(v[1]), float(v[2])};
+    if (n < 6) return;
+    // Quieto, el aire solo frena.
+    const Vec3 rumbo = medio.NormalizedOr(Vec3::sZero());
+    const float corre = float(Vec3(l.GetBody().GetCenterOfMassPosition()).Dot(rumbo) - v[3]), cada = float(v[4]);
+    const int ultima = int(n) - 6;
+    // La ráfaga en ese lugar de la tela, entre las dos medidas más cercanas.
+    const auto racha = [&](Vec3Arg lugar) {
+        const float x = std::clamp((corre + lugar.Dot(rumbo)) / cada, 0.0f, float(ultima));
+        const int k = std::min(int(x), std::max(ultima - 1, 0));
+        return medio * float(v[5 + k] + (v[5 + std::min(k + 1, ultima)] - v[5 + k]) * (x - float(k)));
+    };
+    // Una cuerda no tiene caras: cada tramo es un cilindro y solo lo empuja el aire que lo cruza.
+    if (t->GetFaces().empty()) {
+        for (const auto &b : m->blandos) {
+            if (int32_t(b.cuerpo) != i) continue;
+            for (const auto &h : b.hilos) {
+                auto &x = p[h.first], &y = p[h.second];
+                const float suma = x.mInvMass + y.mInvMass;
+                const Vec3 d = y.mPosition - x.mPosition;
+                const float largo = d.Length();
+                if (suma <= 0 || largo <= 0) continue;
+                const Vec3 e = d / largo;
+                Vec3 q = racha((x.mPosition + y.mPosition) * 0.5f) - (x.mVelocity + y.mVelocity) * 0.5f;
+                q -= e * q.Dot(e);
+                // Medio impulso a cada punta. Nunca le gana al aire: un hilo muy ligero se va con él y no más rápido.
+                const float k = 0.5f * float(aire) * 1.1f * 2.0f * t->GetVertexRadius() * largo * q.Length() * m->dt * 0.5f;
+                const Vec3 j = q * (k / (1.0f + k * suma * 0.5f));
+                x.mVelocity += j * x.mInvMass, y.mVelocity += j * y.mInvMass;
+            }
+        }
+        return;
+    }
+    for (const auto &f : t->GetFaces()) {
+        auto &a = p[f.mVertex[0]], &b = p[f.mVertex[1]], &c = p[f.mVertex[2]];
+        const Vec3 n = (b.mPosition - a.mPosition).Cross(c.mPosition - a.mPosition); // dos áreas
+        const float area2 = n.Length();
+        if (area2 <= 0) continue;
+        const Vec3 u = n / area2;
+        const Vec3 w = racha((a.mPosition + b.mPosition + c.mPosition) / 3.0f);
+        const float q = (w - (a.mVelocity + b.mVelocity + c.mVelocity) / 3.0f).Dot(u);
+        const Vec3 j = u * (0.5f * float(aire) * 1.2f * q * std::abs(q) * area2 * 0.5f * m->dt / 3.0f);
+        a.mVelocity += j * a.mInvMass, b.mVelocity += j * b.mInvMass, c.mVelocity += j * c.mInvMass;
+    }
+}
+
+// 0 si pudo; si no, qué se llenó.
+SALE int32_t jf_paso(void *h) {
+    auto *m = static_cast<Mundo *>(h);
+    if (!m->listo) { m->sistema.OptimizeBroadPhase(); m->listo = true; }
+    m->toques.clear();
+    for (auto &b : m->blandos) {
+        b.toca.clear();
+        b.dibujo.clear();
+        const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[b.cuerpo]);
+        if (!l.Succeeded()) continue;
+        auto *t = static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties());
+        auto &v = t->GetVertices();
+        // El tejido roza por dentro: dos puntos unidos se contagian la velocidad. Calma el temblor y no toca cómo cae.
+        if (b.calma > 0) {
+            const float parte = 1.0f - std::exp(-b.calma * m->dt);
+            for (const auto &h : b.hilos) {
+                auto &x = v[h.first], &y = v[h.second];
+                const float w = x.mInvMass + y.mInvMass;
+                if (w <= 0) continue;
+                const Vec3 d = (y.mVelocity - x.mVelocity) * (parte / w);
+                x.mVelocity += d * x.mInvMass, y.mVelocity -= d * y.mInvMass;
+            }
+        }
+        for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.frenar(t, m->dt), p.recordar(v);
+        for (size_t i = 0; i < v.size(); i++) b.antes[i] = v[i].mVelocity;
+    }
+    std::vector<RVec3> centro;
+    for (const auto &p : m->pliegues) centro.push_back(m->sistema.GetBodyInterfaceNoLock().GetCenterOfMassPosition(m->ids[p.cuerpo]));
+    const int32_t r = int32_t(m->sistema.Update(m->dt, 1, &m->memoria, &m->trabajos));
+    for (size_t k = 0; k < m->pliegues.size(); k++) {
+        auto &p = m->pliegues[k];
+        const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[p.cuerpo]);
+        if (!l.Succeeded()) continue;
+        // Los puntos se cuentan desde el centro de la tela, y el centro se movió.
+        const Vec3 corre = Vec3(l.GetBody().GetCenterOfMassPosition() - centro[k]);
+        for (auto &x : p.previa) x -= corre;
+        p.deshacer(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()), m->dt);
+    }
+    return r;
+}
+
+SALE int32_t jf_estado(void *h, int32_t i, double *e) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size()) return 0;
+    const BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
+    const RVec3 p = b.GetCenterOfMassPosition(m->ids[i]);
+    const Quat q = b.GetRotation(m->ids[i]);
+    Vec3 v, w;
+    b.GetLinearAndAngularVelocity(m->ids[i], v, w);
+    const double s[13] = {double(p.GetX()), double(p.GetY()), double(p.GetZ()), q.GetW(), q.GetX(), q.GetY(), q.GetZ(), v.GetX(), v.GetY(), v.GetZ(), w.GetX(), w.GetY(), w.GetZ()};
+    memcpy(e, s, sizeof s);
+    return 1;
+}
+
+SALE void jf_poner(void *h, int32_t i, const double *e) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size()) return;
+    BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
+    // El origen es el centro de masa: la forma ya se corrió al crearla.
+    b.SetPositionRotationAndVelocity(m->ids[i], RVec3(e[0], e[1], e[2]), giro(e), Vec3(float(e[7]), float(e[8]), float(e[9])), Vec3(float(e[10]), float(e[11]), float(e[12])));
+}
+
+// Once números por cada cuerpo que toca: cuál, el punto, hacia dónde empuja a la tela, la fuerza y a qué velocidad llegó esa parte.
+SALE int32_t jf_roces(void *h, int32_t i, double *out, uint32_t caben) {
+    auto *m = static_cast<Mundo *>(h);
+    for (auto &b : m->blandos) {
+        if (int32_t(b.cuerpo) != i) continue;
+        RMat44 a;
+        {
+            const BodyLockRead l(m->sistema.GetBodyLockInterface(), m->ids[i]);
+            if (!l.Succeeded()) return 0;
+            a = l.GetBody().GetCenterOfMassTransform();
+        }
+        uint32_t n = 0;
+        for (const auto &c : b.toca) {
+            if (n == caben) break;
+            const RVec3 p = a * (c.punto / c.fuerza);
+            const Vec3 u = c.normal.NormalizedOr(Vec3::sAxisZ()), v = c.lleva / c.fuerza;
+            int32_t cual = -1;
+            for (size_t k = 0; k < m->ids.size(); k++) if (m->ids[k] == c.quien) cual = int32_t(k);
+            const double s[11] = {double(cual), double(p.GetX()), double(p.GetY()), double(p.GetZ()), u.GetX(), u.GetY(), u.GetZ(), c.fuerza, v.GetX(), v.GetY(), v.GetZ()};
+            memcpy(out + 11 * n++, s, sizeof s);
+        }
+        return int32_t(n);
+    }
+    return 0;
+}
+
+// Diez números por toque: los dos cuerpos, el punto, hacia dónde empuja al primero, la fuerza y qué tan encimados están.
+SALE int32_t jf_toques(void *h, double *out, uint32_t caben) {
+    auto *m = static_cast<Mundo *>(h);
+    const size_t n = m->toques.size() < caben ? m->toques.size() : caben;
+    if (n) memcpy(out, m->toques.data(), n * sizeof(Toque));
+    return int32_t(m->toques.size());
+}

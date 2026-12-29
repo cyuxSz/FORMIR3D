@@ -1,0 +1,219 @@
+/// Giros y el camino grabado de una pieza.
+namespace fisica
+
+const RAD: f64 = 0.017453292519943295
+
+/// Un giro como cuaternión unitario: no se traba en ninguna dirección y se mezcla parejo.
+@derive(Copy, Eq, Show)
+pub struct Giro { pub w: f64 = 1.0, pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
+
+pub fn Giro.unidad(q: Giro) -> Giro {
+    let l = std.f64.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+    if !(l > 0.0) { return Giro {} }
+    Giro { w: q.w / l, x: q.x / l, y: q.y / l, z: q.z / l }
+}
+
+/// Primero gira `b` y luego `a`.
+pub fn Giro.por(a: Giro, b: Giro) -> Giro {
+    Giro {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    }
+}
+
+pub fn Giro.inverso(q: Giro) -> Giro { Giro { w: q.w, x: -q.x, y: -q.y, z: -q.z } }
+
+pub fn Giro.gira(q: Giro, v: motor.V3) -> motor.V3 {
+    let u = motor.v3(q.x, q.y, q.z)
+    let t = u.cross(v).mul(2.0)
+    v.add(t.mul(q.w)).add(u.cross(t))
+}
+
+/// El giro que da la vuelta `v`: su dirección es el eje y su largo, los radianes.
+pub fn Giro.de(v: motor.V3) -> Giro {
+    let a = v.len()
+    if a < 1.0e-12 { return Giro { w: 1.0, x: v.x * 0.5, y: v.y * 0.5, z: v.z * 0.5 }.unidad() }
+    let s = std.f64.sin(a * 0.5) / a
+    Giro { w: std.f64.cos(a * 0.5), x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+/// Lo contrario de `de`, por el lado corto.
+pub fn Giro.vuelta(q0: Giro) -> motor.V3 {
+    let q = if q0.w < 0.0 { Giro { w: -q0.w, x: -q0.x, y: -q0.y, z: -q0.z } } else { q0 }
+    let v = motor.v3(q.x, q.y, q.z)
+    let s = v.len()
+    if s < 1.0e-12 { return v.mul(2.0) }
+    v.mul(2.0 * std.f64.atan2(s, q.w) / s)
+}
+
+/// Radianes entre dos giros.
+pub fn Giro.lejos(a: Giro, b: Giro) -> f64 { b.por(a.inverso()).vuelta().len() }
+
+/// Va de `a` a `b` a velocidad pareja, por el lado corto.
+pub fn Giro.hacia(a: Giro, b: Giro, u: f64) -> Giro { Giro.de(b.por(a.inverso()).vuelta().mul(u)).por(a).unidad() }
+
+/// El eje y los grados.
+pub fn Giro.eje(q: Giro) -> (motor.V3, f64) {
+    let v = q.vuelta()
+    let a = v.len()
+    if a < 1.0e-12 { return (motor.v3(0.0, 0.0, 1.0), 0.0) }
+    (v.mul(1.0 / a), a / RAD)
+}
+
+pub fn Giro.de_eje(eje: motor.V3, grados: f64) -> Giro { Giro.de(eje.unit().mul(grados * RAD)) }
+
+/// Cuánto se movió el centro de la pieza, en milímetros, y cuánto giró desde su sitio en el proyecto.
+@derive(Copy, Eq, Show)
+pub struct Postura { pub mueve: motor.V3 = O, pub gira: Giro = Giro {} }
+
+const O: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub fn Postura.hacia(a: Postura, b: Postura, u: f64) -> Postura {
+    Postura { mueve: a.mueve.add(b.mueve.sub(a.mueve).mul(u)), gira: if a.gira == b.gira { a.gira } else { a.gira.hacia(b.gira, u) } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Clave { pub cuadro: u64, pub postura: Postura }
+
+/// El camino de una pieza. Solo guarda los cuadros que hacen falta: entre dos claves va derecho y gira parejo, que es justo lo que hace
+/// algo suelto en el espacio.
+@derive(Eq, Show)
+pub struct Pista {
+    pub nombre: str = ""
+    /// Alrededor de qué punto del proyecto gira: su centro de masa.
+    pub centro: motor.V3 = O
+    pub cps: f64 = 120.0
+    pub claves: Vec<Clave> = []
+    /// Un trozo, antes del cuadro en que se rompió su pieza, va pegado a ella: sus claves y su centro.
+    pub antes: Vec<Clave> = [], pub de: motor.V3 = O, pub cuando: u64 = 0
+    pub vuelo: Option<Vuelo> = .None
+    /// Lo que hace después de cada rebote, en orden: desde qué cuadro, dónde iba y cómo sigue.
+    pub rebotes: Vec<(f64, Postura, Vuelo)> = []
+}
+
+/// Suelto y sin tocar nada: en mm por segundo, radianes por segundo y mm por segundo al cuadrado. Sigue desde la última clave.
+@derive(Copy, Eq, Show)
+pub struct Vuelo { pub v: motor.V3, pub w: motor.V3, pub cae: motor.V3 }
+
+/// Cómo va después de `t` segundos sin tocar nada.
+fn Postura.volar(q: Postura, z: Vuelo, t: f64) -> Postura { Postura { mueve: q.mueve.add(z.v.mul(t)).add(z.cae.mul(t * t * 0.5)), gira: Giro.de(z.w.mul(t)).por(q.gira).unidad() } }
+
+/// La misma postura, contada desde otro punto de la pieza.
+pub fn Postura.desde(q: Postura, de: motor.V3, a: motor.V3) -> Postura { if de == a { q } else { Postura { mueve: q.mueve.add(de).add(q.gira.gira(a.sub(de))).sub(a), gira: q.gira } } }
+
+/// Cómo va la pieza y alrededor de qué punto.
+pub fn Pista.donde(p: Pista, segundo: f64) -> (Postura, motor.V3) {
+    let c = segundo * p.cps
+    if p.antes.len() > 0 && c < p.cuando.to_f64() { return (entre(p.antes, c), p.de) }
+    if p.vuelo is .Some(z) {
+        let k = p.claves[p.claves.len() - 1]
+        let i = p.rebotes.len()
+        while i > 0 { i -= 1; if p.rebotes[i].0 <= c { return (p.rebotes[i].1.volar(p.rebotes[i].2, (c - p.rebotes[i].0) / p.cps), p.centro) } }
+        let t = (c - k.cuadro.to_f64()) / p.cps
+        if t > 0.0 { return (k.postura.volar(z, t), p.centro) }
+    }
+    (entre(p.claves, c), p.centro)
+}
+
+/// Dónde queda el centro del trozo si va pegado a su pieza en el cuadro `c`.
+fn Pista.pegada(p: Pista, c: f64) -> Postura {
+    let m = entre(p.antes, c)
+    let r = p.centro.sub(p.de)
+    Postura { mueve: m.mueve.add(m.gira.gira(r)).sub(r), gira: m.gira }
+}
+
+pub fn Pista.en(p: Pista, segundo: f64) -> Postura {
+    let c = segundo * p.cps
+    if p.antes.len() > 0 && c < p.cuando.to_f64() { return p.pegada(c) }
+    let (q, _) = p.donde(segundo)
+    q
+}
+
+priv fn entre(claves: Vec<Clave>, c: f64) -> Postura {
+    let n = claves.len()
+    if n == 0 { return Postura {} }
+    if c <= claves[0].cuadro.to_f64() { return claves[0].postura }
+    if c >= claves[n - 1].cuadro.to_f64() { return claves[n - 1].postura }
+    let i: u64 = 0
+    let j = n - 1
+    while i + 1 < j {
+        let k = (i + j) / 2
+        if c < claves[k].cuadro.to_f64() { j = k } else { i = k }
+    }
+    let a = claves[i]
+    let b = claves[j]
+    a.postura.hacia(b.postura, (c - a.cuadro.to_f64()) / (b.cuadro - a.cuadro).to_f64())
+}
+
+/// Cuánto se puede apartar una pista de lo simulado: no se nota ni en una toma muy cerrada.
+pub const HOLGURA: f64 = 0.01
+const HOLGURA_GIRO: f64 = 0.0003
+/// Entre dos claves nunca hay tanto tiempo ni tanto giro que el lado corto deje de ser el bueno.
+const SALTO: u64 = 240
+const MEDIA: f64 = 2.0
+
+/// Quita los cuadros que salen solos entre sus vecinos. `radio` es lo que mide la pieza desde su centro: a más grande, más se nota un giro.
+pub fn adelgazar(cuadros: Vec<Postura>, radio: f64, holgura: f64 = HOLGURA) -> Vec<Clave> {
+    let out: Vec<Clave> = []
+    let n = cuadros.len()
+    if n == 0 { return out }
+    let tuerce = motor.least(HOLGURA_GIRO * 10.0, holgura / motor.most(radio, 0.001))
+    out.push(Clave { cuadro: 0, postura: cuadros[0] })
+    let i: u64 = 0
+    while i + 1 < n {
+        // Quieta desde aquí: un solo salto hasta donde vuelva a moverse.
+        let q = i + 1
+        while q < n && cuadros[q].mueve.sub(cuadros[i].mueve).len() <= holgura * 0.25 && cuadros[q].gira.lejos(cuadros[i].gira) <= tuerce * 0.25 { q += 1 }
+        if q - 1 > i + 1 { i = q - 1; out.push(Clave { cuadro: i, postura: out[out.len() - 1].postura }); continue }
+        let j = i + 1
+        let giro = cuadros[j].gira.lejos(cuadros[i].gira)
+        while j + 1 < n && j + 1 - i <= SALTO {
+            let k = j + 1
+            giro += cuadros[k].gira.lejos(cuadros[j].gira)
+            if giro > MEDIA { break }
+            let bien = true
+            for m in i + 1..k {
+                let r = cuadros[i].hacia(cuadros[k], (m - i).to_f64() / (k - i).to_f64())
+                if r.mueve.sub(cuadros[m].mueve).len() > holgura || r.gira.lejos(cuadros[m].gira) > tuerce { bien = false; break }
+            }
+            if !bien { break }
+            j = k
+        }
+        out.push(Clave { cuadro: j, postura: cuadros[j] })
+        i = j
+    }
+    out
+}
+
+/// Entra y sale sin tirón.
+pub fn suave(u: f64) -> f64 { let x = std.f64.clamp(u, 0.0, 1.0); x * x * x * (x * (x * 6.0 - 15.0) + 10.0) }
+
+/// Hace que la pista pase por `meta` en ese segundo. Lo de alrededor se acomoda poco a poco durante `ventana` segundos por lado, y lo
+/// demás no cambia.
+pub fn Pista.pasar(mut p: Pista, segundo: f64, meta: Postura, ventana: f64, cuadros: u64, radio: f64) {
+    let medio = std.f64.floor(segundo * p.cps + 0.5)
+    let hoy = p.en(medio / p.cps)
+    let corre = meta.mueve.sub(hoy.mueve)
+    let tuerce = meta.gira.por(hoy.gira.inverso()).vuelta()
+    let w = motor.most(ventana * p.cps, 1.0)
+    let todos: Vec<Postura> = []
+    for k in 0..cuadros {
+        let a = p.en(k.to_f64() / p.cps)
+        let u = 1.0 - suave(std.f64.abs(k.to_f64() - medio) / w)
+        if u > 0.0 { a = Postura { mueve: a.mueve.add(corre.mul(u)), gira: Giro.de(tuerce.mul(u)).por(a.gira).unidad() } }
+        todos.push(a)
+    }
+    p.claves = adelgazar(todos, radio)
+    // El cuadro que pidió la persona va exacto, no «casi».
+    let m = medio.to_u64()
+    let i: u64 = 0
+    while i < p.claves.len() && p.claves[i].cuadro < m { i += 1 }
+    let c = Clave { cuadro: m, postura: meta }
+    if i < p.claves.len() { if p.claves[i].cuadro == m { p.claves[i] = c; return } }
+    p.claves.push(c)
+    let j = p.claves.len() - 1
+    while j > i { p.claves[j] = p.claves[j - 1]; j -= 1 }
+    p.claves[i] = c
+}

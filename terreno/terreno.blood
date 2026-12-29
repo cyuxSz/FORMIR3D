@@ -1,0 +1,161 @@
+namespace terreno
+
+@derive(Copy, Eq)
+pub struct Punto { pub x: f64, pub y: f64 }
+@derive(Copy, Eq)
+pub struct Vector { pub x: f64, pub y: f64, pub z: f64 }
+pub struct ErrorTerreno { pub por: str }
+pub const BASE: u64 = 0
+pub const FORMA: u64 = 1
+pub const DETALLE: u64 = 2
+
+@derive(Copy, std.Json)
+struct Capa { fuerza: f64, activa: bool }
+struct Bloque { clave: u64, datos: Vec<f32> = [] }
+struct Cambio { antes: Vec<Bloque> = [], despues: Vec<Bloque> = [] }
+pub struct Terreno {
+    fondo: f32
+    celda: f64
+    capas: Vec<Capa>
+    bloques: Vec<Bloque> = []
+    historia: Vec<Cambio> = []
+    cursor: u64 = 0
+    limite: u64
+}
+
+// Cada eje tiene 26 bits de bloque y 6 de celda. El origen queda en medio.
+const CENTRO: f64 = 2147483648.0
+const FILA: u64 = 67108864
+const PLANO: u64 = 4503599627370496
+
+pub fn nuevo(base: f32, celda_mm: f64, memoria_bytes: u64) -> Terreno fails { ErrorTerreno } {
+    if !std.f32.is_finite(base) || !(celda_mm > 0.0) || !std.f64.is_finite(celda_mm) {
+        fail ErrorTerreno { por: "La base debe ser finita y la celda positiva y finita." }
+    }
+    let c = Capa { fuerza: 1.0, activa: true }
+    Terreno { fondo: base, celda: celda_mm, capas: [c, c, c], limite: memoria_bytes }
+}
+
+pub fn configurar(mut t: Terreno, capa: u64, fuerza: f64, activa: bool) -> bool {
+    if capa >= 3 || !(fuerza >= 0.0 && fuerza <= 1.0) { return false }
+    t.capas[capa] = Capa { fuerza, activa }
+    true
+}
+
+fn buscar(b: Vec<Bloque>, clave: u64, fin: u64) -> u64 {
+    let i: u64 = 0
+    let j = fin
+    while i < j {
+        let k = (i + j) / 2
+        if b[k].clave < clave { i = k + 1 } else { j = k }
+    }
+    if i < fin && b[i].clave == clave { i } else { fin }
+}
+
+fn indice(x: f64) -> u64 { (std.f64.floor(x) + CENTRO).to_u64() }
+
+// Dos filas de bloques bastan para los cuatro vecinos verticales.
+struct Consulta {
+    claves: Vec<u64> = []
+    posiciones: Vec<u64> = []
+    columnas: u64 = 0
+    busquedas: u64 = 0
+}
+
+fn consulta(columnas: u64) -> Consulta {
+    Consulta {
+        columnas,
+        claves: std.Vec.filled<u64>(2 * columnas, PLANO),
+        posiciones: std.Vec.filled<u64>(6 * columnas, 0)
+    }
+}
+
+fn resolver(t: Terreno, mut c: Consulta, x: u64, y: u64) -> u64 {
+    let clave = y / 64 * FILA + x / 64
+    let sitio = y / 64 % 2 * c.columnas + x / 64 % c.columnas
+    if c.claves[sitio] != clave {
+        c.claves[sitio] = clave
+        for k in 0..3u64 {
+            let capa = t.capas[k]
+            if !capa.activa || capa.fuerza == 0.0 { continue }
+            c.busquedas += 1
+            c.posiciones[sitio * 3 + k] = buscar(t.bloques, k * PLANO + clave, t.bloques.len())
+        }
+    }
+    sitio * 3
+}
+
+fn leer(t: Terreno, c: Consulta, sitio: u64, x: u64, y: u64) -> f64 {
+    let z: f64 = 0.0
+    for k in 0..3u64 {
+        let capa = t.capas[k]
+        if !capa.activa || capa.fuerza == 0.0 { continue }
+        let i = c.posiciones[sitio + k]
+        let h = if k == BASE { t.fondo.to_f64() } else { 0.0 }
+        if i < t.bloques.len() { h += t.bloques[i].datos[y % 64 * 64 + x % 64].to_f64() }
+        z += h * capa.fuerza
+    }
+    z
+}
+
+fn suave(u: f64) -> f64 { u * u * (3.0 - 2.0 * u) }
+fn mezclar(a: f64, b: f64, u: f64) -> f64 { a + (b - a) * suave(u) }
+
+// Catmull-Rom uniforme. La pendiente se mide por celda.
+struct Corte { h: f64, d: f64 }
+
+fn cubica(a: f64, b: f64, c: f64, d: f64, u: f64) -> Corte {
+    let m = (c - a) * 0.5
+    let n = (d - b) * 0.5
+    let p = 3.0 * (c - b) - 2.0 * m - n
+    let q = m + n - 2.0 * (c - b)
+    Corte { h: b + u * (m + u * (p + u * q)), d: m + u * (2.0 * p + 3.0 * u * q) }
+}
+
+fn fila_cubica(t: Terreno, mut c: Consulta, i: u64, j: u64, u: f64) -> Corte {
+    let sitio = resolver(t, mut c, i - 1, j)
+    let a = leer(t, c, sitio, i - 1, j)
+    if i % 64 == 0 { sitio = resolver(t, mut c, i, j) }
+    let b = leer(t, c, sitio, i, j)
+    if i % 64 == 63 { sitio = resolver(t, mut c, i + 1, j) }
+    let h = leer(t, c, sitio, i + 1, j)
+    if i % 64 == 62 { sitio = resolver(t, mut c, i + 2, j) }
+    cubica(a, b, h, leer(t, c, sitio, i + 2, j), u)
+}
+
+// x e y son derivadas por celda, z es la altura en mm.
+fn superficie(t: Terreno, mut c: Consulta, x: f64, y: f64) -> Vector {
+    let a = x / t.celda
+    let b = y / t.celda
+    if !(std.f64.abs(a) < CENTRO - 2.0 && std.f64.abs(b) < CENTRO - 2.0) {
+        let fondo = if t.capas[0].activa { t.fondo.to_f64() * t.capas[0].fuerza } else { 0.0 }
+        return Vector { x: 0.0, y: 0.0, z: fondo }
+    }
+    let i = indice(a)
+    let j = indice(b)
+    let u = a - std.f64.floor(a)
+    let v = b - std.f64.floor(b)
+    let r = fila_cubica(t, mut c, i, j - 1, u)
+    let s = fila_cubica(t, mut c, i, j, u)
+    let w = fila_cubica(t, mut c, i, j + 1, u)
+    let l = fila_cubica(t, mut c, i, j + 2, u)
+    let vertical = cubica(r.h, s.h, w.h, l.h, v)
+    let horizontal = cubica(r.d, s.d, w.d, l.d, v)
+    Vector { x: horizontal.h, y: vertical.d, z: vertical.h }
+}
+
+fn perpendicular(s: Vector, celda: f64) -> Vector {
+    let n = std.f64.sqrt(s.x * s.x + s.y * s.y + celda * celda)
+    Vector { x: -s.x / n, y: -s.y / n, z: celda / n }
+}
+
+pub fn altura(t: Terreno, x: f64, y: f64) -> f64 {
+    let c = consulta(2)
+    let s = superficie(t, mut c, x, y)
+    s.z
+}
+
+pub fn normal(t: Terreno, x: f64, y: f64) -> Vector {
+    let c = consulta(2)
+    perpendicular(superficie(t, mut c, x, y), t.celda)
+}

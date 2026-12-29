@@ -5,4 +5,5 @@ R="$(cd "$(dirname "$0")/.." && pwd)"; D="${1:-$R/blood}/apps/materiales"
 rm -rf "$D"; mkdir -p "$D/gpu"
 cp "$R/materiales/package.blood" "$R/materiales/main.blood" "$D/"
 cp "$R"/materiales/gpu.c "$R"/materiales/*.inc "$R"/tarjeta/gpu/* "$D/gpu/"
-for f in materia reparto; do sed 's/^namespace pantalla/namespace materiales/' "$R/pantalla/$f.blood" > "$D/$f.blood"; done
+# Lo de `Plato` es de la escena entera y aquí no hace falta.
+for f in materia materia_modo materia_azar32 planeta reparto; do sed -e 's/^namespace pantalla/namespace materiales/' -e 's|^///|//|' -e '/^fn Plato\./,/^}/d' "$R/pantalla/$f.blood" > "$D/$f.blood"; done

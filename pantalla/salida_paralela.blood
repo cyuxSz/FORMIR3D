@@ -1,0 +1,69 @@
+namespace pantalla
+
+@derive(Copy)
+struct Rapidez { arranque: bool = false, png: bool = false }
+
+struct PendientePNG {
+    ruta: str
+    rgba: Vec<u8>
+    png: Vec<u8> = []
+    compresion: u64 = 0
+}
+
+priv fn comprimir_cuadro(mut p: PendientePNG, ancho: u32, alto: u32) {
+    let inicio = std.perf.now_ns()
+    let pixels = std.mem.replace(mut p.rgba, [])
+    p.png = try { image.png_encode(image.Image { w: ancho, h: alto, pixels: move pixels })? } catch { _ => [] }
+    p.compresion = std.perf.now_ns() - inicio
+}
+
+// Cada hilo comprime una imagen independiente. La cola se vacía en orden y también
+// al final de un intervalo corto. Solo el hilo del rodaje escribe en el sistema.
+fn Rodaje.vaciar(mut r: Rodaje, g: Giro) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs } {
+    if r.pendientes.len() == 0 { return .None }
+    let lote = std.mem.replace(mut r.pendientes, [])
+    let w = g.ancho.to_u32()
+    let h = g.alto.to_u32()
+    let inicio = std.perf.now_ns()
+    if lote.len() == 1 {
+        comprimir_cuadro(mut lote[0], w, h)
+    } else {
+        std.tasks.par_for_chunks_mut<PendientePNG>(mut lote.view_of_mut(), 1, |_: u64, mut parte: [PendientePNG]| -> () {
+            comprimir_cuadro(mut parte[0], w, h)
+        })
+    }
+    let fin = std.perf.now_ns()
+    for p in lote {
+        if p.png.len() == 0 { return .Some("${p.ruta}: no se pudo crear la imagen") }
+        let antes = std.perf.now_ns()
+        try { std.sys.Fs.write_atomic(p.ruta, p.png.view_of())? } catch { f => return .Some("${p.ruta}: ${proyecto.reason(f.kind)}") }
+        let escritura = std.perf.now_ns() - antes
+        r.publicados += 1
+        r.notas.push("guardar: ${p.ruta} png_us=${p.compresion / 1000} escritura_us=${escritura / 1000} png_bytes=${p.png.len()}")
+    }
+    r.notas.push("lote: cuadros=${lote.len()} compresion_us=${(fin - inicio) / 1000}")
+    .None
+}
+
+fn Rodaje.entregar(mut r: Rodaje, carpeta: str, k: u64, g: Giro, move rgba: Vec<u8>) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs } {
+    r.pendientes.push(PendientePNG { ruta: "$carpeta/${nombre_de(k)}", rgba: move rgba })
+    if !r.rapidez.png || r.pendientes.len() >= 4 || r.pendientes.len() * g.ancho * g.alto * 4 >= 33554432 { return r.vaciar(g) }
+    .None
+}
+
+/// Un cuadro cuenta en el avance cuando ya está en el disco: con los PNG en paralelo llega unos cuadros después.
+fn Rodaje.contar(r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, primero: u64, inicio: u64) needs { std.sys.Fs } {
+    if va.hechos == r.publicados { return }
+    let lleva = (std.perf.now_ns() - inicio) / 1000000
+    while va.hechos < r.publicados { va.sumar(lleva, std.perf.rss_bytes() ?? 0, nombre_de(primero + va.hechos)) }
+    if va.hechos == va.total { va.estado = "listo" }
+    va.dejar(carpeta)
+}
+
+/// Guarda un cuadro y lo cuenta. Al último, o si algo falla, publica también los que esperaban.
+fn Rodaje.avanzar(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, primero: u64, k: u64, ultimo: bool, inicio: u64, g: Giro, capas: Vec<u64>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    let fallo = r.guardar_cuadro(carpeta, k, g, capas)
+    if fallo.is_some() { let _ = r.vaciar(g) } else if ultimo { fallo = r.vaciar(g) }
+    r.contar(mut va, carpeta, primero, inicio)
+    fallo
+}

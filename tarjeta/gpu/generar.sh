@@ -8,10 +8,12 @@ PY=python; "$PY" -c "" 2>/dev/null || PY=python3
 obra="$(mktemp -d ./obra.XXXXXX)"; trap '[ -n "$GUARDA" ] || rm -rf "$obra"' EXIT
 hacer() { # salida programa.hlsl modelo entradas...
   salida="$1"; fuente="$2"; modelo="$3"; shift 3
-  for f in "$@"; do "$DXC" -nologo -HV 2021 -T "$modelo" -E "$f" -O3 -Wno-conversion -Qstrip_debug -Qstrip_reflect -Fo "$obra/$f" "$obra/$fuente" >&2 & done
-  for f in "$@"; do wait; done
+  pids=""
+  for f in "$@"; do "$DXC" -nologo -HV 2021 -T "$modelo" -E "$f" -O3 -Wno-conversion -Qstrip_debug -Qstrip_reflect -Fo "$obra/$f" "$obra/$fuente" >&2 & pids="$pids $!"; done
+  for pid in $pids; do wait "$pid"; done
   {
     echo "// Generado por tarjeta/gpu/generar.sh. No editar."
+    echo "#define GUIAS_25_${1} 1"
     for f in "$@"; do
       [ -s "$obra/$f" ]
       echo "static const uint8_t dx_$f[] = {"
@@ -21,12 +23,74 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/salida.inc"
   mv "$obra/salida.inc" "$salida"
 }
-"$PY" a_hlsl.py "$obra/luz.hlsl" rayos.inc:RAYOS materia.inc camino.inc
-hacer programas.inc luz.hlsl cs_6_0 exponer
-"$PY" a_hlsl.py "$obra/unidad.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
-hacer unidad.inc unidad.hlsl cs_6_5 exponer_tarjeta
+# De cada programa de luz salen tres: el sencillo, el completo y el completo con la derivada de los materiales.
+tres() { # salida modelo entrada
+  { hacer "$obra/a.inc" sencillo.hlsl "$2" "$3"; hacer "$obra/b.inc" completo.hlsl "$2" "$3_completo"; hacer "$obra/c.inc" rapida.hlsl "$2" "$3_rapida"; }
+  {
+    cat "$obra/a.inc"
+    # Los programas ya leen la tabla azul y los interruptores del muestreo.
+    [ "$1" != programas.inc ] || echo "#define FORMIR_MUESTREO_GPU 1"
+    # `consulta.hlsl` ya suma el inicio de cada instancia: con esto `luz.inc` admite FORMIR_PIEZAS.
+    [ "$1" != unidad.inc ] || echo "#define DXR_INDICE_POR_INSTANCIA 1"
+    sed 1d "$obra/b.inc"
+    sed 1d "$obra/c.inc"
+  } > "$1"
+}
+# La biblioteca 6.9 exige DXC de distribución 1.9.2602.16 o posterior.
+if [ "$1" = ser ]; then
+  for v in 0 1 2 3 4 5 6 7; do
+    "$PY" a_hlsl.py "$obra/ser.hlsl" --ser rayos.inc:RAYOS materia.inc camino.inc:$v
+    "$DXC" -nologo -HV 2021 -T lib_6_9 -exports ordenar -O3 -Wno-conversion -Qstrip_debug -Fo "$obra/ser" "$obra/ser.hlsl"
+    {
+      echo "static const uint8_t dx_ser$v[] = {"
+      od -An -v -tu1 -w32 "$obra/ser" | sed 's/  */,/g; s/^,//; s/$/,/'
+      echo "};"
+    } >> "$obra/ordenar.inc"
+  done
+  {
+    echo 'static const Codigo bibliotecas[] = {'
+    for v in 0 1 2 3 4 5 6 7; do echo "  {dx_ser$v, sizeof dx_ser$v},"; done
+    echo '};'
+  } >> "$obra/ordenar.inc"
+  mv "$obra/ordenar.inc" ordenar.inc
+  exit 0
+fi
+if [ "$1" != variantes ]; then
+  "$PY" a_hlsl.py "$obra/sencillo.hlsl" rayos.inc:RAYOS materia.inc camino.inc
+  "$PY" a_hlsl.py "$obra/completo.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc
+  sed -i 's/\bvoid exponer(/void exponer_completo(/' "$obra/completo.hlsl"
+  "$PY" a_hlsl.py "$obra/rapida.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc materia_rapida.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc:10
+  sed -i 's/\bvoid exponer(/void exponer_rapida(/' "$obra/rapida.hlsl"
+  tres programas.inc cs_6_0 exponer
+  "$PY" a_hlsl.py "$obra/sencillo.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
+  "$PY" a_hlsl.py "$obra/completo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc
+  sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_completo/' "$obra/completo.hlsl"
+  "$PY" a_hlsl.py "$obra/rapida.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc materia_rapida.inc brillos.inc procesos.inc cielo.inc planeta.inc camino.inc:10
+  sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_rapida/' "$obra/rapida.hlsl"
+  tres unidad.inc cs_6_5 exponer_tarjeta
+fi
+# Las variantes quedan aparte para admitir también un árbol sin regenerar.
+for v in 1 2 3 4 5 6 7 8 9; do
+  "$PY" a_hlsl.py "$obra/v.hlsl" rayos.inc:RAYOS materia.inc camino.inc:$v
+  hacer "$obra/mano.inc" v.hlsl cs_6_0 exponer
+  "$PY" a_hlsl.py "$obra/v.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc:$v
+  hacer "$obra/dxr.inc" v.hlsl cs_6_5 exponer_tarjeta
+  sed "s/dx_exponer/dx_v$v/g" "$obra/mano.inc" "$obra/dxr.inc" >> "$obra/variantes.inc"
+done
+{
+  echo 'static const Codigo variantes[][2] = {'
+  for nombre in exponer v1 v2 v3 v4 v5 v6 v7 v8 v9; do
+    echo "  {{dx_$nombre, sizeof dx_$nombre}, {dx_${nombre}_tarjeta, sizeof dx_${nombre}_tarjeta}},"
+  done
+  echo '};'
+} >> "$obra/variantes.inc"
+mv "$obra/variantes.inc" variantes.inc
+[ "$1" != variantes ] || exit 0
 "$PY" a_hlsl.py "$obra/contraste.hlsl" --contrastar rayos.inc:RAYOS
 hacer contraste.inc contraste.hlsl cs_6_5 contrastar
+"$PY" a_hlsl.py "$obra/video.hlsl" video.inc
+hacer programas-video.inc video.hlsl cs_6_0 limpiar_video
+echo '#define ESPACIAL_VIDEO 1' >> programas-video.inc
 [ "$1" != luz ] || exit 0
-"$PY" a_hlsl.py "$obra/materia.hlsl" materia.inc ../../materiales/gpu.c:PRUEBA
+"$PY" a_hlsl.py "$obra/materia.hlsl" modo.inc:COMPLETO materia.inc materia_rapida.inc ../../materiales/gpu.c:PRUEBA
 hacer ../../materiales/programas-materia.inc materia.hlsl cs_6_0 comparar completo sencillo de_mapa numeros
