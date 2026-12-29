@@ -43,7 +43,7 @@ t0 = time.time(); ref = [traza(k, REF, True)["sin"] for k in CUADROS]; R = [T(x)
 mueve = [np.abs(R[i] - R[i - 1]).max(-1) > 0.03 for i in range(1, len(R))]
 print(f"{nombre}: referencia {REF} en {time.time() - t0:.0f} s; cambia {100 * np.mean(mueve):.1f} % de la imagen", flush=True)
 print("TABLA muestras quien error detalle parpadeo estelas sesgo%")
-for n in (16, 64, 256):
+for n in [int(x) for x in sys.argv[4].split(",")]:
     t0 = time.time(); ts = [traza(k, n, False) for k in CUADROS]
     series = {"sin": [t["sin"] for t in ts], "FORMIR-suelto": [t["suelto"] for t in ts], "FORMIR-video": [t["video"] for t in ts], "OIDN": [ajeno(t) for t in ts]}
     for quien, s in series.items():
