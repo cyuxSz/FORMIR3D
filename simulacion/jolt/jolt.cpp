@@ -416,6 +416,7 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     // Las puntas de lo prestado, desde su centro, y lo que mide la más lejana.
     std::vector<std::vector<Vec3>> puntas;
     std::vector<Vec3> sueltas; // las del último cuerpo que se puso
+    uint32_t partes = 0;
     std::vector<float> alcanza;
     std::vector<Red> redes;
     std::vector<std::map<uint64_t, float>> lados;
@@ -610,6 +611,7 @@ SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const 
     }
     const BodyID id = m->sistema.GetBodyInterface().CreateAndAddBody(b, kg > 0 ? EActivation::Activate : EActivation::DontActivate);
     if (id.IsInvalid()) return -1;
+    m->partes = partes;
     m->sueltas.clear();
     for (uint32_t k = 0, todos = 0; k < partes; k++) for (uint32_t i = 0; i < cuantos[k]; i++, todos++) m->sueltas.push_back(Vec3(float(inicio[todos * 3]), float(inicio[todos * 3 + 1]), float(inicio[todos * 3 + 2])));
     m->ids.push_back(id);
@@ -639,6 +641,20 @@ SALE void jf_prestar(void *h, int32_t i) {
         p.clear();
         for (const auto &x : una) p.push_back(x.second);
         break;
+    }
+    // Jolt mide cada nudo de la tela contra todas las caras de la pieza. De las orillas finas ya se encargan las puntas: a los nudos les
+    // basta una envoltura con pocas caras.
+    if (m->blandos.empty() || m->partes != 1) return;
+    const Array<Vec3> v(m->sueltas.begin(), m->sueltas.end());
+    for (const float parte : {0.02f, 0.035f, 0.05f}) {
+        ConvexHullShapeSettings s(v, 0.0f);
+        s.mHullTolerance = parte * m->alcanza[i];
+        const auto r = s.Create();
+        if (r.HasError()) return;
+        const ShapeRefC forma = r.Get();
+        const Vec3 c = forma->GetCenterOfMass();
+        b.SetShape(m->ids[i], OffsetCenterOfMassShapeSettings(-c, forma).Create().Get(), false, EActivation::Activate);
+        if (static_cast<const ConvexHullShape *>(forma.GetPtr())->GetNumFaces() <= 40) return;
     }
 }
 
