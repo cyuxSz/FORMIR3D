@@ -1,0 +1,217 @@
+/// Lo ligero de una toma en que algo se rompe: las telas y los trocitos. Van en su propio mundo de Jolt, que vive la toma entera, aunque
+/// el otro motor arme su escena otra vez en cada rotura. Las piezas entran prestadas: aquí se mueven como dice el otro motor, y lo que la
+/// tela las empuja se les regresa con su masa de verdad.
+namespace simulacion
+
+/// Un trocito vivo. `mide` va en metros y es lo que mediría si fuera una bola.
+struct Migaja {
+    quiebre: u64, sitio: u64, desde: u64
+    nombre: str, materia: str
+    centro: motor.V3, masa: fisica.Masa, mide: f64, tamano: f64
+    puntos: Vec<motor.V3> = []
+    empieza: fisica.Estado
+    /// Mueve lo mismo que los demás, pero no choca con ellos.
+    juntos: bool = true
+    id: i32 = -1
+    mojada: bool = false
+    camino: Vec<fisica.Postura> = []
+}
+
+/// Un trocito como lo ve el agua: una bola.
+struct Flota { cual: u64, nombre: str, materia: str, p: motor.V3, v: motor.V3, w: motor.V3, kg: f64, r: f64, tamano: f64, mojada: bool, toca: bool = false }
+
+struct Menudo {
+    m: Mundo
+    telas: Vec<i32> = []
+    granos: Vec<Migaja> = []
+    /// Cada tela, marco por marco.
+    marcos: Vec<Vec<Vec<motor.V3>>> = []
+    largos: Vec<(f64, f64)> = []
+    hondos: Vec<(f64, f64, str)> = []
+    cruzadas: Vec<(i32, f64)> = []
+    /// Lo que tocan las telas, y a qué velocidad iba la parte que pegó.
+    toques: Vec<fisica.Toque> = []
+    van: Vec<motor.V3> = []
+    /// Dónde estaba cada cuerpo la última vez.
+    antes: Vec<fisica.Estado> = []
+    seca: Vec<bool> = []
+}
+
+/// Pasos por segundo de lo ligero: con más, la tela no cae distinto.
+const MENUDO_CPS: f64 = 1000.0
+/// Lo que rozan y botan los trocitos.
+const FRENA: f64 = 0.7
+const BOTA: f64 = 0.3
+
+fn Menudo.nuevo() -> Menudo { Menudo { m: Mundo { escena: Scene { h: 0 }, quien: std.Map.new<i32, u32>() } } }
+
+fn Menudo.vivo(c: Menudo) -> bool { c.m.jolt != 0 }
+
+fn Menudo.cerrar(mut c: Menudo) needs { Puente } {
+    if c.m.jolt != 0 { Puente.j_cerrar(c.m.jolt) }
+    c.m.jolt = 0
+}
+
+fn Menudo.abrir(mut c: Menudo, mut p: Plan, caben: u64) needs { Puente } fails { SimError } {
+    c.cerrar()
+    let g: [f64; 3] = [p.gravedad.x, p.gravedad.y, p.gravedad.z]
+    c = Menudo.nuevo()
+    c.m.jolt = Puente.j_abrir((caben + 256).to_u32(), g, 1.0 / MENUDO_CPS)
+    if c.m.jolt == 0 { fail SimError.Library("las telas y los trocitos necesitan Jolt, y no está abierto") }
+    for i in 0..p.telas.len() {
+        // Le caen pedazos pesados: con más vueltas se estira menos.
+        c.telas.push(c.m.tela(p.telas[i], p.rejillas[i], 8u32)?)
+        c.marcos.push([])
+        c.largos.push(a_lo_largo(p.rejillas[i], motor.v3(p.telas[i].viento[0], p.telas[i].viento[1], p.telas[i].viento[2])))
+        c.hondos.push((0.0, 0.0, ""))
+        c.cruzadas.push((0i32, 0.0))
+        c.van.push(motor.v3(0.0, 0.0, 0.0))
+    }
+    c.cambiar(mut p)
+}
+
+/// Pone al día las piezas prestadas después de una rotura y suelta los trocitos nuevos.
+fn Menudo.cambiar(mut c: Menudo, mut p: Plan) needs { Puente } {
+    if !c.vivo() { return }
+    for id in c.m.ids { Puente.j_quitar(c.m.jolt, id) }
+    c.m.ids = []
+    c.m.quien = std.Map.new<i32, u32>()
+    c.toques.clear()
+    for i in 0..p.solidos.len() {
+        let id = c.m.poner_en_jolt(p.solidos[i])
+        if id < 0i32 {
+            // Una forma que no cierra choca como la caja que la encierra.
+            let z = p.solidos[i].clone_solido()
+            z.hueca = .None
+            for k in 0..z.partes.len() { z.partes[k] = encierra(z.partes[k]) }
+            id = c.m.poner_en_jolt(z)
+        }
+        if id >= 0i32 && !p.solidos[i].fijo { Puente.j_prestar(c.m.jolt, id) }
+        c.m.ids.push(id)
+        c.m.quien.insert(id, i.to_u32())
+    }
+    for g in p.granos {
+        let puntos: Vec<f64> = []
+        juntos(g.puntos, mut puntos)
+        let y = g.clone()
+        y.id = Puente.j_miga(c.m.jolt, puntos.view_of(), trece(g.empieza), g.masa.kg, g.mide, FRENA, BOTA, if g.juntos { 1u32 } else { 0u32 })
+        y.puntos = []
+        c.granos.push(move y)
+    }
+    p.granos = []
+}
+
+/// Las ocho esquinas de la caja que encierra esos puntos, con algo de grueso.
+priv fn encierra(v: Vec<motor.V3>) -> Vec<motor.V3> {
+    if v.len() == 0 { return [] }
+    let (lo, hi) = (v[0], v[0])
+    for x in v { lo = lo.low(x); hi = hi.high(x) }
+    let poco = motor.v3(0.0005, 0.0005, 0.0005)
+    lo = lo.sub(poco)
+    hi = hi.add(poco)
+    let out: Vec<motor.V3> = []
+    for k in 0..8u64 { out.push(motor.v3(if k % 2 == 0 { lo.x } else { hi.x }, if k / 2 % 2 == 0 { lo.y } else { hi.y }, if k / 4 == 0 { lo.z } else { hi.z })) }
+    out
+}
+
+/// Anota cómo empieza el cuadro `k`. Un cuadro que se repite por un corte ya está anotado.
+fn Menudo.mirar(mut c: Menudo, p: Plan, k: u64, ahora: Vec<fisica.Estado>) needs { Puente } {
+    if !c.vivo() { return }
+    c.antes.clear()
+    for e in ahora { c.antes.push(e) }
+    for i in 0..c.granos.len() {
+        let g = c.granos[i]
+        if g.id < 0i32 || k < g.desde || g.camino.len() != k - g.desde { continue }
+        let .Some(e) = c.m.leer(g.id) else { continue }
+        c.granos[i].camino.push(fisica.Postura { mueve: e.p.mul(1.0 / MM).sub(g.centro), gira: e.q })
+    }
+    let salto = marcos_cada(p.cps)
+    if k % salto != 0 { return }
+    for i in 0..c.telas.len() {
+        if c.marcos[i].len() != k / salto { continue }
+        c.marcos[i].push(c.m.puntos(c.telas[i], p.rejillas[i].puntos.len()))
+        c.m.fallas(c.telas[i], p, k, mut c.hondos[i], mut c.cruzadas[i])
+    }
+}
+
+fn Menudo.guardar(mut c: Menudo) needs { Puente } {
+    if !c.vivo() { return }
+    Puente.j_guardar(c.m.jolt)
+    c.seca.clear()
+    for g in c.granos { c.seca.push(g.mojada) }
+}
+
+fn Menudo.volver(mut c: Menudo) needs { Puente } fails { SimError } {
+    if !c.vivo() { return }
+    if Puente.j_volver(c.m.jolt) == 0i32 { fail SimError.Unstable }
+    for i in 0..c.seca.len() { c.granos[i].mojada = c.seca[i] }
+}
+
+/// Avanza `dt` segundos: las piezas van de donde estaban a donde quedaron, y dice a cuáles empujó una tela. `segundo` es el de la toma.
+fn Menudo.paso(mut c: Menudo, p: Plan, mut ahora: Vec<fisica.Estado>, dt: f64, segundo: f64) -> Vec<u64> needs { Puente } fails { SimError } {
+    let out: Vec<u64> = []
+    Puente.j_dt(c.m.jolt, dt)
+    for i in 0..c.telas.len() {
+        let w = motor.v3(p.telas[i].viento[0], p.telas[i].viento[1], p.telas[i].viento[2])
+        if w.len() > 0.0 { c.m.sopla(c.telas[i], motor.Viento { va: w, rafagas: p.telas[i].rafagas, semilla: p.semilla }, c.largos[i].0, c.largos[i].1, segundo) }
+    }
+    let lleva: Vec<fisica.Estado> = []
+    for i in p.sueltos {
+        let (a, b) = (c.antes[i], ahora[i])
+        let e = fisica.Estado { p: a.p, q: a.q, v: b.p.sub(a.p).mul(1.0 / dt), w: b.q.por(a.q.inverso()).vuelta().mul(1.0 / dt) }
+        lleva.push(e)
+        if c.m.ids[i] >= 0i32 { c.m.poner(i, e) }
+    }
+    if Puente.j_paso(c.m.jolt) != 0i32 { fail SimError.Unstable }
+    c.toques.clear()
+    for i in 0..c.telas.len() { c.van[i] = c.m.roces(c.telas[i], (p.solidos.len() + i).to_u32(), mut c.toques) }
+    if c.toques.len() > 0 {
+        for k in 0..p.sueltos.len() {
+            let i = p.sueltos[k]
+            let toca = false
+            for x in c.toques { if x.b.to_u64() == i { toca = true } }
+            if !toca { continue }
+            let .Some(e) = c.m.estado(i) else { continue }
+            ahora[i].v = ahora[i].v.add(e.v.sub(lleva[k].v))
+            ahora[i].w = ahora[i].w.add(e.w.sub(lleva[k].w))
+            out.push(i)
+        }
+    }
+    for i in 0..c.antes.len() { c.antes[i] = ahora[i] }
+    out
+}
+
+/// Los trocitos, como los ve el agua.
+fn Menudo.flotan(c: Menudo) -> Vec<Flota> needs { Puente } {
+    let out: Vec<Flota> = []
+    if !c.vivo() { return out }
+    for i in 0..c.granos.len() {
+        let g = c.granos[i]
+        if g.id < 0i32 { continue }
+        let .Some(e) = c.m.leer(g.id) else { continue }
+        out.push(Flota { cual: i, nombre: g.nombre.clone(), materia: g.materia.clone(), p: e.p, v: e.v, w: e.w, kg: g.masa.kg, r: g.mide * 0.5, tamano: g.tamano, mojada: g.mojada })
+    }
+    out
+}
+
+fn Menudo.mojar(mut c: Menudo, v: Vec<Flota>) needs { Puente } {
+    for x in v {
+        c.granos[x.cual].mojada = x.mojada
+        if x.toca { Puente.j_empujar(c.m.jolt, c.granos[x.cual].id, [x.v.x, x.v.y, x.v.z, x.w.x, x.w.y, x.w.z]) }
+    }
+}
+
+/// Deja en lo grabado el camino de cada trocito y cada tela.
+fn Menudo.entregar(c: Menudo, p: Plan, cuadros: u64, mut out: fisica.Grabado) {
+    if !c.vivo() { return }
+    for g in c.granos {
+        if g.camino.len() < 2 { continue }
+        out.quiebres[g.quiebre].seguir(g.sitio, g.desde, g.camino, p.cps, p.gravedad.mul(1.0 / MM), g.tamano)
+    }
+    for i in 0..c.telas.len() {
+        avisar_tela(p, i, c.marcos[i], c.hondos[i], c.cruzadas[i], cuadros, mut out.avisos)
+        let h = fisica.TelaHecha.de(p.telas[i].pieza, p.rejillas[i], p.cps / marcos_cada(p.cps).to_f64(), c.marcos[i])
+        h.forma = p.telas[i].forma.clone()
+        out.telas.push(move h)
+    }
+}

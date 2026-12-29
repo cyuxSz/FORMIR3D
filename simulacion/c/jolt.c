@@ -33,6 +33,13 @@ static double (*p_hondo)(void *, int32_t, int32_t *);
 static int32_t (*p_paso)(void *);
 static int32_t (*p_estado)(void *, int32_t, double *);
 static void (*p_poner)(void *, int32_t, const double *);
+static void (*p_prestar)(void *, int32_t);
+static int32_t (*p_miga)(void *, const double *, uint32_t, const double *, double, double, double, double, uint32_t);
+static void (*p_quitar)(void *, int32_t);
+static void (*p_empujar)(void *, int32_t, const double *);
+static void (*p_dt)(void *, double);
+static void (*p_guardar)(void *);
+static int32_t (*p_volver)(void *);
 static int32_t (*p_toques)(void *, double *, uint32_t);
 
 static int di(uint8_t *out, size_t n, const char *s) {
@@ -66,6 +73,7 @@ int32_t bf_jolt(const uint8_t *path, size_t n, uint8_t *err, size_t errn) {
     GET(p_version, "jf_version") GET(p_abrir, "jf_abrir") GET(p_cerrar, "jf_cerrar") GET(p_cuerpo, "jf_cuerpo")
     GET(p_hueca, "jf_hueca") GET(p_tela, "jf_tela") GET(p_blando, "jf_blando") GET(p_puntos, "jf_puntos") GET(p_viento, "jf_viento") GET(p_hondo, "jf_hondo") GET(p_cruces, "jf_cruces") GET(p_roces, "jf_roces")
     GET(p_paso, "jf_paso") GET(p_estado, "jf_estado") GET(p_poner, "jf_poner") GET(p_toques, "jf_toques")
+    GET(p_prestar, "jf_prestar") GET(p_miga, "jf_miga") GET(p_quitar, "jf_quitar") GET(p_empujar, "jf_empujar") GET(p_dt, "jf_dt") GET(p_guardar, "jf_guardar") GET(p_volver, "jf_volver")
 #undef GET
     if (strcmp(p_version(), JOLT_VERSION)) { DROP(lib); lib = NULL; return di(err, errn, "se esperaba Jolt " JOLT_VERSION); }
     return 0;
@@ -112,4 +120,14 @@ double bf_j_hondo(uint64_t h, int32_t i, int32_t *cual) { *cual = -1; return p_h
 int32_t bf_j_paso(uint64_t h) { return p_paso(H(h)); }
 int32_t bf_j_estado(uint64_t h, int32_t i, double *e, size_t n) { return n < 13 ? 0 : p_estado(H(h), i, e); }
 void bf_j_poner(uint64_t h, int32_t i, const double *e, size_t n) { if (n >= 13) p_poner(H(h), i, e); }
+void bf_j_prestar(uint64_t h, int32_t i) { p_prestar(H(h), i); }
+int32_t bf_j_miga(uint64_t h, const double *puntos, size_t n, const double *e, size_t en, double kg, double mide, double roce, double rebote, uint32_t juntos) {
+    if (en < 13 || !(kg > 0) || !(mide > 0)) return -1;
+    return p_miga(H(h), puntos, (uint32_t)(n / 3), e, kg, mide, roce, rebote, juntos);
+}
+void bf_j_quitar(uint64_t h, int32_t i) { p_quitar(H(h), i); }
+void bf_j_empujar(uint64_t h, int32_t i, const double *v, size_t n) { if (n >= 6) p_empujar(H(h), i, v); }
+void bf_j_dt(uint64_t h, double dt) { p_dt(H(h), dt); }
+void bf_j_guardar(uint64_t h) { p_guardar(H(h)); }
+int32_t bf_j_volver(uint64_t h) { return p_volver(H(h)); }
 uint32_t bf_j_toques(uint64_t h, double *out, size_t n) { return (uint32_t)p_toques(H(h), out, (uint32_t)(n / 10)); }

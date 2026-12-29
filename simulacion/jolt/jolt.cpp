@@ -6,6 +6,7 @@
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/StateRecorderImpl.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
@@ -38,17 +39,19 @@
 using namespace JPH;
 
 namespace {
-constexpr ObjectLayer FIJO = 0, SUELTO = 1;
+// Lo prestado lo mueve otro motor: aquí solo lo tocan las telas y los trocitos. Lo solo choca con todo menos entre sí.
+constexpr ObjectLayer FIJO = 0, SUELTO = 1, PRESTADO = 2, SOLO = 3;
+constexpr bool chocan(uint a, uint b) { return a == SUELTO || b == SUELTO || (a == SOLO) != (b == SOLO); }
 
 struct Capas final : BroadPhaseLayerInterface {
-    uint GetNumBroadPhaseLayers() const override { return 2; }
+    uint GetNumBroadPhaseLayers() const override { return 4; }
     BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer l) const override { return BroadPhaseLayer(uint8(l)); }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
     const char *GetBroadPhaseLayerName(BroadPhaseLayer) const override { return "capa"; }
 #endif
 };
-struct ContraCapa final : ObjectVsBroadPhaseLayerFilter { bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return a == SUELTO || b.GetValue() == SUELTO; } };
-struct ContraCuerpo final : ObjectLayerPairFilter { bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override { return a == SUELTO || b == SUELTO; } };
+struct ContraCapa final : ObjectVsBroadPhaseLayerFilter { bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return chocan(a, b.GetValue()); } };
+struct ContraCuerpo final : ObjectLayerPairFilter { bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override { return chocan(a, b); } };
 
 struct Toque { double v[10]; };
 
@@ -295,6 +298,9 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     ContraCuerpo contra_cuerpo;
     PhysicsSystem sistema;
     std::vector<BodyID> ids;
+    // Lo que mide cada trocito, en metros; 0 si no es uno.
+    std::vector<float> migas;
+    StateRecorderImpl guardado;
     std::vector<Toque> toques;
     std::vector<Pliegue> pliegues;
     std::vector<Blando> blandos;
@@ -336,8 +342,19 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
             }
         }
     }
-    void OnContactAdded(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) override { anotar(a, b, m, s); }
-    void OnContactPersisted(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) override { anotar(a, b, m, s); }
+    float miga(const Body &b) const { const size_t i = size_t(b.GetUserData()); return i < migas.size() ? migas[i] : 0.0f; }
+    void tocar(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) {
+        const float x = miga(a), y = miga(b);
+        if (x <= 0 && y <= 0) { anotar(a, b, m, s); return; }
+        // Un trocito nace apretado entre los demás: lo que está muy encimado se deja salir en vez de aventarlo.
+        const float chico = x > 0 && y > 0 ? std::min(x, y) : std::max(x, y);
+        if (!a.IsStatic() && !b.IsStatic() && m.mPenetrationDepth > 0.15f * chico) { s.mIsSensor = true; return; }
+        // El otro motor no se entera de los trocitos, así que aquí tampoco mueven a lo prestado.
+        if (a.GetObjectLayer() == PRESTADO) s.mInvMassScale1 = s.mInvInertiaScale1 = 0.0f;
+        if (b.GetObjectLayer() == PRESTADO) s.mInvMassScale2 = s.mInvInertiaScale2 = 0.0f;
+    }
+    void OnContactAdded(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) override { tocar(a, b, m, s); }
+    void OnContactPersisted(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &s) override { tocar(a, b, m, s); }
 };
 
 int vivos = 0;
@@ -431,6 +448,85 @@ SALE int32_t jf_cuerpo(void *h, const uint32_t *cuantos, uint32_t partes, const 
     if (id.IsInvalid()) return -1;
     m->ids.push_back(id);
     return int32_t(m->ids.size() - 1);
+}
+
+// Lo mueve otro motor: aquí no pesa, y solo lo empujan las telas.
+SALE void jf_prestar(void *h, int32_t i) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size()) return;
+    BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
+    b.SetObjectLayer(m->ids[i], PRESTADO);
+    b.SetGravityFactor(m->ids[i], 0.0f);
+}
+
+// Un trocito. Sus puntos van desde su centro; si no cierran, es una bola. `juntos` 0: no chocan entre ellos.
+SALE int32_t jf_miga(void *h, const double *puntos, uint32_t n, const double *estado, double kg, double mide, double roce, double rebote, uint32_t juntos) {
+    auto *m = static_cast<Mundo *>(h);
+    Array<Vec3> v;
+    for (uint32_t i = 0; i < n; i++) v.push_back(Vec3(float(puntos[i * 3]), float(puntos[i * 3 + 1]), float(puntos[i * 3 + 2])));
+    ConvexHullShapeSettings s(v, 0.0f);
+    s.mHullTolerance = std::max(1.0e-6f, float(mide) * 0.001f);
+    const auto r = s.Create();
+    ShapeRefC forma = r.HasError() ? ShapeRefC(new SphereShape(std::max(float(mide) * 0.3f, 1.0e-5f))) : ShapeRefC(r.Get());
+    const Vec3 c = forma->GetCenterOfMass();
+    if (c.Length() > 1.0e-7f) forma = OffsetCenterOfMassShapeSettings(-c, forma).Create().Get();
+    BodyCreationSettings b(forma, RVec3(estado[0], estado[1], estado[2]), giro(estado), EMotionType::Dynamic, juntos ? SUELTO : SOLO);
+    b.mLinearVelocity = Vec3(float(estado[7]), float(estado[8]), float(estado[9]));
+    b.mAngularVelocity = Vec3(float(estado[10]), float(estado[11]), float(estado[12]));
+    b.mFriction = float(roce);
+    b.mRestitution = float(rebote);
+    b.mUserData = m->ids.size();
+    b.mLinearDamping = b.mAngularDamping = 0.0f;
+    b.mMaxLinearVelocity = b.mMaxAngularVelocity = 1.0e5f;
+    // En el espacio, ir despacio no es estar quieto.
+    b.mAllowSleeping = m->sistema.GetGravity().LengthSq() > 0;
+    b.mMotionQuality = EMotionQuality::LinearCast;
+    // Gira como una bola: así, suelto, su giro no cambia y su camino se guarda en un solo tramo.
+    b.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+    b.mMassPropertiesOverride.mMass = float(kg);
+    b.mMassPropertiesOverride.mInertia = Mat44::sScale(float(kg * mide * mide * 0.1));
+    const BodyID id = m->sistema.GetBodyInterface().CreateAndAddBody(b, EActivation::Activate);
+    if (id.IsInvalid()) return -1;
+    m->migas.resize(m->ids.size() + 1, 0.0f);
+    m->migas.back() = float(mide);
+    m->ids.push_back(id);
+    return int32_t(m->ids.size() - 1);
+}
+
+SALE void jf_quitar(void *h, int32_t i) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size() || m->ids[i].IsInvalid()) return;
+    BodyInterface &b = m->sistema.GetBodyInterface();
+    b.RemoveBody(m->ids[i]);
+    b.DestroyBody(m->ids[i]);
+    m->ids[i] = BodyID();
+}
+
+// Cambia solo a qué velocidad va, sin despertar lo que ya se durmió si casi no cambia.
+SALE void jf_empujar(void *h, int32_t i, const double *v) {
+    auto *m = static_cast<Mundo *>(h);
+    if (i < 0 || size_t(i) >= m->ids.size() || m->ids[i].IsInvalid()) return;
+    BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
+    const Vec3 u(float(v[0]), float(v[1]), float(v[2]));
+    if (!b.IsActive(m->ids[i]) && u.LengthSq() < 1.0e-4f) return;
+    b.SetLinearAndAngularVelocity(m->ids[i], u, Vec3(float(v[3]), float(v[4]), float(v[5])));
+}
+
+SALE void jf_dt(void *h, double dt) { static_cast<Mundo *>(h)->dt = float(dt); }
+
+// Recuerda cómo está todo, para poder regresar si algo se rompe a medio cuadro. En medio no se pone ni se quita nada.
+SALE void jf_guardar(void *h) {
+    auto *m = static_cast<Mundo *>(h);
+    m->guardado.Clear();
+    m->sistema.SaveState(m->guardado);
+}
+SALE int32_t jf_volver(void *h) {
+    auto *m = static_cast<Mundo *>(h);
+    m->guardado.Rewind();
+    if (!m->sistema.RestoreState(m->guardado)) return 0;
+    for (auto &p : m->pliegues) p.base.clear();
+    for (auto &b : m->blandos) b.dibujo.clear(), b.toca.clear();
+    return 1;
 }
 
 // Una pieza fija con huecos: choca con cada una de sus caras.
@@ -750,6 +846,7 @@ SALE int32_t jf_paso(void *h) {
 SALE int32_t jf_estado(void *h, int32_t i, double *e) {
     auto *m = static_cast<Mundo *>(h);
     if (i < 0 || size_t(i) >= m->ids.size()) return 0;
+    if (m->ids[i].IsInvalid()) return 0;
     const BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
     const RVec3 p = b.GetCenterOfMassPosition(m->ids[i]);
     const Quat q = b.GetRotation(m->ids[i]);
@@ -763,6 +860,7 @@ SALE int32_t jf_estado(void *h, int32_t i, double *e) {
 SALE void jf_poner(void *h, int32_t i, const double *e) {
     auto *m = static_cast<Mundo *>(h);
     if (i < 0 || size_t(i) >= m->ids.size()) return;
+    if (m->ids[i].IsInvalid()) return;
     BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
     // El origen es el centro de masa: la forma ya se corrió al crearla.
     b.SetPositionRotationAndVelocity(m->ids[i], RVec3(e[0], e[1], e[2]), giro(e), Vec3(float(e[7]), float(e[8]), float(e[9])), Vec3(float(e[10]), float(e[11]), float(e[12])));
@@ -786,6 +884,7 @@ SALE int32_t jf_roces(void *h, int32_t i, double *out, uint32_t caben) {
             const Vec3 u = c.normal.NormalizedOr(Vec3::sAxisZ()), v = c.lleva / c.fuerza;
             int32_t cual = -1;
             for (size_t k = 0; k < m->ids.size(); k++) if (m->ids[k] == c.quien) cual = int32_t(k);
+            if (cual >= 0 && size_t(cual) < m->migas.size() && m->migas[cual] > 0) continue;
             const double s[11] = {double(cual), double(p.GetX()), double(p.GetY()), double(p.GetZ()), u.GetX(), u.GetY(), u.GetZ(), c.fuerza, v.GetX(), v.GetY(), v.GetZ()};
             memcpy(out + 11 * n++, s, sizeof s);
         }
