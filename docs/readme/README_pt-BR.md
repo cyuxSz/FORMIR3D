@@ -75,7 +75,7 @@ Os testes de física precisam do MuJoCo 4.2.0. Copie `mujoco.dll` do [download o
 
 ## Traduções
 
-O autor escreve em espanhol. Este texto foi **traduzido por Claude, uma IA**, e ainda não foi revisado por um falante nativo.
+O autor escreve em inglês e espanhol. Este texto foi **traduzido por Claude, uma IA**, e ainda não foi revisado por um falante nativo.
 
 Se algo soar estranho, um pull request é muito bem-vindo. [Como contribuir](../../CONTRIBUIR.md) (em espanhol).
 

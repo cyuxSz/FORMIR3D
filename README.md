@@ -75,7 +75,7 @@ The physics tests need MuJoCo 4.2.0. Copy `mujoco.dll` from its [official downlo
 
 ## Translations
 
-I write in Spanish. The English, Portuguese, Chinese and Japanese versions were **translated by Claude, an AI**, and no native speaker has checked them yet.
+I write in English and Spanish. The Portuguese, Chinese and Japanese versions were **translated by Claude, an AI**, and no native speaker has checked them yet.
 
 If you speak one of these languages and something sounds off, a pull request is very welcome. New languages are too. [How to contribute](CONTRIBUIR.md) (in Spanish).
 

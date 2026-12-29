@@ -75,7 +75,7 @@ Las pruebas de física necesitan MuJoCo 4.2.0. Copia `mujoco.dll` de su [descarg
 
 ## Traducciones
 
-Yo escribo en español. Las versiones en inglés, portugués, chino y japonés **las tradujo Claude, una IA**, y todavía no las ha revisado ningún hablante nativo.
+Yo escribo en inglés y español. Las versiones en portugués, chino y japonés **las tradujo Claude, una IA**, y todavía no las ha revisado ningún hablante nativo.
 
 Si hablas alguno de esos idiomas y algo suena raro, se agradece mucho un pull request. También si quieres agregar otro idioma. [Cómo contribuir](../../CONTRIBUIR.md).
 

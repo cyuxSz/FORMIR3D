@@ -75,7 +75,7 @@ export BLOOD_DIR=/path/to/blood
 
 ## 翻译
 
-作者使用西班牙语写作。本文由 **AI 助手 Claude 翻译**，尚未经母语者校对。
+作者使用英语和西班牙语写作。本文由 **AI 助手 Claude 翻译**，尚未经母语者校对。
 
 如果有不自然的地方，非常欢迎提交 pull request。[如何贡献](../../CONTRIBUIR.md)（西班牙语）。
 
