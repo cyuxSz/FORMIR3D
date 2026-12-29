@@ -15,7 +15,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
   suelto o de todo el contorno de una cara.
-- **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
+- **Vaciado:** pared pareja, también con entrantes, torres y agujeros, con las caras que quieras abiertas y esquinas rectas o redondas.
 - **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
 - **Bloques para imprimir:** caja con tapa y broche, torre de tornillo, hueco de USB y rejilla. Se agregan como pasos normales.
 - **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
@@ -76,6 +76,7 @@ Al arrastrar, la marca y las medidas anticipan el cambio en milímetros. El salt
 Soltar aplica el cambio y se deshace de una vez. Perder el ratón cancela el cambio. Los acabados se quedan en su sitio.
 
 Un clic junto a una arista muestra las dos caras que separa. En **Acabado**, **Biselar** y **Redondear** trabajan esa arista.
+Con **Las iguales** trabajan todas las que separan esas dos caras, como `@todas` en una orden.
 Para cambiar la lista, elige el acabado, pulsa otra arista y usa **Agregar o quitar arista**. También puedes quitar una
 desde la lista del acabado. Lejos del borde se elige la cara. Dos clics en caras o esquinas permiten medir.
 
@@ -281,8 +282,8 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 
 ## Límites
 
-- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Todas las paredes de ese borde
-  deben tener la misma inclinación.
+- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Las paredes
+  de ese borde pueden tener distinta inclinación, pero no unas subir y otras bajar.
 - Las holguras de los bloques y el hueco de USB son supuestos: haz una prueba impresa antes.
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.

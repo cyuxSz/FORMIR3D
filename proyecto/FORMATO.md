@@ -103,7 +103,7 @@ Trabajan la pieza que ya hay en ese momento. No llevan `modo` ni posición.
 |---|---|---|
 | `redondeo` | `radio` | `aristas`, `caras` o las dos |
 | `bisel` | `largo`, desde la arista sobre cada cara | `aristas`, `caras` o las dos |
-| `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado |
+| `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado. `esquinas`: `rectas` si se omite, o `redondas` |
 
 Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son `arriba`, `abajo`, `izquierda` (−X), `derecha`,
 `frente` (−Y) y `atras`. Una arista son las dos caras que separa:
@@ -125,6 +125,7 @@ distinguen las dos patas de un asa:
 En una barra el tramo es la parte recta, no la curva de la esquina. `curva` sigue valiendo si no hay duda de cuál es.
 
 Con `caras`, un bisel o un redondeo trabaja todo el contorno de esa cara, con sus rectas, curvas y esquinas, pero no sus agujeros.
+Las paredes de ese contorno pueden tener distinta inclinación, como la tapa de una caja con un lado en rampa.
 Este bisel evita que la primera capa salga más ancha al imprimir:
 
 ```json
@@ -133,14 +134,18 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 
 - Si un corte partió una cara en varias, se dice cuál con un punto sobre ella, medido desde la pieza: `base.arriba@20,0,5`. Si después
   esa cara cambia de lugar, hay que corregir el punto.
+- Para no corregirlo cada vez, `base.arriba@todas` trabaja todas las partes y `base.arriba@cerca:20,0,5`, la más cercana a ese punto,
+  aunque el punto quede fuera. Si dos quedan igual de cerca, falla. En una arista basta escribirlo en una de sus dos caras.
 - Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
 - Se trabajan aristas rectas entre caras planas y bordes curvos de una cara plana. Haz los bordes después de redondear las esquinas:
   el contorno las sigue.
 - Un arco se trabaja solo si termina en esquinas contra caras planas. Si sigue sin esquina en otra arista, como en una ranura, o
   termina en otra curva, elige todas las aristas de ese borde o, si es el de afuera, su cara en `caras`.
 - El filo que deja un bisel en la boca de un agujero se nombra con el paso del bisel: `["base.arriba", "bisel.curva"]`.
-- Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca elige otra.
-- Se vacía una pieza sin entrantes. Hazlo antes de agregar torres o agujeros.
+- Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca elige otra por su cuenta.
+- Un vaciado sirve con torres, agujeros y entrantes. Donde no caben dos paredes la pieza queda maciza, y el hueco puede salir en
+  varias partes. Con `"esquinas": "redondas"` la pared mide lo mismo alrededor de un entrante; rectas, ahí es más gruesa.
+- Si una forma no se puede vaciar limpia, la pieza se exporta maciza y se avisa. Si las redondas no salen, quedan rectas y se avisa.
 
 ## Consejos
 
@@ -167,7 +172,7 @@ formir --editar asa.formir "mover asa 1,0,0" "poner redondeo radio=3 aristas=bas
 | `pieza Nombre` | Agrega una pieza vacía. Ponle el primer cuerpo en el mismo lote |
 | `quitar Pieza` o `quitar Pieza/paso` | Borra la pieza o el paso |
 | `poner Pieza tipo nombre=… medida=valor …` | Agrega un paso con todas las medidas de su tipo. El nombre es opcional |
-| `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas |
+| `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas. En un vaciado, también `esquinas=redondas` |
 | `mover Pieza[/paso] dx,dy,dz` | Suma el desplazamiento |
 | `llevar Pieza[/paso] x,y,z` | Fija la posición. La del paso se mide desde la pieza |
 | `girar Pieza grados [eje=z] [centro=x,y,z]` | Suma un giro. Un grupo gira junto. `girar Pieza a=0,0,45` deja ese giro |
@@ -188,7 +193,7 @@ Los tipos de dos palabras pueden ir juntos entre comillas simples o separados. U
 En `poner` se aceptan los campos de las tablas de arriba, incluidos `modo=quitar`, `x=`, `y=`, `z=`, `texto='Mi caja'`,
 `tornillo=M3`, `boca=simple` y `hacia=arriba`. Separa los puntos o las caras con punto y coma, como en
 `perfil=10,0;10,3;6,12` o `caras=base.arriba;base.frente`. En un perfil, `punto` acepta `radio,altura` o `radio,0,altura`.
-Los acabados no se mueven. El vaciado solo admite caras.
+Los acabados no se mueven. El vaciado solo admite `caras` y `esquinas`.
 
 `formir archivo.formir --aristas [--pieza nombre]` imprime una línea por arista identificable con su referencia
 para `aristas=` y su largo en mm, separados por tabuladores. Si hay varias piezas y no se pidió una, primero va el
