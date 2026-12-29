@@ -52,8 +52,9 @@ static void al_enviar(void) {
 #include "materia_rapida.inc"
 #include "brillos.inc"
 #include "procesos.inc"
-#include "cielo.inc"
+#include "cine.inc"
 #include "planeta.inc"
+#include "cielo.inc"
 static const char *const caminos[] = {
 #include "escenas.inc"
 #define BREVE
@@ -159,12 +160,16 @@ static Tarjeta *abrir(void) {
 // Deja del texto lo que le toca al programa: ver `modo.inc`.
 static size_t elegir_modo(char *s, size_t n) {
     bool completo = strstr(s, "const COMPLETO") != NULL, va = true;
+    bool amplio = strstr(s, "const AMPLIO") != NULL, usar = true;
     size_t j = 0;
     for (size_t i = 0; i < n;) {
         if (!strncmp(s + i, "@si ", 4)) { va = completo; i += 4; }
         else if (!strncmp(s + i, "@no ", 4)) { va = !completo; i += 4; }
+        else if (!strncmp(s + i, "@amplio ", 8)) { usar = amplio; i += 8; }
+        else if (!strncmp(s + i, "@normal ", 8)) { usar = !amplio; i += 8; }
+        else if (!strncmp(s + i, "@finA", 5)) { usar = true; i += 5; }
         else if (!strncmp(s + i, "@fin", 4)) { va = true; i += 4; }
-        else { if (va) s[j++] = s[i]; i++; }
+        else { if (va && usar) s[j++] = s[i]; i++; }
     }
     s[j] = 0;
     return j;

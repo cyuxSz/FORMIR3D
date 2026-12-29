@@ -176,10 +176,57 @@ priv fn rotular(mut r: corto.Rotulo, n: str, valor: str, cps: u64) fails { Sinta
     } else { fail Sintaxis { por: "un texto o dibujo no lleva «$n»" } }
 }
 
+/// `planeta PLANO PIEZA campo=valor` y `cielo PLANO campo=valor`. `usa=NOMBRE` toma un guardado y `original` quita el cambio.
+priv fn ajustar(mut c: corto.Corto, v: Vec<str>, cielo: bool) fails { Sintaxis, corto.Falla } {
+    let n: u64 = if cielo { 2 } else { 3 }
+    if v.len() <= n || (!cielo && v[2].contains("=")) { fail Sintaxis { por: if cielo { "escribe cielo PLANO campo=valor, o cielo PLANO original" } else { "escribe planeta PLANO PIEZA campo=valor, o planeta PLANO PIEZA original" } } }
+    let id = plano_de(c, v[1])?
+    let pieza = if cielo { "" } else { v[2].clone() }
+    if v.len() == n + 1 && v[n] == "original" { c.ajustar(id, pieza, [], true)?; return }
+    let van: Vec<corto.AjusteVisual> = []
+    // Otra familia u otro tipo empieza de cero: lo que se ajustó era del anterior.
+    let todo = false
+    for (campo, valor) in campos(v, n)? {
+        if campo == "usa" {
+            let g = c.guardado(valor)?
+            if g.cielo != cielo { fail corto.Falla { por: "«$valor» es ${if g.cielo { "un cielo" } else { "un planeta" }}" } }
+            van = g.ajustes.clone()
+            todo = true
+            continue
+        }
+        if campo == "familia" || campo == "tipo" { todo = true }
+        let k: u64 = 0
+        while k < van.len() && van[k].campo != campo { k += 1 }
+        let x = corto.AjusteVisual { campo: campo.clone(), valor: valor.clone() }
+        if k < van.len() { van[k] = move x } else { van.push(move x) }
+    }
+    c.ajustar(id, pieza, move van, todo)?
+}
+
 priv fn aplicar_corto(mut c: corto.Corto, base: str, texto: str) needs { std.sys.Fs } fails { Sintaxis, corto.Falla } {
     let v = palabras(texto)?
     let op = v[0]
     let cps = c.cuadros_por_segundo
+    if op == "planeta" || op == "cielo" { ajustar(mut c, v, op == "cielo")?; return }
+    if op == "guardar" && (v.len() == 3 || v.len() == 4) {
+        let pieza = if v.len() == 4 { v[3].clone() } else { "" }
+        let ajustes = c.cambiado(plano_de(c, v[2])?, pieza)?
+        if ajustes.len() == 0 { fail corto.Falla { por: "ese plano no cambia ${if pieza.len() > 0 { "«$pieza»" } else { "su cielo" }}: no hay qué guardar" } }
+        c.guardar_ajustes(corto.Guardado { nombre: v[1].clone(), cielo: pieza.len() == 0, ajustes })?
+        return
+    }
+    if op == "traer" && v.len() == 3 {
+        if !corto.ruta_sirve(v[2]) { fail Sintaxis { por: "«${v[2]}» debe estar dentro de la carpeta del corto" } }
+        let otro = try {
+            if std.sys.Fs.stat("$base${v[2]}")?.len > corto.TOPE { fail corto.Falla { por: "${v[2]}: es demasiado grande para ser un corto" } }
+            corto.leer(std.sys.Fs.read("$base${v[2]}")?)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail corto.Falla { por: "${v[2]}: ${proyecto.reason(kind)}" },
+            corto.Falla { por } => fail corto.Falla { por: "${v[2]}: $por" },
+        }
+        c.guardar_ajustes(otro.guardado(v[1])?)?
+        return
+    }
     if op == "plano" { poner_plano(mut c, base, v)?; return }
     if op == "corto" {
         for (n, valor) in campos(v, 1)? {
@@ -270,6 +317,11 @@ priv fn mostrar(c: corto.Corto, base: str) -> str needs { std.sys.Fs } {
         for k in p.capas {
             let que = if k.rotulo is .Some(r) { if k.tipo == "texto" { "«${std.text.replace(r.texto, "\n", " / ")}»" } else { "de ${r.trazos.len()} líneas" } } else { k.archivo.clone() }
             out.push("   #${k.id} ${k.tipo} $que${if k.toma.len > 0 { " ${k.toma}" } else { "" }}${if k.visible { "" } else { " · oculta" }}${if k.opacidad < 1.0 { " · opacidad ${fmt(k.opacidad)}" } else { "" }}\n")
+            for x in k.cambios {
+                out.push(if x.pieza.len > 0 { "      planeta ${x.pieza}:" } else { "      cielo:" })
+                for a in x.ajustes { out.push(" ${a.campo}=${a.valor}") }
+                out.push("\n")
+            }
             if k.tipo != "toma" { continue }
             let todas = try { tomas_de("$base${k.archivo}")? } catch { f => { out.push("   Aviso: ${f.por}\n"); continue } }
             let .Some(j) = escena.cual(todas, k.toma_id, k.toma) else { out.push("   Aviso: ${k.archivo} ya no tiene la toma «${k.toma}»\n"); continue }
@@ -281,6 +333,11 @@ priv fn mostrar(c: corto.Corto, base: str) -> str needs { std.sys.Fs } {
         let (en, _) = c.suena(s)
         let cuando = c.segundos(en) + s.afina().to_f64() / 48000.0
         out.push("#${s.id} sonido ${if s.hecho.len() > 0 { s.hecho.clone() } else { s.archivo.clone() }} · desde ${std.text.fmt_f64_fixed(cuando, if s.afina() > 0 { 3 } else { 2 })} s${if s.pista.len() > 0 { " · ${s.pista}" } else { "" }}${if s.oye.len() > 0 { " · por ${s.oye}" } else { "" }}${if s.callado() { " · callado" } else { "" }}${if s.fijo() { " · a mano" } else { "" }}\n")
+    }
+    for g in c.guardados {
+        out.push("${if g.cielo { "cielo" } else { "planeta" }} guardado ${g.nombre}:")
+        for a in g.ajustes { out.push(" ${a.campo}=${a.valor}") }
+        out.push("\n")
     }
     out
 }

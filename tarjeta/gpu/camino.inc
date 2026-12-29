@@ -262,10 +262,36 @@ fn abierta(r: f32, v: vec3f, x: f32, y: f32) -> f32 {
 @fin
 
 @si
+// El cielo lejano. Con `aj.nebulosa` negativa, ahí empieza en `pintadas`: el gas y luego sus `n0` objetos. `marcos[0].n0` es el segundo.
+fn firmamento(d: vec3f) -> vec3f {
+  let en = u32(-aj.nebulosa) - 1u; let c = pintadas[en]; let t = bitcast<f32>(marcos[0].n0) * c.metal;
+  var luz = vec3f(0.0); var pasa = 1.0; var e = d;
+  for (var vuelta = 0u; vuelta < c.m.n0; vuelta++) {
+    let x = pintadas[en + 1u + vuelta].m;
+    let a = Lejano(x.u, x.v, x.w, x.otro, x.clase, x.semilla, x.escala, x.relieve, x.desgaste, x.polvo, pintadas[en + 1u + vuelta].metal);
+    let y = lejano_en(e, a, aj.punto, t);
+    luz += y.luz * pasa; pasa *= y.pasa; e = y.sigue;
+  }
+  if (c.m.clase != 0u) {
+    let y = cosmos_en(e, Boveda(c.m.u, c.m.v, c.m.w, c.m.otro, c.m.clase, c.m.semilla, c.m.escala, c.m.relieve, c.m.desgaste, c.m.polvo, t), aj.punto);
+    luz += y.xyz * pasa; pasa *= y.w;
+  }
+  if (c.aspereza > 0.0) { luz += chispas_en(e, c.aspereza, c.luz.x, vec4f(c.color, c.luz.z), c.m.semilla, aj.punto) * (c.luz.y * pasa); }
+  if (aj.estrellas > 0.0) { luz += estrellas(e, aj.punto) * (aj.estrellas * pasa); }
+  return luz;
+}
+// Un mundo son tres registros de `pintadas`; los llena `orbe_plano` en `pantalla/tarjeta.blood`.
+fn orbe_en(i: u32, segundo: f32) -> Orbe {
+  let a = pintadas[i]; let b = pintadas[i + 1u]; let c = pintadas[i + 2u].m;
+  return Orbe(a.m.u, a.m.v, a.m.w, a.m.otro, a.color, a.luz, b.m.u, b.m.v, a.m.clase, a.m.semilla,
+    a.m.escala, a.m.relieve, a.m.desgaste, a.m.polvo, a.metal, a.aspereza, b.m.escala, b.m.relieve,
+    b.m.desgaste, b.m.polvo, b.metal, b.aspereza, c.u.x, c.u.y, c.u.z, c.v.x, segundo * c.escala, b.m.w, c.v.y, c.v.z);
+}
 fn fondo_de_camara(d: vec3f) -> vec3f {
   var c = fondo(d);
+  if (aj.nebulosa < 0.0) { return c + firmamento(d); }
   if (aj.nebulosa > 0.0) { c += nebulosa(d) * aj.nebulosa; }
-  if (aj.estrellas > 0.0) { c += estrellas(d) * aj.estrellas; }
+  if (aj.estrellas > 0.0) { c += estrellas(d, aj.punto) * aj.estrellas; }
   return c;
 }
 @fin
@@ -277,17 +303,26 @@ fn vuelve(m: Marco, v: vec3f) -> vec3f { return vec3f(dot(v, m.x), dot(v, m.y), 
 fn astro_de(m: Marco, desde_centro: vec3f, n: vec3f, d: vec3f, lejos: f32) -> Astro {
   var sol = vec3f(0.0);
   for (var i = 0u; i < aj.luces; i++) { if (lamparas[i].sol != 0u) { sol = normalize(vuelve(m, lamparas[i].hacia)); break; } }
-  return Astro(sol, lejos * aj.punto / (max(0.05, abs(dot(n, d))) * max(0.000001, length(desde_centro))));
+  let frente = -dot(n, d);
+  return Astro(sol, lejos * aj.punto / (max(0.05, abs(frente)) * max(0.000001, length(desde_centro))), frente);
 }
-// El aire de los planetas que cruza la mirada. Cada uno va al final de `marcos`: `o` es su centro, `x` su radio y su grueso y `n0` su pieza.
+// El aire de los planetas que cruza la mirada. Cada uno va al final de `marcos`: `o` es su centro, `x` su radio y su grueso, `y` su color, `centro`
+// lo que cambia de noche, `z` su eje, `n0` su pieza y `n1` dónde está su mundo.
 fn aire(o: vec3f, d: vec3f, t: f32) -> vec3f {
   var luz = vec3f(0.0);
-  if (aj.luces == 0u) { return luz; }
   for (var i = 0u; i < aj.aires; i++) {
     let a = marcos[aj.primer_aire + i]; let radio = a.x.x; let grueso = a.x.y;
     let hasta = a.o - o; let va = dot(hasta, d);
     if (va <= 0.0 || t < va - radio * 1.05) { continue; }
     let pasa = d * va - hasta; let alto = length(pasa) - radio;
+    if (a.n1 != 0u && alto > 0.0) {
+      let w = pintadas[a.n1].m;
+      if (w.clase == 2u) {
+        let suyo = marcos[a.n0]; let instante = bitcast<f32>(suyo.n4) * pintadas[a.n1 + 2u].m.escala;
+        luz += corona_de(normalize(vuelve(suyo, pasa)), alto / radio, w.u, w.semilla, instante, va * aj.punto / radio);
+      }
+    }
+    if (grueso <= 0.0 || aj.luces == 0u) { continue; }
     var espesor = 0.0; var donde = vec3f(0.0);
     if (alto > 0.0 || t > va) { espesor = exp(-max(alto, 0.0) / grueso); donde = normalize(pasa); }
     else {
@@ -299,9 +334,24 @@ fn aire(o: vec3f, d: vec3f, t: f32) -> vec3f {
     let x = desde_luz(lamparas[0], a.o + donde * radio, vec2f(0.0, 0.0));
     let sol = dot(donde, x.mira);
     let tarde = escalar(0.25, -0.1, sol);
-    luz += vec3f(0.16 + 0.35 * tarde, 0.4 + 0.05 * tarde, 1.0 - 0.45 * tarde) * x.tono * (espesor * escalar(-0.22, 0.5, sol) * 0.42);
+    var color = vec3f(0.16 + 0.35 * tarde, 0.4 + 0.05 * tarde, 1.0 - 0.45 * tarde);
+    if (a.n1 != 0u) { color = a.y + a.centro * tarde; }
+    luz += color * x.tono * (espesor * escalar(-0.22, 0.5, sol) * 0.42);
   }
   return luz;
+}
+// Los anillos que cruza la mirada antes de llegar a `t`: la luz que mandan en `xyz` y cuánto dejan pasar en `w`.
+fn anillos(o: vec3f, d: vec3f, t: f32) -> vec4f {
+  var luz = vec3f(0.0); var pasa = 1.0;
+  if (aj.luces == 0u) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  for (var i = 0u; i < aj.aires; i++) {
+    let a = marcos[aj.primer_aire + i]; if (a.n1 == 0u) { continue; }
+    let w = pintadas[a.n1].m; let anillo = pintadas[a.n1 + 1u].m.w; if (anillo.z <= 0.0) { continue; }
+    let x = desde_luz(lamparas[0], a.o, vec2f(0.0, 0.0));
+    let y = anillo_visto(o, d, t, a.o, a.z, a.x.x, anillo, w.w, w.semilla, x.mira, x.tono, aj.punto);
+    luz = luz * (1.0 - y.w) + y.xyz; pasa *= 1.0 - y.w;
+  }
+  return vec4f(luz.x, luz.y, luz.z, pasa);
 }
 @fin
 fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool @si , h: vec2u, dado: u32 @fin ) -> Choque {
@@ -318,18 +368,33 @@ fn chocar(k: u32, o: vec3f, d: vec3f, lejos: f32, veta: bool, relieve: bool @si 
 )
 #if ESCENA < 3
 TEXTO(
+  @amplio
+  var pinta = pintadas[f.x];
+  base_sal = vec2u(pinta.m.semilla, 0u);
+  if (pinta.m.clase == 14u) { base_sal.y = pintadas[pinta.m.n1].m.n1; }
+  if ((pinta.m.clase & 0x80000000u) != 0u) {
+    pinta.m.clase &= 0x7fffffffu;
+    base_sal.y = pinta.m.n1;
+    pinta.m.n1 = (aj.sin_mezcla >> 3u) & 7u;
+  }
+  @normal
   let pinta = pintadas[f.x];
+  @finA
   let base = Toca(pinta.color, pinta.metal, pinta.aspereza, 0.0);
   var t = base;
   @si
   // `gana` es la aspereza que suma el relieve lejano; lo que varía la pendiente va en `varia` sobre `eu` y `ev`.
   var gana = 0.0; var varia = vec3f(0.0); var eu = cara; var ev = cara;
-  if ((pinta.m.clase == 6u || pinta.m.clase == 15u) && veta) {
+  var luz_propia = pinta.luz;
+  if ((pinta.m.clase == 6u || pinta.m.clase == 15u || pinta.m.clase == 16u) && veta) {
     let marco = marcos[f.y];
     let q = vuelve(marco, p - marco.o) - marco.centro; let local = vuelve(marco, n); let e = ejes(local);
     let paso = select(0.0, max(lejos * aj.punto * 0.8, 0.015), relieve && pinta.m.relieve > 0.0);
-    let g = globo(pinta.m, base, q, e.a, e.b, paso, astro_de(marco, q, n, d, lejos));
+    var orbe: Orbe; var radio = 1.0;
+    if (pinta.m.clase == 16u) { orbe = orbe_en(pinta.m.n1, bitcast<f32>(marco.n4)); radio = bitcast<f32>(marco.n1); }
+    let g = globo(pinta.m, orbe, base, q, radio, e.a, e.b, paso, astro_de(marco, q, n, d, lejos));
     t = g.t;
+    if (pinta.m.clase == 16u) { luz_propia += g.luz * pinta.m.desgaste; }
     if (paso > 0.0) { n = gira(marco, normalize(local - e.a * clamp((g.hu - t.alto) / paso, -1.5, 1.5) - e.b * clamp((g.hv - t.alto) / paso, -1.5, 1.5))); }
   } else
   @fin
@@ -473,7 +538,11 @@ TEXTO(
 )
 #if ESCENA < 3
 TEXTO(
-  return Choque(p, cara, n, t, pinta.luz @si , pinta.m.clase, f.y, gana, varia, eu, ev @fin );
+  @amplio
+  // El cielo y la niebla usan sus propias sales.
+  base_sal = vec2u(0u);
+  @finA
+  return Choque(p, cara, n, t, @si luz_propia, pinta.m.clase, f.y, gana, varia, eu, ev @no pinta.luz @fin );
 )
 #else
 TEXTO(
@@ -569,14 +638,22 @@ TEXTO(
 )
 #else
 TEXTO(
+@amplio
+// Se prueban los cruces al conocer el siguiente choque.
+struct Reflejo { tono: vec3f, seguido: f32, sigue: f32, mate: bool }
+@normal
 var<private> pruebas: array<Prueba, 8>;
 var<private> cruzadas: array<Prueba, 8>;
+@finA
 )
 #endif
 TEXTO(
 fn topar(c: vec3f) -> vec3f { let m = max(c.x, max(c.y, c.z)); if (m > aj.tope) { return c * (aj.tope / m); } return c; }
 fn aporta(c: vec3f, b: u32) -> vec3f { if (b == 0u) { return c; } return topar(c); }
 fn par_azul(punto: vec2u, muestra: u32, cual: u32, tabla_par: vec2u) -> vec2f {
+  @amplio
+  if (suelto) { return par(punto, muestra, cual); }
+  @finA
   var m = muestra;
   if (cual < 8u) {
     let w = select(tabla_par.y, tabla_par.x, cual < 4u);
@@ -597,7 +674,12 @@ TEXTO(
 )
 #else
 TEXTO(
-  var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true; var cuantas_cruza = 0u;
+  var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true;
+  @amplio
+  var reflejo = Reflejo(vec3f(0.0), 0.0, 1.0, false);
+  @normal
+  var cuantas_cruza = 0u;
+  @finA
 )
 #endif
 TEXTO(
@@ -632,7 +714,13 @@ TEXTO(
 #endif
 TEXTO(
     @si
-    if (b == 0u && aj.aires > 0u) { luz += aire(o, d, lejos); }
+    if (b == 0u && aj.aires > 0u) {
+      var cielo = aire(o, d, lejos);
+      if (marcos[aj.primer_aire].x.z > 0.0) {
+        let x = anillos(o, d, lejos); cielo = cielo * x.w + x.xyz; paso *= x.w;
+      }
+      luz += cielo;
+    }
     @fin
     var es_foco = false;
 )
@@ -661,6 +749,20 @@ TEXTO(
 )
 #else
 TEXTO(
+    @amplio
+    if (reflejo.seguido > 0.0) {
+      for (var i = 0u; i < n; i++) {
+        let l = lamparas[i]; let hasta = cruza(l, o, d);
+        if (hasta < 0.0 || (hay && lejos <= hasta - margen(o))) { continue; }
+        let centro = length(l.lugar - o);
+        let tono = reflejo.tono * manda_luz(l, d, centro, ancho_luz(l, centro)) * peso_lampara(l, o, reflejo.seguido, reflejo.mate, true);
+        if (brillo(tono) > 0.0) {
+          luz += aporta(tono / reflejo.sigue, b - 1u);
+          if (lejos - hasta < l.radio * 2.0) { es_foco = true; }
+        }
+      }
+    }
+    @normal
     for (var i = 0u; i < cuantas_cruza; i++) {
       let x = cruzadas[i];
       if (hay && lejos <= x.hasta - margen(o)) { continue; }
@@ -668,6 +770,7 @@ TEXTO(
       if (lejos - x.hasta < x.peso) { es_foco = true; }
     }
     cuantas_cruza = 0u;
+    @finA
 )
 #endif
 TEXTO(
@@ -696,6 +799,10 @@ TEXTO(
       if (b == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
       if (b == 1u && sigue_reflejo) { s.reflejada = triangulos[golpe.k].y + 1u; s.objeto = c.p; }
     }
+    @si
+    // En un mundo la lava empieza de a poco: un salto en este color dejaría una raya al limpiar el grano.
+    if (b == 0u && c.clase == 16u) { s.color = min(sup.difusa + f0 + c.luz, vec3f(1.0)); }
+    @fin
     var p = c.p; let toca_par = 4u + b * 5u;
     let otras = par_azul(h, k, toca_par + 1u, azul_par); let decide = par_azul(h, k, toca_par + 3u, azul_par);
     @si
@@ -742,9 +849,9 @@ TEXTO(
     let parte = select(clamp(brillo(borde) / (brillo(borde) + mate), piso, 0.9), 1.0, mate <= 0.0001);
     @si
     var con_aire = false; var alza = vec3f(0.0);
-    for (var i = 0u; i < aj.aires; i++) { let a = marcos[aj.primer_aire + i]; if (a.n0 == c.pieza) { con_aire = true; alza = normalize(p - a.o); break; } }
+    for (var i = 0u; i < aj.aires; i++) { let a = marcos[aj.primer_aire + i]; if (a.n0 == c.pieza && a.x.y > 0.0) { con_aire = true; alza = normalize(p - a.o); break; } }
     // En el espacio algo chico no le hace sombra a un planeta lejano.
-    let lejano = aj.nitido != 0u && (c.clase == 6u || c.clase == 15u);
+    let lejano = aj.nitido != 0u && (c.clase == 6u || c.clase == 15u || c.clase == 16u);
     @fin
     let mezcla = b < aj.rebotes && (aj.sin_mezcla & 1u) == 0u @si && !con_aire && !lejano @fin;
     let directo_mate = b == 0u && parte < 0.5;
@@ -779,7 +886,18 @@ TEXTO(
 #else
 TEXTO(
     var total = 0.0;
+    @amplio
+    // La segunda vuelta elige con el mismo número y en el mismo orden.
+    var cae = 0.0; var elegida = Prueba(vec3f(0.0), 0.0, vec3f(0.0), 0.0); var cual = n;
+    for (var vuelta = 0u; vuelta < 2u; vuelta++) {
+      if (vuelta == 1u) {
+        if (!(total > 0.0)) { break; }
+        cae = decide.x * total;
+      }
+      for (var i = select(0u, primera_otra, vuelta == 1u); i < n; i++) {
+    @normal
     for (var i = 0u; i < n; i++) {
+    @finA
       var azar = otras;
       if (b == 0u && i == 0u) { azar = par_azul(h, k, toca_par, azul_par); }
 )
@@ -795,12 +913,28 @@ TEXTO(
       @no
       let x = desde_luz(lamparas[i], p, azar);
       @fin
-      pruebas[i].peso = 0.0;
+      @amplio @normal pruebas[i].peso = 0.0; @finA
       if (dot(c.n, x.mira) <= 0.0 || dot(c.cara, x.mira) <= 0.0 || brillo(x.tono) <= 0.0) { continue; }
       let sale = @si manda_piel(piel, sup, x.mira, parte) @no manda(sup, x.mira, parte) @fin;
       var llega = paso * (sale.mate + sale.reflejo) * x.tono;
       if (mezcla) { llega *= peso_lampara(lamparas[i], p, sale.seguido, directo_mate, false); }
       let peso = brillo(llega);
+      @amplio
+        if (i < primera_otra) {
+          if (peso > 0.0 && ((lejano && lamparas[i].sol != 0u) || libre(p, x.mira, x.largo))) { luz += llega; }
+        } else if (vuelta == 0u) { total += peso; }
+        else if (peso > 0.0) {
+          elegida = Prueba(x.mira, x.largo, llega, peso); cual = i; cae -= peso;
+          if (cae <= 0.0) { break; }
+        }
+      }
+    }
+    if (cual < n) {
+      if ((lejano && lamparas[cual].sol != 0u) || libre(p, elegida.mira, elegida.hasta)) {
+        luz += aporta(elegida.tono * (total / elegida.peso), b);
+      }
+    }
+    @normal
       pruebas[i] = Prueba(x.mira, x.largo, llega, peso);
       if (i >= primera_otra) { total += peso; }
     }
@@ -812,6 +946,7 @@ TEXTO(
       for (var i = primera_otra; i < n; i++) { let peso = pruebas[i].peso; if (peso > 0.0) { cual = i; cae -= peso; if (cae <= 0.0) { break; } } }
       if (cual < n) { let x = pruebas[cual]; if ( @si (lejano && lamparas[cual].sol != 0u) || @fin libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
     }
+    @finA
 )
 #endif
 TEXTO(
@@ -851,6 +986,9 @@ TEXTO(
 )
 #else
 TEXTO(
+    @amplio
+    reflejo = Reflejo(paso * (sale.mate + sale.reflejo), select(0.0, sale.seguido, mezcla), 1.0, directo_mate);
+    @normal
     if (mezcla) {
       for (var i = 0u; i < n; i++) {
 )
@@ -867,6 +1005,7 @@ TEXTO(
         if (brillo(tono) > 0.0) { cruzadas[cuantas_cruza] = Prueba(rumbo, hasta, tono, l.radio * 2.0); cuantas_cruza++; }
       }
     }
+    @finA
 )
 #endif
 TEXTO(
@@ -896,7 +1035,11 @@ TEXTO(
 )
 #else
 TEXTO(
+      @amplio
+      reflejo.sigue = sigue;
+      @normal
       for (var i = 0u; i < cuantas_cruza; i++) { cruzadas[i].tono /= sigue; }
+      @finA
 )
 #endif
 TEXTO(
@@ -912,6 +1055,10 @@ fn borde_de(x: f32) -> f32 { return select(1.0 - sqrt(max(2.0 - 2.0 * x, 0.0)), 
 fn exponer(@builtin(global_invocation_id) id: vec3u) {
   let x = id.x; let fila = id.y + aj.fila;
   if (x >= aj.ancho || fila >= aj.alto || id.y >= aj.filas) { return; }
+  @amplio
+  suelto = (aj.sin_mezcla & 64u) != 0u;
+  base_sal = vec2u(0u);
+  @finA
   let lugar = fila * aj.ancho + x;
 )
 #ifdef CONTAR

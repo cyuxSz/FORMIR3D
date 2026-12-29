@@ -28,6 +28,11 @@ lista y `--volver N` regresa a una.
 - **Tiempos.** Van en cuadros enteros. `entra` es el primer cuadro del material que se ve y `sale` el primero que ya no.
 - **Capas.** De abajo hacia arriba: una toma de un proyecto, una imagen quieta o una carpeta de dibujos `cuadro-0000.png`. Un
   corto de puros dibujos no necesita ninguna pieza. Si el material se acaba, se queda su último cuadro.
+- **Cambios.** Una toma puede llevar otro planeta u otro cielo solo en ese plano, sin tocar el proyecto:
+  `formir corto mi.corto "planeta cerca Mundo familia=desierto semilla=4" "cielo cerca tipo=nebulosa semilla=2"`. Lo que escribas se suma a
+  lo que había; otra familia u otro tipo empieza de cero, y `original` lo quita.
+- **Guardados.** `guardar Rojizo cerca Mundo` le pone nombre a ese planeta (sin pieza, a ese cielo). `usa=Rojizo` lo pone en otro plano y
+  `traer Rojizo otro.corto` lo copia de otro corto.
 - **Transiciones.** `corte`, `fundido`, `negro` o `sigue`, al principio del plano. No cambian lo que dura el corto: en un fundido el
   plano anterior sigue corriendo por detrás. Con `sigue` no se ve el corte: la cámara entra en el lugar, la dirección y la velocidad
   que llevaba la anterior, y en esos cuadros llega a la suya. Los dos planos necesitan una toma.

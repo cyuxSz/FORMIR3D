@@ -110,9 +110,10 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   la calidad y `--cuadro N` saca uno solo.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
   color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe, lo hace el procesador y el mensaje final
-  dice por qué. `--revisar` lo avisa antes de filmar, con todas las causas y sus piezas: «La toma espacio irá al procesador: semilla muy grande en
-  Asteroide A, capas». Es un aviso, no una falla. La lista está en `escena/tarjeta.blood`; un material, un ambiente o un efecto
-  nuevo empieza fuera de ella y no se da por terminado hasta que entra.
+  dice por qué. `--revisar` lo avisa antes de filmar, con todas las causas y sus piezas: «La toma espacio irá al procesador: polvo de planeta en
+  Marte, volúmenes de humo». Es un aviso, no una falla. La lista está en `escena/tarjeta.blood`; un material, un ambiente o un efecto
+  nuevo empieza fuera de ella y no se da por terminado hasta que entra. La tarjeta admite las 32 lámparas de una toma,
+  las semillas largas y `--sin reparto`. Las estrellas y la nebulosa mantienen el reparto de rayos entre cuadros.
 - En una toma o un corto, `--tarjeta` con `limpiar` positivo y al menos dos muestras activa la limpieza en la tarjeta.
   Con capas, el procesador traza las muestras y planifica las franjas. La tarjeta limpia con hasta dos cuadros a cada
   lado de la misma toma. Cada cuadro trazado se guarda en la tarjeta mientras otro lo use, así que en orden se traza una sola vez;
@@ -150,7 +151,7 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 
 - Son triángulos como los demás: tapan, dan sombra, se reflejan y se enfocan. Salen igual en el procesador y en la tarjeta.
 - Con `obturador`, cada una se estira por donde pasa mientras la cámara está abierta y se adelgaza para no dar más luz.
-- Las que brillan alumbran con una lámpara por grupo, en el centro de su luz; `alumbra` la gradúa y 0 la quita. Caben 8 lámparas por toma.
+- Las que brillan alumbran con una lámpara por grupo, en el centro de su luz; `alumbra` la gradúa y 0 la quita. Las partículas añaden luces hasta completar ocho entre las suyas y las de la toma.
 - `"pieza": "Tornillo"` reparte copias de esa pieza en vez de granos.
 - Cada cuadro sale de la semilla y del segundo, no del cuadro anterior.
 - `"activo": false` apaga un grupo, `--sin particulas` todos y `--solo particulas` los deja solos sobre negro.
@@ -223,8 +224,33 @@ otros archivos.
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
 
-**Planeta de cine.** Un material `planeta` con `"cine": true` lleva costas, mar que refleja el sol, ciclones y la sombra de sus nubes, con el
-detalle que cabe en la imagen: ni parpadea de lejos ni se queda corto de cerca. `--sin planeta` vuelve al de antes.
+**Mundos.** Un material `planeta` con `mundo` genera un planeta entero: la familia dice cómo es, la `semilla` elige uno distinto cada vez y lo
+que escribas manda. `"cine": true` conserva el dibujo anterior cuando falta `mundo`. `--sin planeta` vuelve al planeta sencillo.
+
+```json
+"materiales": { "Lejano": { "tipo": "planeta", "relieve": 1, "mundo": { "familia": "anillado", "semilla": 7, "anillo": 0.8, "nube": "#f2e3c4" } } }
+```
+
+- Familias: `tierra`, `oceano`, `desierto`, `helado`, `volcanico`, `lunar`, `agrietado`, `azufre`, `exotico`, `gaseoso`, `anillado`,
+  `gigante_helado`, `nublado`, `asteroide`, `estrella` y `gaseoso_vivo`.
+- Perillas: `agua`, `montes`, `crateres`, `grietas`, `hielo`, `vida`, `nubes`, `tormentas`, `turbulencia`, `bandas`, `mancha`, `calina`,
+  `lava`, `volcanes`, `ciudades`, `aurora`, `anillo`, `forma`, `largo` y `aire`. Sin escribirlas, o con -1, toca lo de la familia.
+- Colores: `mar`, `costa`, `verde`, `seco`, `roca`, `nieve`, `nube`, `brasa` y `color_aire`.
+- Las nubes y las tormentas avanzan solas; `ritmo` las acelera y 0 las detiene.
+- Un `gaseoso_vivo` es un gas rizado que se enciende: `vida` dice cuánto se riza, `lava` la luz que sube de adentro (color `brasa`) y
+  `volcanes` sus relámpagos.
+- Un `asteroide` deja de ser bola: su forma sale de la semilla.
+
+**Cielo lejano.** `entorno.cosmos` pone una `nebulosa`, un `velo`, la `via_lactea`, una `burbuja`, unas `alas`, una `mano`, una `bruma` que
+llena todo de color, o solo `estrellas`. `entorno.objetos` lleva hasta seis entre `galaxia`, `galaxia_barrada`, `agujero_negro` y `cometa`. También salen de una semilla. `hacia` dice dónde queda su
+centro en el cielo; sin él, lo elige la semilla. Se quitan con `--sin cosmos` y `--sin objetos`.
+
+Cada cielo elige sus estrellas: `chispas` (cuántas, de 0 a 1), `brillo`, `picos` (lo largo de las puntas) y `tinte` (un solo color).
+El agujero negro dobla cada mirada con la gravedad de uno sin giro: el arco, el anillo de luz y el lado más brillante salen de esa cuenta.
+
+```json
+"entorno": { "estrellas": 1, "cosmos": { "tipo": "nebulosa", "semilla": 3 }, "objetos": [ { "tipo": "galaxia", "hacia": [0, 1, 0.2], "tamano": 0.3 } ] }
+```
 
 ```json
 "materiales": { "Mesa": { "tipo": "madera", "escala": 60, "otro": "#c79a6b", "desgaste": 0.6, "polvo": 0.2, "relieve": 1, "semilla": 3 } }

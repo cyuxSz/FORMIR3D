@@ -14,8 +14,8 @@ fn mezclar(a: Toca, color: vec3f, metal: f32, aspereza: f32, peso: f32) -> Toca 
   return limitar(Toca(mix(a.color, color, t), mix(a.metal, metal, t), mix(a.aspereza, aspereza, t), 0.0));
 }
 fn indice(x: f32) -> vec2u { return vec2u(u32(clamp(floor(x), -8388608.0, 8388607.0) + 8388608.0) + 991611392u, 0u); }
-fn suerte(p: vec3f, s: u32) -> f32 {
-  let a = por64(indice(p.x), vec2u(0x6659fd93u, 0xd6e8feb8u)) ^ vec2u(s, 0u);
+fn suerte_proceso(p: vec3f, s: u32) -> f32 {
+  let a = por64(indice(p.x), vec2u(0x6659fd93u, 0xd6e8feb8u)) ^ vec2u(s, @amplio base_sal.y @normal 0u @finA );
   let b = por64(indice(p.y), vec2u(0x78bd642fu, 0xa0761d64u)) ^ corre(a, 29u) ^ a;
   let c = por64(indice(p.z) ^ b, vec2u(0xa0b428dbu, 0xe7037ed1u));
   return fraccion(por64(c ^ vec2u(c.y, 0u), vec2u(0x6659fd93u, 0xd6e8feb8u)));
@@ -26,15 +26,15 @@ fn campo(q: vec3f, s: u32) -> f32 {
   for (var i = 0u; i < 8u; i++) {
     let lado = vec3f(f32(i % 2u), f32((i / 2u) % 2u), f32(i / 4u));
     let peso = mix(1.0 - t, t, lado);
-    r += peso.x * peso.y * peso.z * suerte(c + lado, s);
+    r += peso.x * peso.y * peso.z * suerte_proceso(c + lado, s);
   }
   return r;
 }
 // Una marca por celda, con extremos dentro de ella.
 fn marca(q: vec3f, s: u32, huella: bool) -> f32 {
-  let k = suerte(q, s); let f = q - floor(q);
-  let x = f.x - 0.5 - (0.31 - 0.30 * k) * (2.0 * suerte(q, s ^ 57u) - 1.0);
-  let y = f.y - 0.25 - 0.5 * suerte(q, s ^ 31u);
+  let k = suerte_proceso(q, s); let f = q - floor(q);
+  let x = f.x - 0.5 - (0.31 - 0.30 * k) * (2.0 * suerte_proceso(q, s ^ 57u) - 1.0);
+  let y = f.y - 0.25 - 0.5 * suerte_proceso(q, s ^ 31u);
   let z = f.z - 0.5;
   let u = x / (0.18 + 0.30 * k); let v = (y + (k - 0.5) * x * 0.32) / 0.16;
   let m = curva(1.0 - (u * u + v * v + z * z * 4.0)) * (0.35 + 0.65 * k);
@@ -56,9 +56,9 @@ fn intensidad(l: Lugar, paso: Paso) -> f32 {
     var largo = 2.5; var escala = 1.0;
     if (tipo == 8u) { largo = 105.0; }
     if (tipo == 14u) { escala = 45.0; }
-    let fase = vec3f(suerte(vec3f(1.0, 0.0, 0.0), s), suerte(vec3f(0.0, 1.0, 0.0), s), suerte(vec3f(0.0, 0.0, 1.0), s));
+    let fase = vec3f(suerte_proceso(vec3f(1.0, 0.0, 0.0), s), suerte_proceso(vec3f(0.0, 1.0, 0.0), s), suerte_proceso(vec3f(0.0, 0.0, 1.0), s));
     let donde = vec3f(x / largo, y / 4.0, z / 3.0) / escala + fase;
-    if (tipo == 8u) { if (suerte(donde, s ^ 91u) > 0.35) { return 0.0; } }
+    if (tipo == 8u) { if (suerte_proceso(donde, s ^ 91u) > 0.35) { return 0.0; } }
     return marca(donde, s, tipo == 14u);
   }
   var sitio = q;

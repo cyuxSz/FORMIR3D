@@ -6,7 +6,7 @@ AYUDAS = """
 template<typename T> T val(T x) { return x; }
 float2 vec2f_(float a, float b) { return float2(a, b); } float2 vec2f_(float a) { return float2(a, a); } float2 vec2f_(uint2 a) { return float2(a); }
 float3 vec3f_(float a) { return float3(a, a, a); } float3 vec3f_(float a, float b, float c) { return float3(a, b, c); } float3 vec3f_(float2 a, float b) { return float3(a, b); }
-float4 vec4f_(float a) { return float4(a, a, a, a); } float4 vec4f_(float a, float b, float c, float d) { return float4(a, b, c, d); }
+float4 vec4f_(float a) { return float4(a, a, a, a); } float4 vec4f_(float a, float b, float c, float d) { return float4(a, b, c, d); } float4 vec4f_(float3 a, float d) { return float4(a, d); } float4 vec4f_(float a, float3 b) { return float4(a, b); }
 uint2 vec2u_(uint a) { return uint2(a, a); } uint2 vec2u_(uint a, uint b) { return uint2(a, b); }
 uint4 vec4u_(uint2 a, uint2 b) { return uint4(a, b); }
 float elige(float f, float t, bool c) { return c ? t : f; } uint elige(uint f, uint t, bool c) { return c ? t : f; }
@@ -51,6 +51,8 @@ def traduce(s):
     # Ver `modo.inc`: qué partes son del programa completo y cuáles del sencillo.
     parte = 1 if "const COMPLETO" in s else 2
     s = re.sub(r"@si\b(.*?)(?:@no\b(.*?))?@fin\b", lambda m: m[parte] or "", s, flags=re.S)
+    parte = 1 if "const AMPLIO" in s else 2
+    s = re.sub(r"@amplio\b(.*?)(?:@normal\b(.*?))?@finA\b", lambda m: m[parte] or "", s, flags=re.S)
     estructuras = re.findall(r"struct (\w+) \{", s)
     for n in estructuras: s = re.sub(rf"(?<!struct )(?<!\w)\b{n}\(", f"hace_{n}(", s)
     s = re.sub(r"\b(vec[234][fu])\(", r"\1_(", s)
@@ -59,7 +61,7 @@ def traduce(s):
     s = re.sub(r"\bselect\(", "elige(", s); s = re.sub(r"\bmix\(", "lerp(", s); s = s.replace("reverseBits(", "reversebits(")
     s = re.sub(r"arrayLength\(&\w+\)", "cuantos_hay", s)
     s = re.sub(r"textureSampleLevel\((\w+), (\w+), ", r"\1.SampleLevel(\2, ", s)
-    s = re.sub(r"\bf32\(", "float(", s); s = re.sub(r"\bu32\(", "uint(", s)
+    s = re.sub(r"\bf32\(", "float(", s); s = re.sub(r"\bu32\(", "uint(", s); s = re.sub(r"\bi32\(", "int(", s)
     def estructura(m):
         c = [(a.strip(), tipo(t)) for a, t in campos(m[2])]
         return f"struct {m[1]} {{ " + " ".join(f"{t} {a};" for a, t in c) + f" }};\n{m[1]} hace_{m[1]}(" + ", ".join(f"{t} {a}_" for a, t in c) + f") {{ {m[1]} r_; " + " ".join(f"r_.{a} = {a}_;" for a, t in c) + " return r_; }"
@@ -70,6 +72,7 @@ def traduce(s):
     s = re.sub(r"@group\(0\) @binding\((\d)\) var (\w+): texture_2d<f32>;", r"Texture2D<float4> \2 : register(t\1, space1);", s)
     s = re.sub(r"@group\(0\) @binding\((\d)\) var (\w+): sampler;", r"SamplerState \2 : register(s\1);", s)
     s = re.sub(r"var<private> (\w+): array<(\w+), (\w+)>;", lambda m: f"static {tipo(m[2])} {m[1]}[{m[3]}];", s)
+    s = re.sub(r"var<private> (\w+): (\w+);", lambda m: f"static {tipo(m[2])} {m[1]};", s)
     s = re.sub(r"var (\w+): array<(\w+), (\w+)>;", lambda m: f"{tipo(m[2])} {m[1]}[{m[3]}] = ({tipo(m[2])}[{m[3]}])0;", s)
     s = re.sub(r"\bconst (\w+): (\w+) =", lambda m: f"static const {tipo(m[2])} {m[1]} =", s)
     def entrada(m):

@@ -34,8 +34,23 @@ fn segunda(i: u32) -> u32 {
   x = x ^ ((x >> 2u) & 0x3333u);
   return x ^ ((x >> 1u) & 0x5555u);
 }
+@amplio
+var<private> suelto: bool;
+var<private> base_sal: vec2u;
+// El material suma desplazamientos pequeños y cambia bits bajos con XOR.
+// Si cae por debajo del bloque inicial de 16 bits, hubo acarreo.
+fn extender(s: u32) -> vec2u {
+  return vec2u(s, base_sal.y + select(0u, 1u, s < (base_sal.x & 0xffff0000u)));
+}
+@finA
 fn par_entero(punto: vec2u, muestra: u32, cual: u32) -> vec2u {
   let a = revolver(punto ^ por64(vec2u(cual + 1u, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)));
+  @amplio
+  if (suelto) {
+    let h = revolver(a ^ vec2u(muestra, 0u));
+    return vec2u(h.y, revolver(h).y);
+  }
+  @finA
   let b = revolver(a);
   let i = reverseBits(por_niveles(reverseBits(muestra), a.x)) & 65535u;
   return vec2u(reverseBits(por_niveles(i, a.y)), reverseBits(por_niveles(segunda(i), b.x)));
@@ -45,7 +60,7 @@ fn par(punto: vec2u, muestra: u32, cual: u32) -> vec2f { return vec2f(par_entero
 const ORIGEN: f32 = 1048576.0;
 fn entera(x: f32) -> f32 { return floor(clamp(x, -ORIGEN, ORIGEN)); }
 fn casilla(x: f32) -> u32 { return u32(min(x, ORIGEN) + ORIGEN); }
-fn sal_de(s: u32) -> vec2u { return por64(vec2u(s, 0u), vec2u(0x7f4a7c15u, 0x9e3779b9u)); }
+fn sal_de(s: u32) -> vec2u { return por64(@amplio extender(s) @normal vec2u(s, 0u) @finA , vec2u(0x7f4a7c15u, 0x9e3779b9u)); }
 fn celda(x: u32, y: u32, z: u32, sal: vec2u) -> f32 { return fraccion(revolver(vec2u(x | (y << 21u), (y >> 11u) | (z << 10u)) ^ sal)); }
 fn dado(x: f32, y: f32, z: f32, s: u32) -> f32 { return celda(u32(entera(x) + ORIGEN), u32(entera(y) + ORIGEN), u32(entera(z) + ORIGEN), sal_de(s)); }
 fn suave01(t: f32) -> f32 { return t * t * (3.0 - 2.0 * t); }
@@ -155,7 +170,7 @@ fn crateres(p: vec3f, s: u32, a32: bool) -> f32 {
 }
 @fin
 
-// Con `solo` basta la altura. Roca y paneles van solo en el programa completo. Planeta no está: esas escenas van al procesador.
+// Con `solo` basta la altura. Roca y paneles van solo en el programa completo. Los planetas se resuelven en planeta.inc.
 fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
   var t = base;
   let s = m.semilla; let e = m.escala; let a32 = (m.n1 & 4u) != 0u;

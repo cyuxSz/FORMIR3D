@@ -75,9 +75,19 @@ El paso `contrastar` recibe los rayos de `comparar` y usa las mismas listas que 
 
 La lista incluye los límites del segmento, donde a mano se admite la igualdad y RayQuery usa el intervalo abierto, dos caras coincidentes, donde solo a mano se garantiza el menor id, y un vértice que pierde una unidad al formar `p+u` en 32 bits. El mismo redondeo afecta a `p+v`. La prueba informa las diferencias sin exigir que el controlador escoja una cara concreta en el empate.
 
-Para pasar a una malla por pieza habría que guardar vértices locales y una instancia por pieza, asociar a cada instancia su índice inicial para recuperar `k` y actualizar las transformaciones del nivel superior en cada movimiento rígido. Solo una deformación o un cambio de geometría exigiría rehacer la malla de esa pieza.
+Con `FORMIR_PIEZAS=1`, cada instancia aporta el índice inicial de su pieza para recuperar `k`. El movimiento rígido actualiza las transformaciones del nivel superior.
 
-Para regenerar solo los programas de luz y contraste se usa `sh tarjeta/gpu/generar.sh luz`.
+En Windows, `sh tarjeta/gpu/generar.sh luz` prepara los programas de luz a mano y con DXR, el contraste, las variantes y la limpieza de vídeo. Cada recorrido tiene un programa sencillo, uno completo, uno rápido para la derivada de materiales y uno amplio que también admite la derivada.
+
+## Lámparas y cielo
+
+En el recorrido habitual de hasta ocho lámparas se mantienen las dos listas privadas de candidatas y cruces. Con más, el programa amplio suma los pesos y repite el recorrido en el mismo orden hasta encontrar la elegida. Para los reflejos calcula los cruces cuando ya sabe qué pieza tapa la luz. El espacio por rayo es constante.
+
+El programa amplio también resuelve las semillas largas y los números sueltos. El cielo con estrellas o nebulosa fija la semilla de los rayos. El grano de revelado sigue el tiempo del cuadro. El cielo y los planetas conservan su azar de 64 bits aunque los materiales usen AZAR32.
+
+Cada lámpara activa ocupa 64 bytes en la lista compartida. El límite de subida es 128 MiB (2 097 152 lámparas) y la reserva crece según haga falta. El lector de tomas admite 32, es decir, hasta 2048 bytes. La prueba de nueve y de 32 usa discos coincidentes para que un solo rebote pueda cruzarlos todos.
+
+Con Pillow y el ejecutable construido en GitHub, ejecutar desde la raíz `python tarjeta/probar-cielo.py salida/formir-pantalla.exe`. Repetir con `FORMIR_RAYOS=mano` y `FORMIR_RAYOS=tarjeta` en Windows. La prueba exige envíos a la tarjeta en cada cuadro y compara los canales RGB con el procesador.
 
 ## Experimentos de orden y trabajo
 
@@ -138,7 +148,7 @@ sh tarjeta/gpu/generar.sh variantes
 sh tarjeta/gpu/generar.sh ser
 ```
 
-Generan `variantes.inc` y `ordenar.inc`. El modo `luz` regenera además `programas.inc`, `unidad.inc` y `contraste.inc`. No hace falta reemplazar esos tres para este cambio. Un ejecutable Windows construido sin los dos archivos opcionales sólo incluye los programas anteriores. Linux usa el WGSL de los fuentes con wgpu-native 29.
+Generan `variantes.inc` y `ordenar.inc`. Para incluir el programa amplio hay que regenerar también con `luz`. Linux usa el WGSL de los fuentes con wgpu-native 29.
 
 Desde la raíz, con carpetas de salida nuevas y ajustando el archivo y nombre de toma a los reales, usar por ejemplo
 

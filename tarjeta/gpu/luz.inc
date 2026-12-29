@@ -9,7 +9,9 @@ static const uint64_t MIDE[LISTAS] = {64, 48, 48, 112, 80, 64, 32};
 static uint64_t vuelta;
 
 static struct {
-    bool abierta; Paso paso, completo, rapida; bool pide_completo, pide_cielo, pide_lejos, iba_completo;
+    bool abierta; Paso paso, completo, rapida, amplio;
+    bool pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
+    int modo_anterior;
     // Los interruptores de los materiales (FORMIR_MATERIA_*) llevan su propio programa: así los demás no crecen.
     bool pide_rapida; Caja lista[LISTAS], suma; uint64_t por_envio;
     // `directa`: las piezas van por separado, en el orden del sólido (FORMIR_PIEZAS). `sin_arbol`: el mundo entero en ese orden (FORMIR_DIRECTA).
@@ -110,6 +112,7 @@ void ft_luz_cerrar(void) {
     g_soltar_paso(&L.paso);
     g_soltar_paso(&L.completo);
     g_soltar_paso(&L.rapida);
+    g_soltar_paso(&L.amplio);
     g_cerrar();
     if (L.abierta) vuelta++; // Las poses de los platos anteriores ya no están arriba.
     memset(&reloj, 0, sizeof reloj);
@@ -364,15 +367,19 @@ uint32_t ft_luz_triangulos(const void *d, size_t n) {
 #endif
 }
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
-// Cada material dice si basta el programa sencillo: las clases 6 y 15 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, y `n0` lleva a su brillo.
+// Cada material dice si basta el programa sencillo: las clases 6, 15 y 16 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, y `n0` lleva a su brillo.
 uint32_t ft_luz_pintadas(const void *d, size_t n) {
-    L.pide_completo = false;
+    L.pide_completo = L.semilla_larga = false;
     L.material = 3;
     for (size_t i = 0; i < n; i++) {
-        uint32_t clase, brillo;
+        uint32_t clase, brillo, baja;
         memcpy(&clase, (const uint8_t *)d + i * MIDE[3] + 12, sizeof clase);
         memcpy(&brillo, (const uint8_t *)d + i * MIDE[3] + 72, sizeof brillo);
-        if (clase == 6 || clase == 15 || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
+        // La clase marca semillas largas en pinturas y cabeceras de receta.
+        // También se reserva margen para los acarreos de las capas.
+        memcpy(&baja, (const uint8_t *)d + i * MIDE[3] + 44, sizeof baja);
+        if ((clase & 0x80000000u) || baja >= 0xffff0000u) L.semilla_larga = true;
+        if (clase == 6 || clase == 15 || clase == 16 || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
         float relieve;
         memcpy(&relieve, (const uint8_t *)d + i * MIDE[3] + 60, sizeof relieve);
         if (clase && relieve > 0) L.material = 1;
@@ -390,22 +397,39 @@ uint32_t ft_luz_marcos(const void *d, size_t n) {
 #endif
     return llenar(4, d, n);
 }
-uint32_t ft_luz_lamparas(const void *d, size_t n) { return llenar(5, d, n); }
+uint32_t ft_luz_lamparas(const void *d, size_t n) { return n <= 2097152u && llenar(5, d, n); }
 uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 
 // Las estrellas y la nebulosa no dependen de una pieza: las piden los ajustes de cada cuadro.
-static bool va_completo(void) { return L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
+static bool va_completo(void) { return L.pide_amplio || L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
 static Paso *paso_a_mano(void) {
+    if (L.pide_amplio) {
+#if !defined(_WIN32) || defined(HAY_exponer_amplio)
+        if (!L.amplio.paso && !paso_luz(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
+        return &L.amplio;
+#else
+        snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
+        return NULL;
+#endif
+    }
     if (L.pide_rapida) {
-        if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CIELO, PLANETA, caminos[10]))) return NULL;
+        if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
         return &L.rapida;
     }
     if (!va_completo()) return &L.paso;
-    if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CIELO, PLANETA, caminos[0]))) return NULL;
+    if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[0]))) return NULL;
     return &L.completo;
 }
 #ifdef _WIN32
 static Paso *con_unidad(void) {
+    if (L.pide_amplio) {
+#ifdef HAY_exponer_tarjeta_amplio
+        if (!R.amplio.paso && !paso_luz(&R.amplio, "exponer_tarjeta", CODIGO(exponer_tarjeta_amplio))) return NULL;
+        return &R.amplio;
+#else
+        return NULL;
+#endif
+    }
     if (L.pide_rapida) {
         if (!R.rapida.paso && !paso_luz(&R.rapida, "exponer_tarjeta", CODIGO(exponer_tarjeta_rapida))) return NULL;
         return &R.rapida;
@@ -455,12 +479,15 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     if ((a[27] >> 8) != 0u) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh"); return 0; }
 #endif
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
+    if (a[22] > L.lista[5].bytes / MIDE[5]) return 0;
+    L.pide_amplio = a[22] > 8u || L.semilla_larga || (a[27] & 64u);
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // `sin_mezcla` lleva en el bit 0 los reflejos sin mezcla, en 1 y 2 el modo de vídeo, en 3 a 5 los interruptores de los materiales y en 8 a 12 los del muestreo.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-12 muestreo.
     L.pide_rapida = (a[27] & 16u) != 0;
-    a[27] = (a[27] & (1u | 31u << 8)) | (video << 1);
+    const uint32_t extras = L.pide_amplio ? (7u << 3) | 64u : 0u;
+    a[27] = (a[27] & (1u | 31u << 8 | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32
@@ -484,7 +511,8 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
 #endif
     L.abrir_us += ahora() - antes;
     // El otro programa tarda distinto: se vuelve a tantear desde envíos cortos.
-    if (va_completo() != L.iba_completo) { L.iba_completo = va_completo(); L.por_envio = 1u << 16; }
+    int modo = L.pide_amplio ? 2 : va_completo();
+    if (modo != L.modo_anterior) { L.modo_anterior = modo; L.por_envio = 1u << 16; }
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = L.muestra, fila = L.fila;
     L.muestra = L.fila = 0;
