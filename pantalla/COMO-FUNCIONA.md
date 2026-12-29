@@ -79,7 +79,7 @@ tarde y se asienta, como si alguien la cargara. `vibracion` son milímetros de p
 puede pedir solo y siempre da lo mismo. `--sin peso` y `--sin vibracion` la apagan.
 
 **Caminar.** `andares` hace que un cuerpo camine con sus patas. La persona solo mueve el cuerpo; de ahí salen los apoyos, las rodillas y las
-antenas, que llegan tarde. Las patas van en dos grupos que se turnan, y un pie apoyado no se mueve.
+antenas, que llegan tarde. Cada pie queda fijo en su huella mientras sostiene el cuerpo.
 
 ```json
 "andares": [{ "cuerpo": "Cuerpo", "paso": 15, "alto": 7, "lleva": ["Cabeza"],
@@ -87,6 +87,11 @@ antenas, que llegan tarde. Las patas van en dos grupos que se turnan, y un pie a
 ```
 
 - Los puntos van con la pata en reposo. `paso` es lo que avanza entre un apoyo y el siguiente; debe caber en lo que miden las patas.
+- `suave` (por defecto `false`) amortigua el despegue y la llegada. Cerca de estirar la rodilla cede el cuerpo, hasta el 15 % de la pata más corta.
+- `suelo` nombra una pieza o terreno fijo. La planta sigue su altura e inclinación y evita los filos. Sin nombre se usa el piso plano de siempre.
+- Pon `grupo` 0 o 1, o bien `fase` en **todas** las patas, desde 0 hasta antes de 1. La fase indica dónde empieza cada pata en el ciclo. `pisa` es la parte del ciclo en el piso, de 0.3 a 0.95. Si falta vale 0.6.
+- `formir toma paseo.formir "proponer patas=4 velocidad=400 cadera=30"` sugiere fases y apoyo sin guardar cambios. Cuenta por pares de delante hacia atrás, izquierda y derecha. Usa mm/s y mm. Con Froude de 0.5 o más propone trote o trípode.
+- En la orden `andar` usa `suave=si suelo=Piso pisa=0.65` y en cada `pata`, por ejemplo, `fase=0.25`.
 - `--revisar` mide las piezas ya puestas: avisa si un pie resbala o se hunde más de 0.1 mm, o si una pata no alcanza. `--sin andar` lo apaga.
 - `--toma paseo --recorrido va.png` dibuja sin filmar por dónde va la cámara, la pedida y la real, dónde pisa cada pie y cuándo.
 - `--toma paseo --lamina hoja.png --instantes 0,1.5,3` junta esos momentos en una sola imagen, para revisarlos de un vistazo.

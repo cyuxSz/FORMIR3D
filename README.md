@@ -47,6 +47,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 | Derecho, Mayús + izquierdo o Mayús + central | Mueve |
 | Rueda o Ctrl + central | Acerca y aleja |
 | Doble clic | Encuadra la pieza |
+| Alt + clic | Elige la cara tapada que sigue detrás; al llegar al fondo vuelve al frente |
 
 | Tecla | Qué hace |
 |---|---|
@@ -107,12 +108,15 @@ Con un proyecto abierto, el panel derecho tiene tres pestañas:
 | Módulos | Instalar, encender, apagar y quitar lo que va aparte. Descargar de internet está apagado |
 
 El menú ☰ crea, abre, guarda y exporta. La luna cambia a modo oscuro y el sol vuelve al claro; se recuerda para la próxima vez.
+En el ojo, **Daltonismo** cambia los colores de X, Y y Z por otros que se distinguen sin ver el rojo, el verde o el azul; también se recuerda.
+En la brújula, X es una línea seguida, Y va a rayas y Z a puntos.
 
 **Ver solo este efecto** filma un cuadro con ese efecto y sin los demás. Mientras se filma, sobre la vista se ve cuántos cuadros van, cuánto
 falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`; los cuadros quedan en `<proyecto>.cuadros`.
 
 `--panel imagen` o `--panel modulos` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
 `--tema claro` u `--tema oscuro` elige el modo y `--menu archivo`, `agregar`, `acabado` o `ver` abre ese menú.
+`--daltonismo` abre con esos colores.
 
 Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
 `--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.

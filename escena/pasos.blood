@@ -1,0 +1,241 @@
+/// Los vuelos de cada pata entre dos paradas del cuerpo.
+namespace escena
+
+fn Pierna.largo(p: Pierna) -> f64 { p.rodilla.sub(p.cadera).len() + p.pie.sub(p.rodilla).len() }
+
+priv fn Marcha.marca(m: Marcha, pie: motor.V3, h: f64) -> Huella {
+    let l = m.camino.en(motor.least(m.fin, m.cuando(h)))
+    let lugar = l.punto(pie)
+    lugar.z = pie.z + m.camino.en(0.0).mueve.z
+    Huella { lugar, rumbo: l.gira * l.eje.z }
+}
+
+/// La primera y la última huella de cada tramo son las de reposo.
+fn Marcha.planear(mut m: Marcha, paradas: Vec<f64>) {
+    for i in 0..m.piernas.len() {
+        let pie = m.piernas[i].pie
+        let mitad = 1.0 - m.pisa
+        let centro = 1.0 + m.pisa - 2.0 * m.piernas[i].fase
+        if centro < 0.0 { centro += 2.0 }
+        let v: Vec<Huella> = [m.marca(pie, 0.0)]
+        for j in 1..paradas.len() {
+            let (a, b) = (paradas[j - 1], paradas[j])
+            let h = a + centro
+            while h < b {
+                let k = v.len() - 1
+                let sale = motor.most(a, h - mitad)
+                let llega = motor.least(b, h + mitad)
+                v[k].sale = sale
+                v[k].llega = llega
+                let siguiente = if h + 2.0 < b { h + 1.0 } else { b }
+                v.push(m.marca(pie, siguiente))
+                h += 2.0
+            }
+        }
+        m.piernas[i].huellas = move v
+    }
+}
+
+priv fn quinta(u: f64) -> f64 { u * u * u * (10.0 - 15.0 * u + 6.0 * u * u) }
+
+priv fn elevacion(u: f64, suave: bool) -> f64 {
+    if suave { return 64.0 * u * u * u * (1.0 - u) * (1.0 - u) * (1.0 - u) }
+    16.0 * u * u * (1.0 - u) * (1.0 - u)
+}
+
+/// Da más tiempo al contacto sin cambiar el ritmo en medio del vuelo.
+priv fn tiempo_de_vuelo(t: f64) -> f64 {
+    let borde = motor.least(t, 1.0 - t)
+    if borde >= 0.2 { return t }
+    let x = borde * 5.0
+    let avance = borde * x * x * (6.0 - 8.0 * x + 3.0 * x * x)
+    if t < 0.5 { avance } else { 1.0 - avance }
+}
+
+fn Pierna.apoyo_en(p: Pierna, h: f64, alto: f64, suave: bool) -> Apoyo {
+    let vuelta: u64 = 0
+    let fin = p.huellas.len()
+    while vuelta + 1 < fin {
+        let k = (vuelta + fin) / 2
+        if p.huellas[k - 1].llega <= h { vuelta = k } else { fin = k }
+    }
+    let a = p.huellas[vuelta]
+    if vuelta + 1 == p.huellas.len() || h <= a.sale {
+        return Apoyo { pisa: true, vuelta, lugar: a.lugar, rumbo: a.rumbo, normal: a.normal }
+    }
+    let b = p.huellas[vuelta + 1]
+    let t = (h - a.sale) / (a.llega - a.sale)
+    let u = if suave { tiempo_de_vuelo(t) } else { t }
+    let f = quinta(u)
+    let lugar = a.lugar.add(b.lugar.sub(a.lugar).mul(f))
+    if a.sube > 0.0 {
+        lugar.z = a.cima
+        if u < a.sube { lugar.z = a.lugar.z + (a.cima - a.lugar.z) * quinta(u / a.sube) }
+        if 1.0 - u < a.baja { lugar.z = b.lugar.z + (a.cima - b.lugar.z) * quinta((1.0 - u) / a.baja) }
+    }
+    lugar.z += alto * elevacion(u, suave)
+    let normal = a.normal.mul(1.0 - f).add(b.normal.mul(f)).unit()
+    Apoyo { pisa: false, vuelta, lugar, rumbo: a.rumbo + (b.rumbo - a.rumbo) * f, normal, vuelo: u }
+}
+
+/// Si hay un escalón, sube antes de llegar al borde y espera a pasarlo para bajar.
+priv fn Huella.salvar(mut a: Huella, b: Huella, r: Relieve, alto: f64, suave: bool) {
+    let d = b.lugar.sub(a.lugar)
+    let n = std.f64.clamp(std.f64.ceil(d.len() * 8.0), 128.0, 4096.0).to_u64()
+    let cima = motor.most(a.lugar.z, b.lugar.z)
+    let sube = 0.5
+    let baja = 0.5
+    let hay = false
+    for k in 1..n {
+        let u = k.to_f64() / n.to_f64()
+        let p = a.lugar.add(d.mul(quinta(u)))
+        let .Some((z, _)) = r.en(p) else { continue }
+        cima = motor.most(cima, z)
+        if z > p.z + alto * elevacion(u, suave) + 1.0e-7 {
+            hay = true
+            sube = motor.least(sube, u)
+            baja = motor.least(baja, 1.0 - u)
+        }
+    }
+    if !hay { return }
+    a.cima = cima
+    a.sube = motor.most(sube - 2.0 / n.to_f64(), 0.5 / n.to_f64())
+    a.baja = motor.most(baja - 2.0 / n.to_f64(), 0.5 / n.to_f64())
+}
+
+fn inclinar(n: motor.V3, centro: motor.V3) -> Lugar {
+    if n.z >= 1.0 { return Lugar {} }
+    Lugar { centro, eje: Z.cross(n).unit(), gira: std.f64.acos(n.z) / RAD }
+}
+
+fn Marcha.asentar(mut m: Marcha, r: Relieve, donde: str) fails { Falla } {
+    for i in 0..m.piernas.len() {
+        let v = m.piernas[i].huellas.clone()
+        for k in 0..v.len() {
+            let s = if k == 0 { 0.0 } else { motor.least(m.fin, m.cuando(v[k - 1].llega)) }
+            let (lugar, normal) = r.huella(v[k].lugar, m.piernas[i].radio, "$donde.suelo, pata $i en el segundo $s")?
+            v[k].lugar = lugar
+            v[k].normal = normal
+        }
+        for k in 1..v.len() { let b = v[k]; v[k - 1].salvar(b, r, m.alto, m.suave) }
+        m.piernas[i].huellas = move v
+    }
+    let pendientes: Vec<motor.V3> = []
+    for k in 0..m.medios.len() { pendientes.push(m.pendiente(m.medios[k])) }
+    m.pendientes = alisar_pasos(pendientes)
+}
+
+/// Para el cuerpo cuenta el cambio entre huellas, sin sumar la altura del vuelo.
+priv fn Marcha.pendiente(m: Marcha, h: f64) -> motor.V3 {
+    let suma = O
+    let z = 0.0
+    for p in m.piernas {
+        let a = p.apoyo_en(h, m.alto, m.suave)
+        let alto = p.huellas[a.vuelta].lugar.z
+        if !a.pisa { alto += (p.huellas[a.vuelta + 1].lugar.z - alto) * quinta(a.vuelo) }
+        z += alto - p.pie.z
+        suma = suma.add(a.normal)
+    }
+    motor.v3(suma.x / suma.z, suma.y / suma.z, z / m.piernas.len().to_f64())
+}
+
+fn interpolar(v: Vec<motor.V3>, s: f64) -> motor.V3 {
+    let x = std.f64.clamp(s * FINO, 0.0, (v.len() - 1).to_f64())
+    let i = x.to_u64()
+    if i + 1 >= v.len() { return v[i] }
+    let k = Tramo { i, j: i + 1, u: x - i.to_f64(), antes: 1.0, dura: 1.0, luego: 1.0 }
+    k.punto(v[if i > 0 { i - 1 } else { i }], v[i], v[i + 1], v[std.num.min(i + 2, v.len() - 1)])
+}
+
+/// Una décima de segundo a cada lado, con más peso en el centro.
+priv fn alisar_pasos(v: Vec<motor.V3>) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    for k in 0..v.len() {
+        let suma = O
+        for j in 0..49u64 {
+            let i = std.num.min(std.num.max(k + j, 24u64) - 24, v.len() - 1)
+            suma = suma.add(v[i].mul(25.0 - std.f64.abs(j.to_f64() - 24.0)))
+        }
+        out.push(suma.mul(1.0 / 625.0))
+    }
+    out
+}
+
+/// La corrección entra y sale sin velocidad ni aceleración.
+fn estirar(d: f64, largo: f64, u: f64) -> f64 {
+    let desde = 0.95 * largo
+    if d <= desde { return d }
+    let x = (d - desde) / (largo - desde)
+    let peso = quinta(motor.least(1.0, 5.0 * motor.least(u, 1.0 - u)))
+    let curva = std.f64.sqrt((1.0 - x) * (1.0 - x) + 0.16 * peso * x * x)
+    desde + (d - desde) * 2.0 / (1.0 + x + curva)
+}
+
+fn limitar_ajuste(v: motor.V3, tope: f64) -> motor.V3 {
+    if v.len() > tope { v.unit().mul(tope) } else { v }
+}
+
+/// Cada apoyo pide que la cadera entre en una esfera con centro en su huella.
+priv fn Marcha.acercar(m: Marcha, k: u64, inicio: motor.V3, tope: f64, anticipar: bool) -> motor.V3 {
+    let l = m.cuerpo_en(k.to_f64() / FINO)
+    let apoyos: Vec<(motor.V3, f64)> = []
+    for p in m.piernas {
+        let a = p.apoyo_en(m.medios[k], m.alto, m.suave)
+        // Tras alisar, conserva la bajada mientras el pie alcance su huella.
+        // Imponer de nuevo la reserva de la rodilla da un tirón al cambiar de apoyo.
+        let largo = p.largo()
+        let radio = if anticipar { largo * 0.94 } else { largo - 1.0e-6 }
+        if !a.pisa {
+            // En la primera pasada suelta el peso poco a poco a cada lado del apoyo.
+            let borde = motor.least(a.vuelo, 1.0 - a.vuelo)
+            if !anticipar || borde >= 0.2 { continue }
+            radio += largo * 0.3 * quinta(borde * 5.0)
+        }
+        apoyos.push((a.lugar.sub(l.punto(p.cadera)), radio))
+    }
+    let ajuste = inicio
+    for _ in 0..16u64 {
+        let antes = ajuste
+        for (centro, radio) in apoyos {
+            let d = centro.sub(ajuste)
+            if d.len() > radio { ajuste = limitar_ajuste(centro.sub(d.unit().mul(radio)), tope) }
+        }
+        if ajuste.sub(antes).len() < 1.0e-8 { break }
+    }
+    ajuste
+}
+
+/// Lleva cada faltante a una décima de segundo a cada lado: al alisarlo, el centro lo conserva completo.
+priv fn extender(v: Vec<motor.V3>) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    for k in 0..v.len() {
+        let mayor = O
+        for i in std.num.max(k, 24u64) - 24..std.num.min(k + 25, v.len()) { if v[i].len() > mayor.len() { mayor = v[i] } }
+        out.push(mayor)
+    }
+    out
+}
+
+/// Anticipa el apoyo. Lo que falte después de alisar se reparte también alrededor: corregirlo de golpe da un tirón al despegar.
+fn Marcha.ceder(mut m: Marcha) {
+    let pedidos: Vec<motor.V3> = []
+    m.tope = 1.0e30
+    for p in m.piernas { m.tope = motor.least(m.tope, p.largo() * 0.15) }
+    // Guarda un poco del ajuste para ese reparto.
+    for k in 0..m.medios.len() { pedidos.push(m.acercar(k, O, m.tope * 0.96, true)) }
+    let ajustes = alisar_pasos(pedidos)
+    for _ in 0..8u64 {
+        let faltan: Vec<motor.V3> = []
+        let mayor: f64 = 0.0
+        for k in 0..ajustes.len() {
+            let falta = m.acercar(k, ajustes[k], m.tope, false).sub(ajustes[k])
+            mayor = motor.most(mayor, falta.len())
+            faltan.push(falta)
+        }
+        if mayor < 1.0e-6 { break }
+        let suma = alisar_pasos(extender(faltan))
+        for k in 0..ajustes.len() { ajustes[k] = limitar_ajuste(ajustes[k].add(suma[k]), m.tope) }
+    }
+    for k in 0..ajustes.len() { ajustes[k] = m.acercar(k, ajustes[k], m.tope, false) }
+    m.ajustes = move ajustes
+}

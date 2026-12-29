@@ -5,7 +5,10 @@ namespace escena
 /// Una pata: muslo, canilla y, si lleva, la planta que se queda acostada en el piso. Los puntos van en el proyecto, con la pata en reposo.
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
-pub struct Pata { pub tramos: Vec<str>, pub cadera: Vec<f64>, pub rodilla: Vec<f64>, pub pie: Vec<f64>, pub grupo: u64 = 0 }
+pub struct Pata {
+    pub tramos: Vec<str>, pub cadera: Vec<f64>, pub rodilla: Vec<f64>, pub pie: Vec<f64>, pub grupo: u64 = 0
+    @std.Json(omit_empty: true) pub fase: Option<f64> = .None
+}
 
 /// Una antena de dos tramos que llega tarde a lo que hace la cabeza.
 @derive(std.Json, Eq, Show)
@@ -15,14 +18,13 @@ pub struct Antena { pub tramos: Vec<str>, pub base: Vec<f64>, pub codo: Vec<f64>
 /// `paso` es lo que avanza el cuerpo entre un apoyo y el siguiente; `alto`, lo que sube el pie; `vaiven`, lo que sube el cuerpo a medio paso.
 /// Las piezas de `lleva` viajan con el cuerpo y además hacen sus propias claves; las antenas van en la primera. `busca` son los grados
 /// que las antenas se mueven solas.
-@derive(std.Json, Eq, Show)
-@std.Json(deny_unknown_fields)
+@derive(Eq, Show)
 pub struct Andar {
     pub cuerpo: str, pub paso: f64 = 15.0, pub alto: f64 = 8.0, pub vaiven: f64 = 0.0, pub busca: f64 = 0.0
-    @std.Json(omit_empty: true) pub lleva: Vec<str> = []
+    pub lleva: Vec<str> = []
     pub patas: Vec<Pata> = []
-    @std.Json(omit_empty: true) pub antenas: Vec<Antena> = []
-    pub apagado: bool = false
+    pub antenas: Vec<Antena> = []
+    pub apagado: bool = false, pub suave: bool = false, pub suelo: str = "", pub pisa: f64 = 0.6
 }
 
 @derive(Copy, Eq, Show)
@@ -35,12 +37,15 @@ const CRUCE: f64 = 0.1
 const FINO: f64 = 240.0
 
 @derive(Copy)
-struct Huella { lugar: motor.V3, rumbo: f64 = 0.0 }
+struct Huella {
+    lugar: motor.V3, rumbo: f64 = 0.0, normal: motor.V3 = Z
+    sale: f64 = 0.0, llega: f64 = 0.0, cima: f64 = 0.0, sube: f64 = 0.0, baja: f64 = 0.0
+}
 
 struct Pierna {
     cadera: motor.V3, rodilla: motor.V3, pie: motor.V3
     /// En qué parte del ciclo empieza, y dónde pisa en cada vuelta.
-    fase: f64 = 0.0, huellas: Vec<Huella> = []
+    fase: f64 = 0.0, radio: f64 = 1.0, canilla: u64 = 0, huellas: Vec<Huella> = []
 }
 
 /// Cuánto se aparta cada punta de donde iría si la antena fuera rígida.
@@ -49,15 +54,17 @@ struct Vara { base: motor.V3, codo: motor.V3, punta: motor.V3, atraso: Vec<(moto
 struct Marcha {
     nombre: str, camino: Movimiento, cabeza: Movimiento = Movimiento {}
     alto: f64, vaiven: f64, busca: f64
-    /// Cuántos medios ciclos van en cada muestra. Un número entero es un momento con todos los pies abajo.
-    medios: Vec<f64> = []
+    /// Cuántos medios ciclos van en cada muestra.
+    medios: Vec<f64> = [], fin: f64 = 0.0
     piernas: Vec<Pierna> = [], varas: Vec<Vara> = []
-    apagada: bool = false
+    apagada: bool = false, suave: bool = false, pisa: f64 = PISA, libres: bool = false
+    suelo: Option<u64> = .None, centro: motor.V3 = O
+    tope: f64 = 0.0, pendientes: Vec<motor.V3> = [], ajustes: Vec<motor.V3> = []
 }
 
 /// Lo que hace un pie en un segundo de la toma.
 @derive(Copy, Eq, Show)
-pub struct Apoyo { pub pisa: bool, pub vuelta: u64, pub lugar: motor.V3, pub rumbo: f64 }
+pub struct Apoyo { pub pisa: bool, pub vuelta: u64, pub lugar: motor.V3, pub rumbo: f64, pub normal: motor.V3 = Z, vuelo: f64 = 0.0 }
 
 /// Primero `b` y encima `a`.
 fn componer(a: Lugar, b: Lugar) -> Lugar {
@@ -93,19 +100,37 @@ priv fn muestra(v: Vec<f64>, s: f64) -> f64 {
     v[i] + (v[i + 1] - v[i]) * (x - i.to_f64())
 }
 
-fn Marcha.va(m: Marcha, s: f64) -> f64 { muestra(m.medios, s) }
+priv fn Marcha.con_plan(m: Marcha) -> bool { m.libres || m.suave || m.suelo.is_some() }
+
+/// Si el último intervalo dura menos de una muestra, termina justo en la parada.
+fn Marcha.va(m: Marcha, s: f64) -> f64 {
+    if m.con_plan() {
+        let n = m.medios.len() - 1
+        if s >= m.fin { return m.medios[n] }
+        let antes = (n - 1).to_f64() / FINO
+        if s > antes { return m.medios[n - 1] + (m.medios[n] - m.medios[n - 1]) * ((s - antes) / (m.fin - antes)) }
+    }
+    muestra(m.medios, s)
+}
 
 fn Marcha.cuerpo_en(m: Marcha, s: f64) -> Lugar {
     let l = m.camino.en(s)
     // Sube a medio paso y baja al cambiar de trío, que es cuando recibe el peso.
     if m.vaiven > 0.0 && !m.apagada { l.mueve.z += m.vaiven * 0.5 * (1.0 - std.f64.cos(6.283185307179586 * m.va(s))) }
+    if !m.apagada && m.pendientes.len() > 0 {
+        let v = interpolar(m.pendientes, s)
+        let giro = inclinar(motor.v3(v.x, v.y, 1.0).unit(), l.punto(m.centro))
+        giro.mueve.z = v.z
+        l = componer(giro, l)
+    }
+    if !m.apagada && m.ajustes.len() > 0 { l.mueve = l.mueve.add(limitar_ajuste(interpolar(m.ajustes, s), m.tope)) }
     l
 }
 
 fn Marcha.cabeza_en(m: Marcha, s: f64) -> Lugar { componer(m.cuerpo_en(s), m.cabeza.en(s)) }
 
 /// El segundo en que se llega a esa parte del recorrido.
-priv fn Marcha.cuando(m: Marcha, h: f64) -> f64 {
+fn Marcha.cuando(m: Marcha, h: f64) -> f64 {
     let a: u64 = 0
     let b = m.medios.len() - 1
     if h <= m.medios[a] { return 0.0 }
@@ -152,8 +177,8 @@ priv fn Marcha.repartir(mut m: Marcha, segundos: f64, paso: f64, donde: str) -> 
             k += 1
         }
         let largo = recorrido[fin] - recorrido[j]
-        // Un movimiento muy corto se hace sin levantar los pies.
-        let pasos: f64 = if largo < paso * 0.1 { 0.0 } else { motor.most(2.0, std.f64.round(largo / paso) + 1.0) }
+        // Con fases libres se completa la postura aun si el tramo es muy corto.
+        let pasos: f64 = if !m.libres && largo < paso * 0.1 { 0.0 } else { motor.most(2.0, std.f64.round(largo / paso) + 1.0) }
         for q in j + 1..fin + 1 {
             let x = (recorrido[q] - recorrido[j]) / largo * (pasos - 1.0)
             let h = if pasos == 0.0 { 0.0 } else if x < 0.5 { x * 2.0 } else if x > pasos - 1.5 { pasos - (pasos - 1.0 - x) * 2.0 } else { x + 0.5 }
@@ -164,6 +189,7 @@ priv fn Marcha.repartir(mut m: Marcha, segundos: f64, paso: f64, donde: str) -> 
         if pasos > 0.0 { paradas.push(va) }
         i = fin
     }
+    m.fin = segundos
     m.medios = medios
     paradas
 }
@@ -189,6 +215,7 @@ priv fn Marcha.pisar(mut m: Marcha, paradas: Vec<f64>) {
 }
 
 fn Marcha.apoyo(m: Marcha, i: u64, s: f64) -> Apoyo {
+    if m.con_plan() { return m.piernas[i].apoyo_en(m.va(s), m.alto, m.suave) }
     let p = m.piernas[i]
     let c = p.ciclo(m.va(s))
     let k = std.f64.floor(c)
@@ -209,15 +236,24 @@ priv fn Marcha.doblar(m: Marcha, i: u64, s: f64) -> (motor.V3, motor.V3, motor.V
     let p = m.piernas[i]
     let l = m.cuerpo_en(s)
     let a = l.punto(p.cadera)
-    let c = m.apoyo(i, s).lugar
+    let apoyo = m.apoyo(i, s)
+    let c = apoyo.lugar
     let l1 = p.rodilla.sub(p.cadera).len()
     let l2 = p.pie.sub(p.rodilla).len()
     let largo = c.sub(a).len()
     let d = std.f64.clamp(largo, std.f64.abs(l1 - l2) + 1.0e-6, l1 + l2 - 1.0e-6)
+    let alcanzado = d
+    if m.suave && !apoyo.pisa && largo > 0.95 * (l1 + l2) {
+        d = std.f64.clamp(estirar(largo, l1 + l2, apoyo.vuelo), std.f64.abs(l1 - l2) + 1.0e-6, l1 + l2 - 1.0e-6)
+    }
     let e = c.sub(a).unit()
     let fuera = lado(l.girar(lado(p.rodilla.sub(p.cadera), p.pie.sub(p.cadera).unit())), e).unit()
     let x = (l1 * l1 - l2 * l2 + d * d) / (2.0 * d)
     let y = std.f64.sqrt(motor.most(l1 * l1 - x * x, 0.0))
+    if m.con_plan() {
+        let pie = if d == largo { c } else { a.add(e.mul(d)) }
+        return (a, a.add(e.mul(x)).add(fuera.mul(y)), pie, fuera.cross(e).unit(), std.f64.abs(largo - alcanzado))
+    }
     (a, a.add(e.mul(x)).add(fuera.mul(y)), a.add(e.mul(d)), fuera.cross(e).unit(), std.f64.abs(largo - d))
 }
 
@@ -304,7 +340,9 @@ fn Marcha.lugar(m: Marcha, papel: Papel, propio: Movimiento, s: f64) -> Lugar {
             if m.apagada { return m.cuerpo_en(s) }
             let a = m.apoyo(i, s)
             let (_, _, c, _, _) = m.doblar(i, s)
-            Lugar { centro: m.piernas[i].pie, mueve: c.sub(m.piernas[i].pie), gira: a.rumbo }
+            let planta = Lugar { centro: m.piernas[i].pie, mueve: c.sub(m.piernas[i].pie), gira: a.rumbo }
+            if m.suelo.is_some() { return componer(inclinar(a.normal, c), planta) }
+            planta
         },
         .Tramo(i) => {
             let v = m.varas[i]
@@ -334,8 +372,33 @@ priv fn Toma.tomar(mut t: Toma, nombre: str, papel: Papel, donde: str) -> u64 fa
     i
 }
 
+priv fn Pata.preparar(p: Pata, cajas: Vec<Caja>, k: u64, fases: bool, con_suelo: bool, campo: str) -> Pierna fails { Falla } {
+    if p.tramos.len() < 2 || p.tramos.len() > 3 { fail Falla { por: "$campo.tramos lleva muslo, canilla y, si quieres, planta" } }
+    if fases {
+        let .Some(f) = p.fase else { fail Falla { por: "$campo.fase falta, todas las patas llevan fase" } }
+        if !(f >= 0.0 && f < 1.0) { fail Falla { por: "$campo.fase va de 0 a menos de 1" } }
+    } else if p.grupo > 1 { fail Falla { por: "$campo.grupo es 0 o 1" } }
+    let q = Pierna { cadera: vector(p.cadera, "$campo.cadera")?, rodilla: vector(p.rodilla, "$campo.rodilla")?, pie: vector(p.pie, "$campo.pie")? }
+    let e = q.pie.sub(q.cadera)
+    if e.len() < 1.0e-6 || q.rodilla.sub(q.cadera).len() < 1.0e-6 || q.pie.sub(q.rodilla).len() < 1.0e-6 { fail Falla { por: "$campo: cadera, rodilla y pie son tres puntos distintos" } }
+    if lado(q.rodilla.sub(q.cadera), e.unit()).len() < 1.0e-4 * e.len() { fail Falla { por: "$campo: dobla un poco la rodilla para saber hacia dónde va" } }
+    // Las patas de un trío no caen exactamente a la vez.
+    if p.fase is .Some(f) { q.fase = f }
+    else { q.fase = CRUCE * 0.5 + p.grupo.to_f64() * 0.5 + CRUCE * 0.3 * ((k % 3).to_f64() - 1.0) }
+    if con_suelo {
+        q.radio = q.largo() * 0.04
+        if p.tramos.len() == 3 {
+            let caja = cajas[sitio_de(cajas, p.tramos[2], campo)?]
+            let d = caja.alto.sub(caja.bajo)
+            q.radio = motor.most(q.radio, motor.most(d.x, d.y) * 0.5)
+        }
+    }
+    q
+}
+
 /// Prepara un andar. Las claves de las piezas ya deben estar leídas.
 fn Toma.andar(mut t: Toma, a: Andar, donde: str) fails { Falla } {
+    rango(a.pisa, 0.3, 0.95, "$donde.pisa")?
     rango(a.paso, 0.001, 1000000.0, "$donde.paso")?
     rango(a.alto, 0.0, 1000000.0, "$donde.alto")?
     rango(a.vaiven, 0.0, 1000000.0, "$donde.vaiven")?
@@ -345,7 +408,12 @@ fn Toma.andar(mut t: Toma, a: Andar, donde: str) fails { Falla } {
     let piezas: Vec<u64> = []
     let i = t.tomar(a.cuerpo, .Cuerpo, donde)?
     piezas.push(i)
-    let m = Marcha { nombre: a.cuerpo.clone(), camino: t.movimientos[i].clone(), alto: a.alto, vaiven: a.vaiven, busca: a.busca, apagada: a.apagado }
+    let m = Marcha { nombre: a.cuerpo.clone(), camino: t.movimientos[i].clone(), alto: a.alto, vaiven: a.vaiven,
+        busca: a.busca, apagada: a.apagado, suave: a.suave, pisa: a.pisa }
+    if a.suelo.len() > 0 { m.suelo = .Some(sitio_de(t.cajas, a.suelo, "$donde.suelo")?) }
+    let fases = false
+    for p in a.patas { if p.fase.is_some() { fases = true } }
+    m.libres = fases || a.pisa != PISA
     for k in 0..a.lleva.len() {
         let j = t.tomar(a.lleva[k], .Lleva, "$donde.lleva")?
         piezas.push(j)
@@ -355,21 +423,16 @@ fn Toma.andar(mut t: Toma, a: Andar, donde: str) fails { Falla } {
     for k in 0..a.patas.len() {
         let p = a.patas[k]
         let campo = "$donde.patas[$k]"
-        if p.tramos.len() < 2 || p.tramos.len() > 3 { fail Falla { por: "$campo.tramos lleva muslo, canilla y, si quieres, planta" } }
-        if p.grupo > 1 { fail Falla { por: "$campo.grupo es 0 o 1" } }
-        trios[p.grupo] += 1
-        let q = Pierna { cadera: vector(p.cadera, "$campo.cadera")?, rodilla: vector(p.rodilla, "$campo.rodilla")?, pie: vector(p.pie, "$campo.pie")? }
-        let e = q.pie.sub(q.cadera)
-        if e.len() < 1.0e-6 || q.rodilla.sub(q.cadera).len() < 1.0e-6 || q.pie.sub(q.rodilla).len() < 1.0e-6 { fail Falla { por: "$campo: cadera, rodilla y pie son tres puntos distintos" } }
-        if lado(q.rodilla.sub(q.cadera), e.unit()).len() < 1.0e-4 * e.len() { fail Falla { por: "$campo: dobla un poco la rodilla para saber hacia dónde va" } }
-        // Las patas de un trío no caen exactamente a la vez.
-        q.fase = CRUCE * 0.5 + p.grupo.to_f64() * 0.5 + CRUCE * 0.3 * ((k % 3).to_f64() - 1.0)
-        m.piernas.push(q)
+        let q = p.preparar(t.cajas, k, fases, m.suelo.is_some(), campo)?
+        if !fases { trios[p.grupo] += 1 }
+        if m.suelo.is_some() { m.centro = m.centro.add(q.cadera.mul(1.0 / a.patas.len().to_f64())) }
         piezas.push(t.tomar(p.tramos[0], .Muslo(k), campo)?)
-        piezas.push(t.tomar(p.tramos[1], .Canilla(k), campo)?)
+        q.canilla = t.tomar(p.tramos[1], .Canilla(k), campo)?
+        piezas.push(q.canilla)
+        m.piernas.push(q)
         if p.tramos.len() == 3 { piezas.push(t.tomar(p.tramos[2], .Planta(k), campo)?) }
     }
-    if trios[0] == 0 || trios[1] == 0 { fail Falla { por: "$donde.patas: reparte las patas en los grupos 0 y 1, que se turnan" } }
+    if !fases && (trios[0] == 0 || trios[1] == 0) { fail Falla { por: "$donde.patas: reparte las patas en los grupos 0 y 1, que se turnan" } }
     for k in 0..a.antenas.len() {
         let p = a.antenas[k]
         let campo = "$donde.antenas[$k]"
@@ -381,7 +444,14 @@ fn Toma.andar(mut t: Toma, a: Andar, donde: str) fails { Falla } {
         piezas.push(t.tomar(p.tramos[1], .Final(k), campo)?)
     }
     let paradas = m.repartir(t.segundos, a.paso, donde)?
-    m.pisar(paradas)
+    if m.con_plan() {
+        m.planear(paradas)
+        if m.suelo is .Some(j) {
+            let .Some(r) = t.cajas[j].relieve else { fail Falla { por: "$donde.suelo: falta la malla de «${a.suelo}»" } }
+            m.asentar(r, donde)?
+        }
+        if m.suave { m.ceder() }
+    } else { m.pisar(paradas) }
     m.atrasar(t.segundos)
     t.marchas.push(m)
     for i in piezas { t.movimientos[i].cubre = .Some(t.barrer(i)) }
@@ -427,22 +497,25 @@ pub fn Toma.pisadas(t: Toma) -> Vec<Pisadas> {
     for m in t.marchas {
         if m.apagada { continue }
         let r = Pisadas { cuerpo: m.nombre.clone(), abajo: m.piernas.len(), pasos: m.medios[m.medios.len() - 1].to_u64() }
-        let desde: Vec<(u64, motor.V3)> = []
         for k in 0..std.f64.ceil(t.segundos * FINO).to_u64() + 1 {
             let s = motor.least(k.to_f64() / FINO, t.segundos)
             let abajo: u64 = 0
             for i in 0..m.piernas.len() {
                 let a = m.apoyo(i, s)
-                let p = m.lugar(.Canilla(i), Movimiento {}, s).punto(m.piernas[i].pie)
+                let p = t.pieza_en(m.piernas[i].canilla, s).punto(m.piernas[i].pie)
                 let (_, _, _, _, falta) = m.doblar(i, s)
                 if falta > r.falta { r.falta = falta; r.cuando = s }
                 let bajo = m.piernas[i].pie.z + m.camino.en(0.0).mueve.z - p.z
+                if m.suelo is .Some(j) {
+                    bajo = 0.0
+                    if t.cajas[j].relieve is .Some(relieve) {
+                        if relieve.en(p) is .Some((z, _)) { bajo = z - p.z }
+                    }
+                }
                 if bajo > r.hunde { r.hunde = bajo; r.hundido = s }
-                if k == 0 { desde.push((a.vuelta, p)) }
                 if !a.pisa { continue }
                 abajo += 1
-                if desde[i].0 != a.vuelta { desde[i] = (a.vuelta, p) }
-                let d = p.sub(desde[i].1).len()
+                let d = p.sub(a.lugar).len()
                 if d > r.resbala { r.resbala = d; r.segundo = s }
             }
             r.abajo = std.num.min(r.abajo, abajo)
