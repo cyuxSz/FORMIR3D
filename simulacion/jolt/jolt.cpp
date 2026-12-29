@@ -645,7 +645,8 @@ SALE void jf_prestar(void *h, int32_t i) {
     // Jolt mide cada nudo de la tela contra todas las caras de la pieza. De las orillas finas ya se encargan las puntas: a los nudos les
     // basta una envoltura con pocas caras.
     if (m->blandos.empty() || m->partes != 1) return;
-    const Array<Vec3> v(m->sueltas.begin(), m->sueltas.end());
+    Array<Vec3> v;
+    for (const Vec3 &x : m->sueltas) v.push_back(x);
     for (const float parte : {0.02f, 0.035f, 0.05f}) {
         ConvexHullShapeSettings s(v, 0.0f);
         s.mHullTolerance = parte * m->alcanza[i];
