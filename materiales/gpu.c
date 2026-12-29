@@ -20,13 +20,17 @@ struct Sale { color: vec3f, metal: f32, aspereza: f32, alto: f32, solo: f32, n: 
 const VECES: u32 = 16u;
 fn mueve(i: u32) -> vec3f { return vec3f(0.37, 0.21, 0.13) * f32(i); }
 fn base(p: Punto) -> Toca { return Toca(p.color, p.metal, p.aspereza, 0.0); }
+fn en_banco(m: Hecha, fondo: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
+  if (m.clase == 1u && (m.n1 & 16u) != 0u) { return madera_en(m, fondo, q, mira, sube, canto, 0.0, false, solo); }
+  return en(m, fondo, q, mira, sube, canto, solo);
+}
 @compute @workgroup_size(64) fn comparar(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= arrayLength(&puntos)) { return; }
   let p = puntos[id.x]; let m = hechas[p.cual];
   var t = base(p);
   if (deriva(m)) { t = en_grad(m, base(p), p.q, p.mira, p.sube, p.canto, false).t; }
-  else { t = en(m, base(p), p.q, p.mira, p.sube, p.canto, false); }
-  salen[id.x] = Sale(t.color, t.metal, t.aspereza, t.alto, en(m, base(p), p.q, p.mira, p.sube, p.canto, true).alto, dado32(p.q.x, p.q.y, p.q.z, m.semilla));
+  else { t = en_banco(m, base(p), p.q, p.mira, p.sube, p.canto, false); }
+  salen[id.x] = Sale(t.color, t.metal, t.aspereza, t.alto, en_banco(m, base(p), p.q, p.mira, p.sube, p.canto, true).alto, dado32(p.q.x, p.q.y, p.q.z, m.semilla));
 }
 @compute @workgroup_size(64) fn completo(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= arrayLength(&puntos)) { return; }
@@ -38,9 +42,9 @@ fn base(p: Punto) -> Toca { return Toca(p.color, p.metal, p.aspereza, 0.0); }
       suma += gg.t.color * gg.t.aspereza;
       alto += (dot(gg.grad, m.u) - dot(gg.grad, m.v)) * 0.05 + gg.t.alto;
     } else {
-      let t = en(m, base(p), q, p.mira, p.sube, p.canto, false);
+      let t = en_banco(m, base(p), q, p.mira, p.sube, p.canto, false);
       suma += t.color * t.aspereza;
-      alto += en(m, base(p), q + m.u * 0.05, p.mira, p.sube, p.canto, true).alto - en(m, base(p), q + m.v * 0.05, p.mira, p.sube, p.canto, true).alto + t.alto;
+      alto += en_banco(m, base(p), q + m.u * 0.05, p.mira, p.sube, p.canto, true).alto - en_banco(m, base(p), q + m.v * 0.05, p.mira, p.sube, p.canto, true).alto + t.alto;
     }
   }
   salen[id.x] = Sale(suma, alto, 0.0, 0.0, 0.0, 0.0);
@@ -49,7 +53,7 @@ fn base(p: Punto) -> Toca { return Toca(p.color, p.metal, p.aspereza, 0.0); }
   if (id.x >= arrayLength(&puntos)) { return; }
   let p = puntos[id.x]; let m = hechas[p.cual]; var suma = vec3f(0.0);
   for (var i = 0u; i < VECES; i++) {
-    let t = en(m, base(p), p.q + mueve(i), p.mira, p.sube, p.canto, false);
+    let t = en_banco(m, base(p), p.q + mueve(i), p.mira, p.sube, p.canto, false);
     suma += t.color * t.aspereza;
   }
   salen[id.x] = Sale(suma, 0.0, 0.0, 0.0, 0.0, 0.0);

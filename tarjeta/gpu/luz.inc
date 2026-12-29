@@ -64,8 +64,7 @@ static bool pide_piezas(void) {
 #endif
 }
 
-// Lo más que ocupa el vídeo, y lo que se deja libre para los demás programas.
-#define TOPE_VIDEO UINT64_C(6500000000)
+// Lo que se deja libre para los demás programas. El resto de lo que concede el sistema se puede usar.
 #define MARGEN_VIDEO UINT64_C(512000000)
 #define PISO_VIDEO UINT64_C(1000000000)
 // Sin poder preguntar cuánta queda.
@@ -74,7 +73,7 @@ static uint64_t tope_video(void) {
     uint64_t concedida = 0, libre = 0;
     if (!g_memoria(&concedida, &libre)) return TOPE_PRUDENTE;
     if (concedida < PISO_VIDEO + MARGEN_VIDEO) return PISO_VIDEO;
-    return concedida - MARGEN_VIDEO < TOPE_VIDEO ? concedida - MARGEN_VIDEO : TOPE_VIDEO;
+    return concedida - MARGEN_VIDEO;
 }
 // Incluye las siete listas y hasta otra escena en escrituras pendientes.
 // Direct3D reutiliza una sola subida. Los 2 MiB cubren el redondeo de
@@ -502,7 +501,7 @@ uint32_t ft_luz_triangulos(const void *d, size_t n) {
 #endif
 }
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
-// Cada material dice si basta el programa sencillo: las clases 6, 15 y 16 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, y `n0` lleva a su brillo.
+// Cada material dice si basta el programa sencillo: las clases 6, 15 y 16 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, 18 y 19 son concreto y tierra, la 20 es vidrio, y `n0` lleva a su brillo.
 uint32_t ft_luz_pintadas(const void *d, size_t n) {
     L.pide_completo = L.semilla_larga = false;
     L.material = 3;
@@ -514,7 +513,10 @@ uint32_t ft_luz_pintadas(const void *d, size_t n) {
         // También se reserva margen para los acarreos de las capas.
         memcpy(&baja, (const uint8_t *)d + i * MIDE[3] + 44, sizeof baja);
         if ((clase & 0x80000000u) || baja >= 0xffff0000u) L.semilla_larga = true;
-        if (clase == 6 || clase == 15 || clase == 16 || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
+        uint32_t modo;
+        memcpy(&modo, (const uint8_t *)d + i * MIDE[3] + 76, sizeof modo);
+        if ((clase == 4 && (modo & 32u)) || ((clase == 1 || clase == 5) && (modo & 16u))) L.pide_completo = true;
+        if (clase == 6 || (clase >= 15 && clase <= 20 && clase != 17) || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
         float relieve;
         memcpy(&relieve, (const uint8_t *)d + i * MIDE[3] + 60, sizeof relieve);
         if (clase && relieve > 0) L.material = 1;
@@ -677,6 +679,9 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
 #if defined(_WIN32) && (!defined(FORMIR_PAREJA_GPU) || !defined(FORMIR_PAREJA_DXR))
     if (a[27] & (192u << 8)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
 #endif
+#if defined(_WIN32) && !defined(FORMIR_DIBUJO_GPU)
+    if (a[27] & (128u | 1u << 18)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
+#endif
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
     if (!video && (ancho != L.ancho || alto != L.alto)) return 0;
     if (a[22] > L.lista[5].bytes / MIDE[5]) return 0;
@@ -684,7 +689,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-15 muestreo, 16 humo.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 7 dibujo nuevo, 8-15 muestreo, 16 humo, 18 vidrio.
     L.pide_rapida = (a[27] & 16u) != 0;
     L.pide_humo = (a[27] & 1u << 16) != 0;
     // El programa amplio y el de humo no llevan parejas: ahí se saca una sola prueba.
@@ -693,7 +698,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_pareja = (a[27] & (192u << 8)) != 0;
 #endif
     const uint32_t extras = L.pide_amplio || L.pide_humo ? (7u << 3) | 64u : 0u;
-    a[27] = (a[27] & (1u | 255u << 8 | extras)) | (video << 1);
+    a[27] = (a[27] & (1u | 128u | 255u << 8 | 1u << 18 | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32

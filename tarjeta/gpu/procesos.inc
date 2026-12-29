@@ -3,7 +3,7 @@ static const char *const PROCESOS = TEXTO(
 // `tipo`, en el orden de `procesos.Tipo`: 0 torneado, 1 fresado, 2 lijado, 3 fundido, 4 veta, 5 pintura, 6 anodizado, 7 orilla, 8 raya, 9 golpe,
 // 10 roce, 11 óxido, 12 polvo, 13 grasa y 14 huella. `sal` ya trae la semilla de la receta.
 struct Paso { eje: vec3f, tipo: u32, tinta: vec3f, ancho: f32, fuerza: f32, profundidad: f32, sal: u32 }
-struct Lugar { p: vec3f, saliente: f32, n: vec3f, hundido: f32, arriba: vec3f }
+struct Lugar { p: vec3f, saliente: f32, n: vec3f, hundido: f32, arriba: vec3f, dibujo: u32, huella: f32 }
 // `capa`: 0 base, 1 imprimación, 2 pintura, 3 anodizado, 4 óxido.
 struct Estado { base: Toca, visible: Toca, altura: f32, cubierta: f32, fondo: f32, capa: u32 }
 
@@ -41,14 +41,68 @@ fn marca(q: vec3f, s: u32, huella: bool) -> f32 {
   if (huella) { return m * (0.5 + 0.5 * sin(67.0 * (v + 0.45 * u * u))); }
   return m;
 }
+fn golpe_marca(q: vec3f, s: u32, banco: bool) -> f32 {
+  let limite = select(0.16, 0.09, banco);
+  if (suerte_proceso(q, s ^ 91u) >= limite) { return 0.0; }
+  let k = suerte_proceso(q, s);
+  let a = 0.11 + 0.19 * k;
+  let b = a * (0.23 + 0.34 * suerte_proceso(q, s ^ 17u));
+  let giro = 3.14159265 * suerte_proceso(q, s ^ 23u);
+  let margen = 0.49 - a;
+  let x = q.x - floor(q.x) - 0.5 - margen * (2.0 * suerte_proceso(q, s ^ 57u) - 1.0);
+  let y = q.y - floor(q.y) - 0.5 - margen * (2.0 * suerte_proceso(q, s ^ 31u) - 1.0);
+  let z = q.z - floor(q.z) - 0.5;
+  let u = (x * cos(giro) + y * sin(giro)) / a;
+  let v = (y * cos(giro) - x * sin(giro)) / b;
+  let d = max(abs(u) + 0.45 * abs(v), abs(v) + 0.27 * u);
+  return curva((1.0 - d - 4.0 * z * z) * 2.5) * (0.65 + 0.35 * k);
+}
+
 fn tangente(n: vec3f, eje: vec3f) -> vec3f {
   let t = eje - n * dot(eje, n);
   if (length(t) > 0.00001) { return normalize(t); }
   if (abs(n.z) < 0.9) { return normalize(cross(n, vec3f(0.0, 0.0, 1.0))); }
   return normalize(cross(n, vec3f(0.0, 1.0, 0.0)));
 }
+// Los aros viven en los ejes de la pieza, no en el plano de la cara.
+fn veta_banco(l: Lugar, paso: Paso, s: u32) -> f32 {
+  let eje = normalize(paso.eje);
+  let guia = select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(eje.z) < 0.9);
+  let lado = normalize(cross(guia, eje));
+  let u = dot(l.p, eje);
+  let v = dot(l.p, lado) + u * 0.014;
+  let w = dot(l.p, cross(eje, lado)) - u * 0.021;
+  let a = paso.ancho;
+  let curva_eje = campo(vec3f(u * 0.008, v * 0.04, w * 0.04), s) - 0.5;
+  let y = v + a * (2.3 + 0.7 * curva_eje);
+  let z = w + a * (4.7 - 0.8 * curva_eje);
+  let fase = sqrt(y * y + z * z) / a;
+  let i = floor(fase);
+  let x = fase - i;
+  let izq = 0.32 * suerte_proceso(vec3f(i, 1.0, 0.0), s);
+  let der = 0.32 * suerte_proceso(vec3f(i + 1.0, 1.0, 0.0), s);
+  var aro = i;
+  var t = (x - izq) / (1.0 + der - izq);
+  if (x < izq) {
+    aro -= 1.0;
+    let previo = 0.32 * suerte_proceso(vec3f(aro, 1.0, 0.0), s);
+    t = (x + 1.0 - previo) / (1.0 + izq - previo);
+  }
+  let tono = 0.48 + 0.52 * suerte_proceso(vec3f(aro, 2.0, 0.0), s);
+  let veta = curva((t - 0.18) / 0.72) * curva((1.0 - t) / 0.075) * tono;
+  let vf = 1.0 - curva((l.huella * 6.67 - 0.5) / 0.6);
+  let vp = 1.0 - curva((l.huella * 4.2 - 0.5) / 0.6);
+  var fibra = 0.0;
+  var poro = 0.0;
+  let vv = v + 0.45 * curva_eje;
+  if (vf > 0.0) { fibra = vf * (campo(vec3f(u * 0.32, vv * 6.67, w * 6.67), s ^ 67u) - 0.5); }
+  if (vp > 0.0) { poro = vp * curva((campo(vec3f(u * 0.12, vv * 4.2, w * 4.2), s ^ 73u) - 0.68) / 0.2); }
+  return clamp(0.2 + 0.62 * veta + 0.40 * fibra + 0.3 * poro, 0.0, 1.0);
+}
+
 fn intensidad(l: Lugar, paso: Paso) -> f32 {
   let tipo = paso.tipo; let s = paso.sal;
+  if (tipo == 4u && l.dibujo == 1u) { return veta_banco(l, paso, s); }
   let q = l.p / paso.ancho; let n = l.n;
   let u = tangente(n, paso.eje);
   let x = dot(q, u); let y = dot(q, cross(n, u)); let z = dot(q, n);
@@ -58,13 +112,19 @@ fn intensidad(l: Lugar, paso: Paso) -> f32 {
     if (tipo == 14u) { escala = 45.0; }
     let fase = vec3f(suerte_proceso(vec3f(1.0, 0.0, 0.0), s), suerte_proceso(vec3f(0.0, 1.0, 0.0), s), suerte_proceso(vec3f(0.0, 0.0, 1.0), s));
     let donde = vec3f(x / largo, y / 4.0, z / 3.0) / escala + fase;
-    if (tipo == 8u) { if (suerte_proceso(donde, s ^ 91u) > 0.35) { return 0.0; } }
+    if (tipo == 9u && l.dibujo != 0u) {
+      let centro = vec3f(x / largo, y / 4.0, z / 3.0);
+      let oblicua = vec3f(centro.x + 0.23 * centro.y, centro.y - 0.17 * centro.x, centro.z + 0.07 * centro.x + 0.11 * centro.y);
+      return golpe_marca(oblicua + fase, s, l.dibujo == 1u);
+    }
+    if (tipo == 8u) { if (suerte_proceso(donde, s ^ 91u) > select(0.09, 0.35, l.dibujo == 0u)) { return 0.0; } }
     return marca(donde, s, tipo == 14u);
   }
   var sitio = q;
   if (tipo == 2u) { sitio = vec3f(x * 0.035, y, z); }
   let h = campo(sitio, s);
   if (tipo == 3u) { return curva((h - 0.55) * 2.5); }
+  if (tipo == 7u && l.dibujo == 2u) { return l.saliente * (0.65 + 1.45 * h); }
   if (tipo == 7u) { return l.saliente * (0.3 + 0.7 * h); }
   if (tipo == 12u) { return clamp(dot(n, l.arriba), 0.0, 1.0) * (0.25 + 0.75 * l.hundido) * (0.6 + 0.4 * h); }
   if (tipo == 10u) { return (0.4 + 0.6 * l.saliente) * h; }
@@ -81,9 +141,11 @@ fn intensidad(l: Lugar, paso: Paso) -> f32 {
 }
 
 fn desnudo(e: Estado) -> bool { return e.capa == 0u && e.base.metal > 0.5; }
-fn dosis(paso: Paso) -> f32 {
+fn dosis(l: Lugar, paso: Paso) -> f32 {
   if (paso.tipo != 5u && paso.tipo != 6u && paso.ancho <= 0.0) { return 0.0; }
-  return clamp(paso.fuerza, 0.0, 1.0);
+  var f = clamp(paso.fuerza, 0.0, 1.0);
+  if (l.dibujo == 2u && (paso.tipo == 8u || paso.tipo == 9u)) { f *= curva((f - 0.56) / 0.31); }
+  return f;
 }
 // Un recubrimiento sustituye al anterior.
 fn cubrir(e: Estado, paso: Paso, f: f32) -> Estado {
@@ -110,7 +172,7 @@ fn quitar(e: Estado, d: f32) -> Estado {
 }
 // `aporte` es el óxido que escurre desde arriba, de 0 a 1.
 fn aplicar(e: Estado, l: Lugar, paso: Paso, aporte: f32) -> Estado {
-  let f = dosis(paso); let tipo = paso.tipo;
+  let f = dosis(l, paso); let tipo = paso.tipo;
   if (f == 0.0) { return e; }
   if (tipo == 5u || tipo == 6u) { return cubrir(e, paso, f); }
   if (tipo == 11u && !desnudo(e)) { return e; }

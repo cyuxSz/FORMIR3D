@@ -48,6 +48,7 @@ cinco() { # salida modelo entrada
     [ "$1" != programas.inc ] || echo "#define FORMIR_MUESTREO_GPU 1"
     [ "$1" != programas.inc ] || echo "#define FORMIR_PAREJA_GPU 1"
     [ "$1" != unidad.inc ] || echo "#define FORMIR_PAREJA_DXR 1"
+    [ "$1" != programas.inc ] || echo "#define FORMIR_DIBUJO_GPU 1"
     # `consulta.hlsl` ya suma el inicio de cada instancia: con esto `luz.inc` admite FORMIR_PIEZAS.
     [ "$1" != unidad.inc ] || echo "#define DXR_INDICE_POR_INSTANCIA 1"
     sed 1d "$obra/b.inc"

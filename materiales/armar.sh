@@ -6,7 +6,7 @@ rm -rf "$D"; mkdir -p "$D/gpu"
 cp "$R/materiales/package.blood" "$R/materiales/main.blood" "$D/"
 cp "$R"/materiales/gpu.c "$R"/materiales/*.inc "$R"/tarjeta/gpu/* "$D/gpu/"
 # Materia valida el mundo con Mundo.hacer. Aquí no se arma la escena.
-for f in materia materia_modo materia_azar32 planeta reparto mundo; do
+for f in materia materia_ladrillo materia_suelo materia_lados materia_modo materia_azar32 materia_dibujo planeta reparto mundo; do
     sed -e 's/^namespace pantalla/namespace materiales/' -e 's|^///|//|' \
         -e '/^fn Plato\./,/^}/d' -e '/^fn Mundo\.hacer(/,/^}/ { /^}/q; }' \
         "$R/pantalla/$f.blood" > "$D/$f.blood"

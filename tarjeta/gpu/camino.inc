@@ -20,7 +20,9 @@ struct Ajustes {
 @group(0) @binding(7) var<storage, read_write> suma: array<f32>;
 @group(0) @binding(8) var<uniform> aj: Ajustes;
 @group(0) @binding(9) var<storage, read> azul: array<u32>;
-
+@si
+const VIDRIO: u32 = 20u; const VIDRIOS: u32 = 16u;
+@fin
 const PI: f32 = 3.141592653589793;
 struct Ejes { a: vec3f, b: vec3f }
 fn ejes(n: vec3f) -> Ejes { let a = normalize(cross(select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.7), n)); return Ejes(a, cross(n, a)); }
@@ -214,6 +216,41 @@ TEXTO(
 }
 
 @si
+// Lo que refleja una placa de vidrio según de qué lado se mira. Solo choca la cara por donde entra la luz, así que 0.08 junta las dos.
+// En un vidrio, `escala` es el reflejo, `polvo` la capa y `desgaste` la suciedad.
+fn vidrio_refleja(k: u32, d: vec3f) -> f32 {
+  let f = triangulos[k]; let lado = 1.0 - clamp(-dot(normalize(cross(f.u, f.v)), d), 0.0, 1.0);
+  let cara = min(0.08 * pintadas[f.x].m.escala, 0.5);
+  return cara + (0.92 - (cara - 0.08)) * (lado * lado * lado * lado * lado);
+}
+// Lo que deja pasar en ese punto. El velo de polvo, las motas y las marcas de limpieza van pegados a la pieza.
+fn vidrio_deja(k: u32, p: vec3f) -> f32 {
+  let f = triangulos[k]; let m = pintadas[f.x].m;
+  if (m.desgaste == 0.0) { return m.relieve; }
+  let marco = marcos[f.y]; let r = p - marco.o; let q = vec3f(dot(r, marco.x), dot(r, marco.y), dot(r, marco.z));
+  let velo = escalar(0.3, 0.7, nubes(q / 190.0, 3u, 9101u)); let mota = escalar(0.74, 0.92, ruido(q / 3.5, 9201u));
+  // Las del paño son vetas largas que aparecen a ratos.
+  let marca = velo * escalar(0.5, 0.95, ruido(vec3f((q.z + 0.37 * q.x) / 5.0, q.y / 260.0, (q.x - 0.37 * q.z) / 260.0), 9301u));
+  return m.relieve * (1.0 - 0.35 * m.desgaste * min(0.2 + 0.4 * velo + 0.3 * mota + 0.4 * marca, 1.0));
+}
+// La capa contra reflejos: azul de frente y ámbar de lado.
+fn vidrio_capa(m: Hecha, nv: f32) -> vec3f { return mix(vec3f(1.0), mix(vec3f(1.0, 0.72, 0.42), vec3f(0.36, 0.62, 1.0), nv), m.polvo); }
+fn con_vidrio() -> bool { return (aj.sin_mezcla & 262144u) != 0u; }
+// Cuánta luz llega: 1 si no hay nada, 0 si algo la tapa y, si cruza vidrios, lo que dejan pasar.
+fn llega_luz(p: vec3f, hacia: vec3f, largo: f32) -> vec3f {
+  if (libre(p, hacia, largo)) { return vec3f(1.0); }
+  if (!con_vidrio()) { return vec3f(0.0); }
+  let e = margen(p); var cerca = e; var queda = vec3f(1.0);
+  for (var i = 0u; i < VIDRIOS; i++) {
+    let golpe = elegir(Rayo(p, cerca, hacia, min(largo - e, 1.0e30)));
+    if (golpe.id == NADA) { return queda; }
+    let tinta = pintadas[triangulos[golpe.k].x];
+    if (tinta.m.clase != VIDRIO) { return vec3f(0.0); }
+    queda *= tinta.color * ((1.0 - vidrio_refleja(golpe.k, hacia)) * vidrio_deja(golpe.k, p + hacia * golpe.t));
+    cerca = golpe.t + margen(p + hacia * golpe.t);
+  }
+  return vec3f(0.0);
+}
 // La receta de un material con historia también va al final de `pintadas`: primero el material sin tocar, con cuántos pasos lleva en `semilla`,
 // y luego los pasos: `clase` es el tipo, `u` el eje, `v` la tinta, `escala` el ancho, `desgaste` la fuerza, `relieve` la profundidad y `semilla` la sal.
 fn paso_en(i: u32) -> Paso { let m = pintadas[i].m; return Paso(m.u, m.clase, m.v, m.escala, m.desgaste, m.relieve, m.semilla); }
@@ -224,28 +261,124 @@ fn de_fabrica(receta: u32) -> Estado {
 // Reconstruye el metal descubierto cuesta arriba.
 fn escurrir(receta: u32, l: Lugar, fin: u32, e: Estado) -> f32 {
   let cuesta = l.arriba - l.n * dot(l.n, l.arriba); let paso = paso_en(fin);
-  if (length(cuesta) < 0.001 || !desnudo(e) || dosis(paso) == 0.0) { return 0.0; }
-  var aporte = 0.0;
-  for (var k = 1u; k < 7u; k++) {
+  if (length(cuesta) < 0.001 || !desnudo(e) || dosis(l, paso) == 0.0) { return 0.0; }
+  var gotas: array<f32, 6>;
+  var ultimo = 0u;
+  let direccion = normalize(cuesta);
+  for (var i = 0u; i < 6u; i++) {
+    let k = f32(i + 1u);
     var q = l;
-    q.p = l.p + normalize(cuesta) * (paso.ancho * f32(k) * 0.5);
-    var origen = de_fabrica(receta);
-    for (var j = receta + 1u; j < fin; j++) { origen = aplicar(origen, q, paso_en(j), 0.0); }
-    if (!desnudo(origen)) { break; }
-    aporte = max(aporte, curva((intensidad(q, paso) - 0.42) * 2.0) * (1.0 - f32(k) / 7.0));
+    q.p = l.p + direccion * (paso.ancho * k * 0.5);
+    gotas[i] = curva((intensidad(q, paso) - 0.42) * 2.0) * (1.0 - k / 7.0);
+    if (gotas[i] > gotas[ultimo]) { ultimo = i; }
+  }
+  if (gotas[ultimo] == 0.0) { return 0.0; }
+  var inicio = receta + 1u;
+  var espesor = 0.0;
+  var completa = false;
+  for (var j = receta + 1u; j < fin; j++) {
+    let t = paso_en(j);
+    if (t.tipo == 11u || t.tipo == 12u) { completa = true; }
+    if (t.tipo == 5u || t.tipo == 6u) {
+      let d = max(0.0, t.profundidad) * dosis(l, t);
+      if (d > 0.0) { inicio = j + 1u; espesor = d; }
+    }
+  }
+  var aporte = 0.0;
+  for (var i = 0u; i <= ultimo; i++) {
+    var q = l;
+    q.p = l.p + direccion * (paso.ancho * f32(i + 1u) * 0.5);
+    if (completa) {
+      var origen = de_fabrica(receta);
+      for (var j = receta + 1u; j < fin; j++) { origen = aplicar(origen, q, paso_en(j), 0.0); }
+      if (!desnudo(origen)) { break; }
+    } else if (espesor > 0.0) {
+      var fondo = espesor * 0.25;
+      var cubierta = espesor - fondo;
+      for (var j = inicio; j < fin; j++) {
+        let t = paso_en(j);
+        if (t.tipo >= 13u || t.tipo == 5u || t.tipo == 6u) { continue; }
+        let f = dosis(q, t);
+        if (f == 0.0 || t.profundidad <= 0.0) { continue; }
+        let d = f * intensidad(q, t) * t.profundidad;
+        fondo = max(0.0, fondo - max(0.0, d - cubierta));
+        cubierta = max(0.0, cubierta - d);
+        if (cubierta == 0.0 && fondo == 0.0) { break; }
+      }
+      if (cubierta > 0.0 || fondo > 0.0) { break; }
+    }
+    aporte = max(aporte, gotas[i]);
   }
   return aporte * length(cuesta);
 }
-fn historia(m: Hecha, q: vec3f, n: vec3f, arriba: vec3f, canto: f32) -> Toca {
+// El canto que da la luz de las esquinas o, si la cara es un filo o un rincón plano, el suyo.
+fn con_bisel(canto: f32, bisel: f32) -> f32 {
+  if (bisel == 0.0) { return canto; }
+  return select(bisel, max(canto, bisel), bisel > 0.0);
+}
+fn historia(m: Hecha, q: vec3f, n: vec3f, arriba: vec3f, canto: f32, ancho: f32, lejano: bool) -> Toca {
   let k = m.escala / 50.0;
-  let l = Lugar(q / k, clamp(canto, 0.0, 1.0), n, clamp(-canto, 0.0, 1.0), arriba);
+  let dibujo = select(0u, pintadas[m.n1].m.n0 >> 1u, (aj.sin_mezcla & 128u) != 0u);
+  let l = Lugar(q / k, clamp(canto, 0.0, 1.0), n, clamp(-canto, 0.0, 1.0), arriba, dibujo, ancho / k);
   var e = de_fabrica(m.n1);
   let fin = m.n1 + 1u + pintadas[m.n1].m.semilla;
+  let filtra = (pintadas[m.n1].m.n0 & 1u) != 0u && ancho > 0.0;
+  let x = l.saliente * 8.0;
+  let j = min(7u, u32(x));
+  let cuesta = length(cross(n, arriba));
+  var a = e.visible;
+  var varianza = 0.0;
   for (var i = m.n1 + 1u; i < fin; i++) {
     let paso = paso_en(i);
+    let antes = e;
+    var v = 1.0;
+    var ancho_paso = paso.ancho;
+    if (filtra && ancho_paso == 0.0 && i > m.n1 + 1u) { ancho_paso = paso_en(i - 1u).ancho; }
+    if (filtra && ancho_paso > 0.0) {
+      v = 1.0 - curva((l.huella / ancho_paso - 0.5) / 0.6);
+      if (paso.tipo == 12u) {
+        let h = clamp(dot(n, arriba), 0.0, 1.0) * (0.25 + 0.75 * l.hundido);
+        let f = dosis(l, paso) * mix(h * 0.8, intensidad(l, paso), v);
+        let alto = a.alto + f * paso.profundidad;
+        a = mezclar(limitar(a), paso.tinta, 0.0, 0.91, f);
+        a.alto = alto;
+        let d = h * 0.2 * dosis(l, paso) * paso.profundidad / paso.ancho;
+        varianza += (1.0 - v * v) * 0.4415 * d * d;
+        continue;
+      }
+    }
     var aporte = 0.0;
-    if (paso.tipo == 11u) { aporte = escurrir(m.n1, l, i, e); }
-    e = aplicar(e, l, paso, aporte);
+    let oxido = paso.tipo == 11u;
+    let expuesta = select(1.0, clamp(a.metal, 0.0, 1.0), oxido);
+    if (filtra && oxido && !desnudo(e)) { v = 0.0; }
+    if (!oxido || v > 0.0) {
+      if (oxido) { aporte = escurrir(m.n1, l, i, e); }
+      e = aplicar(e, l, paso, aporte);
+    }
+    if (!filtra) { continue; }
+    a.color += (e.visible.color - antes.visible.color) * (v * expuesta);
+    a.metal += (e.visible.metal - antes.visible.metal) * (v * expuesta);
+    a.aspereza += (e.visible.aspereza - antes.visible.aspereza) * (v * expuesta);
+    a.alto += (e.altura - antes.altura) * (v * expuesta);
+    if (v == 1.0) { continue; }
+    for (var b = 0u; b < 2u; b++) {
+      let media = pintadas[fin + (j + b) * (fin - m.n1 - 1u) + (i - m.n1 - 1u)];
+      let h = select(1.0 - (x - f32(j)), x - f32(j), b == 1u);
+      var peso = h * (1.0 - v);
+      if (oxido) { peso *= expuesta / max(media.luz.y, 0.000001); }
+      a.color += peso * (media.color + cuesta * media.m.u);
+      a.metal += peso * (media.metal + cuesta * media.m.desgaste);
+      a.aspereza += peso * (media.aspereza + cuesta * media.m.polvo);
+      a.alto += peso * (media.m.escala + cuesta * media.m.relieve);
+      varianza += h * (1.0 - v * v) * 0.4415 * media.luz.x;
+    }
+  }
+  if (filtra) {
+    e.altura = a.alto;
+    a = limitar(a);
+    let b = a.aspereza * a.aspereza;
+    if (!lejano) { a.aspereza = sqrt(sqrt(b * b + 2.0 * min(0.0225, varianza * m.relieve * m.relieve))); }
+    e.visible = limitar(a);
   }
   return Toca(e.visible.color, e.visible.metal, e.visible.aspereza, e.altura * k * m.relieve);
 }
@@ -384,9 +517,10 @@ TEXTO(
   base_sal = vec2u(pinta.m.semilla, 0u);
   if (pinta.m.clase == 14u) { base_sal.y = pintadas[pinta.m.n1].m.n1; }
   if ((pinta.m.clase & 0x80000000u) != 0u) {
-    pinta.m.clase &= 0x7fffffffu;
+    let lados = select(0u, 32u, (pinta.m.clase & 0x40000000u) != 0u);
+    pinta.m.clase &= 0x3fffffffu;
     base_sal.y = pinta.m.n1;
-    pinta.m.n1 = (aj.sin_mezcla >> 3u) & 7u;
+    pinta.m.n1 = ((aj.sin_mezcla >> 3u) & 7u) | lados;
   }
   @normal
   let pinta = pintadas[f.x];
@@ -409,10 +543,10 @@ TEXTO(
     if (paso > 0.0) { n = gira(marco, normalize(local - e.a * clamp((g.hu - t.alto) / paso, -1.5, 1.5) - e.b * clamp((g.hv - t.alto) / paso, -1.5, 1.5))); }
   } else
   @fin
-  if (pinta.m.clase != 0u && veta) {
+  if (pinta.m.clase != 0u@si && pinta.m.clase != VIDRIO @fin && veta) {
     let marco = marcos[f.y];
     var q = vuelve(marco, p - marco.o);
-    let canto = clamp((1.0 - max(dot(n, na), max(dot(n, nb), dot(n, nc)))) * 9.0, 0.0, 1.0);
+    let canto =@si con_bisel( @fin clamp((1.0 - max(dot(n, na), max(dot(n, nb), dot(n, nc)))) * 9.0, 0.0, 1.0)@si , normales[f.id * 3u].w) @fin;
     let local = vuelve(marco, n);
     if (pinta.m.clase == 9u @si || pinta.m.clase == 7u || pinta.m.clase == 14u @fin) { q -= marco.centro; }
     @si
@@ -460,8 +594,13 @@ TEXTO(
         if (cual == 1u) { aqui += e.a * paso; }
         if (cual == 2u) { aqui += e.b * paso; }
         var x = base;
-        if (pinta.m.clase == 14u) { x = historia(pinta.m, aqui, local, arriba, canto); }
-        else { x = en(pinta.m, base, aqui, local, n.z, canto, vuelta > 0u); }
+        if (pinta.m.clase == 14u) { x = historia(pinta.m, aqui, local, arriba, canto, select(ancho, 0.0, pasa > 0.0 && vuelta > 0u), pasa > 0.0); }
+        else if (pinta.m.clase == 18u || pinta.m.clase == 19u) {
+          let suelo_base = suelo(pinta.m, aqui, local, canto, select(ancho, 0.0, pasa > 0.0 && vuelta > 0u), pasa > 0.0);
+          x = termina_materia(pinta.m, suelo_base, aqui, n.z, canto, vuelta > 0u);
+        } else if ((pinta.m.clase == 1u || pinta.m.clase == 5u) && (pinta.m.n1 & 16u) != 0u) {
+          x = dibujo_en(pinta.m, base, aqui, local, n.z, canto, select(ancho, 0.0, pasa > 0.0 && vuelta > 0u), pasa > 0.0, vuelta > 0u);
+        } else { x = en(pinta.m, base, aqui, local, n.z, canto, vuelta > 0u); }
         if (vuelta == 0u) { t = x; }
         if (cual == 0u) { alto = x.alto; continue; }
         if (cual == 1u) { hu = clamp((x.alto - alto) / paso, -1.5, 1.5); continue; }
@@ -498,7 +637,13 @@ TEXTO(
       if (cual == 1u) { aqui += e.a * paso; }
       if (cual == 2u) { aqui += e.b * paso; }
       var x = base;
-      if (pinta.m.clase == 14u) { x = historia(pinta.m, aqui, local, arriba, canto); } else { x = en(pinta.m, base, aqui, local, n.z, canto, vuelta > 0u); }
+      if (pinta.m.clase == 14u) { x = historia(pinta.m, aqui, local, arriba, canto, select(ancho, 0.0, pasa > 0.0 && vuelta > 0u), pasa > 0.0); }
+      else if (pinta.m.clase == 18u || pinta.m.clase == 19u) {
+        let suelo_base = suelo(pinta.m, aqui, local, canto, select(ancho, 0.0, pasa > 0.0 && vuelta > 0u), pasa > 0.0);
+        x = termina_materia(pinta.m, suelo_base, aqui, n.z, canto, vuelta > 0u);
+      } else if ((pinta.m.clase == 1u || pinta.m.clase == 5u) && (pinta.m.n1 & 16u) != 0u) {
+        x = dibujo_en(pinta.m, base, aqui, local, n.z, canto, select(ancho, 0.0, pasa > 0.0 && vuelta > 0u), pasa > 0.0, vuelta > 0u);
+      } else { x = en(pinta.m, base, aqui, local, n.z, canto, vuelta > 0u); }
       if (vuelta == 0u) { t = x; }
       if (cual == 0u) { alto = x.alto; }
       if (cual == 1u) { hu = clamp((x.alto - alto) / paso, -1.5, 1.5); }
@@ -674,9 +819,13 @@ fn pareja(q: vec2f) -> vec2f {
 }
 fn otra_luz(l: Lampara, p: vec3f, cara: vec3f, sup: Superficie, paso: vec3f, azar: vec2f) -> vec3f {
   let x = desde_luz(l, p, pareja(azar));
-  if (dot(sup.n, x.mira) <= 0.0 || dot(cara, x.mira) <= 0.0 || brillo(x.tono) <= 0.0 || !libre(p, x.mira, x.largo)) { return vec3f(0.0); }
+  if (dot(sup.n, x.mira) <= 0.0 || dot(cara, x.mira) <= 0.0 || brillo(x.tono) <= 0.0 @si @no || !libre(p, x.mira, x.largo) @fin ) { return vec3f(0.0); }
+  @si
+  let pasa = llega_luz(p, x.mira, x.largo);
+  if (brillo(pasa) <= 0.0) { return vec3f(0.0); }
+  @fin
   let sale = manda(sup, x.mira, 1.0);
-  return topar(paso * (sale.mate + sale.reflejo) * x.tono * peso_lampara(l, p, sale.seguido, false, false));
+  return topar(paso * (sale.mate + sale.reflejo) * x.tono * peso_lampara(l, p, sale.seguido, false, false) @si * pasa @fin );
 }
 fn otro_cruce(l: Lampara, p: vec3f, cara: vec3f, sup: Superficie, paso: vec3f, rumbo: vec3f, corta: f32) -> vec3f {
   if (dot(sup.n, rumbo) <= 0.0 || dot(cara, rumbo) <= 0.0) { return vec3f(0.0); }
@@ -687,10 +836,14 @@ fn otro_cruce(l: Lampara, p: vec3f, cara: vec3f, sup: Superficie, paso: vec3f, r
   let factor = paso * (sale.mate + sale.reflejo);
   let peso = factor / sale.seguido;
   let sigue = clamp(4.0 * max(peso.x, max(peso.y, peso.z)), 0.05, 1.0);
-  if (corta > sigue || !libre(p, rumbo, distancia)) { return vec3f(0.0); }
+  if (corta > sigue @si @no || !libre(p, rumbo, distancia) @fin ) { return vec3f(0.0); }
+  @si
+  let pasa = llega_luz(p, rumbo, distancia);
+  if (brillo(pasa) <= 0.0) { return vec3f(0.0); }
+  @fin
   let centro = length(l.lugar - p);
   let tono = factor * manda_luz(l, rumbo, centro, ancho_luz(l, centro)) * peso_lampara(l, p, sale.seguido, false, true);
-  return topar(tono / sigue);
+  return topar(tono / sigue @si * pasa @fin );
 }
 )
 #endif
@@ -761,17 +914,18 @@ fn choca_en_aire(o: vec3f, d: vec3f, lejos: f32) -> EnAire {
   return sale;
 }
 // Qué parte de la luz de una lámpara llega a `p`. Sin el bit 9 cada volumen deja pasar todo o nada, como en el procesador.
-fn deja(p: vec3f, hacia: vec3f, largo: f32) -> f32 {
-  if (!libre(p, hacia, largo)) { return 0.0; }
-  var queda = 1.0; let n = cuantos_medios(); let razon = (marcos[primer_medio()].n0 & 512u) != 0u;
+fn deja(p: vec3f, hacia: vec3f, largo: f32) -> vec3f {
+  var queda = llega_luz(p, hacia, largo);
+  if (brillo(queda) <= 0.0) { return vec3f(0.0); }
+  let n = cuantos_medios(); let razon = (marcos[primer_medio()].n0 & 512u) != 0u;
   for (var vuelta = 0u; vuelta < n; vuelta++) {
     queda *= cruzar(medio_de(vuelta), p, hacia, largo, de_rayo(p, hacia, vuelta + 7919u), razon).queda;
-    if (queda <= 0.0) { break; }
+    if (brillo(queda) <= 0.0) { break; }
   }
   return queda;
 }
 // Fracción que pasa, en 12 tramos y sin azar: solo guía al limpiador.
-fn velo(o: vec3f, d: vec3f, hasta: f32) -> f32 {
+fn velo_de_humo(o: vec3f, d: vec3f, hasta: f32) -> f32 {
   var suma = 0.0;
   let n = cuantos_medios();
   for (var vuelta = 0u; vuelta < n; vuelta++) {
@@ -847,7 +1001,45 @@ TEXTO(
 )
 #endif
 TEXTO(
-    let golpe = elegir(Rayo(o, select(margen(o), 0.001, b == 0u), d, LEJOS));
+   @si
+    var golpe = elegir(Rayo(o, select(margen(o), 0.001, b == 0u), d, LEJOS));
+    // Un vidrio se refleja o se cruza, al azar. Cruzarlo no gasta un rebote ni cambia el rumbo.
+    // `cruce` es lo que pesa lo que sigue; `velo`, lo que pesa el aire y las lámparas de todo el tramo.
+    var cruce = vec3f(1.0); var velo = vec3f(1.0); var guiada = false;
+    if (con_vidrio()) {
+      for (var i = 0u; i < VIDRIOS; i++) {
+        if (golpe.id == NADA) { break; }
+        let tinta = pintadas[triangulos[golpe.k].x];
+        if (tinta.m.clase != VIDRIO) { break; }
+        let cruza_vidrio = (1.0 - vidrio_refleja(golpe.k, d)) * vidrio_deja(golpe.k, o + d * golpe.t);
+        let pasa = tinta.color * cruza_vidrio;
+        let queda = clamp(1.0 - cruza_vidrio, select(0.1, 0.15, b == 0u), 0.9);
+        if (par(h, k, 2000u + b * VIDRIOS + i).x < queda) { cruce /= queda; velo *= (vec3f(1.0) - pasa) / queda; guiada = b == 0u; break; }
+        cruce *= pasa / (1.0 - queda); velo *= pasa / (1.0 - queda);
+        golpe = elegir(Rayo(o, golpe.t + margen(o + d * golpe.t), d, LEJOS));
+      }
+    }
+    // Se refleje o no, al limpiador lo guía lo que se ve a través: si cambiara en cada muestra, dejaría puntos.
+    var tras = golpe;
+    if (guiada) {
+      for (var i = 0u; i < VIDRIOS; i++) {
+        tras = elegir(Rayo(o, tras.t + margen(o + d * tras.t), d, LEJOS));
+        if (tras.id == NADA) { break; }
+        if (pintadas[triangulos[tras.k].x].m.clase != VIDRIO) { break; }
+      }
+)
+#ifndef HUMO
+TEXTO(
+      if (tras.id != NADA) {
+        let x = chocar(tras.k, o, d, tras.t, true, true, h, k);
+        s.color = select(vec3f(0.04 * (1.0 - x.t.metal)) + x.t.color, vec3f(1.0), brillo(x.luz) > 0.0); s.mira = x.n; s.lejos = tras.t;
+        if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) { s.pieza = triangulos[tras.k].y + 1u; }
+      }
+)
+#endif
+TEXTO(
+    }
+@no let golpe = elegir(Rayo(o, select(margen(o), 0.001, b == 0u), d, LEJOS));@fin
     let hay = golpe.id != NADA;
 )
 #ifdef HUMO
@@ -876,13 +1068,18 @@ TEXTO(
 TEXTO(
         if (brillo(x.tono) > 0.0) {
           let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
-          luz += aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n) * deja(p, x.mira, x.largo));
+          luz += velo * deja(p, x.mira, x.largo) * aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
 )
 #else
 TEXTO(
+        @si
+        var pasa = vec3f(0.0); if (brillo(x.tono) > 0.0) { pasa = velo * llega_luz(p, x.mira, x.largo); }
+        if (brillo(pasa) > 0.0) {
+        @no
         if (brillo(x.tono) > 0.0 && libre(p, x.mira, x.largo)) {
+        @fin
           let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
-          luz += aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
+          luz += @si pasa * @fin aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
 )
 #endif
 TEXTO(
@@ -899,8 +1096,20 @@ TEXTO(
       if (marcos[aj.primer_aire].x.z > 0.0) {
         let x = anillos(o, d, lejos); cielo = cielo * x.w + x.xyz; paso *= x.w;
       }
-      luz += cielo;
+      luz += velo * cielo;
     }
+)
+#ifdef HUMO
+TEXTO(
+    // El aire que toca queda detrás de los vidrios ya cruzados, como las lámparas del tramo.
+    if (choca) { cruce = velo; }
+)
+#else
+TEXTO(
+)
+#endif
+TEXTO(
+    paso *= cruce; luce *= cruce;
     @fin
     var es_foco = false;
 )
@@ -955,7 +1164,7 @@ TEXTO(
 #endif
 TEXTO(
         let centro = length(l.lugar - o);
-        let tono = reflejo.tono * manda_luz(l, d, centro, ancho_luz(l, centro)) * peso_lampara(l, o, reflejo.seguido, reflejo.mate, true);
+        let tono = velo * reflejo.tono * manda_luz(l, d, centro, ancho_luz(l, centro)) * peso_lampara(l, o, reflejo.seguido, reflejo.mate, true);
         if (brillo(tono) > 0.0) {
           luz += aporta(tono / reflejo.sigue, b - 1u);
           if (lejos - hasta < l.radio * 2.0) { es_foco = true; }
@@ -969,11 +1178,11 @@ TEXTO(
 )
 #ifndef SIN_PAREJAS
 TEXTO(
-      luz += aporta(x.tono, b - 1u) * select(1.0, 0.5, doble_cruce);
+      luz += aporta(x.tono @si * velo @fin , b - 1u) * select(1.0, 0.5, doble_cruce);
 )
 #else
 TEXTO(
-      luz += aporta(x.tono, b - 1u);
+      luz += aporta(x.tono @si * velo @fin , b - 1u);
 )
 #endif
 TEXTO(
@@ -989,15 +1198,21 @@ TEXTO(
     var c: Choque;
     if (hay && (b == 0u || !choca)) { c = chocar(golpe.k, o, d, lejos_pieza, b == 0u || espejo, b == 0u, h, k); }
     if (b == 0u) {
-      if (hay) {
-        let propia = c.t.color * (1.0 - c.t.metal) + vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
-        s.color = select(propia, vec3f(1.0), brillo(c.luz) > 0.0);
-        // En un mundo la lava empieza de a poco, como sin humo.
-        if (c.clase == 16u) { s.color = min(propia + c.luz, vec3f(1.0)); }
-        s.mira = c.n; s.lejos = lejos_pieza;
-        if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
+      // Si se reflejó en un vidrio, guía lo que se ve a través.
+      var g = c; var hasta = lejos_pieza; let ve = tras.id != NADA;
+      if (guiada) {
+        hasta = select(1.0e30, tras.t, ve);
+        if (ve) { g = chocar(tras.k, o, d, tras.t, true, true, h, k); }
       }
-      let pasa = velo(o, d, lejos_pieza);
+      if (ve) {
+        let propia = g.t.color * (1.0 - g.t.metal) + vec3f(0.04 * (1.0 - g.t.metal)) + g.t.color * g.t.metal;
+        s.color = select(propia, vec3f(1.0), brillo(g.luz) > 0.0);
+        // En un mundo la lava empieza de a poco, como sin humo.
+        if (g.clase == 16u) { s.color = min(propia + g.luz, vec3f(1.0)); }
+        s.mira = g.n; s.lejos = hasta;
+        if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) { s.pieza = triangulos[tras.k].y + 1u; }
+      }
+      let pasa = velo_de_humo(o, d, hasta);
       s.color = s.color * pasa + vec3f(0.8 * (1.0 - pasa));
       s.mira = normalize(s.mira * pasa - d * (1.0 - pasa));
     }
@@ -1041,15 +1256,18 @@ TEXTO(
     let cota = select(1.0, cota_acotada(nv, alfa2), pide_muestreo(1u));
     var sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0, cota, 0.0);
     if (pide_muestreo(32u)) { sup.falta = falta_de(perdida(r * r, nv, pide_muestreo(4u)), 1.026); }
+    @si
+    if (c.clase == VIDRIO) { let m = pintadas[triangulos[golpe.k].x].m; f0 = vidrio_capa(m, nv) * min(0.08 * m.escala, 0.5); sup.f0 = f0; sup.difusa = c.t.color * (1.0 - vidrio_deja(golpe.k, c.p)); }
+    @fin
 )
 #ifndef HUMO
 TEXTO(
-    if (b == 0u) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
+    if (b == 0u @si && !guiada @fin ) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
 )
 #endif
 TEXTO(
     if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) {
-      if (b == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
+      if (b == 0u@si && !guiada@fin) { s.pieza = triangulos[golpe.k].y + 1u; }
       if (b == 1u && sigue_reflejo) { s.reflejada = triangulos[golpe.k].y + 1u; s.objeto = c.p; }
     }
 )
@@ -1211,7 +1429,9 @@ TEXTO(
 )
 #else
 TEXTO(
-          if (peso > 0.0 && ((lejano && lamparas[i].sol != 0u) || libre(p, x.mira, x.largo))) { luz += llega; }
+          if (peso > 0.0) {
+            if (lejano && lamparas[i].sol != 0u) { luz += llega; } else { luz += llega * llega_luz(p, x.mira, x.largo); }
+          }
 )
 #endif
 TEXTO(
@@ -1231,9 +1451,9 @@ TEXTO(
 )
 #else
 TEXTO(
-      if ((lejano && lamparas[cual].sol != 0u) || libre(p, elegida.mira, elegida.hasta)) {
-        luz += aporta(elegida.tono * (total / elegida.peso), b);
-      }
+      var pasa = vec3f(1.0);
+      if (!(lejano && lamparas[cual].sol != 0u)) { pasa = llega_luz(p, elegida.mira, elegida.hasta); }
+      if (brillo(pasa) > 0.0) { luz += aporta(elegida.tono * (total / elegida.peso) * pasa, b); }
 )
 #endif
 TEXTO(
@@ -1242,8 +1462,10 @@ TEXTO(
       pruebas[i] = Prueba(x.mira, x.largo, llega, peso);
       if (i >= primera_otra) { total += peso; }
     }
-    if (b == 0u && n > 0u && pruebas[0].peso > 0.0) {
-      if ( @si (lejano && lamparas[0].sol != 0u) || @fin libre(p, pruebas[0].mira, pruebas[0].hasta)) { luz += pruebas[0].tono; }
+    if (b == 0u && n > 0u && pruebas[0].peso > 0.0) {@si
+      if (lejano && lamparas[0].sol != 0u) { luz += pruebas[0].tono; } else { luz += pruebas[0].tono * llega_luz(p, pruebas[0].mira, pruebas[0].hasta); }
+@no
+      if (  libre(p, pruebas[0].mira, pruebas[0].hasta)) { luz += pruebas[0].tono; }@fin
     }
     if (total > 0.0) {
       var cae = decide.x * total; var cual = n;
@@ -1251,11 +1473,17 @@ TEXTO(
 )
 #ifndef SIN_PAREJAS
 TEXTO(
-      if (cual < n) { let x = pruebas[cual]; if ( @si (lejano && lamparas[cual].sol != 0u) || @fin libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b) * select(1.0, 0.5, doble_luz); } }
+      if (cual < n) { let x = pruebas[cual]; @si
+        var pasa = vec3f(1.0); if (!(lejano && lamparas[cual].sol != 0u)) { pasa = llega_luz(p, x.mira, x.hasta); }
+        if (brillo(pasa) > 0.0) { luz += aporta(x.tono * (total / x.peso) * pasa, b) * select(1.0, 0.5, doble_luz); }
+        @no if (libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b) * select(1.0, 0.5, doble_luz); } @fin }
 )
 #else
 TEXTO(
-      if (cual < n) { let x = pruebas[cual]; if ( @si (lejano && lamparas[cual].sol != 0u) || @fin libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } }
+      if (cual < n) { let x = pruebas[cual]; @si
+        var pasa = vec3f(1.0); if (!(lejano && lamparas[cual].sol != 0u)) { pasa = llega_luz(p, x.mira, x.hasta); }
+        if (brillo(pasa) > 0.0) { luz += aporta(x.tono * (total / x.peso) * pasa, b); }
+        @no if (libre(p, x.mira, x.hasta)) { luz += aporta(x.tono * (total / x.peso), b); } @fin }
 )
 #endif
 TEXTO(

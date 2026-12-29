@@ -56,7 +56,7 @@ def shader(real):
                    sin=np.sin, cos=np.cos, atan2=np.arctan2, sqrt=np.sqrt, clamp=np.clip,
                    length=lambda v: np.sqrt(np.dot(v, v)), select=lambda a,b,c: b if c else a,
                    mix=lambda a,b,t: a + (b-a)*t,
-                   TocaGrad=registro("t grad"), EjesPlano=registro("ea eb a b"))
+                   Toca=registro("color metal aspereza alto"), TocaGrad=registro("t grad"), EjesPlano=registro("ea eb a b"))
     for nombre in ("materia.inc", "materia_rapida.inc"):
         fuente = (GPU / nombre).read_text(encoding="utf8").split("TEXTO(\n")[1].split("\n);")[0]
         exec("\n".join(expresiones(fuente)), entorno)
