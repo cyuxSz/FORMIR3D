@@ -69,6 +69,7 @@ struct Pliegue {
     std::vector<Vec3> reposo;
     std::vector<uint32_t> cabeza, sigue;
     std::vector<uint8_t> junto;
+    std::vector<uint32_t> cajon, orden, inicio, vista; // para buscar sin pedir memoria cada vez
     std::vector<std::pair<uint32_t, uint32_t>> orillas;
     std::vector<uint32_t> desde, de_cada; // las orillas de cada punto
     std::vector<Vec3> previa; // antes del paso
@@ -120,13 +121,31 @@ struct Pliegue {
         return false;
     }
     // Marca los puntos que tienen cerca una parte de la tela que extendida les queda lejos. Donde no hay pliegues no hay nada que cuidar.
+    // Cada pareja se mira una vez, desde casillas del tamaño de `lejos`. Si dos casillas caen en el mismo cajón se repite alguna, y da igual.
     void marcar(const Array<SoftBodyVertex> &v, float lejos) {
         junto.assign(v.size(), 0);
-        const Vec3 aire = Vec3::sReplicate(lejos);
-        for (uint32_t i = 0; i < v.size(); i++) cerca(v, v[i].mPosition - aire, v[i].mPosition + aire, [&](uint32_t j) {
+        const uint32_t n = uint32_t(cabeza.size());
+        const float lado = lejos * 1.001f;
+        const auto casilla = [&](uint32_t i, int k) { return int(std::floor(v[i].mPosition[k] / lado)); };
+        cajon.resize(v.size()), orden.resize(v.size()), inicio.assign(n + 1, 0);
+        for (uint32_t i = 0; i < v.size(); i++) inicio[(cajon[i] = llave(casilla(i, 0), casilla(i, 1), casilla(i, 2), n - 1)) + 1]++;
+        for (uint32_t c = 0; c < n; c++) inicio[c + 1] += inicio[c];
+        for (uint32_t i = uint32_t(v.size()); i-- > 0;) orden[--inicio[cajon[i] + 1]] = i;
+        // `inicio[c + 1]` quedó donde empieza el cajón `c`, y el siguiente dice dónde acaba.
+        inicio.push_back(uint32_t(v.size()));
+        const auto mirar = [&](uint32_t i, uint32_t j) {
+            if (junto[i] && junto[j]) return;
             const float d = (v[i].mPosition - v[j].mPosition).LengthSq();
-            if (d < lejos * lejos && d < 0.5f * (reposo[i] - reposo[j]).LengthSq()) junto[i] = 1;
-        });
+            if (d < lejos * lejos && d < 0.5f * (reposo[i] - reposo[j]).LengthSq()) junto[i] = junto[j] = 1;
+        };
+        for (uint32_t i = 0; i < v.size(); i++) {
+            const int x = casilla(i, 0), y = casilla(i, 1), z = casilla(i, 2);
+            for (uint32_t k = inicio[cajon[i] + 1]; k < inicio[cajon[i] + 2]; k++) if (orden[k] > i) mirar(i, orden[k]);
+            for (int q = 14; q < 27; q++) {
+                const uint32_t c = llave(x + q / 9 - 1, y + q / 3 % 3 - 1, z + q % 3 - 1, n - 1);
+                for (uint32_t k = inicio[c + 1]; k < inicio[c + 2]; k++) mirar(i, orden[k]);
+            }
+        }
     }
     // Quita a cuatro puntos la velocidad con que se juntarían de más. `b` dice cuánto pesa cada uno en los dos lugares que se acercan.
     void apartar(Array<SoftBodyVertex> &v, const uint32_t *q, const float *b, Vec3 n, float d, float dt) const {
@@ -161,20 +180,21 @@ struct Pliegue {
             });
         }
         const Vec3 mas = ancho + Vec3::sReplicate(celda * 0.51f);
+        vista.assign(orillas.size(), UINT32_MAX); // la última orilla con que se miró cada una
         for (uint32_t e = 0; e < orillas.size(); e++) {
             const auto [i, j] = orillas[e];
             if (!junto[i] && !junto[j]) continue;
             const Vec3 a = v[i].mPosition, b = v[j].mPosition, lo = Vec3::sMin(a, b) - ancho, hi = Vec3::sMax(a, b) + ancho;
-            const size_t antes = cruzan.size();
             cerca(v, lo + ancho - mas, hi - ancho + mas, [&](uint32_t k) {
                 for (uint32_t h = desde[k]; h < desde[k + 1]; h++) {
                     const uint32_t o = de_cada[h];
-                    if (o <= e) continue;
+                    if (o <= e || vista[o] == e) continue;
+                    vista[o] = e;
                     const auto [g, l] = orillas[o];
                     const Vec3 c = v[g].mPosition, d = v[l].mPosition;
                     if (Vec3::sLess(Vec3::sMax(c, d), lo).TestAnyXYZTrue() || Vec3::sGreater(Vec3::sMin(c, d), hi).TestAnyXYZTrue()) continue;
                     if (cosido(i, g) || cosido(i, l) || cosido(j, g) || cosido(j, l)) continue;
-                    if (std::find(cruzan.begin() + antes, cruzan.end(), std::make_pair(e, o)) == cruzan.end()) cruzan.push_back({e, o});
+                    cruzan.push_back({e, o});
                 }
             });
         }
