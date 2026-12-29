@@ -507,7 +507,7 @@ SALE void jf_empujar(void *h, int32_t i, const double *v) {
     auto *m = static_cast<Mundo *>(h);
     if (i < 0 || size_t(i) >= m->ids.size() || m->ids[i].IsInvalid()) return;
     BodyInterface &b = m->sistema.GetBodyInterfaceNoLock();
-    const Vec3 u(float(v[0]), float(v[1]), float(v[2]));
+    const Vec3 u{float(v[0]), float(v[1]), float(v[2])};
     if (!b.IsActive(m->ids[i]) && u.LengthSq() < 1.0e-4f) return;
     b.SetLinearAndAngularVelocity(m->ids[i], u, Vec3(float(v[3]), float(v[4]), float(v[5])));
 }
