@@ -1,3 +1,5 @@
+![FORMIR: un modelo pasa de plano a arcilla, impresión, cine y juego](imagenes/portada.svg)
+
 # FORMIR3D
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
