@@ -228,9 +228,7 @@ struct Pliegue {
         previa.resize(v.size());
         for (size_t i = 0; i < v.size(); i++) previa[i] = v[i].mPosition;
     }
-    // Después del paso: si algo alcanzó a cruzar, se le quita solo lo que se cruzó y sigue resbalando. Pegarlo de una vez traba el
-    // pliegue mientras el resto de la tela sigue cayendo, y la estira. Si ni así se destraba, sus cuatro puntos avanzan juntos desde donde
-    // estaban, a la velocidad de todos.
+    // Después del paso: si algo alcanzó a cruzar, sus cuatro puntos avanzan juntos desde donde estaban, a la velocidad de todos.
     void deshacer(SoftBodyMotionProperties *t) const {
         auto &v = t->GetVertices();
         const auto &caras = t->GetFaces();
@@ -247,19 +245,7 @@ struct Pliegue {
             va /= masa, lleva /= masa;
             for (int k = 0; k < 4; k++) v[q[k]].mPosition = previa[q[k]] + va, v[q[k]].mVelocity = lleva;
         };
-        // `n` apunta de un lugar al otro como estaban antes del paso.
-        const auto aparta = [&](const uint32_t *q, const float *b, Vec3 n) {
-            float peso = 0, antes = 0, ahora = 0, va = 0;
-            for (int k = 0; k < 4; k++) {
-                const auto &x = v[q[k]];
-                peso += b[k] * b[k] * x.mInvMass, antes += b[k] * previa[q[k]].Dot(n), ahora += b[k] * x.mPosition.Dot(n), va += b[k] * x.mVelocity.Dot(n);
-            }
-            if (peso <= 0) return;
-            const float corre = (std::max(antes * 0.5f, 1.0e-5f) - ahora) / peso, da = std::max(-va, 0.0f) / peso;
-            for (int k = 0; k < 4; k++) v[q[k]].mPosition += n * (corre * b[k] * v[q[k]].mInvMass), v[q[k]].mVelocity += n * (da * b[k] * v[q[k]].mInvMass);
-        };
-        for (int vez = 0; vez < 16; vez++) {
-            const bool suave = vez < 8;
+        for (int vez = 0; vez < 8; vez++) {
             bool hubo = false;
             for (const auto &[i, f] : contra) {
                 const uint32_t *q = caras[f].mVertex;
@@ -269,25 +255,17 @@ struct Pliegue {
                 const float nn = n.LengthSq(), u = p.Cross(ac).Dot(n), w = ab.Cross(p).Dot(n);
                 if (u < -0.05f * nn || w < -0.05f * nn || u + w > 1.05f * nn) continue;
                 const uint32_t g[4] = {i, q[0], q[1], q[2]};
-                const float largo = m.Length(), e[4] = {1, (u + w) / nn - 1, -u / nn, -w / nn};
-                hubo = true;
-                if (suave && largo > 1.0e-9f && nn > 1.0e-16f) aparta(g, e, m * (((previa[i] - z).Dot(m) < 0 ? -1.0f : 1.0f) / largo));
-                else junta(g);
+                junta(g), hubo = true;
             }
             for (const auto &[e, o] : cruzan) {
                 const uint32_t q[4] = {orillas[e].first, orillas[e].second, orillas[o].first, orillas[o].second};
                 const Vec3 a = v[q[0]].mPosition, x = v[q[1]].mPosition - a, c = v[q[2]].mPosition, y = v[q[3]].mPosition - c, z = a - c;
                 const Vec3 a0 = previa[q[0]], c0 = previa[q[2]];
-                const Vec3 m = (previa[q[1]] - a0).Cross(previa[q[3]] - c0);
-                const float era = (a0 - c0).Dot(m), largo = m.Length();
-                if (z.Dot(x.Cross(y)) * era >= 0) continue;
+                if (z.Dot(x.Cross(y)) * (a0 - c0).Dot((previa[q[1]] - a0).Cross(previa[q[3]] - c0)) >= 0) continue;
                 const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
                 const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
                 if (s < -0.02f * den || s > 1.02f * den || w < -0.02f * den || w > 1.02f * den) continue;
-                hubo = true;
-                const float pesa[4] = {1 - s / den, s / den, w / den - 1, -w / den};
-                if (suave && den > 1.0e-3f * xx * yy && largo * largo > 1.0e-3f * xx * yy) aparta(q, pesa, m * ((era < 0 ? -1.0f : 1.0f) / largo));
-                else junta(q);
+                junta(q), hubo = true;
             }
             if (!hubo) return;
         }
@@ -321,6 +299,7 @@ struct Pliegue {
 
 // Lo que una tela o un cuerpo blando toca en este paso, junto por cada cuerpo con el que choca.
 struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma; std::vector<Vec3> dibujo;
+    bool tela = false;
     std::vector<float> largos; // lo más que puede medir cada hilo, al cuadrado
     void medir(const double *p) {
         for (const auto &h : hilos) {
@@ -848,6 +827,7 @@ SALE int32_t jf_tela(void *h, const double *puntos, uint32_t n, const uint32_t *
     if (id.IsInvalid()) return -1;
     m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, float(calma), {}});
     for (uint32_t i = 0; i < caras; i++) for (int k = 0; k < 3; k++) { const uint32_t x = esquinas[i * 3 + k], y = esquinas[i * 3 + (k + 1) % 3]; m->blandos.back().hilos.push_back({std::min(x, y), std::max(x, y)}); }
+    m->blandos.back().tela = true;
     auto &hilos = m->blandos.back().hilos;
     std::sort(hilos.begin(), hilos.end());
     hilos.erase(std::unique(hilos.begin(), hilos.end()), hilos.end());
@@ -1103,11 +1083,15 @@ SALE int32_t jf_paso(void *h) {
         // El tejido roza por dentro: dos puntos unidos se contagian la velocidad. Calma el temblor y no toca cómo cae.
         if (b.calma > 0) {
             const float parte = 1.0f - std::exp(-b.calma * m->dt);
+            // A lo largo de un hilo que no se estira no debe quedar velocidad. Cada paso de Jolt deja un poco, y con pasos cortos se junta
+            // hasta que las puntas dan latigazos de cien metros por segundo.
+            const float largo = b.tela ? std::max(0.5f - parte, 0.0f) : 0.0f;
             for (const auto &h : b.hilos) {
                 auto &x = v[h.first], &y = v[h.second];
                 const float w = x.mInvMass + y.mInvMass;
                 if (w <= 0) continue;
-                const Vec3 d = (y.mVelocity - x.mVelocity) * (parte / w);
+                const Vec3 va = y.mVelocity - x.mVelocity, hilo = y.mPosition - x.mPosition;
+                const Vec3 d = (va * parte + hilo * (largo * va.Dot(hilo) / std::max(hilo.LengthSq(), 1.0e-12f))) / w;
                 x.mVelocity += d * x.mInvMass, y.mVelocity -= d * y.mInvMass;
             }
         }
