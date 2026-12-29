@@ -1,57 +1,84 @@
-![FORMIR: un modelo pasa de plano a arcilla, impresión, cine y juego](imagenes/portada.svg)
+<div align="center">
 
-# FORMIR3D
+<img src="imagenes/portada.svg" alt="FORMIR. Build it. Print it. Film it. Play it." width="100%" />
 
-Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
-[Blood](https://github.com/anomalyco/blood) 0.0.20 y se encuentra en desarrollo. Por ahora se usa desde la terminal;
-todavía no tiene ventana.
+# FORMIR
 
-## Qué hace hoy
+**One model for parts, films and games.**
 
-- **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
-- **Cortes:** unir, restar e intersectar piezas.
-- **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
-- **Bordes:** bisel y redondeo de aristas rectas.
-- **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
-- **Archivos:** STL y 3MF en milímetros.
-- **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Los resultados son estimados.
+Shape a part, cut it, test it and save it for printing. That works today, from the terminal.<br />
+Films and games made from the same model are in development.
 
-## Cómo funciona
+<img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
+<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
+<img src="https://img.shields.io/badge/STL%20%2B%203MF-2b6fd6?style=flat-square" alt="STL + 3MF" />
 
-```
-perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bordes ──▶ STL / 3MF
-                            └──▶ simulacion ──▶ MuJoCo, abierto solo mientras se simula
-```
+<sub>**English** · [Español](docs/readme/README_es.md) · [Português (Brasil)](docs/readme/README_pt-BR.md) · [简体中文](docs/readme/README_zh.md) · [日本語](docs/readme/README_ja.md)</sub>
 
-- `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
-- `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
+<a href="#how-it-works">How it works</a> · <a href="#what-it-does-today">Today</a> · <a href="#where-it-is-going">What comes next</a> · <a href="#try-it">Try it</a> · <a href="#translations">Translations</a>
 
-## Usarlo
+</div>
 
-Necesitas Blood 0.0.20 compilado o descargado junto a su código fuente, y LLVM en Windows.
+## How it works
+
+<img src="imagenes/how-it-works.svg" alt="A profile becomes a closed mesh, gets cut, is tested with physics and is saved as STL or 3MF" width="100%" />
+
+A part moves through the engine and stays a **closed mesh** at every step. If an operation cannot give a correct result, it stops and says why. It never hands you a broken part.
+
+Physics is optional: you can go from the cuts straight to the file.
+
+| Folder | What is inside |
+|---|---|
+| `motor/` | The engine: shapes, cuts, screws, edges and files. No interface |
+| `simulacion/` | Turns parts into physics scenes. Opens MuJoCo only while it simulates |
+
+## What it does today
+
+<img src="imagenes/cuts.svg" alt="Join, subtract and intersect" width="100%" />
+
+- **Shapes.** Boxes, cylinders, rounded boxes, turned shapes and 2D profiles with lines, arcs and holes
+- **Cuts.** Join, subtract and intersect parts
+- **Screws.** M2, M2.5, M3 and M4 holes: clearance, countersunk, cap head, nut or insert
+- **Edges.** Bevels and rounds on straight edges
+- **References.** Finds the same face or edge again after other cuts, and tells you if it is gone or unclear
+- **Files.** STL and 3MF, in millimeters
+- **Physics.** Falls, collisions, friction and mass with MuJoCo. Results are estimates
+
+## Where it is going
+
+<img src="imagenes/roadmap.svg" alt="FORMIR and its four paths: parts today, films and games in development, AI coming next" width="100%" />
+
+Only **Parts** is in this branch today. The window, `.glb` files for games, filmed shots with a moving camera and the Godot bridge are being built in the [open pull requests](https://github.com/cyuxSz/FORMIR3D/pulls). AI tools that work on the same project come after that.
+
+Modules install separately, so the app stays small.
+
+## Try it
+
+There is no installer yet; you build it yourself. On Windows, use Git Bash. You need [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) next to its source code, and LLVM.
 
 ```sh
-export BLOOD_DIR=/ruta/a/blood
-./construir.sh revisar    # revisa el código
-./construir.sh probar     # pruebas del motor
-./construir.sh compilar   # crea ./salida/motor
-./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
+git clone https://github.com/cyuxSz/FORMIR3D && cd FORMIR3D
+export BLOOD_DIR=/path/to/blood
+./construir.sh revisar        # check the code
+./construir.sh probar         # run the engine tests
+./construir.sh compilar       # create ./salida/motor
+./salida/motor 13 placa.3mf   # save a sample part (1 to 17)
 ```
 
-Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
-[descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa
-`./construir.sh fisica`.
+The physics tests need MuJoCo 4.2.0. Copy `mujoco.dll` from its [official download](https://github.com/google-deepmind/mujoco/releases) to `simulacion/terceros/` and run `./construir.sh fisica`.
 
-## Límites
+## Limits
 
-- El bisel y el redondeo no siguen curvas.
-- Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
-- Falta probar las piezas en una impresión real.
+- Bevels and rounds do not follow curves
+- Heat-set insert sizes depend on the maker, so check them before printing
+- The parts have not been tested in a real print yet
 
-## Licencia
+## Translations
 
-Gratis y con el código a la vista. Lo que creas es tuyo y puedes venderlo; el código del motor no se puede copiar a otro
-programa ni redistribuir. Cada parte está explicada en [LICENCIAS.md](LICENCIAS.md), y cómo ayudar en
-[CONTRIBUIR.md](CONTRIBUIR.md).
+I write in English and Spanish. The Portuguese, Chinese and Japanese versions were **translated by Claude, an AI**, and no native speaker has checked them yet.
 
-El código de terceros y sus licencias están en [AVISOS.md](AVISOS.md).
+If you speak one of these languages and something sounds off, a pull request is very welcome. New languages are too. [How to contribute](CONTRIBUIR.md) (in Spanish).
+
+## License
+
+Free, with the source in plain sight. What you make is yours and you can sell it. The engine code cannot be copied into another program or redistributed. [LICENCIAS.md](LICENCIAS.md) explains each part, and third-party code is listed in [AVISOS.md](AVISOS.md) (both in Spanish).
