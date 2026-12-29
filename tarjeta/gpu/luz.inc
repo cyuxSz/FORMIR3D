@@ -601,9 +601,14 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         uint64_t recogido = 0;
         if (detenido() || (vuelo.trazando && (!siguiente_turno(&recogido) || detenido()))) { bien = false; break; }
         // El control original con anillo solo enfría después de recogerlo.
+        Lote previo_lote = {.fase=-1};
+        // En modo continuo el turno recogido se cuenta aquí, una sola vez y antes de cualquier pausa.
+        if (L.calor.activo && vuelo.trazando) { L.ocupado_us += recogido; previo_lote.us = recogido; recogido = 0; }
         if (!vuelo.trazando || L.calor.activo)
+#else
+        const Lote previo_lote = {.fase=-1};
 #endif
-        if (!enfriar((Lote){.fase=-1}) || (en_vuelo && !seguir())) { bien = false; break; }
+        if (!enfriar(previo_lote) || (en_vuelo && !seguir())) { bien = false; break; }
         uint32_t filas = alto, muestras = 1;
         uint64_t presupuesto = L.por_envio;
 #ifdef _WIN32
