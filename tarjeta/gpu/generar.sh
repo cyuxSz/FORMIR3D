@@ -36,7 +36,7 @@ cinco() { # salida modelo entrada
   juntos hacer "$obra/c.inc" rapida.hlsl "$2" "$3_rapida"
   if [ "$grupo" = pareja ]; then
     esperar
-    sed 's/dx_exponer/dx_pareja_exponer/g' "$obra/a.inc" "$obra/b.inc" "$obra/c.inc" >> "$1"
+    sed 's/dx_exponer/dx_pareja_exponer/g; s/GUIAS_25_exponer/GUIAS_25_pareja_exponer/' "$obra/a.inc" "$obra/b.inc" "$obra/c.inc" >> "$1"
     return
   fi
   juntos hacer "$obra/d.inc" amplio.hlsl "$2" "$3_amplio"
@@ -113,7 +113,7 @@ for v in 1 2 3 4 5 6 7 8 9; do
   [ $((v % 2)) = 1 ] || esperar
 done
 esperar
-for v in 1 2 3 4 5 6 7 8 9; do sed "s/dx_exponer/dx_v$v/g" "$obra/mano$v.inc" "$obra/dxr$v.inc" >> "$obra/variantes.inc"; done
+for v in 1 2 3 4 5 6 7 8 9; do sed "s/dx_exponer/dx_v$v/g; s/GUIAS_25_exponer/GUIAS_25_v$v/" "$obra/mano$v.inc" "$obra/dxr$v.inc" >> "$obra/variantes.inc"; done
 {
   echo 'static const Codigo variantes[][2] = {'
   for nombre in exponer v1 v2 v3 v4 v5 v6 v7 v8 v9; do
@@ -128,6 +128,9 @@ hacer contraste.inc contraste.hlsl cs_6_5 contrastar
 "$PY" a_hlsl.py "$obra/video.hlsl" video.inc
 hacer programas-video.inc video.hlsl cs_6_0 limpiar_video
 echo '#define ESPACIAL_VIDEO 1' >> programas-video.inc
+"$PY" a_hlsl.py "$obra/revelar.hlsl" revelar_gpu.inc
+juntos hacer programas-revelar.inc revelar.hlsl cs_6_0 revelar_imagen
+esperar
 [ "$1" != luz ] || exit 0
 "$PY" a_hlsl.py "$obra/materia.hlsl" modo.inc:COMPLETO materia.inc materia_rapida.inc ../../materiales/gpu.c:PRUEBA
 hacer ../../materiales/programas-materia.inc materia.hlsl cs_6_0 comparar completo sencillo de_mapa numeros

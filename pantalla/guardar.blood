@@ -1,0 +1,242 @@
+/// Guardado de cuadros en un hilo aparte con dos lugares, sin detener el cuadro siguiente
+/// y sin perder ni mezclar cuadros si se para a medias.
+namespace pantalla
+
+/// Dos cuadros RGBA, sus capas y margen para codificar un PNG mientras se prepara el siguiente.
+fn cabe_guardado(g: Giro, capas: u64) -> bool {
+    bytes_guardado(g, capas) <= 1000000000
+}
+
+priv fn bytes_guardado(g: Giro, capas: u64) -> u64 {
+    g.ancho * g.alto * 4 * (2 * (1 + capas) + 3)
+}
+
+fn doble_guardado(g: Giro, capas: u64, cuadros: u64) -> bool needs { std.tasks.Tasks, tarjeta.Luz } {
+    cuadros > 1 && std.tasks.Tasks.width() > 1 && cabe_guardado(g, capas) && tarjeta.guardado(g.ancho * g.alto, bytes_guardado(g, capas))
+}
+
+fn Rodaje.puede_guardar_en_hilo(r: Rodaje, pedido: bool, g: Giro, capas: u64, cuadros: u64) -> bool needs { std.tasks.Tasks, tarjeta.Luz } {
+    if !r.revelar_tarjeta || !pedido || r.rapidez.png || r.rapidez.etapas || r.plato.len() == 0 { return false }
+    !r.plato[0].muestreo.mide() && doble_guardado(g, capas, cuadros)
+}
+
+/// Contadores exactos del guardado por serie, para pruebas y diagnóstico.
+@derive(Copy, Eq, Show)
+struct EstadisticasGuardar {
+    escritos: u64 = 0
+    solapados: u64 = 0
+    reutilizados: u64 = 0
+    interrumpido: bool = false
+}
+
+fn estado_guardado(stats: EstadisticasGuardar) -> Option<str> {
+    if stats.interrumpido { return .Some("Filmación interrumpida tras guardar ${stats.escritos} cuadros.") }
+    .None
+}
+
+/// Un PNG listo para codificar y publicar de forma atómica.
+struct ArchivoGuardar {
+    ruta: str
+    foto: image.Image
+}
+
+/// Un cuadro completo (principal y capas pedidas) en uno de los dos lugares.
+struct CuadroPendiente {
+    principal: ArchivoGuardar
+    extras: Vec<ArchivoGuardar> = []
+}
+
+fn ruta_cuadro(carpeta: str, k: u64, capa: str = "") -> str {
+    let ruta = "$carpeta/${nombre_de(k)}"
+    if capa.len() > 0 { return "${ruta[0..ruta.len() - 4]}-$capa.png" }
+    ruta
+}
+
+priv fn escribir_archivo(a: ArchivoGuardar) -> Option<str> needs { std.sys.Fs } {
+    let png = try { image.png_encode(a.foto)? } catch { _ => return .Some("${a.ruta}: no se pudo crear la imagen") }
+    try { std.sys.Fs.write_atomic(a.ruta, png.view_of())? } catch { f => return .Some("${a.ruta}: ${proyecto.reason(f.kind)}") }
+    .None
+}
+
+priv fn escribir_pendiente(p: CuadroPendiente) -> Option<str> needs { std.sys.Fs } {
+    // El principal anuncia un cuadro completo. No publicarlo si falló alguna capa.
+    for e in p.extras {
+        if escribir_archivo(e) is .Some(por) { return .Some(por.clone()) }
+    }
+    escribir_archivo(p.principal)
+}
+
+priv fn Rodaje.preparar_pendiente(mut r: Rodaje, carpeta: str, k: u64, g: Giro, pedidas: Vec<u64>, mut libre: Vec<u8>) -> Option<CuadroPendiente> needs { std.tasks.Tasks, tarjeta.Luz } {
+    let segundo = k.to_f64() / g.por_segundo.to_f64()
+    let capas = Capas { pedidas: pedidas.clone() }
+    let pixels = r.elegir_video_en(k, g.por_segundo, g.ancho, g.alto, mut capas, mut libre)
+    if pixels.len() == 0 { return .None }
+    let principal = ArchivoGuardar {
+        ruta: ruta_cuadro(carpeta, k)
+        foto: image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move pixels }
+    }
+    let extras: Vec<ArchivoGuardar> = []
+    for j in 0..pedidas.len() {
+        let capa_px = capas.revelar_capa(j, g, r.plato[0].imagen.tono, segundo.to_bits())
+        extras.push(ArchivoGuardar {
+            ruta: ruta_cuadro(carpeta, k, CAPAS[pedidas[j]])
+            foto: image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move capa_px }
+        })
+    }
+    .Some(CuadroPendiente { principal: move principal, extras: move extras })
+}
+
+fn cerrar_serie(en_tarjeta: bool) needs { tarjeta.Luz } {
+    if en_tarjeta { tarjeta.cerrar_luz() }
+}
+
+/// Filma `desde..fin` con dos lugares cuando `en_hilo` está activo y hay más de un hilo.
+/// Con `en_hilo == false` usa el guardado directo cuadro por cuadro, idéntico byte por byte.
+fn Rodaje.filmar_serie(mut r: Rodaje, carpeta: str, desde: u64, fin: u64, g: Giro, pedidas: Vec<u64>, en_hilo: bool, tope_cuadros: u64 = 0) -> (Option<str>, EstadisticasGuardar) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    defer cerrar_serie(r.en_tarjeta && r.revelar_tarjeta)
+    let stats = EstadisticasGuardar {}
+    if fin <= desde { return (estado_guardado(stats), stats) }
+    r.publicados = 0
+    let paralelo = r.puede_guardar_en_hilo(en_hilo, g, pedidas.len(), fin - desde)
+    if !paralelo {
+        let hechos: u64 = 0
+        for k in desde..fin {
+            if std.tasks.scope_cancelled() || tarjeta.hay_corte() || (tope_cuadros > 0 && hechos >= tope_cuadros) {
+                stats.interrumpido = true
+                break
+            }
+            if r.guardar_cuadro(carpeta, k, g, pedidas) is .Some(por) { return (.Some(por.clone()), stats) }
+            stats.escritos += 1
+            hechos += 1
+        }
+        return (estado_guardado(stats), stats)
+    }
+    let va = proyecto.avance.Avance { total: fin - desde }
+    r.escribir_serie(carpeta, desde, fin, g, pedidas, tope_cuadros, mut va, false, std.perf.now_ns())
+}
+
+fn Rodaje.escribir_serie(mut r: Rodaje, carpeta: str, desde: u64, fin: u64, g: Giro, pedidas: Vec<u64>, tope_cuadros: u64, mut va: proyecto.avance.Avance, parable: bool, inicio: u64) -> (Option<str>, EstadisticasGuardar) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    let stats = EstadisticasGuardar {}
+    let parar = false
+    let pendiente: Option<CuadroPendiente> = .None
+    let libre: Vec<u8> = []
+    let bytes_cuadro = g.ancho * g.alto * 4
+    let hechos: u64 = 0
+    for k in desde..fin {
+        if parable && proyecto.avance.debe_parar(carpeta) { parar = true; break }
+        if std.tasks.scope_cancelled() || tarjeta.hay_corte() || (tope_cuadros > 0 && hechos >= tope_cuadros) {
+            stats.interrumpido = true
+            break
+        }
+        r.sembrar(carpeta, k, g, pedidas.len())
+        if pendiente.is_some() {
+            let .Some(prev) = std.mem.replace(mut pendiente, Option<CuadroPendiente>.None) else { break }
+            let disponible = libre.len() == bytes_cuadro
+            let nuevo: Option<CuadroPendiente> = .None
+            let falla = scope {
+                let escritor = fork { escribir_pendiente(prev) }
+                nuevo = r.preparar_pendiente(carpeta, k, g, pedidas, mut libre)
+                escritor.join_ok()
+            }
+            // El cuadro anterior ya se publicó: su búfer queda libre para el siguiente.
+            if disponible && libre.len() == 0 { stats.reutilizados += 1 }
+            libre = std.mem.take<Vec<u8>>(mut prev.principal.foto.pixels)
+            stats.solapados += 1
+            if falla is .Some(por) { return (.Some(por.clone()), stats) }
+            stats.escritos += 1
+            r.publicados += 1
+            r.contar(mut va, carpeta, desde, inicio)
+            if nuevo.is_none() { return (.Some(motivo_parada()), stats) }
+            pendiente = move nuevo
+            hechos += 1
+        } else {
+            let primero = r.preparar_pendiente(carpeta, k, g, pedidas, mut libre)
+            if primero.is_none() { return (.Some(motivo_parada()), stats) }
+            pendiente = move primero
+            hechos += 1
+        }
+    }
+    if pendiente.is_some() {
+        let .Some(ultimo) = std.mem.replace(mut pendiente, Option<CuadroPendiente>.None) else { return (estado_guardado(stats), stats) }
+        // Vaciar incluso al salir de un ámbito cancelado, sin lanzar otra tarea.
+        let falla = escribir_pendiente(ultimo)
+        if falla is .Some(por) { return (.Some(por.clone()), stats) }
+        stats.escritos += 1
+        r.publicados += 1
+        r.contar(mut va, carpeta, desde, inicio)
+    }
+    if parar {
+        va.estado = "parado"
+        va.falta = 0
+        va.dejar(carpeta)
+        return (.Some("Se detuvo a pedido: quedaron ${stats.escritos} de ${g.cuadros} cuadros en $carpeta"), stats)
+    }
+    (estado_guardado(stats), stats)
+}
+
+/// Igual que `Rodaje.filmar_serie`, para el tramo de un corto.
+fn Filmacion.filmar_tramo(mut f: Filmacion, ruta_corto: str, carpeta: str, desde: u64, hasta: u64, g: Giro, en_hilo: bool, mut avance: Avance, huellas: Vec<str>) -> (Option<str>, EstadisticasGuardar) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    defer cerrar_serie(f.en_tarjeta)
+    let stats = EstadisticasGuardar {}
+    let paralelo = f.revelar_tarjeta && en_hilo && doble_guardado(g, 0, hasta - desde + 1)
+    if !paralelo {
+        for k in desde..hasta + 1 {
+            if std.tasks.scope_cancelled() || tarjeta.hay_corte() { stats.interrumpido = true; break }
+            let h = f.huella(huellas, k)
+            if avance.hecho(carpeta, k, h) { continue }
+            let foto = try { f.cuadro(k)? } catch { x => return (.Some("$ruta_corto: ${x.por}"), stats) }
+            if guardar(carpeta, k, g, move foto) is .Some(por) { return (.Some(por.clone()), stats) }
+            if avance.anotar(carpeta, k, h) is .Some(por) { return (.Some(por.clone()), stats) }
+            stats.escritos += 1
+        }
+        return (estado_guardado(stats), stats)
+    }
+    let pendiente: Option<CuadroPendiente> = .None
+    let anterior = desde
+    for k in desde..hasta + 1 {
+        if std.tasks.scope_cancelled() || tarjeta.hay_corte() { stats.interrumpido = true; break }
+        if avance.hecho(carpeta, k, f.huella(huellas, k)) { continue }
+        if pendiente.is_some() {
+            let .Some(prev) = std.mem.replace(mut pendiente, Option<CuadroPendiente>.None) else { break }
+            let nuevo: Option<CuadroPendiente> = .None
+            let fallo_cuadro: Option<str> = .None
+            let falla = scope {
+                let escritor = fork { escribir_pendiente(prev) }
+                try {
+                    let px = f.cuadro(k)?
+                    nuevo = .Some(CuadroPendiente {
+                        principal: ArchivoGuardar {
+                            ruta: ruta_cuadro(carpeta, k)
+                            foto: image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move px }
+                        }
+                    })
+                } catch { x => { fallo_cuadro = .Some("$ruta_corto: ${x.por}") } }
+                escritor.join_ok()
+            }
+            stats.solapados += 1
+            if falla is .Some(por) { return (.Some(por.clone()), stats) }
+            stats.escritos += 1
+            if avance.anotar(carpeta, anterior, f.huella(huellas, anterior)) is .Some(por) { return (.Some(por.clone()), stats) }
+            if fallo_cuadro is .Some(por) { return (.Some(por.clone()), stats) }
+            pendiente = move nuevo
+        } else {
+            let px = try { f.cuadro(k)? } catch { x => return (.Some("$ruta_corto: ${x.por}"), stats) }
+            pendiente = .Some(CuadroPendiente {
+                principal: ArchivoGuardar {
+                    ruta: ruta_cuadro(carpeta, k)
+                    foto: image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move px }
+                }
+            })
+        }
+        anterior = k
+    }
+    if pendiente.is_some() {
+        let .Some(ultimo) = std.mem.replace(mut pendiente, Option<CuadroPendiente>.None) else { return (estado_guardado(stats), stats) }
+        // Vaciar incluso al salir de un ámbito cancelado, sin lanzar otra tarea.
+        let falla = escribir_pendiente(ultimo)
+        if falla is .Some(por) { return (.Some(por.clone()), stats) }
+        stats.escritos += 1
+        if avance.anotar(carpeta, anterior, f.huella(huellas, anterior)) is .Some(por) { return (.Some(por.clone()), stats) }
+    }
+    (estado_guardado(stats), stats)
+}

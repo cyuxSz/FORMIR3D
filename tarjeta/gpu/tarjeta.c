@@ -312,11 +312,15 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 
 #include "video.inc"
 #include "azul.inc"
+#include "revelar_gpu.inc"
 #include "wgpu.inc"
 #include "solape.inc"
 #include "sensor.inc"
 static void soltar_video(void);
 static bool ceder_vecino(void);
+static void soltar_revelar(void);
+static void nuevo_revelado(uint32_t w, uint32_t h, bool video);
+static uint64_t bytes_revelado(void);
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "azul.inc"
@@ -333,6 +337,9 @@ static void soltar_video(void);
 #if __has_include("variantes.inc")
 #include "variantes.inc"
 #endif
+static void soltar_revelar(void);
+static void nuevo_revelado(uint32_t w, uint32_t h, bool video);
+static uint64_t bytes_revelado(void);
 #include "luz.inc"
 #else
 #include "sin.inc"
@@ -340,3 +347,5 @@ void ft_etapas(uint32_t empezar) { (void)empezar; }
 #include "solape.inc"
 #endif
 #include "limpiar.inc"
+#include "revelar.inc"
+#include "interrupcion.inc"
