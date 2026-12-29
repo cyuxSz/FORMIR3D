@@ -163,3 +163,33 @@ python -B tarjeta/medir-orden.py salida/t4simple --archivo simple.formir --toma 
 Repetir con piezas e interior y sus tamaños originales mediante `--tamano`. No comparar recorridos distintos. El guion alterna el orden, comprueba PNG y número de caminos y guarda notas y JSON por caso. La ruleta de sombras se compara en tiempo contra B y SER contra BC. Con `--prueba` crea una escena de luz tenue en la carpeta de resultados y exige que se omitan sombras sin perder caminos.
 
 Los huecos se miden dentro de cada tanda, sin contar el armado entre tandas. `hueco_us - pausa_us` mide la parte de CPU desde el regreso de la valla hasta el siguiente envío sin descanso térmico. La pasada aparte con `FORMIR_RELOJ` mide inicio y fin en la cola, hasta 4096 envíos por tanda. Si `medidos_gpu == envios`, `hueco_gpu_us` incluye esperas, pausas y resolución de consultas. Comparar también `activo_gpu_us`. Los contadores de trabajo usan otra pasada de 84 B por píxel. `segmentos - caminos` da rayos secundarios, `choques` da sombreados, `cortados` cuenta salidas por ruleta, `cruces` cuenta pruebas, `sombras` las consultas efectivas y `tapadas` el subconjunto bloqueado. Los diagnósticos no sirven como tiempos principales.
+
+## Descanso por calor y filtro espacial
+
+Los tres interruptores son independientes y vienen apagados. Para medir el comportamiento original, poner solo `FORMIR_LINEA=1`. En la salida de error aparece una línea por siesta y un resumen por cuadro, numerado desde 1 en el proceso. `lote_us` indica el trabajo previo, `pedido_us` y `real_us` la pausa antes y después del redondeo y la espera del sistema. `tramos` cuenta las llamadas al sistema. `antes` y `despues` son lecturas crudas en °C, con 0 si se perdió el sensor. En las fases 6 y 7 buscar lotes de 32 filas. Sumar las líneas consecutivas con `limite=1` para medir una espera de seguridad completa. La escritura del registro también lleva tiempo. Para comparar tiempos finales, repetir sin registro.
+
+- `FORMIR_CALOR_CONTINUO=1` comparte el saldo entre rayos y limpieza, incluso al pasar de cuadro. La media se actualiza por tiempo de trabajo con una constante de 200 ms. La fracción de descanso crece linealmente desde medio grado por debajo de `FORMIR_TIBIA` hasta un descanso igual al trabajo a 78 °C. A partir de 16 ms de deuda se paga la pausa. Se descuentan los huecos sin trabajo y el descanso efectivo, con un máximo de 1 s de deuda y 25 ms de crédito por exceso.
+- A 79 °C se espera hasta leer como máximo 75 °C. A 85 °C se detiene la toma. Estas decisiones usan el sensor sin suavizar. En modo continuo también se espera ante una lectura ausente, incluso al arrancar. Sin recuperación en 30 s se detiene la toma. El margen hasta 80 °C debe verificarse en el equipo, ya que la temperatura puede variar durante un envío.
+- `FORMIR_ESPACIAL=1` guarda el filtrado de cada guía directa reutilizable en los campos 18 a 20, con la marca de pico en el 11. Las fases 14 y 15 lo calculan una vez tras preparar cada guía nueva, incluidos los puntos que otra cámara puede consultar. Cambiar la fuerza o el interruptor invalida las copias. No se amplían las cajas ni el uniforme. Con `FORMIR_VECINOS=0`, guías del procesador o programas antiguos de Windows se conserva el cálculo por consulta. Conviene medirlo aparte, ya que con pocas proyecciones válidas podría costar más.
+
+Para comparar en la misma toma, conservar resolución, muestras, recorrido y demás opciones, usar carpetas nuevas y comparar los PNG byte por byte y el pico de bytes. El flujo de ejecutable de Windows regenera el programa de vídeo.
+
+### Pruebas pequeñas
+
+En Linux, desde la raíz, compilar y ejecutar la prueba sin tarjeta.
+
+```sh
+cc -std=gnu17 -Wall -Wextra -Werror -pthread tarjeta/probar-calor.c -o prueba-calor
+./prueba-calor
+```
+
+El simulador ejecuta 225 cuadros de 100 envíos de 80 ms (30 minutos de trazado útil), con 30 ms libres por cuadro. En vídeo añade cinco pasadas de 1080 filas a 125 µs por fila. El modelo tiene una constante de 18 s, 50 °C en reposo y un salto de 3 °C bajo carga. Se redondea cada llamada de sueño al siguiente múltiplo del tic. La tabla compara la misma carga sin atribuir ningún ahorro al filtro espacial. Los máximos son anteriores al redondeo del sensor.
+
+| Carga simulada | Tic (ms) | Original (s) | Continuo (s) | Máximo original / continuo (°C) |
+| --- | ---: | ---: | ---: | ---: |
+| Trazado | 15,625 | 2393,578 | 2293,953 | 75,53 / 76,52 |
+| Vídeo | 15,625 | 2596,156 | 2487,953 | 75,53 / 76,52 |
+| Vídeo | 1 | 2594,615 | 2486,547 | 75,53 / 76,53 |
+| Vídeo con calentamiento intenso | 1 | 4577,999 | 4577,937 | 78,65 / 78,65 |
+
+Con `wgpu` para Python (probado con 0.33.0), `python -B tarjeta/probar-espacial.py` compara los bytes RGB de dos cuadros pequeños que intercambian papeles, con y sin reutilización espacial. Se puede añadir la ruta de un `video.inc` anterior para comparar las tres salidas.

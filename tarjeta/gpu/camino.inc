@@ -115,7 +115,7 @@ fn peso_lampara(l: Lampara, p: vec3f, seguido: f32, mate: bool, cruce: bool) -> 
   return luz / (luz + rebote);
 }
 
-struct Superficie { n: vec3f, nv: f32, v: vec3f, alfa2: f32, difusa: vec3f, sale: f32, f0: vec3f, cota: f32 }
+struct Superficie { n: vec3f, nv: f32, v: vec3f, alfa2: f32, difusa: vec3f, sale: f32, f0: vec3f, cota: f32, falta: f32 }
 struct Manda { mate: vec3f, seguido: f32, reflejo: vec3f }
 // Eto y Tokuyoshi (SIGGRAPH Asia 2023), ec. 5 y 8: factor k y razón (nv+t)/(k*nv+t).
 fn factor_acotado(nv: f32, alfa2: f32) -> f32 {
@@ -138,6 +138,14 @@ fn smith_g2_correlada(nv: f32, nl: f32, alfa2: f32) -> f32 {
 }
 // Los interruptores del muestreo viajan en `sin_mezcla` desde el bit 8. Ver MUESTREO.md.
 fn pide_muestreo(bit: u32) -> bool { return ((aj.sin_mezcla >> 8u) & bit) != 0u; }
+// Lo que pierde un reflejo de una sola vuelta entre las caras. Las cuentas están en `pantalla/muestreo.blood`.
+fn perdida(alfa: f32, nv: f32, correlada: bool) -> f32 {
+  let r = sqrt(alfa); let t = alfa / (alfa + nv);
+  var suma = r * (-0.1944 + t * (6.7894 - 6.5225 * t) + r * (-0.8187 + t * (-22.6249 + 23.5703 * t) + r * (3.2316 + t * (28.2624 - 31.5291 * t) + r * (-1.1523 + t * (-13.2807 + 14.6717 * t)))));
+  if (correlada) { suma = r * (-0.1676 + t * (6.6437 - 6.8978 * t) + r * (-1.1464 + t * (-20.5623 + 23.1447 * t) + r * (4.4379 + t * (22.4973 - 28.824 * t) + r * (-2.5548 + t * (-7.5941 + 11.0733 * t))))); }
+  return clamp(suma, 0.0, 0.9);
+}
+fn falta_de(pierde: f32, cuida: f32) -> f32 { return max(1.0 / (cuida * (1.0 - pierde)) - 1.0, 0.0); }
 fn manda(s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   let nl = dot(s.n, hacia);
   if (nl <= 0.0) { return Manda(vec3f(0.0), 0.0, vec3f(0.0)); }
@@ -153,6 +161,7 @@ fn manda(s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   if (pide_muestreo(1u)) { pdf_reflejo = visto * s.cota; }
   var reflejo = fresnel * (visto * smith(nl, s.alfa2));
   if (pide_muestreo(4u)) { reflejo = fresnel * (ndf * smith_g2_correlada(s.nv, nl, s.alfa2) / (4.0 * s.nv)); }
+  if (s.falta > 0.0) { reflejo += reflejo * s.f0 * s.falta; }
   return Manda(s.difusa * (1.0 - fresnel) * nl, parte * pdf_reflejo + (1.0 - parte) * nl, reflejo);
 }
 fn cara_vista(v: vec3f, alfa: f32, p: vec2f) -> vec3f {
@@ -330,6 +339,8 @@ fn aire(o: vec3f, d: vec3f, t: f32) -> vec3f {
       donde = normalize(d * entra - hasta);
       espesor = min(1.0, 0.06 + pow(1.0 - clamp(-dot(donde, d), 0.0, 1.0), 3.2));
     }
+    // Algo que se cruza antes solo deja delante el aire que hay hasta él.
+    if (t < va) { espesor *= exp(-max(length(d * t - hasta) - radio - max(alto, 0.0), 0.0) / grueso); }
     if (espesor < 0.0005) { continue; }
     let x = desde_luz(lamparas[0], a.o + donde * radio, vec2f(0.0, 0.0));
     let sol = dot(donde, x.mira);
@@ -576,11 +587,15 @@ fn manda_piel(b: Lustre, s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   if (b.con == 0.0) { return manda(s, hacia, parte); }
   if (dot(s.n, hacia) <= 0.0) { return Manda(vec3f(0.0), 0.0, vec3f(0.0)); }
   let suyo = lustre_manda(b, dentro_de(b, s.n, s.v), dentro_de(b, s.n, hacia));
+  var luz = suyo.luz;
+  if (b.espejo != 0u && b.barniz < 0.0 && pide_muestreo(32u)) {
+    luz += luz * b.f0 * falta_de((perdida(b.anchos.x, s.nv, false) + perdida(b.anchos.y, s.nv, false)) * 0.5, 1.05);
+  }
   var m = Manda(vec3f(0.0), 0.0, vec3f(0.0));
   if (b.con < 1.0) { m = manda(s, hacia, parte); }
   let resto = 1.0 - b.con;
   m = Manda(m.mate * resto, m.seguido * resto + suyo.seguido * b.con, m.reflejo * resto);
-  if (b.espejo != 0u) { m.reflejo += suyo.luz * b.con; } else { m.mate += suyo.luz * b.con; }
+  if (b.espejo != 0u) { m.reflejo += luz * b.con; } else { m.mate += luz * b.con; }
   return m;
 }
 @fin
@@ -793,7 +808,8 @@ TEXTO(
     let v = -d; var nv = max(dot(c.n, v), 0.0001); let r = max(0.045, c.t.aspereza); let alfa2 = r * r * r * r;
     var f0 = vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
     let cota = select(1.0, cota_acotada(nv, alfa2), pide_muestreo(1u));
-    var sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0, cota);
+    var sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0, cota, 0.0);
+    if (pide_muestreo(32u)) { sup.falta = falta_de(perdida(r * r, nv, pide_muestreo(4u)), 1.026); }
     if (b == 0u) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
     if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) {
       if (b == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
@@ -833,7 +849,7 @@ TEXTO(
           if (dot(c.n, c.cara) <= 0.02) { c.n = c.cara; }
           let e = ejes(c.n);
           piel.x = e.a; piel.y = e.b; piel.con = 1.0; piel.color = vec3f(1.0);
-          sup = Superficie(c.n, 1.0, c.n, 1.0, vec3f(1.0), 1.0, vec3f(0.0), 1.0);
+          sup = Superficie(c.n, 1.0, c.n, 1.0, vec3f(1.0), 1.0, vec3f(0.0), 1.0, 0.0);
           nv = 1.0; f0 = vec3f(0.0);
         } else {
           paso /= 1.0 - entra;

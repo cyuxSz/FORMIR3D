@@ -52,7 +52,10 @@ static bool esperar(ID3D12Fence *valla, uint64_t fin) {
     if (ID3D12Fence_GetCompletedValue(valla) < fin) {
         if (mal(ID3D12Fence_SetEventOnCompletion(valla, fin, G.aviso), "no se pudo esperar a la tarjeta"))
             return perdida();
-        if (WaitForSingleObject(G.aviso, 20000) != WAIT_OBJECT_0) {
+        uint64_t inicio = instante();
+        DWORD resultado = WaitForSingleObject(G.aviso, 20000);
+        if (etapas.activa) etapas.espera += ahora() - inicio;
+        if (resultado != WAIT_OBJECT_0) {
             snprintf(motivo, sizeof motivo, "la tarjeta tardó demasiado");
             return perdida();
         }

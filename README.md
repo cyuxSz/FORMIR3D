@@ -121,6 +121,27 @@ falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`;
 Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
 `--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.
 
+## Medir 60 cuadros por segundo
+
+En Windows, con la ventana ya construida, ejecuta desde PowerShell:
+
+```powershell
+.\programas\medir-60.ps1 -Prueba
+.\programas\medir-60.ps1
+```
+
+La prueba usa 12 piezas y una vuelta. La medición usa 500 piezas y un millón de triángulos.
+Cada tramo reúne tres vueltas de 60 intervalos tras ocho cuadros de calentamiento por vuelta.
+Solo cumple si el p99 de **cada** tramo es como máximo 16,67 ms. Sin tarjeta física o sin terminar, no vale.
+El guion muestra una tabla y guarda `salida/medir-60.json`. La prueba guarda `medir-60-prueba.json` aparte.
+
+Se mide entre retornos correctos de Present. Con sincronía vertical, un monitor de 60 Hz pone el techo en 60 cuadros/s.
+El JSON separa el trabajo sin presentar, el dibujo hasta que termina la tarjeta (incluye espera) y la CPU total
+del hilo por tramo. No hay un reloj exclusivo de GPU. La memoria se expresa en bytes y el tamaño en píxeles.
+
+`formir medir-60` pide la misma medición. `formir medir-60 ultimo` y la herramienta MCP `buscar`
+con `{"que":"medir-60"}` leen el último resumen junto al ejecutable, sin abrir la ventana.
+
 ## Editar sin ventana
 
 ```sh

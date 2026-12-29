@@ -213,6 +213,7 @@ int main(void) {
         return 0;
     }
     EXIGE(ft_luz_medida(9));
+    EXIGE(!L.paso.paso && !R.paso.paso);
     ft_luz_cerrar();
     simula = MODELO;
     sin_unidad(SIN_MODELO);
@@ -222,6 +223,7 @@ int main(void) {
     EXIGE(ft_luz_abrir(0) && ft_luz_empezar(1, 1));
     escena(0);
     comprobar_muestra(0, 1);
+    EXIGE(R.paso.paso && !L.paso.paso);
     EXIGE(ft_luz_medida(9) && ft_luz_medida(11) && ft_luz_medida(12) == 1);
     Rayo rayos[] = {
         {{0.25f,0.25f,1},0,{0,0,-1},3}, {{0.25f,0.25f,-2},0,{0,0,1},3},

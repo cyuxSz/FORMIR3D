@@ -5,6 +5,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include "programas.inc"
+#include "cache.inc"
 
 #define SUELTA(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 typedef struct { void *r; uint64_t bytes; } Caja;
@@ -54,7 +55,10 @@ static ID3D12Resource *intentar_reserva(uint64_t bytes, D3D12_HEAP_TYPE donde, D
     D3D12_HEAP_PROPERTIES h = {.Type = donde, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (bytes + 3) / 4 * 4, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = donde == D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
     ID3D12Resource *r = NULL;
-    if (mal(ID3D12Device_CreateCommittedResource(G.disp, &h, D3D12_HEAP_FLAG_NONE, &d, e, NULL, &IID_ID3D12Resource, (void **)&r), "no cabe en la memoria de la tarjeta")) return NULL;
+    uint64_t inicio = instante();
+    HRESULT hr = ID3D12Device_CreateCommittedResource(G.disp, &h, D3D12_HEAP_FLAG_NONE, &d, e, NULL, &IID_ID3D12Resource, (void **)&r);
+    if (etapas.activa) etapas.reservas += ahora() - inicio;
+    if (mal(hr, "no cabe en la memoria de la tarjeta")) return NULL;
     return r;
 }
 // Los cuadros vecinos guardados son lo primero que se suelta: sin ellos solo se vuelve a trazar.
@@ -134,6 +138,7 @@ static bool g_abrir(void) {
     for (UINT i = 0; !G.disp && SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(f, i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, &IID_IDXGIAdapter1, (void **)&a)); i++) {
         DXGI_ADAPTER_DESC1 d;
         if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(crear_dispositivo((IUnknown *)a))) {
+            identificar_equipo(a, &d);
             WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, G.nombre, sizeof G.nombre, NULL, NULL);
             // El adaptador básico de Microsoft no siempre trae la bandera SOFTWARE.
             G.programada = d.VendorId == 0x1414 && d.DeviceId == 0x8c;
@@ -219,7 +224,7 @@ static bool g_azul(const void *datos, uint64_t bytes) {
 static bool g_paso(Paso *p, const char *nombre, Codigo c) {
     (void)nombre;
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {.pRootSignature = G.firma, .CS = {c.datos, c.bytes}};
-    return !mal(ID3D12Device_CreateComputePipelineState(G.disp, &d, &IID_ID3D12PipelineState, (void **)&p->paso), "no se pudo preparar el programa");
+    return !mal(crear_paso(G.disp, &d, &p->paso), "no se pudo preparar el programa");
 }
 // Una imagen cuadrada para los pasos con `mapa`. El lado es múltiplo de 64: así cada renglón queda alineado.
 static __attribute__((unused)) bool g_mapa(const uint32_t *pix, uint32_t lado) {

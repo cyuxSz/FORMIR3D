@@ -15,7 +15,7 @@ typedef struct {
     float muestras, borroso, fuerza;
     uint32_t salto, directo;
     float ruido;
-    uint32_t relleno[26];
+    uint32_t guardar, relleno[25];
 } AjustesVideo;
 _Static_assert(sizeof(AjustesVideo) == AJUSTES, "uniforme de video");
 static struct {
@@ -85,10 +85,19 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
     if (directo && !ft_luz_abrir(0)) return 0;
     if (!directo && !V.listo) atomic_store(&parada, 0);
     if (!V.listo) {
-        if (!g_abrir() || !g_paso(&V.paso, "limpiar_video", CODIGO(limpiar_video, VIDEO))) return error_video(NULL);
+        if (!abrir_dispositivo()) return error_video(NULL);
+        uint64_t inicio = ahora();
+        if (!g_paso(&V.paso, "limpiar_video", CODIGO(limpiar_video, VIDEO))) return error_video(NULL);
+        contar_programa(inicio);
         V.listo = true;
     }
     AjustesVideo a = {.w=w, .h=h, .directo=directo, .fuerza=fuerza, .piezas=piezas, .pose=13+12*piezas};
+#if !defined(_WIN32) || defined(ESPACIAL_VIDEO)
+    a.guardar = directo && L.vecinos && activo("FORMIR_ESPACIAL");
+#endif
+    // Las copias incluyen el resultado espacial, que depende de la fuerza.
+    if (a.guardar != V.a.guardar || (a.guardar && fuerza != V.a.fuerza))
+        memset(V.quien, 0, sizeof V.quien);
     // Núcleo de 64 filas, 18 de margen por lado. El margen adaptativo
     // se descarta en origen, una vez decidido el número de muestras.
     // Al trazar aquí, una sola pasada por cuadro, sin márgenes.
@@ -112,6 +121,7 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
     V.a = a;
     V.van = 0;
     empezar_cuentas();
+    L.tope = 0;
     V.siguiente = 0;
     return 1;
 }
@@ -119,14 +129,15 @@ static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
     Caja *cajas[8] = {&V.poses, NULL, NULL, NULL, NULL, NULL, &V.rgb, &V.trabajo};
     V.a.fase = fase;
     // El paso espacial puede comparar 120 parches por punto.
-    uint32_t lote = fase == 6 || fase == 7 ? 32 : h;
+    uint32_t lote = fase == 6 || fase == 7 || fase >= 14 ? 32 : h;
     for (uint32_t y = 0; y < h; y += lote) {
         V.a.salto = y;
         uint32_t filas = lote < h-y ? lote : h-y;
         if (detenido()) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
+        if (L.calor.activo && !enfriar((Lote){.fase=(int)fase})) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
         uint64_t antes = ahora();
         if (!g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (filas+7)/8)) return false;
-        if (!enfriar(ahora() - antes)) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
+        if (!enfriar((Lote){(int)fase, filas, ahora() - antes})) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
     }
     return true;
 }
@@ -152,6 +163,7 @@ static uint32_t recibir_franja(const float *v, size_t n, const float *pose, size
     if (!lista) V.quien[!central] = 0;
     for (uint32_t k = 0; !lista && k < 3; k++)
         if (!fase_video((central ? 0 : 3)+k, a->w, alto)) return error_video(NULL);
+    if (!lista && a->guardar && !fase_video(central ? 14 : 15, a->w, alto)) return error_video(NULL);
     if (!fase_video(central ? 6 : 7, a->w, a->hasta-a->desde)) return error_video(NULL);
     return 1;
 }
@@ -271,6 +283,7 @@ uint64_t ft_video_bajar(float *out, size_t n) {
 #ifdef _WIN32
     dejar_de_vigilar();
 #endif
+    cerrar_linea();
     return L.pico_video;
 }
 #else

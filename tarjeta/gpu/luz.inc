@@ -9,6 +9,17 @@ static const uint64_t MIDE[LISTAS] = {64, 48, 48, 112, 80, 64, 32};
 static uint64_t vuelta;
 
 static struct {
+    struct {
+        bool activa;
+        unsigned siestas;
+        uint64_t pedido, real;
+    } linea;
+    // El saldo y la media sobreviven al cambio de lote, etapa y cuadro.
+    struct {
+        bool activo;
+        double saldo, media;
+        uint64_t ultimo;
+    } calor;
     bool abierta; Paso paso, completo, rapida, amplio;
     bool pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
     int modo_anterior;
@@ -95,7 +106,18 @@ static __attribute__((unused)) bool cabe_vecino(uint64_t bytes) {
 #include "ritmo.inc"
 #endif
 
+static unsigned numero_cuadro;
+static void cerrar_linea(void) {
+    if (!L.linea.activa) return;
+    fprintf(stderr, "linea cuadro=%u siestas=%u pedido_us=%llu real_us=%llu max_grados=%d\n",
+            numero_cuadro, L.linea.siestas, (unsigned long long)L.linea.pedido,
+            (unsigned long long)L.linea.real, L.tope);
+    L.linea.activa = false;
+}
+
 void ft_luz_cerrar(void) {
+    uint64_t inicio = instante();
+    cerrar_linea();
     soltar_video();
     olvidar_listas();
 #ifdef _WIN32
@@ -117,6 +139,7 @@ void ft_luz_cerrar(void) {
     if (L.abierta) vuelta++; // Las poses de los platos anteriores ya no están arriba.
     memset(&reloj, 0, sizeof reloj);
     memset(&L, 0, sizeof L);
+    if (etapas.activa) etapas.cerrar += ahora() - inicio;
 }
 static Codigo codigo_luz(unsigned escena, bool unidad) {
     unsigned i = L.contar ? 8u + L.breve : (L.breve ? 4u : 0u) + escena;
@@ -139,6 +162,13 @@ static void vigilar(void) {
 }
 #endif
 static void empezar_cuentas(void) {
+    cerrar_linea();
+    bool continuo = activo("FORMIR_CALOR_CONTINUO");
+    if (continuo != L.calor.activo) memset(&L.calor, 0, sizeof L.calor);
+    L.calor.activo = continuo;
+    memset(&L.linea, 0, sizeof L.linea);
+    L.linea.activa = activo("FORMIR_LINEA");
+    if (L.linea.activa) numero_cuadro++;
     L.ocupado_us = L.simultaneos = L.solapado_us = 0;
     memset(L.subidos, 0, sizeof L.subidos);
     memset(L.cuentas, 0, sizeof L.cuentas);
@@ -160,15 +190,30 @@ static void empezar_cuentas(void) {
     R.uso_unidad = false;
 #endif
 }
+static bool abrir_dispositivo(void) {
+    uint64_t inicio = instante();
+    bool bien = g_abrir();
+    if (etapas.activa) etapas.dispositivo += ahora() - inicio;
+    return bien;
+}
+static void contar_programa(uint64_t inicio) {
+    uint64_t us = ahora() - inicio;
+    L.programas_us += us;
+    if (etapas.activa) { etapas.programas += us; etapas.creados++; }
+}
 // Los programas de luz leen además la tabla azul.
 static bool paso_luz(Paso *p, const char *nombre, Codigo c) {
+    uint64_t inicio = ahora();
     bool bien = g_paso(p, nombre, c);
+    contar_programa(inicio);
+    if (!bien) g_soltar_paso(p);
     p->azul = true;
     return bien;
 }
 uint32_t ft_luz_abrir(uint32_t medir) {
-    L.abrir_us = L.programas_us = 0;
+    (void)medir;
     if (L.abierta) return 1;
+    L.abrir_us = L.programas_us = 0;
     soltar_video();
     if (!en_vuelo) atomic_store(&parada, 0);
     (void)ft_tibia();
@@ -195,7 +240,7 @@ uint32_t ft_luz_abrir(uint32_t medir) {
     // Encendido salvo que se pida 0.
     const char *vecinos = getenv("FORMIR_VECINOS");
     L.vecinos = vecinos && !strcmp(vecinos, "0") ? 0 : VECINOS;
-    if (!g_abrir()) { ft_luz_cerrar(); return 0; }
+    if (!abrir_dispositivo()) { ft_luz_cerrar(); return 0; }
 #ifdef _WIN32
     // Ahí el trazado tarda minutos solo en prepararse y el procesador ya lo hace mejor. El limpiador sí se deja, para probarlo.
     if (G.programada && !activo("FORMIR_PROGRAMADA")) {
@@ -205,16 +250,13 @@ uint32_t ft_luz_abrir(uint32_t medir) {
     }
 #endif
     if (!g_azul(AZUL_TABLA, sizeof AZUL_TABLA)) { ft_luz_cerrar(); return 0; }
-    uint64_t inicio = medir ? ahora() : 0;
     L.azul_bytes = sizeof AZUL_TABLA;
-    if (!paso_luz(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, caminos[0]))) { ft_luz_cerrar(); return 0; }
     const char *modo = getenv("FORMIR_RAYOS");
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
     bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;
 #ifdef _WIN32
     P.habilitada = pide_piezas();
     if (!a_mano && !dxr_abrir()) { ft_luz_cerrar(); return 0; }
-    if (medir) L.programas_us = ahora() - inicio;
     L.sin_arbol = activo("FORMIR_DIRECTA");
     if (activo("FORMIR_COPIA")) abrir_copia();
     bool ritmo = activo("FORMIR_RITMO"), continua = activo("FORMIR_CONTINUA");
@@ -225,51 +267,123 @@ uint32_t ft_luz_abrir(uint32_t medir) {
 #ifdef _WIN32
     if (!G.regular) soltar_vuelo();
     if (G.regular && ritmo) L.objetivo = 140000u;
-#else
-    if (medir) L.programas_us = ahora() - inicio;
 #endif
     L.abierta = true; L.por_envio = 1u << 16; L.abrir_us = ahora() - t0;
     return 1;
 }
 // Solo el productor duerme. Ni la pausa ni el descanso toman el cerrojo del
 // laboratorio o publican una parada. El escritor y Ctrl+C pueden interrumpirlos.
-static bool descansar(uint64_t us) {
+// Fase -1 para los rayos, las demás son las de limpiar_video.
+typedef struct { int fase; unsigned filas; uint64_t us; } Lote;
+static int mirar_grados(void);
+static bool descansar(uint64_t us, Lote lote, bool limite, int *g) {
+    uint64_t pedido = us;
+    unsigned tramos = 0;
     uint64_t inicio = ahora();
     while (us && !atomic_load(&parada)) {
         uint64_t tramo = us < 25000 ? us : 25000;
         dormir_us(tramo);
-        us -= tramo;
+        tramos++;
+        if (L.calor.activo) {
+            uint64_t pasado = ahora() - inicio;
+            us = pasado < pedido ? pedido - pasado : 0;
+        } else us -= tramo;
     }
-    L.descanso_us += ahora() - inicio;
-    return !atomic_load(&parada);
+    uint64_t real = ahora() - inicio;
+    L.descanso_us += real;
+    if (etapas.activa) etapas.pausa += real;
+    if (L.calor.activo) {
+        L.calor.ultimo = inicio + real;
+        L.calor.saldo -= real;
+        // No guardar crédito indefinido por un despertar tardío.
+        if (L.calor.saldo < -25000) L.calor.saldo = -25000;
+    }
+    int antes = *g;
+    bool bien = !detenido();
+    if (bien || L.linea.activa) *g = mirar_grados();
+    if (L.linea.activa) {
+        L.linea.pedido += pedido;
+        L.linea.real += real;
+        fprintf(stderr, "linea cuadro=%u siesta=%u etapa=%s fase=%d filas=%u lote_us=%llu "
+                "limite=%d tramos=%u pedido_us=%llu real_us=%llu antes=%d despues=%d\n",
+                numero_cuadro, ++L.linea.siestas, lote.fase < 0 ? "trazar" : "limpiar",
+                lote.fase, lote.filas, (unsigned long long)lote.us, limite, tramos,
+                (unsigned long long)pedido, (unsigned long long)real, antes, *g);
+    }
+    return bien;
 }
 
 static int mirar_grados(void) {
+    uint64_t inicio = instante();
     int g = grados();
+    if (etapas.activa) etapas.sensor += ahora() - inicio;
     if (g > L.tope) L.tope = g;
     return g;
 }
 
-static bool enfriar(uint64_t us) {
-    if (atomic_load(&parada)) return false;
-    int g = mirar_grados();
-    if (g > 0 && g < CALIENTE && us) {
-        uint64_t pausa = ft_descanso_calor((uint32_t)g, ft_tibia(), us);
-        if (pausa && !descansar(pausa)) return false;
-        if (pausa) g = mirar_grados();
+// Una sola cuenta para todo el trabajo. No abonar como ocio el tiempo
+// de la valla que ya está incluido en us, ni el de órdenes todavía en cola.
+static uint64_t pausa_continua(int g, uint64_t us) {
+    uint64_t fin = ahora(), lapso = fin - L.calor.ultimo;
+    L.calor.ultimo = fin;
+#ifdef _WIN32
+    if (vuelo.pendientes) lapso = 0;
+#endif
+    uint64_t libre = lapso > us ? lapso - us : 0;
+    if (libre >= 1000000) L.calor.media = L.calor.saldo = 0;
+    if (L.calor.saldo > 0) {
+        L.calor.saldo -= libre;
+        if (L.calor.saldo < 0) L.calor.saldo = 0;
     }
-    if (g < CALIENTE) return true;
+    if (!us) return 0;
+    // Media ponderada por tiempo de trabajo (constante de 200 ms).
+    // Las lecturas al despertar no cuentan como trabajo a baja temperatura.
+    if (!L.calor.media) L.calor.media = g;
+    L.calor.media += (g - L.calor.media) * (us / (200000.0 + us));
+    double inicio = ft_tibia() - 0.5;
+    double proporcion = (L.calor.media - inicio) / (CALIENTE - 1 - inicio);
+    if (proporcion > 0) L.calor.saldo += us * proporcion;
+    if (L.calor.saldo > 1000000) L.calor.saldo = 1000000;
+    // Aproximadamente un tic de Windows. El límite crudo no se aplaza.
+    return L.calor.saldo >= 16000 ? (uint64_t)L.calor.saldo : 0;
+}
+
+static bool enfriar(Lote lote) {
+    if (detenido()) return false;
+    int g = mirar_grados();
+#ifdef _WIN32
+    // No dormir con trabajo pendiente ni perder una alarma al releer
+    // el sensor después de esperar la valla.
+    if (L.calor.activo && vuelo.pendientes &&
+        (!g || g >= (int)ft_tibia() || L.calor.media > ft_tibia() - 0.5)) {
+        uint64_t resto = 0;
+        if (g >= CRITICA) detener(3);
+        if (!terminar_vuelo(&resto) || detenido()) return false;
+        L.ocupado_us += resto;
+        lote.us += resto;
+        int despues = mirar_grados();
+        if (despues >= CRITICA || g < CALIENTE) g = despues;
+    }
+#endif
+    if (g > 0 && g < CALIENTE) {
+        uint64_t pausa = L.calor.activo ? pausa_continua(g, lote.us) :
+                         lote.us ? ft_descanso_calor((uint32_t)g, ft_tibia(), lote.us) : 0;
+        if (pausa && !descansar(pausa, lote, false, &g)) return false;
+    }
+    if (g < CALIENTE && (g > 0 || !L.calor.activo)) return !detenido();
 
     uint64_t inicio = ahora();
     for (;;) {
         if (g >= CRITICA) { detener(3); return false; }
         // Perder el sensor durante la pausa no confirma que ya se enfrió.
-        if (g > 0 && g <= FRESCA) return true;
+        if (g > 0 && g <= FRESCA) {
+            L.calor.media = L.calor.saldo = 0;
+            return !detenido();
+        }
         uint64_t espera = ahora() - inicio;
         if (espera >= PLAZO_US) { detener(6); return false; }
         uint64_t falta = PLAZO_US - espera;
-        if (!descansar(falta < 100000 ? falta : 100000)) return false;
-        g = mirar_grados();
+        if (!descansar(falta < 100000 ? falta : 100000, lote, true, &g)) return false;
     }
 }
 
@@ -280,7 +394,7 @@ uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     if (L.contar) bytes += (uint64_t)ancho * alto * 8 * sizeof(float);
     empezar_cuentas();
     L.tope = 0;
-    if (!enfriar(0)) return 0;
+    if (!enfriar((Lote){.fase=-1})) return 0;
     if (bytes != L.suma.bytes) { g_soltar(&L.suma); if (!g_caja(&L.suma, bytes)) return 0; }
     return g_borrar(&L.suma);
 }
@@ -302,7 +416,9 @@ static uint32_t llenar(uint32_t cual, const void *datos, size_t n) {
     }
     bool bien = subir_lista(cual, 0, datos, bytes, true);
     if (!bien) espejo[cual].valida = false;
-    L.subir_us += ahora() - t0;
+    uint64_t duracion = ahora() - t0;
+    L.subir_us += duracion;
+    if (etapas.activa) etapas.subir += duracion;
     return bien;
 }
 // Cambia un pedazo de una lista que ya está arriba.
@@ -312,7 +428,9 @@ static uint32_t cambiar(uint32_t cual, uint64_t desde, const void *datos, size_t
     if (lugar + bytes > L.lista[cual].bytes) return 0;
     bool bien = subir_lista(cual, lugar, datos, bytes, false);
     if (!bien) espejo[cual].valida = false;
-    L.subir_us += ahora() - t0;
+    uint64_t duracion = ahora() - t0;
+    L.subir_us += duracion;
+    if (etapas.activa) etapas.subir += duracion;
     return bien;
 }
 uint32_t ft_luz_cambia_ramas(uint64_t desde, const void *d, size_t n) { return cambiar(0, desde, d, n); }
@@ -416,7 +534,10 @@ static Paso *paso_a_mano(void) {
         if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
         return &L.rapida;
     }
-    if (!va_completo()) return &L.paso;
+    if (!va_completo()) {
+        if (!L.paso.paso && !paso_luz(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, caminos[0]))) return NULL;
+        return &L.paso;
+    }
     if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[0]))) return NULL;
     return &L.completo;
 }
@@ -434,7 +555,10 @@ static Paso *con_unidad(void) {
         if (!R.rapida.paso && !paso_luz(&R.rapida, "exponer_tarjeta", CODIGO(exponer_tarjeta_rapida))) return NULL;
         return &R.rapida;
     }
-    if (!va_completo()) return &R.paso;
+    if (!va_completo()) {
+        if (!R.paso.paso && !paso_luz(&R.paso, "exponer_tarjeta", CODIGO(exponer_tarjeta))) return NULL;
+        return &R.paso;
+    }
     if (!R.completo.paso && !paso_luz(&R.completo, "exponer_tarjeta", CODIGO(exponer_tarjeta_completo))) return NULL;
     return &R.completo;
 }
@@ -445,34 +569,41 @@ static bool falta_arbol(void) { return L.directa || (L.sin_arbol && !L.lista[0].
 #endif
 // FORMIR_BREVE, SOMBRAS, CONTAR, ESCENA y SER salen del programa sencillo y suman 13 números por punto.
 // Con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales.
-static Paso *variante(Paso *base, Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
+static Paso *variante(Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
     cajas[4] = &L.lista[4];
     L.escena = 0;
-    if (!L.breve && !L.contar && !L.especializar && (!L.pide_ser || L.apartada == 4)) return base;
+    if (!L.breve && !L.contar && !L.especializar && (!L.pide_ser || L.apartada == 4)) return NULL;
     L.apartada = video ? 2 : L.pide_rapida ? 5 : va_completo() ? 1 : 0;
-    if (L.apartada) return base;
+    if (L.apartada) return NULL;
     float densidad;
     memcpy(&densidad, a + 30, 4);
     unsigned escena = L.especializar && !(densidad > 0) ? L.material : 0;
-    if (!escena && !L.breve && !L.contar) return base;
-    Paso *p = &L.especiales[escena][unidad];
-    if (!p->paso && !paso_luz(p, "exponer", codigo_luz(escena, unidad))) {
-        g_soltar_paso(p);
-        L.apartada = 3;
-        return base;
-    }
+    if (!escena && !L.breve && !L.contar) return NULL;
     // El lugar de las estrellas está libre en el programa sencillo.
     const float umbral = L.sombras ? 1.0f / 1024.0f : 0.0f;
     memcpy(a + 31, &umbral, 4);
     L.escena = escena;
     // El diseño automático de wgpu omite las listas sin lectores.
     if (escena == 3) cajas[4] = NULL;
-    return p;
+    return &L.especiales[escena][unidad];
+}
+static Paso *preparar_variante(Paso *p, Caja **cajas, uint32_t *a, bool unidad) {
+    if (p && (p->paso || paso_luz(p, "exponer", codigo_luz(L.escena, unidad)))) return p;
+    if (p) {
+        L.apartada = 3;
+        L.escena = 0;
+        cajas[4] = &L.lista[4];
+        a[31] = 0; // La variante solo se ofrece si no había estrellas.
+    }
+#ifdef _WIN32
+    if (unidad) return con_unidad();
+#endif
+    return paso_a_mano();
 }
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t video) {
     if (n != 1 || !L.abierta || !destino->bytes) return 0;
-    if ((en_vuelo && !seguir()) || !enfriar(0)) return 0;
+    if ((en_vuelo && !seguir()) || !enfriar((Lote){.fase=-1})) return 0;
     uint32_t a[AJUSTES / 4];
     memcpy(a, ajustes, sizeof a);
 #if defined(_WIN32) && !defined(FORMIR_MUESTREO_GPU)
@@ -484,32 +615,49 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-12 muestreo.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-13 muestreo.
     L.pide_rapida = (a[27] & 16u) != 0;
     const uint32_t extras = L.pide_amplio ? (7u << 3) | 64u : 0u;
-    a[27] = (a[27] & (1u | 31u << 8 | extras)) | (video << 1);
+    a[27] = (a[27] & (1u | 63u << 8 | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32
     if (R.disp && ((!vuelo.base && !g_subida(256)) || (!video && !g_bajada(destino->bytes)) || !dxr_preparar())) return 0;
-    if (R.mundo.r && !(paso = con_unidad()) && !dxr_mano(SIN_PROGRAMA)) return 0;
-    bool unidad = paso != NULL;
+    bool unidad = R.mundo.r != NULL;
+#else
+    const bool unidad = false;
+#endif
+    // SER, la variante y el programa general son alternativas. Solo se crea el elegido.
+#ifdef HAY_SER
+    Orden *orden = NULL;
+#endif
+#ifdef _WIN32
+    if (unidad) {
+        paso = variante(cajas, a, true, video);
+#ifdef HAY_SER
+        if (!L.contar && L.pide_ser && !L.apartada && (uint64_t)ancho * alto <= (1ull << 30)) {
+            unsigned indice = (L.breve ? 4 : 0) + L.escena;
+            bool nuevo = !ordenes[indice].intento;
+            uint64_t antes = nuevo ? ahora() : 0;
+            orden = ser_preparar(indice);
+            if (nuevo) contar_programa(antes);
+        }
+        if (!orden)
+#endif
+        {
+            paso = preparar_variante(paso, cajas, a, true);
+            if (!paso && !dxr_mano(SIN_PROGRAMA)) return 0;
+            unidad = paso != NULL;
+        }
+    }
     // Sin ramas arriba no se puede trazar a mano. Quien llama las sube y repite la misma tanda.
     if (!unidad && falta_arbol()) { L.faltan_ramas = true; return 0; }
     if (unidad) cajas[0] = &R.mundo;
 #endif
-    if (!paso && !(paso = paso_a_mano())) return 0;
-#ifndef _WIN32
-    const bool unidad = false;
-#endif
-    uint64_t antes = ahora();
-    paso = variante(paso, cajas, a, unidad, video);
-#ifdef HAY_SER
-    Orden *orden = NULL;
-    if (unidad && !L.contar && L.pide_ser && !L.apartada && (uint64_t)ancho * alto <= (1ull << 30))
-        orden = ser_preparar((L.breve ? 4 : 0) + L.escena);
-#endif
-    L.abrir_us += ahora() - antes;
+    if (!unidad) {
+        paso = preparar_variante(variante(cajas, a, false, video), cajas, a, false);
+        if (!paso) return 0;
+    }
     // El otro programa tarda distinto: se vuelve a tantear desde envíos cortos.
     int modo = L.pide_amplio ? 2 : va_completo();
     if (modo != L.modo_anterior) { L.modo_anterior = modo; L.por_envio = 1u << 16; }
@@ -523,16 +671,22 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     G.anterior = 0;
     vuelo.trazando = vuelo.base != NULL;
 #endif
+    etapas.trazando = etapas.activa;
     envios.medir = L.medir;
     envios.fin = 0;
     while (k < cuantas && bien) {
 #ifdef _WIN32
         uint64_t recogido = 0;
         if (detenido() || (vuelo.trazando && (!siguiente_turno(&recogido) || detenido()))) { bien = false; break; }
-        // Con el anillo se enfría abajo, después de recogerlo.
-        if (!vuelo.trazando)
+        // El control original con anillo solo enfría después de recogerlo.
+        Lote previo_lote = {.fase=-1};
+        // En modo continuo el turno recogido se cuenta aquí, una sola vez y antes de cualquier pausa.
+        if (L.calor.activo && vuelo.trazando) { L.ocupado_us += recogido; previo_lote.us = recogido; recogido = 0; }
+        if (!vuelo.trazando || L.calor.activo)
+#else
+        const Lote previo_lote = {.fase=-1};
 #endif
-        if (!enfriar(0) || (en_vuelo && !seguir())) { bien = false; break; }
+        if (!enfriar(previo_lote) || (en_vuelo && !seguir())) { bien = false; break; }
         uint32_t filas = alto, muestras = 1;
         uint64_t presupuesto = L.por_envio;
 #ifdef _WIN32
@@ -572,8 +726,8 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
                 break;
             }
             unidad = false;
-            if (!(paso = paso_a_mano())) break;
-            paso = variante(paso, cajas, a, false, video);
+            paso = preparar_variante(variante(cajas, a, false, video), cajas, a, false);
+            if (!paso) break;
             cajas[0] = &L.lista[0];
             bien = g_correr(paso, cajas, a, 0, (ancho + 7) / 8, (filas + 7) / 8);
         }
@@ -589,7 +743,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         if (vuelo.trazando) {
             if (!bien) break;
             vuelo.caminos[G.turno] = hecho;
-            if (mirar_grados() >= (int)ft_tibia() && !terminar_vuelo(&recogido)) { bien = false; break; }
+            if (!L.calor.activo && mirar_grados() >= (int)ft_tibia() && !terminar_vuelo(&recogido)) { bien = false; break; }
             us = recogido;
         } else if (G.regular) {
             if (!bien || !(us = ritmo_gpu(G.turno, hecho))) { bien = false; break; }
@@ -613,7 +767,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         fila += filas;
         if (fila >= alto) { fila = 0; k += muestras; }
         uint64_t previo = L.descanso_us;
-        if (!enfriar(us) || (en_vuelo && !seguir())) bien = false;
+        if (!enfriar((Lote){-1, filas, us}) || (en_vuelo && !seguir())) bien = false;
         if (L.medir) envios.pausa = L.descanso_us - previo;
     }
 #ifdef _WIN32
@@ -621,7 +775,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         uint64_t resto = 0;
         if (!terminar_vuelo(&resto)) bien = false;
         vuelo.trazando = false;
-        if (resto && bien && !detenido() && !enfriar(resto)) bien = false;
+        if (resto && bien && !detenido() && !enfriar((Lote){-1, 0, resto})) bien = false;
     }
 #endif
     if (detenido()) {
@@ -629,7 +783,10 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         bien = false;
     }
     envios.medir = false;
-    L.trazar_us += ahora() - t0;
+    etapas.trazando = false;
+    uint64_t duracion = ahora() - t0;
+    L.trazar_us += duracion;
+    if (etapas.activa) etapas.trazar += duracion;
     if (bien && reloj.n) g_tiempos();
     return bien;
 }
@@ -654,7 +811,10 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
         }
         free(tmp);
     } else bien = n * 4 == L.suma.bytes && g_leer(&L.suma, out, L.suma.bytes);
-    L.bajar_us += ahora() - t0;
+    uint64_t duracion = ahora() - t0;
+    L.bajar_us += duracion;
+    if (etapas.activa) etapas.bajar += duracion;
+    cerrar_linea();
 #ifdef _WIN32
     dejar_de_vigilar();
 #endif
@@ -715,6 +875,6 @@ uint64_t ft_luz_medida(uint32_t cual) {
 #else
     if (cual == 13 && L.pide_unidad) return 6;
 #endif
-    uint64_t v[9] = {L.abrir_us, L.subir_us, L.trazar_us, L.bajar_us, bytes, L.envios, L.descanso_us, (uint64_t)L.tope, vuelta};
+    uint64_t v[9] = {L.abrir_us + L.programas_us, L.subir_us, L.trazar_us, L.bajar_us, bytes, L.envios, L.descanso_us, (uint64_t)L.tope, vuelta};
     return cual < 9 ? v[cual] : 0;
 }

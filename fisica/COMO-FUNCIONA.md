@@ -53,7 +53,9 @@ formir-fisica choque.formir 'romper choque "Asteroide A" trozos=60 trocitos=900 
   que nadie ha empujado sigue como venía. Más `aplasta` es más lento y más hondo; en ese rato los trozos se enciman hasta esa parte de su
   tamaño. Con `aplasta=0` manda `grieta`, igual que cuando se rompe algo fijo.
 - En el proyecto no se guardan los trozos, solo dónde pegó y cuándo: salen iguales con la misma `semilla`. `entera` quita la rotura.
-- Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos y los trocitos solo chocan con lo fijo: ahí rebotan, ruedan y se quedan.
+- Una pieza se rompe una vez y en una sola toma. Los trozos chocan con un contorno sin huecos.
+- Los trocitos chocan con lo fijo, con los trozos, con las telas y entre ellos; `juntos=no` quita lo último y simula más rápido. Son tan
+  ligeros que no mueven a los trozos: así las cuentas de la rotura quedan exactas. Siempre los mueve Jolt, aunque la toma use MuJoCo.
 
 - `reparto` dice cuántos chicos hay por cada grande. La roca rota anda entre 2.5 y 3.5; con 0 todos salen parejos.
 
@@ -75,7 +77,28 @@ formir-fisica plaza.formir 'tela ondea Bandera sujeta=izquierda viento=9000,1500
 - Queda guardada punto por punto, treinta veces por segundo. `sintela` la quita.
 - `--revisar` avisa si se mete en algo, si se atraviesa a sí misma o si al final tiembla. `forma=cuerda` hace una cuerda o un cable (gramos por metro; el viento también la mueve, y si la inclina menos de un grado `--revisar` lo dice) y
   `forma=blando`, un cuerpo de goma (gramos por litro) que conserva su volumen; por ahora no chocan consigo mismos ni entre sí. `propia=no` la deja
-  doblarse sin tocarse, más rápido. No va con piezas que se rompen en la misma toma.
+  doblarse sin tocarse, más rápido.
+- Va con piezas que se rompen. Las piezas siguen en su motor y la tela en Jolt: cada milésima se avisan dónde están y cuánto se empujaron.
+  La tela no rompe nada al tocarlo. Todavía no siente el agua.
+
+## Agua
+
+```
+formir-fisica alberca.formir 'agua cae Agua freno=0.12' --simular --revisar
+formir-fisica mar.formir 'agua llega Mar olas=600 largo=9000 rumbo=20 densidad=1025' --simular
+```
+
+- La pieza hace de alberca, lago o mar: su cara de arriba es la superficie, y su caja, el fondo y las orillas. `sinagua` la quita.
+- Cada cara mojada de un cuerpo recibe el peso del agua que tiene encima. De ahí sale solo que lo ligero flote, tan hundido como pesa, y
+  que lo pesado se vaya al fondo. También lo frena y le estorba al arrancar.
+- Al entrar, el cuerpo sube el nivel lo que ocupa y hace ondas que rebotan en las orillas y mueven a los demás. No entra ni sale agua.
+- `olas` pone las que ya traía, de esa altura en mm. `freno` es qué tan pronto se calma: 0 casi nada y 1 como aceite. `lado` es el tamaño
+  de los cuadritos; más chico da ondas más finas y tarda más.
+- Cada entrada queda como contacto contra `agua`, con su lugar y su fuerza: de ahí toman el sonido y las gotas.
+- La superficie no se enrolla ni salpica: si se para más de 45 grados, `--revisar` avisa que ahí de verdad reventaría. También avisa si
+  nada la toca.
+- Va con piezas que se rompen: cada trozo flota o se hunde y hace sus ondas. Los trocitos también, como bolas del mismo peso.
+- Se guarda como una tela, treinta veces por segundo.
 
 ## Polvo y chispas
 

@@ -7,7 +7,7 @@ struct Video {
   desde: u32, hasta: u32, inicio: u32, alto: u32,
   otra: u32, fin: u32, base: u32, cantidad: u32,
   muestras: f32, borroso: f32, fuerza: f32, salto: u32,
-  directo: u32, ruido: f32
+  directo: u32, ruido: f32, guardar: u32
 }
 @group(0) @binding(0) var<storage, read> poses: array<f32>;
 @group(0) @binding(6) var<storage, read_write> resultado: array<f32>;
@@ -128,6 +128,9 @@ fn preparar(a: u32, h: u32, x: u32, y: u32, i: u32) {
       n += 1.0;
     }
   }
+  // Después de pico, llega solo necesita saber si salió luz. El mínimo
+  // de las mitades (11) ya no se usa. No tocar 18..20 hasta la otra fase.
+  if (aj.guardar != 0u) { v[i+11u] = select(0.0, 1.0, brillo(tres(i+18u)) > 0.0); }
   v[i+24u] = suma / max(1.0, n);
   poner(i, (tres(i) - tres(i+18u)) / tres(i+3u));
 }
@@ -136,7 +139,9 @@ fn llega(x: u32, y: u32, i: u32) -> vec3f {
   for (var yy = margen(y, 9u); yy < min(y+10u, aj.alto); yy++) {
     for (var xx = margen(x, 9u); xx < min(x+10u, aj.w); xx++) {
       let j = 25u * (yy * aj.w + xx);
-      if (j != i && brillo(tres(j+18u)) > 0.0 && compatibles(i, j)) { extra += tres(j+21u); }
+      var sale = v[j+11u] > 0.0;
+      if (aj.guardar == 0u) { sale = brillo(tres(j+18u)) > 0.0; }
+      if (j != i && sale && compatibles(i, j)) { extra += tres(j+21u); }
     }
   }
   return extra;
@@ -190,6 +195,10 @@ fn espacial(a: u32, h: u32, x: u32, y: u32, i: u32) -> vec3f {
   let amplia = suma / peso;
   let d = corta - amplia;
   return origen + select(amplia, corta, dot(d, d) * cuenta > 2.5 * v[i+24u]);
+}
+fn filtrado(a: u32, h: u32, x: u32, y: u32, i: u32) -> vec3f {
+  if (aj.guardar != 0u) { return tres(i+18u); }
+  return espacial(a, h, x, y, i);
 }
 fn mezcla(i: u32) -> f32 {
   // La varianza local estabiliza la estimación de una sola pareja.
@@ -263,7 +272,7 @@ fn vecina(i: u32, x: u32, y: u32, m: u32) {
   if (!misma(i, j, normal, inv) || distancia(i, j) > 8.0) { return; }
   let peso = parche(i, j, x, y-aj.inicio, xx, yy, aj.alto, aj.cantidad, 0.2);
   if (peso <= 0.0) { return; }
-  let luz = espacial(aj.b, aj.cantidad, xx, yy, j);
+  let luz = filtrado(aj.b, aj.cantidad, xx, yy, j);
   let delta = tres(m) - luz;
   let aislado = tres(m) - tres(i);
   let limite = select(0.75, 3.0, dot(aislado, aislado) < 3.0e-16);
@@ -324,6 +333,14 @@ fn limpiar_video(@builtin(global_invocation_id) id: vec3u) {
   let x = id.x;
   let y = id.y + aj.salto;
   if (x >= aj.w || y >= aj.h) { return; }
+  if (aj.fase >= 14u) {
+    // Las guías directas ocupan todo el cuadro. Incluso un píxel sin
+    // mezcla propia puede ser la proyección de otro con ruido.
+    let a = select(0u, aj.b, aj.fase == 15u);
+    let i = a + 25u * (y * aj.w + x);
+    poner(i+18u, espacial(a, aj.h, x, y, i));
+    return;
+  }
   if (aj.fase >= 12u) { zonas(x, y); return; }
   if (aj.fase == 9u) { if (x == 0u) { fila(y); } return; }
   if (aj.fase == 10u) { if (x+y == 0u) { compensar(); } return; }
@@ -349,7 +366,7 @@ fn limpiar_video(@builtin(global_invocation_id) id: vec3u) {
   let m = aj.medias + 10u * (y * aj.w + x);
   if (aj.fase == 6u) {
     var centro = tres(i);
-    if (mezcla(i) > 0.0) { centro = espacial(0u, aj.alto, x, local_y, i); }
+    if (mezcla(i) > 0.0) { centro = filtrado(0u, aj.alto, x, local_y, i); }
     poner(m, centro);
     poner(m+3u, centro);
     v[m+6u] = 1.0;
