@@ -285,8 +285,8 @@ struct Pliegue {
                 const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
                 if (s < -0.02f * den || s > 1.02f * den || w < -0.02f * den || w > 1.02f * den) continue;
                 hubo = true;
-                const float e[4] = {1 - s / den, s / den, w / den - 1, -w / den};
-                if (suave && den > 1.0e-3f * xx * yy && largo * largo > 1.0e-3f * xx * yy) aparta(q, e, m * ((era < 0 ? -1.0f : 1.0f) / largo));
+                const float pesa[4] = {1 - s / den, s / den, w / den - 1, -w / den};
+                if (suave && den > 1.0e-3f * xx * yy && largo * largo > 1.0e-3f * xx * yy) aparta(q, pesa, m * ((era < 0 ? -1.0f : 1.0f) / largo));
                 else junta(q);
             }
             if (!hubo) return;
