@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <array>
 #include <map>
 #include <memory>
 #include <vector>
@@ -298,6 +299,8 @@ struct Red {
     float grueso, roce;
     Pliegue h{};
     std::vector<uint32_t> desde, de_cada; // las caras de cada punto
+    std::vector<uint32_t> vista; // para quién se miró cada cara: sale una vez por cada una de sus esquinas
+    uint32_t turno = 0;
     std::vector<uint8_t> orilla;
     std::map<uint64_t, float> lado;
 
@@ -316,6 +319,7 @@ struct Red {
         }
         for (uint32_t i = 1; i <= n; i++) desde[i] += desde[i - 1];
         de_cada.resize(caras * 3);
+        vista.assign(caras, 0);
         auto va = desde;
         for (uint32_t i = 0; i < caras * 3; i++) de_cada[va[esquinas[i]]++] = i / 3;
         for (const auto &l : lados) if (l.second == 1) orilla[l.first.first] = orilla[l.first.second] = 1;
@@ -327,11 +331,13 @@ struct Red {
         float mejor = alcance * alcance;
         uint32_t cual = UINT32_MAX;
         Vec3 en = Vec3::sZero();
+        turno++;
         const Vec3 ancho = Vec3::sReplicate(alcance + h.celda * 0.6f);
         h.cerca(v, x - ancho, x + ancho, [&](uint32_t i) {
             for (uint32_t k = desde[i]; k < desde[i + 1]; k++) {
                 const uint32_t f = de_cada[k];
-                if (f == cual) continue;
+                if (vista[f] == turno) continue;
+                vista[f] = turno;
                 const uint32_t *q = caras[f].mVertex;
                 uint32_t parte;
                 const Vec3 p = ClosestPoint::GetClosestPointOnTriangle(v[q[0]].mPosition - x, v[q[1]].mPosition - x, v[q[2]].mPosition - x, parte);
@@ -457,7 +463,8 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
                 if (Vec3::sLess(x + ancho, lo).TestAnyXYZTrue() || Vec3::sGreater(x - ancho, hi).TestAnyXYZTrue()) continue;
                 if (!duro) { red.punta(t, uint64_t(i) << 16, q, x, Vec3::sZero(), chico * 0.4f, dt); continue; }
                 const Quat gira = q->GetRotation();
-                for (size_t k = 0; k < puntas[i].size(); k++) { const Vec3 r = gira * puntas[i][k]; red.punta(t, uint64_t(i) << 16 | k, q, x + r, r, 0.0f, dt); }
+                const Vec3 cerca = Vec3::sReplicate(red.grueso + red.h.celda + (q->GetLinearVelocity().Length() + q->GetAngularVelocity().Length() * alcanza[i]) * dt * 2);
+                for (size_t k = 0; k < puntas[i].size(); k++) { const Vec3 r = gira * puntas[i][k]; if (Vec3::sLess(x + r + cerca, lo).TestAnyXYZTrue() || Vec3::sGreater(x + r - cerca, hi).TestAnyXYZTrue()) continue; red.punta(t, uint64_t(i) << 16 | k, q, x + r, r, 0.0f, dt); }
             }
             red.resolver(t, dt);
             for (const auto &y : red.pegan) {
@@ -620,7 +627,19 @@ SALE void jf_prestar(void *h, int32_t i) {
     m->puntas.resize(m->ids.size());
     m->alcanza.resize(m->ids.size(), 0.0f);
     for (const Vec3 &x : m->sueltas) m->alcanza[i] = std::max(m->alcanza[i], x.Length());
-    m->puntas[i] = m->sueltas;
+    // Dos puntas muy juntas chocan con la misma cara: de cada casilla basta la que más sale.
+    std::vector<Vec3> &p = m->puntas[i];
+    for (float casilla = m->alcanza[i] / 20; ; casilla *= 1.3f) {
+        std::map<std::array<int, 3>, Vec3> una;
+        for (const Vec3 &x : m->sueltas) {
+            const auto y = una.emplace(std::array<int, 3>{int(std::floor(x.GetX() / casilla)), int(std::floor(x.GetY() / casilla)), int(std::floor(x.GetZ() / casilla))}, x);
+            if (!y.second && x.LengthSq() > y.first->second.LengthSq()) y.first->second = x;
+        }
+        if (una.size() > 120) continue;
+        p.clear();
+        for (const auto &x : una) p.push_back(x.second);
+        break;
+    }
 }
 
 // Un trocito. Sus puntos van desde su centro; si no cierran, es una bola. `juntos` 0: no chocan entre ellos.
