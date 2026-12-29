@@ -460,7 +460,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
     // `sin_mezcla` lleva en el bit 0 los reflejos sin mezcla, en 1 y 2 el modo de vídeo, en 3 a 5 los interruptores de los materiales y en 8 a 13 los del muestreo.
     L.pide_rapida = (a[27] & 16u) != 0;
-    a[27] = (a[27] & (1u | 31u << 8)) | (video << 1);
+    a[27] = (a[27] & (1u | 63u << 8)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32
