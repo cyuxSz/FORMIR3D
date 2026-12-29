@@ -62,8 +62,7 @@ static bool dxr_abrir(void) {
     if (FAILED(ID3D12Device_CheckFeatureSupport(G.disp, D3D12_FEATURE_D3D12_OPTIONS1, &enteros, sizeof enteros)) ||
         !enteros.Int64ShaderOps) return dxr_mano(SIN_ENTEROS);
     if (FAILED(ID3D12Device_QueryInterface(G.disp, &IID_ID3D12Device5, (void **)&R.disp)) ||
-        FAILED(ID3D12GraphicsCommandList_QueryInterface(G.lista, &IID_ID3D12GraphicsCommandList4, (void **)&R.lista)) ||
-        !g_paso(&R.paso, "exponer_tarjeta", CODIGO(exponer_tarjeta))) return dxr_mano(SIN_PROGRAMA);
+        FAILED(ID3D12GraphicsCommandList_QueryInterface(G.lista, &IID_ID3D12GraphicsCommandList4, (void **)&R.lista))) return dxr_mano(SIN_PROGRAMA);
     return true;
 }
 

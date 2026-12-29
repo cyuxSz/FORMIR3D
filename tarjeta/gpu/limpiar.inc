@@ -85,7 +85,10 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
     if (directo && !ft_luz_abrir(0)) return 0;
     if (!directo && !V.listo) atomic_store(&parada, 0);
     if (!V.listo) {
-        if (!g_abrir() || !g_paso(&V.paso, "limpiar_video", CODIGO(limpiar_video, VIDEO))) return error_video(NULL);
+        if (!abrir_dispositivo()) return error_video(NULL);
+        uint64_t inicio = ahora();
+        if (!g_paso(&V.paso, "limpiar_video", CODIGO(limpiar_video, VIDEO))) return error_video(NULL);
+        contar_programa(inicio);
         V.listo = true;
     }
     AjustesVideo a = {.w=w, .h=h, .directo=directo, .fuerza=fuerza, .piezas=piezas, .pose=13+12*piezas};

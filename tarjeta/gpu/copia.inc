@@ -55,6 +55,7 @@ static bool transferir(ID3D12Resource *destino, uint64_t desde, ID3D12Resource *
             ID3D12GraphicsCommandList_CopyBufferRegion(copia.lista, destino, desde, origen, 0, bytes);
             if (SUCCEEDED(ID3D12GraphicsCommandList_Close(copia.lista))) {
                 ID3D12CommandList *lista = (ID3D12CommandList *)copia.lista;
+                registrar_envio();
                 ID3D12CommandQueue_ExecuteCommandLists(copia.cola, 1, &lista);
                 if (mal(ID3D12CommandQueue_Signal(copia.cola, copia.valla, ++copia.van),
                         "no se pudo confirmar la copia")) return perdida();

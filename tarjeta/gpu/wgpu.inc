@@ -56,7 +56,9 @@ static bool g_envia(WGPUCommandEncoder enc) {
     WGPUCommandBuffer orden = wgpuCommandEncoderFinish(enc, NULL);
     al_enviar();
     if (orden && !fallo) wgpuQueueSubmit(G->cola, 1, &orden);
+    uint64_t inicio = instante();
     wgpuDevicePoll(G->disp, true, NULL);
+    if (etapas.activa) etapas.espera += ahora() - inicio;
     if (orden) wgpuCommandBufferRelease(orden);
     wgpuCommandEncoderRelease(enc);
     return !fallo;

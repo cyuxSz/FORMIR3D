@@ -81,7 +81,16 @@ static bool g_abrir(void) { return true; }
 static void g_cerrar(void) {}
 static void g_soltar(Caja *c) { c->bytes = 0; }
 static void g_soltar_paso(Paso *p) { p->paso = NULL; }
-static bool g_paso(Paso *p, const char *s, int n) { (void)s; (void)n; p->paso = p; return true; }
+static unsigned programas;
+static bool rechazar;
+static bool g_paso(Paso *p, const char *s, int n) {
+    (void)s; (void)n;
+    programas++;
+    tiempo += 7;
+    p->paso = p;
+    if (rechazar) { rechazar = false; return false; }
+    return true;
+}
 static bool g_caja(Caja *c, uint64_t n) { c->bytes = n; return true; }
 static bool g_poner(Caja *c, uint64_t i, const void *p, size_t n) {
     (void)c; (void)i; (void)p; (void)n; return true;
@@ -91,9 +100,11 @@ static bool g_leer(Caja *c, void *p, size_t n) { (void)c; (void)p; (void)n; retu
 // Cada fila acumula los índices de muestra en orden, empezando por 5.
 static uint32_t suma[16];
 static bool g_borrar(Caja *c) { (void)c; memset(suma, 0, sizeof suma); return true; }
+#include "gpu/etapas.inc"
 static bool g_correr(Paso *p, Caja **c, const void *datos, uint32_t n, uint32_t x, uint32_t y) {
     (void)p; (void)c; (void)n; (void)x; (void)y;
     const uint32_t *a = datos;
+    registrar_envio();
     assert(grados() < CALIENTE);
     if (caso == ANTES) assert(reposo == 100000);
     if (envios && caso == SUBIDA) assert(reposo == 400000);
@@ -142,9 +153,72 @@ static void probar(enum Caso prueba, unsigned plazas, unsigned causa, uint64_t e
     ft_luz_cerrar();
 }
 
+typedef struct { int instancia, adaptador, disp; } Tarjeta;
+static Tarjeta peticion;
+static bool fallo;
+static int eventos;
+static void wgpuInstanceProcessEvents(int n) {
+    eventos++;
+    if (n == 1) peticion.adaptador = 1;
+    if (n == 2 && eventos == 2) peticion.disp = 1;
+    if (n == 3) fallo = true;
+}
+static void pausa_prueba(struct timespec *t, void *resto) { (void)resto; tiempo += t->tv_nsec / 1000; }
+#define nanosleep pausa_prueba
+#include "gpu/espera.inc"
+#undef nanosleep
+
+static void probar_espera(void) {
+    peticion.instancia = 1;
+    esperar_apertura(&peticion, false);
+    esperar_apertura(&peticion, false);
+    assert(eventos == 1 && !tiempo);
+    eventos = 0;
+    peticion.instancia = 2;
+    esperar_apertura(&peticion, true);
+    assert(eventos == 2 && tiempo == 62);
+    peticion = (Tarjeta){.instancia = 3};
+    esperar_apertura(&peticion, false);
+    assert(fallo && tiempo == 62);
+    fallo = false;
+    peticion.instancia = 0;
+    esperar_apertura(&peticion, false);
+    assert(tiempo >= 1000000 && tiempo < 1001100);
+}
+
+static void probar_programas(void) {
+    assert(!etapas.activa);
+    ft_etapas(1);
+    tiempo += 3;
+    registrar_envio();
+    assert(etapas.primer_envio == 3 && !etapas.primer_trazado);
+    assert(ft_luz_abrir(1) && !programas);
+    uint32_t a[AJUSTES / 4] = {[16] = 1, [17] = 1, [19] = 1, [31] = 1};
+    assert(ft_luz_empezar(1, 1) && ft_luz_trazar(a, 1));
+    assert(programas == 1 && L.completo.paso && !L.paso.paso);
+    assert(etapas.programas == 7 && etapas.trazar == 80000 && etapas.primer_trazado == 10);
+    assert(ft_luz_abrir(1) && ft_luz_medida(52) == 7);
+    assert(ft_luz_trazar(a, 1) && programas == 1);
+    a[31] = 0;
+    L.breve = true;
+    assert(ft_luz_trazar(a, 1) && programas == 2 && !L.paso.paso);
+    // El vídeo conserva el programa general y lo reutiliza en el cuadro siguiente.
+    assert(trazar_en(a, 1, &L.suma, 1) && programas == 3 && L.paso.paso);
+    assert(trazar_en(a, 1, &L.suma, 1) && programas == 3);
+    ft_luz_cerrar();
+    assert(ft_luz_abrir(0) && ft_luz_empezar(1, 1));
+    L.breve = rechazar = true;
+    assert(ft_luz_trazar(a, 1) && L.apartada == 3 && L.paso.paso && programas == 5);
+    ft_etapas(0);
+    assert(!etapas.activa && etapas.creados == 5);
+    ft_luz_cerrar();
+}
+
 int main(void) {
     assert(!setenv("FORMIR_TIBIA", "76", 1));
     assert(!pthread_barrier_init(&pausa, NULL, 2));
+    probar_espera();
+    probar_programas();
     probar(FRIA, 1, 0, 0);
     probar(SIN_SENSOR, 1, 0, 0);
     probar(RAMPA, 1, 0, 80000);

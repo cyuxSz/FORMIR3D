@@ -7,6 +7,9 @@
 #include <time.h>
 #include "abrir.h"
 #include "calor.inc"
+#ifndef _WIN32
+void ft_luz_salida(const uint8_t *ruta, size_t n) { (void)ruta; (void)n; }
+#endif
 #if HAY_TARJETA || defined(_WIN32)
 // De la valla observada en CPU al siguiente submit dentro de la misma tanda.
 static struct {
@@ -33,7 +36,9 @@ static void sumar_marcas(const uint64_t *p, double us) {
     }
 }
 static uint64_t ahora(void);
+#include "etapas.inc"
 static void al_enviar(void) {
+    registrar_envio();
     if (!envios.medir) return;
     if (envios.fin) {
         envios.hueco += ahora() - envios.fin;
@@ -113,6 +118,8 @@ void ft_cerrar(uint64_t h) {
     free(t);
 }
 
+#include "espera.inc"
+
 // Solo el dispositivo; cada quien prepara su programa.
 static Tarjeta *abrir(void) {
     fallo = false;
@@ -127,7 +134,7 @@ static Tarjeta *abrir(void) {
     WGPURequestAdapterCallbackInfo ca = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     ca.mode = WGPUCallbackMode_AllowSpontaneous; ca.callback = al_adaptador; ca.userdata1 = &t->adaptador;
     wgpuInstanceRequestAdapter(t->instancia, &pide, ca);
-    for (int i = 0; i < 1000 && !t->adaptador && !fallo; i++) { wgpuInstanceProcessEvents(t->instancia); nanosleep(&(struct timespec){0, 1000000}, NULL); }
+    esperar_apertura(t, false);
     if (!t->adaptador) { ft_cerrar((uint64_t)(uintptr_t)t); return NULL; }
     WGPUAdapterInfo dice = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(t->adaptador, &dice) == WGPUStatus_Success) {
@@ -151,7 +158,7 @@ static Tarjeta *abrir(void) {
     WGPURequestDeviceCallbackInfo cd = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     cd.mode = WGPUCallbackMode_AllowSpontaneous; cd.callback = al_dispositivo; cd.userdata1 = &t->disp;
     wgpuAdapterRequestDevice(t->adaptador, &dd, cd);
-    for (int i = 0; i < 1000 && !t->disp && !fallo; i++) { wgpuInstanceProcessEvents(t->instancia); nanosleep(&(struct timespec){0, 1000000}, NULL); }
+    esperar_apertura(t, true);
     if (!t->disp) { ft_cerrar((uint64_t)(uintptr_t)t); return NULL; }
     t->cola = wgpuDeviceGetQueue(t->disp);
     return t;
@@ -208,7 +215,10 @@ uint64_t ft_abrir(void) {
 static WGPUBuffer caja(Tarjeta *t, uint64_t bytes, WGPUBufferUsage uso) {
     WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
     d.size = bytes; d.usage = uso;
-    return wgpuDeviceCreateBuffer(t->disp, &d);
+    uint64_t inicio = instante();
+    WGPUBuffer b = wgpuDeviceCreateBuffer(t->disp, &d);
+    if (etapas.activa) etapas.reservas += ahora() - inicio;
+    return b;
 }
 static void manda(Tarjeta *t) { wgpuQueueSubmit(t->cola, 0, NULL); wgpuDevicePoll(t->disp, true, NULL); }
 
@@ -315,6 +325,7 @@ static void soltar_video(void);
 #include "luz.inc"
 #else
 #include "sin.inc"
+void ft_etapas(uint32_t empezar) { (void)empezar; }
 #include "solape.inc"
 #endif
 #include "limpiar.inc"
