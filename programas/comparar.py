@@ -6,6 +6,8 @@ import sys
 
 # Un milésimo de milímetro, en metros.
 CERCA = 1e-6
+# Blender y Godot guardan los lugares con 32 bits: lejos del origen no pueden acercarse más que un escalón de esos.
+ESCALON = 2.0 ** -23
 # Los programas guardan el color y el acabado con menos cifras.
 TONO = 2e-3
 
@@ -104,6 +106,11 @@ def lejos(a, b):
     return max((abs(x - y) for x, y in zip(a, b)), default=0) if len(a) == len(b) else float("inf")
 
 
+def mismo_lugar(a, b):
+    """Si dos medidas son la misma, sin pedirles más cifras de las que caben en 32 bits."""
+    return len(a) == len(b) and all(abs(x - y) <= CERCA + ESCALON * abs(x) for x, y in zip(a, b))
+
+
 def main():
     carpeta, mal, vistos = sys.argv[1], [], 0
     for leido in sys.argv[2:]:
@@ -128,7 +135,7 @@ def main():
                     quejas.append("%s: su malla se llama «%s» y debía «%s»" % (p["nombre"], q["malla"], p["malla"]))
                 (ea, va), (eb, vb) = medir(p), medir(q)
                 peor = max(peor, lejos(ea, eb))
-                if lejos(ea, eb) > CERCA:
+                if not mismo_lugar(ea, eb):
                     quejas.append("%s: mide %s y debía %s" % (p["nombre"], eb, ea))
                 if len(p["caras"]) != len(q["caras"]):
                     quejas.append("%s: %d triángulos y debían ser %d" % (p["nombre"], len(q["caras"]), len(p["caras"])))

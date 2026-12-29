@@ -18,7 +18,7 @@ FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2)
 TIPOS = {"f32": "float", "u32": "uint", "bool": "bool", "vec2f": "float2", "vec3f": "float3", "vec4f": "float4", "vec2u": "uint2", "vec3u": "uint3", "vec4u": "uint4"}
 tipo = lambda t: TIPOS.get(t.strip(), t.strip())
 
-def camino(s, variante):
+def camino(s, variante, parejas=True):
     # Las mismas secciones que selecciona el preprocesador de tarjeta.c.
     rapida = variante == 10
     if rapida: variante = 0
@@ -28,6 +28,7 @@ def camino(s, variante):
     salida = []
     for l in s.splitlines():
         if l == "#ifdef BREVE": pila.append(bool(variante & 4))
+        elif l == "#ifndef SIN_PAREJAS": pila.append(parejas)
         elif l == "#ifdef CONTAR": pila.append(contar)
         elif l == "#ifdef RAPIDA": pila.append(rapida)
         elif l.startswith("#if ESCENA < "): pila.append(variante % 4 < int(l.split()[-1]))
@@ -41,7 +42,7 @@ def camino(s, variante):
 def texto(ruta):
     ruta, _, nombre = ruta.partition(":")
     s = open(ruta, encoding="utf8").read()
-    if ruta == "camino.inc": return camino(s, int(nombre or 0))
+    if ruta == "camino.inc": return camino(s, int(nombre or 0), "--sin-parejas" not in sys.argv)
     return "\n".join(m[2] for m in re.finditer(r"const (\w+) = TEXTO\(\n(.*?)\n\);", s, re.S) if not nombre or m[1] == nombre)
 
 def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
@@ -110,9 +111,12 @@ def raygen(s):
     }""")
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--sin-parejas":
+        sys.argv.append(sys.argv.pop(1))
+    archivos = [arg for arg in sys.argv[2:] if arg != "--sin-parejas"]
     programa = "// Generado por a_hlsl.py. No editar." + AYUDAS
     if sys.argv[2] in ("--rayquery", "--contrastar", "--ser"):
-        fuentes = [texto(r) for r in sys.argv[3:]]
+        fuentes = [texto(r) for r in archivos[1:]]
         fuentes.insert(1, "#include_consulta")
         consulta = open("consulta.hlsl", encoding="utf8").read()
         if sys.argv[2] == "--contrastar":
@@ -120,7 +124,7 @@ if __name__ == "__main__":
         cuerpo = traduce("\n".join(fuentes)).replace("#include_consulta", consulta)
         programa += raygen(cuerpo) if sys.argv[2] == "--ser" else cuerpo
     else:
-        programa += traduce("\n".join(texto(r) for r in sys.argv[2:]))
+        programa += traduce("\n".join(texto(r) for r in archivos))
     if sys.argv[2] == "--rayquery":
         # Las tarjetas con unidad de rayos multiplican 64 bits de una vez. Da los mismos números y las vetas cuestan casi la mitad.
         directo = "uint2 por64(uint2 a, uint2 b) { uint64_t p = (uint64_t(a.x) | (uint64_t(a.y) << 32)) * (uint64_t(b.x) | (uint64_t(b.y) << 32)); return uint2(uint(p), uint(p >> 32)); }"

@@ -10,6 +10,8 @@ Las mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defe
 | `FORMIR_AZUL` | `1` | `8` | Claves de ordenación de ruido azul entre píxeles (`64×64`, 8 pares primarios, 32 KB) sobre el Sobol+Owen actual. Cada bloque de 64×64 y cada cuadro corren la tabla distinto (`lugar_azul`), para que el ruido no se repita. |
 | `FORMIR_AZUL` | `fijo` | `8` y `16` | Lo mismo, igual en todos los cuadros: una toma quieta no parpadea, pero con movimiento el ruido se queda pegado a la pantalla. |
 | `FORMIR_ENERGIA` | `1` | `32` | Devuelve al metal áspero la luz que rebota varias veces entre sus caras. Aclara y satura el metal áspero; lo pulido no cambia. En el cepillado vale sin barniz; el raso y la tela se quedan como están. |
+| `FORMIR_PAREJA_LUZ` | `1` | `64` | En los rebotes, prueba la lámpara dos veces con azar opuesto y promedia: menos ruido, un rayo de sombra más. Solo con una lámpara de área y metal sin barniz. El programa amplio no la lleva. |
+| `FORMIR_PAREJA_MATERIAL` | `1` | `128` | Lo mismo con la dirección del reflejo, en los mismos casos. El programa amplio no la lleva. |
 | `FORMIR_REFERENCIA` | `1` | — | Cambia la semilla de la secuencia para generar una referencia independiente de 2048 muestras. |
 | `FORMIR_ZONAS` | `1` | — | Imprime las 16 medias lineales (`zona x y valor`, rejilla 4×4) antes de limpiar, revelar o añadir grano, sin alterar el PNG. |
 | `FORMIR_CRUDO` | `1` | — | Guarda junto a cada cuadro su luz lineal sin limpiar ni revelar (`cuadro-0000.luz`: ancho y alto en `u32`, luego RGB en `f32`). |

@@ -19,32 +19,49 @@ priv fn letras(mut r: ui.app.Runner<ui.app.Main, estudio.vista.Msg>) needs { ui.
     }
 }
 
-/// Lo que se pidió, ya con el aviso de espera a la vista. Verdadero si hay que cerrar.
-priv fn cumple(mut s: estudio.vista.App, msg: estudio.vista.Msg, temporal: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.desktop.Host, estudio.oye.Bocina } {
+/// Otro proceso de este mismo programa prepara el sonido.
+priv fn lanzar(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let yo = try { std.os.self_path()? } catch { _ => "" }
+    let c = std.sys.command(yo)
+    c.args = args.clone()
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// Detiene lo que se estaba preparando.
+priv fn parar(mut hijos: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    while hijos.len() > 0 { try { let h = hijos.pop()?; std.sys.IoChild.abort(move h) } catch { _ => return } }
+}
+
+priv fn acabar(move hijos: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    match (move hijos).into_empty() { .Ok(_) => {}, .Err(quedan) => { let v = move quedan; parar(mut v); acabar(move v) } }
+}
+
+/// Lo que se pidió. Verdadero si hay que cerrar.
+priv fn cumple(mut s: estudio.vista.App, msg: estudio.vista.Msg) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.desktop.Host } {
     let ahora = std.sys.Clock.wall().ns
     match msg {
         .Salir => return true
         .Abrir => { let ruta = try { elegir_archivo()? } catch { _ => { s.mesa.nota = "No se pudo abrir la ventana para elegir el archivo"; "" } }; if ruta.len() > 0 { s.mesa.abrir(ruta) } }
-        .Parar => estudio.oye.callar()
-        .Oir { que } => {
-            estudio.oye.callar()
-            if s.mesa.preparar(que, temporal) { if !estudio.oye.tocar(temporal) { s.mesa.nota = "Listo, pero esta PC no lo pudo tocar: está en $temporal" } }
-        }
-        .Mezclar => s.mesa.mezclar()
         .Deshacer => s.mesa.deshacer()
         .Elige { id } => s.mesa.elegir(id)
         .Aplicar => s.mesa.aplicar(ahora)
         .Agregar => s.mesa.agregar(ahora)
         .Quitar => s.mesa.quitar(ahora)
         .Perfil { n } => s.mesa.poner_perfil(estudio.vista.PERFILES[n].0, ahora)
+        .Oido { n } => s.mesa.poner_oido(estudio.vista.OIDOS[n].0, ahora)
         _ => ()
     }
     false
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, estudio.oye.Bocina, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, estudio.oye.Bocina, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
+        if args.len() > 0 && args[0] == "--encargo" {
+            let (bien, texto) = estudio.mesa.cumplir(args, std.sys.Env.var("FORMIR_BANCO") ?? "")
+            let _ = try std.os.print(texto)
+            return if bien { 0u8 } else { 1u8 }
+        }
         let s = estudio.vista.App { mesa: estudio.mesa.Mesa { banco: std.sys.Env.var("FORMIR_BANCO") ?? "" } }
         let foto = ""
         let i: u64 = 0
@@ -59,6 +76,8 @@ pub fn main() -> u8 {
         defer r.close()
         letras(mut r)
         let vistos: u64 = 0
+        let hijos: Vec<std.sys.IoChild> = []
+        let suena = false
         while r.next(mut s,
             { s, mut sh =>
                 sh.window_with(ui.app.MAIN, "FORMIR Sonido", ui.app.WindowSpec {
@@ -68,7 +87,7 @@ pub fn main() -> u8 {
                 })
                 sh.on_close(.Salir)
                 // Quieta, la ventana no gasta.
-                if s.viejo || !(s.pide is .None) { sh.every("reloj", std.time.millis(16), .Tic) }
+                if s.viejo || !(s.pide is .None) { sh.every("reloj", std.time.millis(40), .Tic) }
             },
             { _, s, mut v => estudio.vista.dibuja(s, mut v) },
             estudio.vista.on) {
@@ -81,13 +100,39 @@ pub fn main() -> u8 {
             }
             let toca = s.pide.clone()
             if toca is .Some(msg) {
-                if s.espera < 2 && (msg is .Oir { .. } || msg is .Mezclar) { continue }
+                if msg is .Oir { .. } || msg is .Mezclar {
+                    if hijos.len() == 0 {
+                        estudio.oye.callar()
+                        suena = !(msg is .Mezclar)
+                        let que: Option<estudio.mesa.Que> = .None
+                        if msg is .Oir { que: q } { que = .Some(q) }
+                        try { hijos.push(lanzar(s.mesa.encargo(que, temporal))?) } catch { _ => { s.pide = .None; s.viejo = true; s.mesa.nota = "No se pudo empezar a preparar el sonido" } }
+                        continue
+                    }
+                    let acabo = try { !(hijos[0].wait_within(0)? is .None) } catch { _ => true }
+                    if !acabo { continue }
+                    try {
+                        let h = hijos.pop()?
+                        let r = std.sys.IoChild.close(move h)?
+                        s.mesa.recibir(if r.stdout.len() > 0 { r.stdout.clone() } else { "No se pudo preparar el sonido" })
+                        let bien = r.status == (std.sys.Exit.Code { code: 0u8 })
+                        if suena && bien && !estudio.oye.tocar(temporal) { s.mesa.nota = "Listo, pero esta PC no lo pudo tocar: está en $temporal" }
+                    } catch { _ => s.mesa.nota = "No se pudo preparar el sonido" }
+                    s.pide = .None
+                    s.espera = 0
+                    s.viejo = true
+                    continue
+                }
                 s.pide = .None
                 s.espera = 0
-                if cumple(mut s, msg.clone(), temporal) { break }
+                if msg is .Parar {
+                    estudio.oye.callar()
+                    if hijos.len() > 0 { parar(mut hijos); s.mesa.nota = if suena { "Parado" } else { "Parado: la mezcla de la carpeta sonido quedó a medias" } }
+                } else if cumple(mut s, msg.clone()) { break }
                 s.viejo = true
             }
         }
+        acabar(move hijos)
         estudio.oye.callar()
         let _ = try std.sys.Fs.remove(temporal)
         0u8

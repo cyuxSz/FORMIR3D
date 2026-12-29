@@ -70,7 +70,7 @@ priv fn Plato.guias_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h:
 /// Planifica qué filas trazar con las guías que aún están en origen.
 /// La tarjeta calcula la correspondencia y todos los pesos por su cuenta.
 priv fn Plato.vecina_en_tarjeta(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, desde: u64, hasta: u64, a: GuiasVideo, pose: PoseVideo) -> bool needs { std.tasks.Tasks, tarjeta.Luz } {
-    let otra = s.pose_video(t, segundo)
+    let otra = s.pose_video(t, s.imagen.obturar(segundo))
     let plana = otra.plana()
     let usadas = std.Vec.filled<bool>(h, false)
     if h <= FILAS_VIDEO {
@@ -104,7 +104,7 @@ priv fn Plato.vecina_en_tarjeta(mut s: Plato, t: escena.Toma, segundo: f64, w: u
 /// Con capas se mantienen los canales exactos del procesador y el filtro por franjas.
 priv fn Plato.video_con_capas(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w: u64, h: u64, mut capas: Capas, mut notas: Vec<str>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
     let segundo = k.to_f64() / cps.to_f64()
-    let pose = s.pose_video(t, segundo)
+    let pose = s.pose_video(t, s.imagen.obturar(segundo))
     let m = s.imagen.clone()
     if !tarjeta.video_iniciar(w, h, pose.marcos.len(), m.limpiar) { return fallo_video(mut notas) }
     // No publicar capas parciales si una franja falla y se repite el cuadro.
@@ -125,17 +125,20 @@ priv fn Plato.video_con_capas(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w:
 }
 
 /// La cuenta de cada punto sigue en la tarjeta, incluso entre rondas adaptativas.
-priv fn Plato.trazar_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, clave: u64, directas: bool, mut notas: Vec<str>) -> bool needs { std.tasks.Tasks, tarjeta.Luz } {
+priv fn Plato.trazar_video(mut s: Plato, t: escena.Toma, tiempo: Obturacion, w: u64, h: u64, clave: u64, directas: bool, mut notas: Vec<str>) -> bool needs { std.tasks.Tasks, tarjeta.Luz } {
     let m = s.imagen.clone()
-    let tandas: u64 = if m.obturador > 0.0 { std.num.min(m.muestras, 8u64) } else { 1 }
-    let cada = (m.muestras + tandas - 1) / tandas
+    let segundo = tiempo.segundo
+    let tandas = tiempo.tandas
+    let cada = tiempo.cada
     let van: u64 = 0
     let toca = if m.ruido > 0.0 { std.num.min((m.minimo + tandas - 1) / tandas, cada) } else { cada }
     let foco: f64 = 0.0
     loop {
-        for j in 0..tandas {
-            let instante = segundo + m.obturador * j.to_f64() / tandas.to_f64()
-            let (bien, distancia) = s.tanda_tarjeta(t, instante, m.obturador / tandas.to_f64(), w, h, van * tandas + j * toca, toca, s.semilla(segundo), true, directas, mut notas)
+        let k: u64 = 0
+        while k < tandas * toca {
+            let p = tiempo.paso(van, toca, k)
+            k += p.cuantas
+            let (bien, distancia) = s.tanda_tarjeta(t, p.instante, p.dura, w, h, p.primera, p.cuantas, s.semilla(segundo), true, directas, mut notas)
             if !bien { return false }
             foco = distancia
         }
@@ -144,7 +147,7 @@ priv fn Plato.trazar_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h
         if !tarjeta.video_zonas(m.ruido) { return false }
         toca = std.num.min(van, cada - van)
     }
-    tarjeta.video_cuadro(s.pose_video(t, segundo).plana(), m.lente.apertura / (foco * s.punto), clave)
+    tarjeta.video_cuadro(s.pose_video(t, tiempo).plana(), m.lente.apertura / (foco * s.punto), clave)
 }
 
 /// Lo que decide la imagen además del cuadro. Las cuentas de `Plato` se comparan por si alguien le quita algo ya hecho.
@@ -216,21 +219,28 @@ fn Plato.nueva_serie(mut s: Plato, t: escena.Toma, cps: u64, w: u64, h: u64) nee
 }
 
 /// Nunca 0. Lleva dónde están la cámara, las piezas y las luces, porque la toma puede cambiar sin cambiar de nombre.
-fn Plato.clave_video(plato: Plato, t: escena.Toma, k: u64, cps: u64) -> u64 {
-    let obturador = plato.imagen.obturador
+fn Plato.clave_video(plato: Plato, t: escena.Toma, k: u64, o: Obturacion) -> u64 {
     let h = revolver(revolver(k + 1) ^ plato.huella_planetas())
-    let segundo = k.to_f64() / cps.to_f64()
-    let instantes: Vec<f64> = [segundo, segundo + obturador]
-    if obturador > 0.0 {
+    let instantes: Vec<f64> = [o.segundo, o.segundo + o.abierta]
+    if o.continua {
+        // Dos curvas pueden compartir extremos y diferir dentro del obturador.
+        h = revolver(h ^ o.dividir)
+        let j: u64 = 0
+        while j < o.tandas * o.cada {
+            let p = o.paso(0, o.cada, j)
+            instantes.push(p.instante)
+            for lado in [-0.5f64, 0.5f64] { h = revolver(h ^ t.reloj(p.instante + p.dura * lado).to_bits()) }
+            j += p.cuantas
+        }
+    } else if o.abierta > 0.0 {
         let cielo = plato.cielo.lejano() || plato.cielo.estrellas > 0.0 || plato.cielo.nebulosa > 0.0
         for p in plato.pintadas { if p.materia.clase == .Planeta { cielo = true; break } }
         if cielo {
             // Las mismas poses y el mismo reloj que en preparar_pose.
-            let tandas = std.num.min(plato.imagen.muestras, 8u64)
-            for j in 0..tandas {
-                let instante = segundo + obturador * j.to_f64() / tandas.to_f64()
+            for j in 0..o.tandas {
+                let instante = o.segundo + o.abierta * j.to_f64() / o.tandas.to_f64()
                 if j > 0 { instantes.push(instante) }
-                h = revolver(h ^ t.reloj(instante + obturador / tandas.to_f64()).to_bits())
+                h = revolver(h ^ t.reloj(instante + o.abierta / o.tandas.to_f64()).to_bits())
             }
         }
     }
@@ -293,7 +303,7 @@ priv fn Guardados.apartar(g: Guardados, d: u64, clave: u64) -> bool needs { tarj
 
 /// Lleva un cuadro al centro o a la vecina y corre su parte del limpiador: lo reutiliza si está guardado o lo traza.
 /// En orden cada cuadro se traza una sola vez con dos copias aparte. Dice si salió bien y si lo trazó.
-priv fn Plato.traer_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h: u64, d: u64, clave: u64, hacen_falta: Vec<u64>, directas: bool, mut notas: Vec<str>) -> (bool, bool) needs { std.tasks.Tasks, tarjeta.Luz } {
+priv fn Plato.traer_video(mut s: Plato, t: escena.Toma, tiempo: Obturacion, w: u64, h: u64, d: u64, clave: u64, hacen_falta: Vec<u64>, directas: bool, mut notas: Vec<str>) -> (bool, bool) needs { std.tasks.Tasks, tarjeta.Luz } {
     let guarda = tarjeta.medida(86u32) > 0
     if guarda {
         let g = guardados(hacen_falta)
@@ -303,11 +313,11 @@ priv fn Plato.traer_video(mut s: Plato, t: escena.Toma, segundo: f64, w: u64, h:
                 if !cambiar && !g.apartar(d, clave) { return (false, false) }
                 if tarjeta.video_mover(d, i, cambiar) != 1u32 { return (false, false) }
             }
-            return (tarjeta.video_guiar(s.pose_video(t, segundo).plana()), false)
+            return (tarjeta.video_guiar(s.pose_video(t, tiempo).plana()), false)
         }
         if !g.apartar(d, clave) { return (false, false) }
     }
-    (s.trazar_video(t, segundo, w, h, if guarda { clave } else { 0 }, directas, mut notas), true)
+    (s.trazar_video(t, tiempo, w, h, if guarda { clave } else { 0 }, directas, mut notas), true)
 }
 
 fn Plato.video_en_tarjeta(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w: u64, h: u64, mut capas: Capas, mut notas: Vec<str>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
@@ -326,13 +336,18 @@ fn Plato.video_en_tarjeta(mut s: Plato, t: escena.Toma, k: u64, cps: u64, w: u64
     let orden: Vec<u64> = [k]
     for j in margen_video(k, 2)..std.num.min(k + 3, t.cuadros(cps)) { if j != k { orden.push(j) } }
     let claves: Vec<u64> = []
-    for j in orden { claves.push(s.clave_video(t, j, cps)) }
+    let tiempos: Vec<Obturacion> = []
+    for j in orden {
+        let tiempo = s.tiempo_tarjeta(t, j.to_f64() / cps.to_f64(), w, h)
+        tiempos.push(tiempo)
+        claves.push(s.clave_video(t, j, tiempo))
+    }
     let trazados: u64 = 0
     for i in 0..orden.len() {
         // Lo que falta de este cuadro y lo que pedirá el siguiente.
         let hacen_falta: Vec<u64> = []
         for j in 0..orden.len() { if j > i || orden[j] + 1 >= k { hacen_falta.push(claves[j]) } }
-        let (bien, nuevo) = s.traer_video(t, orden[i].to_f64() / cps.to_f64(), w, h, if i == 0 { 0 } else { 1 }, claves[i], hacen_falta, directas, mut notas)
+        let (bien, nuevo) = s.traer_video(t, tiempos[i], w, h, if i == 0 { 0 } else { 1 }, claves[i], hacen_falta, directas, mut notas)
         if !bien { return fallo_video(mut notas) }
         if nuevo { trazados += 1 }
     }

@@ -26,13 +26,20 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/salida.inc"
   mv "$obra/salida.inc" "$salida"
 }
-# El amplio también sabe calcular la derivada de los materiales.
+# El amplio también sabe calcular la derivada de los materiales. No lleva parejas: con ellas se usan los otros tres.
 cuatro() { # salida modelo entrada
-  { hacer "$obra/a.inc" sencillo.hlsl "$2" "$3"; hacer "$obra/b.inc" completo.hlsl "$2" "$3_completo"; hacer "$obra/c.inc" rapida.hlsl "$2" "$3_rapida"; hacer "$obra/d.inc" amplio.hlsl "$2" "$3_amplio"; }
+  { hacer "$obra/a.inc" sencillo.hlsl "$2" "$3"; hacer "$obra/b.inc" completo.hlsl "$2" "$3_completo"; hacer "$obra/c.inc" rapida.hlsl "$2" "$3_rapida"; }
+  if [ "$grupo" = pareja ]; then
+    sed 's/dx_exponer/dx_pareja_exponer/g' "$obra/a.inc" "$obra/b.inc" "$obra/c.inc" >> "$1"
+    return
+  fi
+  hacer "$obra/d.inc" amplio.hlsl "$2" "$3_amplio"
   {
     cat "$obra/a.inc"
     # Los programas ya leen la tabla azul y los interruptores del muestreo.
     [ "$1" != programas.inc ] || echo "#define FORMIR_MUESTREO_GPU 1"
+    [ "$1" != programas.inc ] || echo "#define FORMIR_PAREJA_GPU 1"
+    [ "$1" != unidad.inc ] || echo "#define FORMIR_PAREJA_DXR 1"
     # `consulta.hlsl` ya suma el inicio de cada instancia: con esto `luz.inc` admite FORMIR_PIEZAS.
     [ "$1" != unidad.inc ] || echo "#define DXR_INDICE_POR_INSTANCIA 1"
     sed 1d "$obra/b.inc"
@@ -44,7 +51,7 @@ cuatro() { # salida modelo entrada
 # La biblioteca 6.9 exige DXC de distribución 1.9.2602.16 o posterior.
 if [ "$1" = ser ]; then
   for v in 0 1 2 3 4 5 6 7; do
-    "$PY" a_hlsl.py "$obra/ser.hlsl" --ser rayos.inc:RAYOS materia.inc camino.inc:$v
+    "$PY" a_hlsl.py --sin-parejas "$obra/ser.hlsl" --ser rayos.inc:RAYOS materia.inc camino.inc:$v
     "$DXC" -nologo -HV 2021 -T lib_6_9 -exports ordenar -O3 -Wno-conversion -Qstrip_debug -Fo "$obra/ser" "$obra/ser.hlsl"
     {
       echo "static const uint8_t dx_ser$v[] = {"
@@ -61,28 +68,33 @@ if [ "$1" = ser ]; then
   exit 0
 fi
 if [ "$1" != variantes ]; then
-  "$PY" a_hlsl.py "$obra/sencillo.hlsl" rayos.inc:RAYOS materia.inc camino.inc
-  "$PY" a_hlsl.py "$obra/completo.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc
-  sed -i 's/\bvoid exponer(/void exponer_completo(/' "$obra/completo.hlsl"
-  "$PY" a_hlsl.py "$obra/rapida.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
-  sed -i 's/\bvoid exponer(/void exponer_rapida(/' "$obra/rapida.hlsl"
-  "$PY" a_hlsl.py "$obra/amplio.hlsl" rayos.inc:RAYOS modo.inc:AMPLIO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
-  sed -i 's/\bvoid exponer(/void exponer_amplio(/' "$obra/amplio.hlsl"
-  cuatro programas.inc cs_6_0 exponer
-  "$PY" a_hlsl.py "$obra/sencillo.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
-  "$PY" a_hlsl.py "$obra/completo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc
-  sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_completo/' "$obra/completo.hlsl"
-  "$PY" a_hlsl.py "$obra/rapida.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
-  sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_rapida/' "$obra/rapida.hlsl"
-  "$PY" a_hlsl.py "$obra/amplio.hlsl" --rayquery rayos.inc:RAYOS modo.inc:AMPLIO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
-  sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_amplio/' "$obra/amplio.hlsl"
-  cuatro unidad.inc cs_6_5 exponer_tarjeta
+  # El programa habitual conserva su código. Solo se carga el otro si se piden parejas.
+  for grupo in normal pareja; do
+    opcion=--sin-parejas
+    [ "$grupo" != pareja ] || opcion=""
+    "$PY" a_hlsl.py $opcion "$obra/sencillo.hlsl" rayos.inc:RAYOS materia.inc camino.inc
+    "$PY" a_hlsl.py $opcion "$obra/completo.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc
+    sed -i 's/\bvoid exponer(/void exponer_completo(/' "$obra/completo.hlsl"
+    "$PY" a_hlsl.py $opcion "$obra/rapida.hlsl" rayos.inc:RAYOS modo.inc:COMPLETO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
+    sed -i 's/\bvoid exponer(/void exponer_rapida(/' "$obra/rapida.hlsl"
+    "$PY" a_hlsl.py $opcion "$obra/amplio.hlsl" rayos.inc:RAYOS modo.inc:AMPLIO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
+    sed -i 's/\bvoid exponer(/void exponer_amplio(/' "$obra/amplio.hlsl"
+    cuatro programas.inc cs_6_0 exponer
+    "$PY" a_hlsl.py $opcion "$obra/sencillo.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
+    "$PY" a_hlsl.py $opcion "$obra/completo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc
+    sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_completo/' "$obra/completo.hlsl"
+    "$PY" a_hlsl.py $opcion "$obra/rapida.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
+    sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_rapida/' "$obra/rapida.hlsl"
+    "$PY" a_hlsl.py $opcion "$obra/amplio.hlsl" --rayquery rayos.inc:RAYOS modo.inc:AMPLIO materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
+    sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_amplio/' "$obra/amplio.hlsl"
+    cuatro unidad.inc cs_6_5 exponer_tarjeta
+  done
 fi
 # Las variantes quedan aparte para admitir también un árbol sin regenerar.
 for v in 1 2 3 4 5 6 7 8 9; do
-  "$PY" a_hlsl.py "$obra/v.hlsl" rayos.inc:RAYOS materia.inc camino.inc:$v
+  "$PY" a_hlsl.py --sin-parejas "$obra/v.hlsl" rayos.inc:RAYOS materia.inc camino.inc:$v
   hacer "$obra/mano.inc" v.hlsl cs_6_0 exponer
-  "$PY" a_hlsl.py "$obra/v.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc:$v
+  "$PY" a_hlsl.py --sin-parejas "$obra/v.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc:$v
   hacer "$obra/dxr.inc" v.hlsl cs_6_5 exponer_tarjeta
   sed "s/dx_exponer/dx_v$v/g" "$obra/mano.inc" "$obra/dxr.inc" >> "$obra/variantes.inc"
 done

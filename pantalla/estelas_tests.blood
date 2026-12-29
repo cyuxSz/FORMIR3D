@@ -1,0 +1,128 @@
+namespace pantalla
+
+test "estelas conserva la cuenta y visita cada estrato una vez incluso por zonas" {
+    for n in [1u64, 7, 8, 9, 24, 64, 73, 512] {
+        let m = Imagen { muestras: n, estelas: 1, obturador: 0.25, ruido: 0.1 }
+        let o = m.obturar(2.0)
+        let total = o.cada * o.tandas
+        assert total >= n && total - n < o.tandas
+        let usadas = std.Vec.filled<bool>(total, false)
+        let van: u64 = 0
+        let toca: u64 = 1
+        while van < o.cada {
+            for k in 0..toca * o.tandas {
+                let p = o.paso(van, toca, k)
+                assert p.primera == van * o.tandas + k && p.cuantas == 1
+                assert p.instante == o.paso(van, toca, k).instante
+                assert p.instante > 2.0 && p.instante < 2.25
+                let i = ((p.instante - 2.0) * 4.0 * total.to_f64()).to_u64()
+                assert !usadas[i] && i / o.cada == k / toca
+                usadas[i] = true
+            }
+            van += toca
+            toca = std.num.min(van, o.cada - van)
+        }
+        for x in usadas { assert x }
+        m.sin("estelas")
+        let viejo = m.obturar(2.0)
+        for j in 0..o.tandas {
+            let p = viejo.paso(0, o.cada, j * o.cada)
+            assert p.instante == 2.0 + 0.25 * j.to_f64() / o.tandas.to_f64() && p.cuantas == o.cada
+        }
+    }
+}
+
+/// Una lámina de dos milímetros. Cruza más de sesenta columnas en 50 ms.
+priv fn aguja(modo: str, extra: str) -> str {
+    let forma = "{\"nombre\":\"Aguja\",\"partes\":[{\"nombre\":\"hoja\",\"puntos\":[[-1,-1,-24],[1,-1,-24],[-1,1,-24],[1,1,-24],[-1,-1,24],[1,-1,24],[-1,1,24],[1,1,24]]}]}"
+    let camara = "{\"segundo\":0,\"desde\":[0,-100,0],\"hacia\":[0,0,0],\"abertura\":40}"
+    let pieza = "{\"segundo\":0,\"mueve\":[-48,0,0],\"curva\":\"recta\"},{\"segundo\":0.05,\"mueve\":[48,0,0]}"
+    if modo == "mitad" { pieza = "{\"segundo\":0,\"curva\":\"recta\"},{\"segundo\":0.025,\"mueve\":[48,0,0]}" }
+    if modo == "camara" {
+        camara = "{\"segundo\":0,\"desde\":[0,-100,0],\"hacia\":[-48,0,0],\"abertura\":40,\"curva\":\"recta\"},{\"segundo\":0.05,\"desde\":[0,-100,0],\"hacia\":[48,0,0],\"abertura\":40}"
+        pieza = "{\"segundo\":0}"
+    }
+    if modo == "giro" { pieza = "{\"segundo\":0,\"eje\":[0,1,0],\"curva\":\"recta\"},{\"segundo\":0.05,\"eje\":[0,1,0],\"gira\":180}" }
+    let toma = "{\"nombre\":\"va\",\"segundos\":1,\"camara\":[$camara],\"piezas\":{\"Aguja\":[$pieza]}}"
+    let imagen = "{\"muestras\":64,\"obturador\":0.05,\"entorno\":{\"fuerza\":0},\"limpiar\":0$extra}"
+    "{\"formato\":1,\"piezas\":[],\"modulos\":[{\"nombre\":\"pantalla\",\"datos\":{\"tallas\":[$forma],\"colores\":{\"Aguja\":\"#ffffff\"},\"acabados\":{\"Aguja\":{\"luz\":1}},\"imagen\":{\"va\":$imagen}}},{\"nombre\":\"escena\",\"datos\":{\"tomas\":[$toma]}}]}"
+}
+
+priv fn rodar_aguja(modo: str, extra: str, sin: Vec<str> = []) -> Rodaje needs { std.tasks.Tasks } fails { proyecto.Falla, Falla, escena.Falla } {
+    let p = proyecto.de_texto(aguja(modo, extra))?
+    let e = Escena.de(p)?
+    Rodaje.final(e, escena.leer(p, e.cajas(), 2.0)?[0].clone(), sin)?
+}
+
+priv fn cubiertas(foto: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for x in 0..96u64 {
+        for y in 20..28u64 { if foto[4 * (y * 96 + x)] > 10u8 { n += 1; break } }
+    }
+    n
+}
+
+test "estelas cubre los huecos del barrido de cámara y de la lámina, apagada conserva los bytes" {
+    provide { std.tasks.PoolTasks } {
+        for modo in ["camara", "pieza", "giro"] {
+            let original = rodar_aguja(modo, "")?
+            let apagado = rodar_aguja(modo, ",\"estelas\":1", ["estelas"])?
+            let activo = rodar_aguja(modo, ",\"estelas\":1")?
+            let a = original.cuadro(0.0, 96, 48)
+            assert a == apagado.cuadro(0.0, 96, 48)
+            let b = activo.cuadro(0.0, 96, 48)
+            assert a != b && b == activo.cuadro(0.0, 96, 48)
+            if modo != "giro" { assert cubiertas(a) < 36 && cubiertas(b) >= 58 }
+            let s = activo.plato[0]
+            assert s.tiempo_tarjeta(activo.toma, 0.0, 96, 48).dividir == 255
+            assert s.tiempo_tarjeta(activo.toma, 0.1, 96, 48).dividir == 0
+        }
+    }
+}
+
+test "revisar aconseja estelas en movimiento rápido y avisa si falta abrir el obturador" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(aguja("giro", "")))?
+        let (texto, bien) = pedir("a.formir", ["--revisar"], "letras", 1)
+        assert bien && texto.contains("enciende estelas")
+        let r = rodar_aguja("giro", ",\"estelas\":1", ["obturador"])?
+        assert r.plato[0].imagen.estelas_mal(r.toma).len() == 1
+    }
+}
+
+test "la tarjeta traza las estelas sin dejar huecos ni volver al procesador" {
+    provide { std.tasks.PoolTasks, tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if !tarjeta.abrir() && (std.sys.Env.var("FORMIR_EXIGIR_GPU") ?? "") != "1" { return }
+        let r = rodar_aguja("pieza", ",\"estelas\":1")?
+        r.plato[0].medir = true
+        let foto = r.plato[0].foto_en_tarjeta(r.toma, 0.0, 96, 48, Capas {}, mut r.notas) ?? []
+        assert foto.len() == 96 * 48 * 4 && cubiertas(foto) >= 58
+        assert r.plato[0].cuenta_poses.poses >= 64
+    }
+}
+
+test "la tarjeta subdivide solo la mitad en movimiento y la guía sigue la primera muestra" {
+    provide { std.tasks.PoolTasks } {
+        let r = rodar_aguja("mitad", ",\"estelas\":1,\"ruido\":0.02")?
+        let s = r.plato[0]
+        let o = s.tiempo_tarjeta(r.toma, 0.0, 96, 48)
+        assert o.dividir == 15
+        let guia = s.pose_video(r.toma, o)
+        let primero = o.paso(0, 2, 0)
+        assert guia.marcos[0].o == r.toma.en(primero.instante).piezas[0].mueve
+        assert guia.marcos[0].o.x > 0.0
+        let poses: u64 = 0
+        let n: u64 = 0
+        for (van, toca) in [(0u64, 2u64), (2, 2), (4, 4)] {
+            let k: u64 = 0
+            while k < toca * o.tandas {
+                let paso = o.paso(van, toca, k)
+                assert paso.primera == n
+                poses += 1
+                k += paso.cuantas
+                n += paso.cuantas
+            }
+        }
+        assert poses == 32 + 4 * 3 && n == 64
+    }
+}

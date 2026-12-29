@@ -17,6 +17,8 @@ formir pantalla mi.corto video                           # los cuadros y la orde
 - `capas.blood`: sonidos armados con grabaciones y recetas, en un archivo `.capas` que se corrige a mano.
 - `oye.blood`: por dónde llega un sonido y qué se calla en el vacío.
 - `musica.blood`: música escrita como texto y tocada con instrumentos SFZ.
+- `sinte.blood`: instrumentos por código y tratamientos para la música.
+- `lugar.blood`: de qué lado y qué tan lejos se oye cada sonido, según la cámara.
 - `revision.blood`: volumen final y avisos de la mezcla.
 - `renglones.blood`: cambiar un `.capas` o `.musica` sin reescribirlo.
 - `servir.blood`: las mismas órdenes por MCP.
@@ -49,6 +51,59 @@ formir sonido ver tema.musica                    # cada renglón con su número
 formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo quita
 ```
 
+**Otra estética.** `de=sinte-bajo`, `sinte-colchon`, `sinte-pulso`, `sinte-campana`, `sinte-bombo`, `sinte-caja`, `sinte-platillo` y `sinte-bateria` salen por código y no piden banco. `trato=` cambia el carácter de una voz o de toda la música sin cambiar su volumen, y se juntan con `+`:
+
+| Trato | Qué hace |
+|---|---|
+| `cinta` | el tono flota un poco, se calienta y pierde brillo |
+| `lejos` | como si sonara en el cuarto de junto |
+| `latido` | se hunde en cada tiempo y vuelve |
+| `eco` | repite a tres cuartos de tiempo, de un lado al otro |
+| `ancho` | suena a más músicos tocando lo mismo |
+| `crece` | suave es oscuro, y se abre al subir |
+| `espacio` | un lugar enorme que tarda nueve segundos en callar |
+| `aliento` | se oye el aire del arco o del soplo, muy cerca |
+| `pegada` | el golpe pega más y el tambor tiene más cuerpo |
+| `fieltro` | un piano íntimo: tapado, con cuerpo y muy cerca |
+| `rugido` | una flauta u oboe soplados hasta sonar a metal |
+| `bramido` | trombones o tuba con su octava de abajo, sin alargar la nota |
+| `canta` | unas cuerdas que parecen decir «a» |
+| `resina` | el roce del arco al frente; mejor con `seco=si` |
+
+**Batería.** `de=orquesta-percusion` toca la grabada del banco, y `de=sinte-bateria` la hace por código. Las dos se escriben por nombre: `notas=bombo:1,caja:0.5,bombo+choque:2`. Hay `bombo`, `aro`, `caja`, `redoble`, `tambor`, `gong`, `crece`, `choque`, `platillo`, `pandero`, `conga`, `tumba`, `yunque`, `claves`, `tronco` y `triangulo`. Ningún golpe se repite igual.
+
+**Coro y órgano.** `de=sinte-coro` son nueve personas por nota; `dice=o~a` en un renglón `toca` cambia la vocal a mitad de la frase (`a e i o u`). `de=sinte-organo` tiene tubos de 32 a 1 pie: es el fondo que las grabaciones no dan, y más fuerte abre más tubos.
+
+**Efectos que se tocan.** Van como cualquier voz, con nota, duración y fuerza:
+
+| Voz | Qué es |
+|---|---|
+| `sinte-hondo` | golpe grave que baja dos octavas y se queda en la nota; mejor `re1` a `mi1` |
+| `sinte-filo` | dos aceros que chocan; la nota da el tamaño y la fuerza, cuánto dura |
+| `sinte-viento` | aire en ráfagas; la nota mueve su altura |
+| `sinte-lluvia` | fondo y gotas sueltas; más fuerza, más gotas |
+| `sinte-fuego` | soplo grave y chispas en grupos |
+| `sinte-subida` | sube hasta la nota y calla justo al terminar: ponla antes del golpe |
+
+**Estirar.** `estira=10` en una `voz` alarga cada sonido diez veces sin cambiar su tono (1 a 40). Vuelve un fondo un piano, un gong o unas cuerdas.
+
+**Acelerar y abrir.** `acelera=16:80,32:135` en `musica` lleva el tempo de un punto a otro (tiempo:pulsos por minuto). `brillo=0:450,32:6500` en `musica` o en una `voz` abre el sonido poco a poco: se siente más intenso sin subir el volumen.
+
+**Notas largas que crecen.** `mueve=0:0.2,16:1,24:0.3` en una `voz` sube y baja su volumen: en qué tiempo y cuánto. Con `trato=crece` también se abre su brillo. Es lo que separa una orquesta de un teclado.
+
+**Alma.** `alma=0.5` en el renglón `musica`, de 0 a 1, la toca como una persona: la frase se demora al empezar y al cerrar, los tiempos fuertes pesan más, los acordes de piano y arpa se abren, la nota de arriba canta y cada voz crece y baja. En 0 todo va parejo, y al revisar se avisa como `plana`.
+
+**Una piedra que cae.** `piedra cae tamano=4000` es una sola piedra que pega y queda entera: un golpe corto. Desde un metro se acomoda después con un rebote corto y más chico; `rebota=si` o `rebota=no` lo decide. `piedra rompe` y `choque` son para lo que se destruye. `proponer` escoge según si la física dice que se partió.
+
+**De dónde viene.** Un sonido con `punto=x,y,z` (milímetros, en el mundo de su toma) se coloca según la cámara de esa toma, y si la cámara se mueve la sigue. `proponer` pone el punto solo, con lo que dice el registro de contactos. Lo que la cámara mira de frente queda a su volumen de siempre. La música, la voz y lo que se oye por contacto, cabina, traje o radio no se mueven.
+
+| `corto oido=` | Cómo se oye |
+|---|---|
+| `bocinas` | lo normal: la orilla de la pantalla se oye en la orilla, baja 3 dB al doble de distancia y llega junto con la imagen |
+| `audifonos` | igual, y además cada oído oye en su momento |
+| `real` | baja 6 dB al doble de distancia, pierde agudos y llega tarde |
+| `no` | todo al centro |
+
 **Volumen final.** `formir corto mi.corto "corto perfil=redes"` deja la mezcla en -14 LUFS; `juego` en -18 y `cine` en -23. Lo que pasaría del pico se aprieta un instante y las pistas separadas bajan igual. Sin perfil no cambia nada.
 
 **Revisar.** `formir sonido revisar mi.corto` da un renglón de resumen y uno por aviso, y sale con código 1 si hay alguno. `--sin tapado,hueco` los apaga.
@@ -61,6 +116,7 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 | `hueco` | un segundo o más sin ni siquiera ambiente; el vacío real no cuenta |
 | `descanso` | más de 20 s sin un segundo de calma |
 | `corrido` | los dos lados se cancelan y en una sola bocina se perdería |
+| `plana` | una música de 8 segundos o más sin `alma` |
 | `clic`, `tarde` | un salto brusco en la onda; un sonido que empieza después del final |
 
 **Con una IA.** `formir-sonido --mcp CARPETA` abre una sola herramienta, `sonido`, que recibe varias órdenes de una vez. Solo toca esa carpeta.
