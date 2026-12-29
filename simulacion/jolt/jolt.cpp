@@ -443,8 +443,9 @@ struct Red {
             for (int k = 0; k < 3; k++) u -= v[y.q[k]].mVelocity * y.b[k];
             return u;
         };
+        // La tela tensa regresa a sus nudos en el mismo paso, y pesan tan poco que un tope fijo no la alcanza: entre más hondo, más rápido.
         for (int vez = 0; vez < 8; vez++) for (auto &y : pegan) {
-            const float w = cede(y, y.n), quiere = y.hueco > 0 ? -y.hueco / dt : std::min(-0.2f * y.hueco / dt, 1.0f);
+            const float w = cede(y, y.n), quiere = y.hueco > 0 ? -y.hueco / dt : std::min(-0.2f * y.hueco / dt, 1.0f - 500.0f * y.hueco);
             if (w <= 0) continue;
             const float jn = std::max(y.jn + (quiere - junta(y).Dot(y.n)) / w, 0.0f);
             empuja(y, y.n * (jn - y.jn));
