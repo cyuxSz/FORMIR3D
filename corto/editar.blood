@@ -77,7 +77,11 @@ pub fn Corto.quitar(mut c: Corto, id: u64) fails { Falla } {
             c.sonidos = move quedan
         },
         .Capa(i, j) => { let _ = c.planos[i].capas.try_remove(j) },
-        .Sonido(i) => { let _ = c.sonidos.try_remove(i) },
+        .Sonido(i) => {
+            let s = c.sonidos[i]
+            if s.clave.len() > 0 { let k = "${s.plano}/${s.clave}"; if !c.quitados.contains(k) { c.quitados.push(k) } }
+            let _ = c.sonidos.try_remove(i)
+        },
     }
     c.revisar()?
 }
@@ -146,7 +150,8 @@ pub fn Corto.duplicar(mut c: Corto, id: u64) -> u64 fails { Falla } {
             c.revisar()?
             nuevo
         },
-        .Sonido(i) => { let s = c.sonidos[i].clone(); c.sonar(move s)? },
+        // Una copia ya no es la propuesta: quitarla o cambiarla no toca a la original.
+        .Sonido(i) => { let s = c.sonidos[i].clone(); s.clave = ""; c.sonar(move s)? },
     }
 }
 
@@ -154,6 +159,44 @@ pub fn Corto.unir(mut c: Corto, id: u64, move t: Transicion) fails { Falla } {
     let i = c.plano(id)?
     c.planos[i].transicion = move t
     c.revisar()?
+}
+
+/// Anota que una persona cambió este sonido.
+pub fn Corto.fijar(mut c: Corto, i: u64) {
+    if c.sonidos[i].clave.len() == 0 { return }
+    let a = c.sonidos[i].ajuste ?? Ajuste {}
+    a.fijo = true
+    c.sonidos[i].ajuste = .Some(a)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Propuesta { pub nuevos: u64 = 0, pub cambiados: u64 = 0, pub fuera: u64 = 0, pub respetados: u64 = 0 }
+
+/// Pone en un plano los sonidos que salen de sus contactos. Reconoce los de antes por su clave: cambia los que nadie tocó, saca los que
+/// ya no ocurren y deja como están los que una persona cambió o quitó.
+pub fn Corto.proponer(mut c: Corto, plano: u64, sonidos: Vec<Sonido>) -> Propuesta fails { Falla } {
+    let _ = c.plano(plano)?
+    let r = Propuesta {}
+    let vienen: std.Set<str> = std.Set.new<str>()
+    for s in sonidos {
+        if s.clave.len() == 0 || !vienen.insert(s.clave.clone()) { fail Falla { por: "cada propuesta lleva su propia clave" } }
+        if c.quitados.contains("$plano/${s.clave}") { r.respetados += 1; continue }
+        let k: u64 = 0
+        while k < c.sonidos.len() && (c.sonidos[k].plano != plano || c.sonidos[k].clave != s.clave) { k += 1 }
+        let n = s.clone()
+        n.plano = plano
+        if k == c.sonidos.len() { n.id = c.nuevo_id(); c.sonidos.push(move n); r.nuevos += 1; continue }
+        if c.sonidos[k].fijo() { r.respetados += 1; continue }
+        n.id = c.sonidos[k].id
+        if n != c.sonidos[k] { c.sonidos[k] = move n; r.cambiados += 1 }
+    }
+    let quedan: Vec<Sonido> = []
+    for s in c.sonidos {
+        if s.plano == plano && s.clave.len() > 0 && !s.fijo() && !vienen.contains(s.clave) { r.fuera += 1 } else { quedan.push(s.clone()) }
+    }
+    c.sonidos = move quedan
+    c.revisar()?
+    r
 }
 
 priv fn a_ritmo(x: u64, de: u64, a: u64) -> u64 { (x * a + de / 2) / de }
@@ -169,10 +212,29 @@ pub fn Corto.ritmo(mut c: Corto, cps: u64) fails { Falla } {
         c.planos[i].sale = sale
         let n = c.planos[i].transicion.cuadros
         if n > 0 { c.planos[i].transicion.cuadros = std.num.min(sale - entra, std.num.max(1u64, a_ritmo(n, de, cps))) }
-        for j in 0..c.planos[i].capas.len() { c.planos[i].capas[j].cada = std.num.max(1u64, a_ritmo(c.planos[i].capas[j].cada, de, cps)) }
+        for j in 0..c.planos[i].capas.len() {
+            c.planos[i].capas[j].cada = std.num.max(1u64, a_ritmo(c.planos[i].capas[j].cada, de, cps))
+            if c.planos[i].capas[j].rotulo is .Some(q) {
+                let r = q.clone()
+                r.desde = a_ritmo(r.desde, de, cps)
+                if r.dura > 0 { r.dura = std.num.max(1u64, a_ritmo(r.dura, de, cps)) }
+                r.entra = a_ritmo(r.entra, de, cps)
+                r.sale = a_ritmo(r.sale, de, cps)
+                c.planos[i].capas[j].rotulo = .Some(r)
+            }
+        }
     }
     for i in 0..c.sonidos.len() {
-        c.sonidos[i].desde = a_ritmo(c.sonidos[i].desde, de, cps)
+        if c.sonidos[i].ajuste is .Some(a) {
+            // El momento exacto se conserva: lo que no cabe en cuadros enteros queda en muestras.
+            let m = muestra_de(c.sonidos[i].desde, de) + a.muestras
+            c.sonidos[i].desde = m * cps / 48000
+            let b = a
+            b.muestras = m - muestra_de(c.sonidos[i].desde, cps)
+            b.sube = a_ritmo(a.sube, de, cps)
+            b.baja = a_ritmo(a.baja, de, cps)
+            c.sonidos[i].ajuste = .Some(b)
+        } else { c.sonidos[i].desde = a_ritmo(c.sonidos[i].desde, de, cps) }
         c.sonidos[i].entra = a_ritmo(c.sonidos[i].entra, de, cps)
         let n = c.sonidos[i].dura
         if n > 0 { c.sonidos[i].dura = std.num.max(1u64, a_ritmo(n, de, cps)) }

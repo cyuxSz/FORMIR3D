@@ -1,0 +1,119 @@
+namespace espacio
+
+struct Red {
+    escala: f64
+    largos: [u64; 16]
+    memoria: Vec<f64>
+    grave: [f64; 16] = [0.0f64; 16]
+    medio: [f64; 16] = [0.0f64; 16]
+    difusor: Vec<f64>
+}
+
+priv fn primo(n: u64) -> bool {
+    let j = 2u64
+    while j * j <= n {
+        if n % j == 0 { return false }
+        j += 1
+    }
+    true
+}
+
+/// Un recorrido medio entre paredes en muestras. Los límites acotan la memoria
+/// y mantienen la densidad de ecos incluso en recintos muy grandes.
+priv fn escala(s: Sala, velocidad: f64) -> f64 {
+    std.num.clamp(s.libre * sonido.HZ / velocidad, 180.0, 1100.0)
+}
+
+priv fn retardos(base: f64) -> [u64; 16] {
+    let largos = [0u64; 16]
+    let n = 2u64
+    for j in 0..16u64 {
+        n = std.num.max(n + 1, (base * (0.55 + j.to_f64() * 0.06)).to_u64())
+        while !primo(n) { n += 1 }
+        largos[j] = n
+    }
+    largos
+}
+
+fn nueva_red(s: Sala, velocidad: f64) -> Red {
+    let base = escala(s, velocidad)
+    Red { escala: base, largos: retardos(base), memoria: Vec.filled(16 * 2048, 0.0), difusor: Vec.filled(4 * 128, 0.0) }
+}
+
+priv fn ganancias(n: u64, t: Bandas) -> Bandas {
+    let k = -6.907755278982137 * n.to_f64() / sonido.HZ
+    Bandas { g: std.f64.exp(k / t.g), m: std.f64.exp(k / t.m), a: std.f64.exp(k / t.a) }
+}
+
+/// Cuatro filtros de paso total dispersan cada impulso sin cambiar su espectro.
+@inline
+priv fn Red.difundir(mut r: Red, i: u64, entrada: f64) -> f64 {
+    let largos = [13u64, 31, 61, 113]
+    let x = entrada
+    for j in 0..4u64 {
+        let pos = j * 128 + i % largos[j]
+        let y = r.difusor[pos] - 0.62 * x
+        r.difusor[pos] = x + 0.62 * y
+        x = y
+    }
+    x
+}
+
+/// Hadamard de orden 16. Al dividir entre cuatro conserva la energía.
+@inline
+priv fn repartir(mut v: [f64; 16]) {
+    let paso = 1u64
+    while paso < 16 {
+        let k = 0u64
+        while k < 16 {
+            for j in k..(k + paso) {
+                let x = v[j]
+                let y = v[j + paso]
+                v[j] = x + y
+                v[j + paso] = x - y
+            }
+            k += paso * 2
+        }
+        paso *= 2
+    }
+}
+
+fn Red.sonar(mut r: Red, a: Sala, b: Sala, velocidad: f64, inicio: u64, fin: u64, bloque: Vec<f64>, mut p: sonido.Pista) {
+    let base = escala(b, velocidad)
+    // Evita afinar de nuevo por pequeñas variaciones del muestreo de la sala.
+    let cambio = b.presencia > 0.0 && (base / r.escala - 1.0).abs() > 0.15
+    let largos = if cambio { retardos(base) } else { r.largos }
+    let antes = [Bandas {}; 16]
+    let luego = [Bandas {}; 16]
+    for j in 0..16u64 {
+        antes[j] = ganancias(r.largos[j], a.calla)
+        luego[j] = ganancias(largos[j], b.calla)
+    }
+    let signos = [1.0f64, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0]
+    for i in inicio..fin {
+        let u = sonido.suave((i - inicio).to_f64() / (fin - inicio).to_f64())
+        let x = r.difundir(i, bloque[i - inicio]) * 0.5
+        let v = [0.0f64; 16]
+        for j in 0..16u64 {
+            let pos = j * 2048
+            let y = r.memoria[pos + (i + 2048 - r.largos[j]) % 2048]
+            if cambio {
+                // Dos tomas del mismo historial, sin vaciar la línea ni barrer el tono.
+                y = mezcla(y, r.memoria[pos + (i + 2048 - largos[j]) % 2048], u)
+            }
+            r.grave[j] += 0.04 * (y - r.grave[j])
+            r.medio[j] += 0.28 * (y - r.medio[j])
+            let g = r.grave[j] * mezcla(antes[j].g, luego[j].g, u)
+            let m = (r.medio[j] - r.grave[j]) * mezcla(antes[j].m, luego[j].m, u)
+            v[j] = g + m + (y - r.medio[j]) * mezcla(antes[j].a, luego[j].a, u)
+        }
+        repartir(mut v)
+        for j in 0..16u64 {
+            r.memoria[j * 2048 + i % 2048] = x * signos[j] + v[(j + 5) % 16] * 0.25
+        }
+        let salida = 0.25 * mezcla(a.presencia, b.presencia, u)
+        p.izq[i] += v[3] * salida
+        p.der[i] += v[10] * salida
+    }
+    if cambio { r.escala = base; r.largos = largos }
+}

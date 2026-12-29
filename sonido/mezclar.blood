@@ -1,0 +1,224 @@
+/// Junta los sonidos de un corto en una sola pista, y si se pide, una por tipo. Cada uno se hace, se suma y se suelta.
+namespace sonido
+
+const PESO: u64 = 1073741824
+
+/// Lo que se suma antes de guardar, a 48 kHz y en dos canales.
+pub struct Mezcla { pub todo: audio.Buffer, pub pistas: Vec<(str, audio.Buffer)> = [], pub hechos: u64 = 0, pub avisos: Vec<str> = [], pub revision: Vec<str> = [] }
+
+/// Un WAV tal como está, revisado: ni enlaces, ni enorme, ni números que no sirven.
+fn leer_wav(base: str, ruta: str) -> audio.Buffer needs { std.sys.Fs } fails { Falla } {
+    try {
+        for i in 0..ruta.len() {
+            if ruta.byte(i) == 47u8 && !(std.sys.Fs.stat("$base${ruta[0..i]}")?.kind is .Dir) { fail Falla { por: "$ruta: una de sus carpetas es un enlace" } }
+        }
+        let s = std.sys.Fs.stat("$base$ruta")?
+        if !(s.kind is .File) || s.len > PESO { fail Falla { por: "$ruta: no es un archivo que se pueda leer" } }
+        let datos = std.sys.Fs.read("$base$ruta")?
+        // Muchos programas olvidan el byte que empareja un WAV de largo impar.
+        if datos.len() % 2 == 1 && datos.len() > 44 {
+            datos.push(0u8)
+            let n = datos.len() - 8
+            for k in 0..4u64 { datos[4 + k] = ((n >> (8 * k)) & 255).to_u8() }
+        }
+        let b = audio.decode_wav(datos.view_of())?
+        if !b.all_finite() { fail Falla { por: "$ruta: trae números que no sirven" } }
+        b
+    } catch {
+        Falla { por } => fail Falla { por },
+        audio.Error { .. } => fail Falla { por: "$ruta: por ahora solo se mezclan archivos WAV" },
+        _ => fail Falla { por: "$ruta: no se pudo leer" },
+    }
+}
+
+fn de_archivo(base: str, ruta: str) -> Pista needs { std.sys.Fs } fails { Falla } {
+    let b = leer_wav(base, ruta)?
+    if b.sample_rate != audio.SR {
+        let c = audio.Buffer.silent(audio.SR, audio.resampled_frames(b.frames(), b.sample_rate, audio.SR))
+        audio.mix_resampled(mut c.samples, audio.SR, b, 0, 0, b.frames(), 0.0, 0.0, 0.0)
+        b = move c
+    }
+    if !b.all_finite() { fail Falla { por: "$ruta: trae números que no sirven" } }
+    let p = Pista { izq: Vec.filled(b.frames(), 0.0), der: Vec.filled(b.frames(), 0.0) }
+    for i in 0..b.frames() { p.izq[i] = b.samples[i * 2].to_f64(); p.der[i] = b.samples[i * 2 + 1].to_f64() }
+    p
+}
+
+/// Dónde cae un sonido: en qué muestra del corto empieza, cuántas se salta de su material y cuántas suena; 0 es hasta que se acabe.
+@derive(Copy, Eq, Show)
+pub struct Lugar { pub en: u64, pub salta: u64, pub suena: u64 }
+
+/// Todo sale de cuadros enteros, así que no se corre por largo que sea el corto. `ancla` es la muestra del material que debe caer en
+/// su momento.
+pub fn lugar(c: corto.Corto, s: corto.Sonido, ancla: u64) -> Option<Lugar> {
+    let (cuadro, salta) = c.suena(s)
+    if cuadro >= c.cuadros() || s.callado() || s.volumen == 0.0 { return .None }
+    let pasado = c.muestra(salta - s.entra)
+    let l = Lugar { en: c.muestra(cuadro), salta: c.muestra(s.entra), suena: c.muestra(s.dura) }
+    // Si su plano entró tarde, se oye desde donde iba.
+    if pasado > s.afina() {
+        let ya = pasado - s.afina()
+        if l.suena > 0 { if l.suena <= ya { return .None }; l.suena -= ya }
+        l.salta += ya + ancla
+        return .Some(l)
+    }
+    l.en += s.afina() - pasado
+    if l.en >= ancla { l.en -= ancla; if l.suena > 0 { l.suena += ancla } } else { l.salta += ancla - l.en; if l.suena > 0 { l.suena += l.en }; l.en = 0 }
+    .Some(l)
+}
+
+/// Cuándo pega un choque y cuántos decibeles baja lo demás para dejarle lugar.
+@derive(Copy)
+priv struct Hueco { en: u64, db: f64 }
+
+/// Baja en 15 ms, espera callado 60 ms y vuelve en 10 ms con el golpe ya encima.
+priv fn deja(huecos: Vec<Hueco>, k: u64) -> f64 {
+    let db: f64 = 0.0
+    for h in huecos {
+        if k + 3600 < h.en || k > h.en + 480 { continue }
+        let u = if k < h.en { suave((k + 3600 - h.en).to_f64() / 720.0) } else { 1.0 - suave((k - h.en).to_f64() / 480.0) }
+        db = std.num.max(db, h.db * u)
+    }
+    if db == 0.0 { 1.0 } else { std.f64.pow(10.0, -db / 20.0) }
+}
+
+priv fn sumar_en(mut b: audio.Buffer, p: Pista, l: Lugar, nivel: f64, sube: u64, baja: u64, huecos: Vec<Hueco>, sin_aire: Vec<Vacio>, mut oido: Vec<Tramo>) {
+    if p.largo() <= l.salta { return }
+    let n = p.largo() - l.salta
+    let corta = l.suena > 0 && l.suena < n
+    if corta { n = l.suena }
+    // Lo que se corta a la mitad entra y sale en 5 ms, o haría clic.
+    let entra = std.num.max(sube, if l.salta > 0 { 240u64 } else { 0u64 })
+    let sale = std.num.max(baja, if corta { 240u64 } else { 0u64 })
+    let total = b.frames()
+    let parte = Reparte {}
+    let primero = l.en / TRAMO
+    for i in 0..n {
+        let k = l.en + i
+        if k >= total { break }
+        let g = nivel
+        if huecos.len() > 0 { g = g * deja(huecos, k) }
+        if sin_aire.len() > 0 { g = g * aire(sin_aire, k) }
+        if i < entra { g = g * suave(i.to_f64() / entra.to_f64()) }
+        if n - 1 - i < sale { g = g * suave((n - 1 - i).to_f64() / sale.to_f64()) }
+        let x = p.izq[l.salta + i] * g
+        let y = p.der[l.salta + i] * g
+        b.samples[k * 2] += x.to_f32()
+        b.samples[k * 2 + 1] += y.to_f32()
+        let t = k / TRAMO - primero
+        while oido.len() <= t { oido.push(Tramo {}) }
+        parte.va(0.5 * (x + y), mut oido[t])
+    }
+}
+
+/// `separadas` guarda además una pista por tipo; pide más memoria. Todas bajan lo mismo, así que sumadas dan la mezcla.
+pub fn mezclar(c: corto.Corto, base: str, separadas: bool, banco: str = "", perfil: str = "") -> Mezcla needs { std.sys.Fs } fails { Falla } {
+    let total = c.muestra(c.cuadros())
+    if total == 0 { fail Falla { por: "el corto no tiene planos" } }
+    if total > (LARGO * HZ).to_u64() { fail Falla { por: "por ahora la mezcla llega a 10 minutos" } }
+    let m = Mezcla { todo: audio.Buffer.silent(audio.SR, total) }
+    let huecos: Vec<Hueco> = []
+    let vacio = vacios(c)
+    let todo_aire: Vec<Vacio> = []
+    let callan: u64 = 0
+    for s in c.sonidos {
+        let db = fondo_de(s.hecho)
+        if db > 0.0 { if lugar(c, s, 0) is .Some(l) { if l.salta == 0 && !(por_aire(s) && aire(vacio, l.en) == 0.0) { huecos.push(Hueco { en: l.en, db }) } } }
+    }
+    let ninguno: Vec<Hueco> = []
+    let fuentes = Fuentes.de(base, banco)
+    let oidos: Vec<Oido> = []
+    let tarde: Vec<str> = []
+    for s in c.sonidos {
+        let .Some(l) = lugar(c, s, 0) else {
+            if !s.callado() && s.volumen > 0.0 { tarde.push("tarde: #${s.id} empieza después del final y no se oye") }
+            continue
+        }
+        let pega = l.en
+        let otros = if fondo_de(s.hecho) > 0.0 { ninguno.clone() } else { huecos.clone() }
+        let p = Pista.de(0.0)
+        let nivel = s.volumen
+        if s.hecho.len() > 0 {
+            // Lo que no se acaba solo llena lo que le toca.
+            let cabe = if l.suena > 0 { l.suena } else { total - l.en }
+            let h = try { fuentes.sonar(s.hecho, (l.salta + cabe).to_f64() / HZ, mut m.avisos)? } catch { x => {
+                // Sin su orquesta el corto se mezcla igual y se dice qué falta.
+                if !s.hecho.starts_with("musica ") { fail Falla { por: "#${s.id}: ${x.por}" } }
+                m.avisos.push("#${s.id} no suena: ${x.por}")
+                continue
+            } }
+            let v = volumen(h.pista)
+            if !std.f64.is_finite(v) || v < -120.0 { m.avisos.push("#${s.id} casi no suena"); continue }
+            nivel = nivel * std.f64.pow(10.0, ganancia(h.pista, h.meta) / 20.0)
+            let .Some(otro) = lugar(c, s, h.ancla) else { continue }
+            l = otro
+            p = move h.pista
+        } else { p = de_archivo(base, s.archivo)? }
+        p.oir_por(s.oye)
+        let a = s.ajuste ?? corto.Ajuste {}
+        let sin_aire = if por_aire(s) { vacio.clone() } else { todo_aire.clone() }
+        if sin_aire.len() > 0 && aire(sin_aire, pega) == 0.0 { callan += 1 }
+        let tramos: Vec<Tramo> = []
+        sumar_en(mut m.todo, p, l, nivel, c.muestra(a.sube), c.muestra(a.baja), otros, sin_aire, mut tramos)
+        oidos.push(Oido { id: s.id, pista: s.en_pista(), de: l.en / TRAMO, v: move tramos })
+        m.hechos += 1
+        if !separadas { continue }
+        let i: u64 = 0
+        let pista = s.en_pista()
+        while i < m.pistas.len() && m.pistas[i].0 != pista { i += 1 }
+        if i == m.pistas.len() { m.pistas.push((pista, audio.Buffer.silent(audio.SR, total))) }
+        let tramos_: Vec<Tramo> = []
+        sumar_en(mut m.pistas[i].1, p, l, nivel, c.muestra(a.sube), c.muestra(a.baja), otros, sin_aire, mut tramos_)
+    }
+    if m.hechos == 0 { m.revision = tarde; return m }
+    if callan > 0 { m.avisos.push("${if callan == 1 { "1 sonido empieza" } else { "$callan sonidos empiezan" }} en el vacío, donde el aire no los lleva; con oye=contacto, cabina, traje o radio sí se oyen") }
+    let cual = if perfil.len() > 0 { perfil.clone() } else { c.perfil.clone() }
+    if perfil_de(cual) is .Some(q) { entregar(mut m, q) } else if cual.len() > 0 { fail Falla { por: "perfil debe ser redes, juego o cine" } }
+    // El final del corto corta lo que siga sonando.
+    let pico = audio.measure_lufs(m.todo.samples.view_of(), audio.SR).true_peak_dbtp.to_f64()
+    if pico > TECHO {
+        let k = std.f64.pow(10.0, (TECHO - pico) / 20.0).to_f32()
+        for i in 0..m.todo.samples.len() { m.todo.samples[i] = m.todo.samples[i] * k }
+        for j in 0..m.pistas.len() { for i in 0..m.pistas[j].1.samples.len() { m.pistas[j].1.samples[i] = m.pistas[j].1.samples[i] * k } }
+        if pico - TECHO >= 0.5 { m.avisos.push("todo bajó ${std.text.fmt_f64_fixed(pico - TECHO, 1)} dB para no saturar") }
+    }
+    orilla(mut m.todo)
+    for j in 0..m.pistas.len() { orilla(mut m.pistas[j].1) }
+    m.revision = revisar(m.todo, oidos, vacio)
+    for x in tarde { m.revision.push(x.clone()) }
+    m
+}
+
+/// Lleva la mezcla al volumen de su perfil. Lo que pasaría del pico se aprieta un instante, y las pistas separadas bajan igual.
+priv fn entregar(mut m: Mezcla, q: Perfil) {
+    let antes = audio.measure_lufs(m.todo.samples.view_of(), audio.SR)
+    if antes.integrated_lufs <= -100.0 { return }
+    let sale = audio.master_buffer_lufs(m.todo, q.meta.to_f32(), q.pico.to_f32())
+    if m.pistas.len() > 0 {
+        let k: f32 = 1.0
+        for i in 0..m.todo.frames() {
+            let (a, b) = (m.todo.samples[i * 2], m.todo.samples[i * 2 + 1])
+            let (x, y) = if a.abs() >= b.abs() { (a, sale.samples[i * 2]) } else { (b, sale.samples[i * 2 + 1]) }
+            if x.abs() > 0.00001 { k = y / x }
+            for j in 0..m.pistas.len() { m.pistas[j].1.samples[i * 2] = m.pistas[j].1.samples[i * 2] * k; m.pistas[j].1.samples[i * 2 + 1] = m.pistas[j].1.samples[i * 2 + 1] * k }
+        }
+    }
+    m.todo = move sale
+    let queda = audio.measure_lufs(m.todo.samples.view_of(), audio.SR)
+    let falta = q.meta - queda.integrated_lufs.to_f64()
+    if falta.abs() > 1.0 { m.avisos.push("queda en ${std.text.fmt_f64_fixed(queda.integrated_lufs.to_f64(), 1)} LUFS y no en ${std.text.fmt_f64_fixed(q.meta, 0)}: hay picos muy altos contra lo demás") }
+    // Lo que perdió el golpe más fuerte contra el promedio.
+    let apretado = (antes.true_peak_dbtp - antes.integrated_lufs) - (queda.true_peak_dbtp - queda.integrated_lufs)
+    if apretado > 6.0 { m.avisos.push("los golpes fuertes perdieron ${std.text.fmt_f64_fixed(apretado.to_f64(), 1)} dB para llegar a ese volumen; con otro perfil o menos ambiente respiran más") }
+}
+
+/// Cierra el final en 10 ms.
+priv fn orilla(mut b: audio.Buffer) {
+    let n = b.frames()
+    let k = std.num.min(480u64, n)
+    for i in 0..k {
+        let g = suave(i.to_f64() / 480.0).to_f32()
+        b.samples[(n - 1 - i) * 2] = b.samples[(n - 1 - i) * 2] * g
+        b.samples[(n - 1 - i) * 2 + 1] = b.samples[(n - 1 - i) * 2 + 1] * g
+    }
+}

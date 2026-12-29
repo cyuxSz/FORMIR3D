@@ -1,0 +1,477 @@
+/// Cambia una pieza por sus trozos conforme los alcanza la grieta. Cada trozo sigue como iba en su sitio de la pieza, así que no se pierde
+/// ni masa ni impulso. Los trocitos salen disparados y ya no chocan: su camino se sabe completo.
+namespace simulacion
+
+/// Lo que queda libre entre dos trozos vecinos, como parte de lo que hay entre sus centros.
+const AIRE: f64 = 0.01
+
+/// A cuántos m/s se rompe cada cuerpo del plan.
+fn rompibles(p: Plan, s: fisica.Simulacion, rotas: Vec<str>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let hay = false
+    for x in p.solidos {
+        let v: f64 = -1.0
+        for r in s.roturas { if r.pieza == x.nombre && !r.apagada && !rotas.contains(r.pieza) { v = r.desde; hay = true } }
+        out.push(v)
+    }
+    if hay { out } else { [] }
+}
+
+fn Plan.rota_en(p: Plan, i: u64) -> Option<str> { if i < p.rotas_ya.len() && p.rotas_ya[i].len() > 0 { .Some(p.rotas_ya[i].clone()) } else { .None } }
+
+/// El golpe que rompió, para el sonido y el polvo: uno solo entre las dos piezas enteras.
+fn Plan.trueno(p: Plan, x: Crujido, cps: f64) -> fisica.Contacto {
+    let a = p.quien[x.a]
+    let b = p.quien[x.b]
+    let junta = if a.kg > 0.0 && b.kg > 0.0 { a.kg * b.kg / (a.kg + b.kg) } else { a.kg + b.kg }
+    let j = junta * x.choca
+    let k = 1.0 / MM
+    fisica.Contacto { desde: x.cuadro.to_f64() / cps, dura: 0.02, tipo: "golpe", a: a.nombre.clone(), b: b.nombre.clone(), materia_a: a.materia.clone(), materia_b: b.materia.clone(), punto: [x.punto.x * k, x.punto.y * k, x.punto.z * k], normal: [x.normal.x, x.normal.y, x.normal.z], impulso: j, fuerza: j / 0.02, choca: x.choca, masa_a: a.kg, masa_b: b.kg, tamano_a: a.tamano, tamano_b: b.tamano }
+}
+
+/// Los puntos que más sobresalen: con unas decenas basta para chocar.
+fn envoltura(t: fisica.Trozo, centro: motor.V3) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    let ya: std.Set<u64> = std.Set.new<u64>()
+    for i in 0..60u64 {
+        let z = 1.0 - (2.0 * i.to_f64() + 1.0) / 60.0
+        let r = std.f64.sqrt(1.0 - z * z)
+        let g = i.to_f64() * 2.399963229728653
+        let d = motor.v3(r * std.f64.cos(g), r * std.f64.sin(g), z)
+        let (mejor, cual) = (-1.0e300f64, 0u64)
+        for k in 0..t.puntos.len() { let v = t.puntos[k].dot(d); if v > mejor { mejor = v; cual = k } }
+        if ya.insert(cual) { out.push(t.puntos[cual].sub(centro).mul(MM)) }
+    }
+    out
+}
+
+/// Los contornos de dos trozos vecinos se enciman, y el motor los aventaría. Cada par recibe un plano en medio y ninguno lo pasa: lo que
+/// sobra se acerca a su propio centro, así que acomodar un par nunca descompone otro. `nuevos` son los que se acomodan.
+fn apartar(mut v: Vec<Solido>, nuevos: Vec<u64>, aire: Vec<f64> = []) {
+    let mundo: Vec<Vec<motor.V3>> = []
+    let radio: Vec<f64> = []
+    for i in nuevos {
+        let q: Vec<motor.V3> = []
+        let r: f64 = 0.0
+        for x in v[i].partes[0] { let y = v[i].empieza.q.gira(x); r = motor.most(r, y.len()); q.push(y) }
+        mundo.push(move q)
+        radio.push(r)
+    }
+    let encoge: Vec<Vec<f64>> = []
+    for q in mundo { encoge.push(std.Vec.filled<f64>(q.len(), 1.0)) }
+    for a in 0..nuevos.len() {
+        for b in a + 1..nuevos.len() {
+            let d = v[nuevos[b]].empieza.p.sub(v[nuevos[a]].empieza.p)
+            let l = d.len()
+            if l >= radio[a] + radio[b] || !(l > 0.0) { continue }
+            let n = d.mul(1.0 / l)
+            let (sa, sb) = (0.0f64, 0.0f64)
+            for x in mundo[a] { sa = motor.most(sa, x.dot(n)) }
+            for x in mundo[b] { sb = motor.most(sb, 0.0 - x.dot(n)) }
+            // Entre trozos de la misma pieza cabe lo que se va a aplastar.
+            let hueco = if aire.len() > 0 && v[nuevos[a]].nombre == v[nuevos[b]].nombre { aire[a] } else { AIRE }
+            if sa + sb < l * (1.0 - hueco) { continue }
+            // El plano reparte lo encimado según lo que sobresale cada uno.
+            let corte = l * std.f64.clamp(sa / (sa + sb), 0.1, 0.9)
+            let ta = corte - l * hueco * 0.5
+            let tb = l - corte - l * hueco * 0.5
+            for i in 0..mundo[a].len() { let s = mundo[a][i].dot(n); if s > ta { encoge[a][i] = motor.least(encoge[a][i], ta / s) } }
+            for i in 0..mundo[b].len() { let s = 0.0 - mundo[b][i].dot(n); if s > tb { encoge[b][i] = motor.least(encoge[b][i], tb / s) } }
+        }
+    }
+    for a in 0..nuevos.len() { for i in 0..encoge[a].len() { v[nuevos[a]].partes[0][i] = v[nuevos[a]].partes[0][i].mul(encoge[a][i]) } }
+}
+
+/// Ya aplastados, los trozos recobran poco a poco su contorno hasta donde haya lugar: así no se quedan encimados ni se avientan.
+fn Plan.crecer(mut p: Plan, cuadro: u64) {
+    let faltan: u64 = 0
+    for c in p.crece { if c >= cuadro { faltan += 1 } }
+    if faltan == 0 || !p.crece.contains(cuadro) { return }
+    let cuales: Vec<u64> = []
+    let antes: Vec<Vec<motor.V3>> = []
+    for i in 0..p.solidos.len() {
+        if p.solidos[i].entera.len() == 0 { continue }
+        cuales.push(i)
+        antes.push(p.solidos[i].partes[0].clone())
+        for k in 0..p.solidos[i].entera.len() { let q = p.solidos[i].partes[0][k]; p.solidos[i].partes[0][k] = q.add(p.solidos[i].entera[k].sub(q).mul(1.0 / faltan.to_f64())) }
+    }
+    apartar(mut p.solidos, cuales)
+    for k in 0..cuales.len() { p.topar(cuales[k], antes[k]) }
+}
+
+/// Un trozo que crece junto a algo fijo no se mete en él. Se busca un plano que ya los separaba, y ningún punto lo pasa; si no hay, se
+/// queda del tamaño que tenía.
+fn Plan.topar(mut p: Plan, i: u64, antes: Vec<motor.V3>) {
+    let e = p.solidos[i].empieza
+    let radio: f64 = 0.0
+    for x in p.solidos[i].partes[0] { radio = motor.most(radio, x.len()) }
+    for j in 0..p.solidos.len() {
+        if !p.solidos[j].fijo { continue }
+        let bloques: Vec<Vec<motor.V3>> = []
+        if p.solidos[j].hueca is .Some(m) {
+            let q: Vec<motor.V3> = []
+            for x in m.pts { q.push(x.mul(MM)) }
+            bloques.push(move q)
+        } else {
+            let f = p.solidos[j].empieza
+            for parte in p.solidos[j].partes { let q: Vec<motor.V3> = []; for x in parte { q.push(f.p.add(f.q.gira(x))) }; bloques.push(move q) }
+        }
+        for q in bloques {
+            // El eje en que más lejos están: en un piso, hacia abajo.
+            let (mejor, tope, rumbo) = (-1.0e30f64, 0.0f64, motor.v3(0.0, 0.0, 0.0))
+            for k in 0..6u64 {
+                let s: f64 = if k % 2 == 0 { 1.0 } else { -1.0 }
+                let n = if k / 2 == 0 { motor.v3(s, 0.0, 0.0) } else if k / 2 == 1 { motor.v3(0.0, s, 0.0) } else { motor.v3(0.0, 0.0, s) }
+                let (cara, llega) = (1.0e30f64, -1.0e30f64)
+                for x in q { cara = motor.least(cara, x.dot(n)) }
+                for x in antes { llega = motor.most(llega, e.q.gira(x).dot(n)) }
+                let libre = cara - e.p.dot(n) - llega
+                if libre > mejor { mejor = libre; tope = motor.most(cara - e.p.dot(n), llega); rumbo = n }
+            }
+            if mejor >= radio { continue }
+            if mejor < radio * -0.05 || !(tope > 0.0) { p.solidos[i].partes[0] = antes.clone(); return }
+            for k in 0..p.solidos[i].partes[0].len() {
+                let x = p.solidos[i].partes[0][k]
+                let s = e.q.gira(x).dot(rumbo)
+                if s > tope { p.solidos[i].partes[0][k] = x.mul(tope / s) }
+            }
+        }
+    }
+}
+
+fn malla_de(t: fisica.Trozo) -> motor.Mesh {
+    let m = motor.Mesh { pts: t.puntos.clone(), idx: t.esquinas.clone() }
+    for i in 0..t.de.len() { m.ends.push((i * 3 + 3).to_u32()); m.tags.push(motor.Tag {}) }
+    m
+}
+
+/// Cómo va un punto de una pieza que se mueve entera.
+fn pegado(e: fisica.Estado, r: motor.V3) -> fisica.Estado { let d = e.q.gira(r); fisica.Estado { p: e.p.add(d), q: e.q, v: e.v.add(e.w.cross(d)), w: e.w } }
+
+struct Grano { cual: u64, masa: fisica.Masa, e: fisica.Estado, sale: f64, tamano: f64 = 0.0 }
+
+/// A cuántos m/s ya no rebota, cuánto conserva al rebotar y cuánto lo frena el piso.
+const APENAS: f64 = 0.5
+const BOTA: f64 = 0.3
+const FRENA: f64 = 0.6
+
+/// Los rebotes de un trocito en lo fijo hasta que se para: bota, rueda y se queda. En mm, contados desde que se soltó.
+priv fn Plan.rebotar(p: Plan, x: Grano, dura: f64) -> Vec<(f64, fisica.Vuelo)> {
+    let out: Vec<(f64, fisica.Vuelo)> = []
+    if p.suelos.len() == 0 { return out }
+    // Se apoya más adentro que su punta: así no queda flotando.
+    let r = x.tamano * MM * 0.3
+    let g = p.gravedad
+    let (q, v, w, t) = (x.e.p, x.e.v, x.e.w, 0.0f64)
+    let alcance = v.len() * dura + g.len() * dura * dura * 0.5 + r
+    let caras: Vec<(motor.V3, motor.V3, motor.V3, motor.V3)> = []
+    for s in p.suelos {
+        let sigue = false
+        for y in p.solidos { if y.fijo && y.nombre == s.nombre { sigue = true } }
+        if !sigue { continue }
+        for i in 0..s.puntos.len() / 3 {
+            let (a, b, c) = (s.puntos[i * 3], s.puntos[i * 3 + 1], s.puntos[i * 3 + 2])
+            let n = b.sub(a).cross(c.sub(a)).unit()
+            let alto = q.sub(a).dot(n)
+            if n.len() > 0.5 && alto > 0.0 - alcance && alto < alcance { caras.push((a, b, c, n)) }
+        }
+    }
+    let paso: f64 = 1.0 / 240.0
+    while t < dura && out.len() < 8 {
+        let sigue = q.add(v.mul(paso)).add(g.mul(paso * paso * 0.5))
+        let antes: f64 = 2.0
+        let cual = motor.v3(0.0, 0.0, 0.0)
+        for (a, b, c, n) in caras {
+            let (d0, d1) = (q.sub(a).dot(n), sigue.sub(a).dot(n))
+            if d0 < 0.0 || d1 >= d0 || d1 >= r { continue }
+            let u = std.f64.clamp((d0 - r) / (d0 - d1), 0.0, 1.0)
+            if u >= antes { continue }
+            let z = q.add(sigue.sub(q).mul(u))
+            if b.sub(a).cross(z.sub(a)).dot(n) < 0.0 || c.sub(b).cross(z.sub(b)).dot(n) < 0.0 || a.sub(c).cross(z.sub(c)).dot(n) < 0.0 { continue }
+            antes = u
+            cual = n
+        }
+        if antes > 1.0 { q = sigue; v = v.add(g.mul(paso)); t += paso; continue }
+        let h = paso * antes
+        q = q.add(v.mul(h)).add(g.mul(h * h * 0.5))
+        v = v.add(g.mul(h))
+        t += h
+        let pega = 0.0 - v.dot(cual)
+        let roza = v.add(cual.mul(pega))
+        // Rueda: gira lo que avanza.
+        w = cual.cross(roza).mul(1.0 / motor.most(r, 0.001)).mul(0.5)
+        let apoya = 0.0 - g.dot(cual)
+        if pega * BOTA < APENAS && apoya > g.len() * 0.7 {
+            let para = roza.len() / (FRENA * apoya)
+            if para > 0.001 { out.push((t, fisica.Vuelo { v: roza.mul(1.0 / MM), w, cae: roza.unit().mul(0.0 - FRENA * apoya / MM) })) }
+            let nada = motor.v3(0.0, 0.0, 0.0)
+            out.push((t + para, fisica.Vuelo { v: nada, w: nada, cae: nada }))
+            return out
+        }
+        v = roza.mul(0.7).add(cual.mul(motor.most(pega * BOTA, 0.02)))
+        out.push((t, fisica.Vuelo { v: v.mul(1.0 / MM), w, cae: g.mul(1.0 / MM) }))
+    }
+    out
+}
+
+/// Un trozo o trocito que la grieta soltará en ese cuadro. `puntos` es su contorno en metros, desde su centro.
+struct Pedazo { cual: u64, masa: fisica.Masa, puntos: Vec<motor.V3> = [], entera: Vec<motor.V3> = [], tamano: f64, grano: bool, cuadro: u64, sale: f64 = 0.0 }
+
+/// Una pieza a medio romper. Lo que la grieta no ha alcanzado sigue siendo un solo cuerpo. `golpe` va en mm, en la pieza quieta.
+struct Grieta {
+    pieza: str, quiebre: u64, golpe: motor.V3, normal: motor.V3
+    /// Joules por kilo de trocito.
+    energia: f64 = 0.0
+    quedan: Vec<Pedazo> = []
+    /// Todos sus trozos se soltaron con el golpe; los trocitos esperan a que se empujen los de junto.
+    aplasta: bool = false
+    /// Lo que han soltado los trocitos: kilos, impulso y masa por rapidez al cuadrado.
+    kg: f64 = 0.0, suma: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }, vivo: f64 = 0.0
+}
+
+/// La grieta avanza a saltos: cada uno arma otra vez la escena, y con doce ya se ve continua.
+const SALTOS: f64 = 12.0
+
+/// Todos juntos, como un solo cuerpo.
+fn masa_junta(v: Vec<Pedazo>) -> fisica.Masa {
+    let kg: f64 = 0.0
+    let c = motor.v3(0.0, 0.0, 0.0)
+    for t in v { kg += t.masa.kg; c = c.add(t.masa.centro.mul(t.masa.kg)) }
+    c = c.mul(1.0 / kg)
+    let i: [f64; 6] = [0.0; 6]
+    for t in v {
+        let r = t.masa.centro.sub(c).mul(MM)
+        let k = t.masa.kg
+        let suyo: [f64; 6] = [k * (r.y * r.y + r.z * r.z), k * (r.x * r.x + r.z * r.z), k * (r.x * r.x + r.y * r.y), 0.0 - k * r.x * r.y, 0.0 - k * r.x * r.z, 0.0 - k * r.y * r.z]
+        for n in 0..6u64 { i[n] = i[n] + suyo[n] + t.masa.inercia[n] }
+    }
+    fisica.Masa { kg, centro: c, inercia: i }
+}
+
+/// Desprende lo que la grieta ya alcanzó en ese cuadro. Cada pedazo sale como iba en su sitio y el resto sigue junto: no se pierde nada.
+fn soltar(p: Plan, grietas: Vec<Grieta>, ahora: Vec<fisica.Estado>, cuadro: u64, mut out: fisica.Grabado, mut medida: Medida) -> Plan {
+    let q = Plan { con: p.con.clone(), semilla: p.semilla, solidos: [], quien: [], sueltos: [], gravedad: p.gravedad, dt: p.dt, cada: p.cada, cps: p.cps, rapido: p.rapido, crece: p.crece.clone(), suelos: p.suelos.clone() }
+    for i in 0..p.solidos.len() {
+        let y = p.solidos[i]
+        let e = if y.fijo { y.empieza } else { ahora[i] }
+        let cual: Option<u64> = .None
+        for k in 0..grietas.len() { if grietas[k].pieza == y.nombre { cual = .Some(k) } }
+        let .Some(k) = cual else {
+            if !y.fijo { q.sueltos.push(q.solidos.len()) }
+            let z = y.clone_solido()
+            z.empieza = e
+            q.quien.push(p.quien[i].clone())
+            q.solidos.push(move z)
+            continue
+        }
+        let g = grietas[k].clone()
+        let sigue = false
+        for t in g.quedan { if (!t.grano || g.aplasta) && t.cuadro > cuadro { sigue = true } }
+        let quedan: Vec<Pedazo> = []
+        let granos: Vec<Grano> = []
+        for t in g.quedan {
+            if sigue && t.cuadro > cuadro { quedan.push(t.clone()); continue }
+            let va = pegado(e, t.masa.centro.sub(y.masa.centro).mul(MM))
+            if t.grano { granos.push(Grano { cual: t.cual, masa: t.masa, e: va, sale: t.sale, tamano: t.tamano }); continue }
+            q.sueltos.push(q.solidos.len())
+            q.quien.push(fisica.Quien { nombre: "${y.nombre}#${t.cual}", materia: p.quien[i].materia.clone(), kg: t.masa.kg, tamano: t.tamano })
+            q.solidos.push(Solido { nombre: "${y.nombre}#${t.cual}", partes: [t.puntos.clone()], masa: t.masa, roce: y.roce, rebote: y.rebote, empieza: va, tamano: t.tamano, entera: t.entera.clone() })
+        }
+        let kg: f64 = 0.0
+        for x in granos { kg += x.masa.kg }
+        esparcir(mut granos, pegado(e, g.golpe.sub(y.masa.centro).mul(MM)).p, g.normal, p.semilla + g.quiebre * 7919 + cuadro, g.energia * kg)
+        for x in granos {
+            let dura = (std.num.max(out.cuadros, cuadro) - cuadro).to_f64() / p.cps
+            out.quiebres[g.quiebre].anotar(x.cual, x.masa.centro, x.e.v.mul(1.0 / MM), x.e.w, cuadro, p.rebotar(x, dura))
+            medida.volado.sumar(x.masa, x.e)
+            g.kg += x.masa.kg
+            g.suma = g.suma.add(x.e.v.mul(x.masa.kg))
+            g.vivo += x.masa.kg * x.e.v.dot(x.e.v)
+        }
+        medida.granos += granos.len()
+        // Cada trocito suelta una centésima de su masa con la velocidad que lleva: entre todos, la nube conserva el impulso.
+        if g.kg > 0.0 {
+            let m = g.suma.mul(1.0 / g.kg)
+            out.quiebres[g.quiebre].nube = [g.kg * 0.01, m.x / MM, m.y / MM, m.z / MM, std.f64.sqrt(motor.most(g.vivo / g.kg - m.dot(m), 0.0)) / MM]
+        }
+        if !sigue { continue }
+        let masa = masa_junta(quedan)
+        let z = Solido { nombre: y.nombre.clone(), masa, fijo: y.fijo, roce: y.roce, rebote: y.rebote, tamano: y.tamano, empieza: pegado(e, masa.centro.sub(y.masa.centro).mul(MM)) }
+        for t in quedan {
+            if t.grano { continue }
+            let corre = t.masa.centro.sub(masa.centro).mul(MM)
+            let v: Vec<motor.V3> = []
+            for x in t.puntos { v.push(x.add(corre)) }
+            z.partes.push(move v)
+        }
+        if !y.fijo { q.sueltos.push(q.solidos.len()) }
+        q.quien.push(fisica.Quien { nombre: y.nombre.clone(), materia: p.quien[i].materia.clone(), kg: if y.fijo { 0.0 } else { masa.kg }, tamano: y.tamano })
+        q.solidos.push(move z)
+        g.quedan = quedan
+        q.grietas.push(g)
+    }
+    q
+}
+
+/// Lo que la grieta no alcanzó a soltar antes de que se acabe la toma: al dibujar va pegado a su pieza.
+fn Plan.a_medias(p: Plan, cuadros: u64, mut out: fisica.Grabado) {
+    let nada = motor.v3(0.0, 0.0, 0.0)
+    for g in p.grietas {
+        for t in g.quedan { out.quiebres[g.quiebre].anotar(t.cual, t.masa.centro, nada, nada, cuadros) }
+        out.avisos.push(fisica.Aviso { tipo: "grieta", pieza: g.pieza.clone(), segundo: cuadros.to_f64() / p.cps, cuanto: g.quedan.len().to_f64() })
+    }
+}
+
+/// Parte lo que rompió ese golpe. La grieta sale de donde pegó y tarda `grieta` segundos en llegar al otro lado.
+fn quebrar(p: Plan, ahora: Vec<fisica.Estado>, x: Crujido, s: fisica.Simulacion, armadas: Vec<Armada>, mut out: fisica.Grabado, mut medida: Medida) -> Plan fails { Falla } {
+    let grietas = p.grietas.clone()
+    let viejas = grietas.len()
+    let ya: Vec<str> = []
+    let todos: Vec<Solido> = []
+    let nuevos: Vec<u64> = []
+    let aire: Vec<f64> = []
+    let crece: Vec<u64> = []
+    // Contra algo fijo frena una sola de las dos, y el golpe corre el doble.
+    let reparte = if p.solidos[x.a].fijo || p.solidos[x.b].fijo { 1.0 } else { 0.5 }
+    let empuje: f64 = 0.0
+    let choque_kg: Vec<f64> = []
+    for i in 0..p.solidos.len() {
+        let y = p.solidos[i]
+        let rompe = (i == x.a || i == x.b) && p.aguanta[i] >= 0.0 && x.choca >= p.aguanta[i]
+        if (i == x.a || i == x.b) && !y.fijo { choque_kg.push(y.masa.kg) }
+        ya.push(if rompe { y.nombre.clone() } else { "" })
+        if !rompe { continue }
+        let e = if y.fijo { y.empieza } else { ahora[i] }
+        for r in s.roturas {
+            if r.pieza != y.nombre { continue }
+            for a in armadas {
+                if a.nombre != y.nombre { continue }
+                // Dónde pegó, visto en la pieza quieta.
+                let golpe = e.q.inverso().gira(x.punto.sub(e.p)).mul(1.0 / MM).add(y.masa.centro)
+                let v = try { fisica.romper(a.malla, r.corte(golpe))? } catch { f => fail Falla { por: "«${y.nombre}»: ${f.por}" } }
+                let densidad = y.masa.kg / a.malla.volume()
+                let lado = mayor_lado(a.malla)
+                empuje = motor.most(empuje, r.estallido)
+                let g = Grieta { pieza: y.nombre.clone(), quiebre: out.quiebres.len(), golpe, normal: x.normal, aplasta: !y.fijo && r.aplasta > AIRE }
+                let lejos: f64 = 0.001
+                for n in 0..v.len() {
+                    let m = malla_de(v[n])
+                    let masa = fisica.Masa.de(m, densidad * 1.0e9)
+                    let l = masa.centro.sub(golpe).len()
+                    lejos = motor.most(lejos, l)
+                    let t = Pedazo { cual: n, masa, tamano: mayor_lado(m), grano: v[n].celda >= r.trozos || masa.kg < y.masa.kg * 0.00001, cuadro: 0, sale: std.f64.clamp(1.0 - l / (lado * motor.most(r.alcance, 0.05)), 0.0, 1.0) }
+                    if !t.grano { nuevos.push(todos.len()); aire.push(if g.aplasta { r.aplasta } else { AIRE }) }
+                    todos.push(Solido { nombre: y.nombre.clone(), partes: if t.grano { [] } else { [envoltura(v[n], masa.centro)] }, masa, empieza: pegado(e, masa.centro.sub(y.masa.centro).mul(MM)), tamano: t.tamano })
+                    g.quedan.push(move t)
+                }
+                // Nunca llega parejo: unas ramas se adelantan y otras se quedan.
+                let azar = motor.Suerte { h: motor.revuelve(r.semilla + 1717) }
+                if g.aplasta {
+                    // Cada trozo empuja al siguiente después de cerrar su hueco: así de rápido avanza el golpe por dentro.
+                    let avance = reparte * x.choca / r.aplasta
+                    let ultimo = x.cuadro
+                    for n in 0..g.quedan.len() {
+                        if !g.quedan[n].grano { g.quedan[n].cuadro = x.cuadro; continue }
+                        let t = g.quedan[n].masa.centro.sub(golpe).len() * MM / avance * (0.85 + 0.3 * azar.va())
+                        g.quedan[n].cuadro = x.cuadro + std.f64.floor(t * p.cps * 0.5).to_u64() * 2
+                        ultimo = std.num.max(ultimo, g.quedan[n].cuadro)
+                    }
+                    for n in 1..11u64 { let c = ultimo + (n.to_f64() * 0.04 * p.cps).to_u64(); if !crece.contains(c) { crece.push(c) } }
+                }
+                for n in 0..(if g.aplasta { 0u64 } else { g.quedan.len() }) {
+                    let u = std.f64.clamp(g.quedan[n].masa.centro.sub(golpe).len() / lejos * (0.85 + 0.3 * azar.va()), 0.0, 1.0)
+                    let salto = std.f64.floor(u * SALTOS) / SALTOS
+                    g.quedan[n].cuadro = x.cuadro + std.f64.floor(salto * r.grieta * p.cps + 0.5).to_u64()
+                }
+                out.quiebres.push(fisica.Quiebre { pieza: y.nombre.clone(), cuadro: x.cuadro, punto: [golpe.x, golpe.y, golpe.z], choca: x.choca })
+                grietas.push(move g)
+            }
+        }
+    }
+    let enteras: Vec<Vec<motor.V3>> = []
+    for t in todos { enteras.push(if t.partes.len() > 0 { t.partes[0].clone() } else { [] }) }
+    apartar(mut todos, nuevos, aire)
+    let sitio: u64 = 0
+    let kg: f64 = 0.0
+    for k in viejas..grietas.len() {
+        for n in 0..grietas[k].quedan.len() {
+            if grietas[k].quedan[n].grano { kg += grietas[k].quedan[n].masa.kg } else { grietas[k].quedan[n].puntos = todos[sitio].partes[0].clone(); if grietas[k].aplasta { grietas[k].quedan[n].entera = enteras[sitio].clone() } }
+            sitio += 1
+        }
+    }
+    let junta = if choque_kg.len() == 2 { choque_kg[0] * choque_kg[1] / (choque_kg[0] + choque_kg[1]) } else { choque_kg[0] }
+    for k in viejas..grietas.len() { grietas[k].energia = if kg > 0.0 { empuje * 0.5 * junta * x.choca * x.choca / kg } else { 0.0 } }
+    let q = soltar(p, grietas, ahora, x.cuadro, mut out, mut medida)
+    q.rotas_ya = ya
+    for c in crece { if !q.crece.contains(c) { q.crece.push(c) } }
+    // Los trozos son más chicos que la pieza: para que no se atraviesen, el paso también.
+    if s.paso == 0.0 {
+        let chico: f64 = 1.0e30
+        for i in nuevos { chico = motor.least(chico, todos[i].tamano) }
+        let dt = std.f64.clamp(0.015 * chico * MM / motor.most(q.rapido, 0.001), 0.0001, q.dt)
+        q.cada = std.num.max(q.cada, std.f64.ceil(1.0 / (q.cps * dt)).to_u64())
+        q.dt = 1.0 / (q.cps * q.cada.to_f64())
+    }
+    q
+}
+
+/// Avienta los trocitos en abanico desde el golpe con esa energía. Entre todos conservan el impulso y las vueltas que traían.
+priv fn esparcir(mut g: Vec<Grano>, punto: motor.V3, normal: motor.V3, semilla: u64, energia: f64) {
+    // Con unos cuantos no se pueden repartir las vueltas: siguen como iban.
+    if g.len() < 6 { return }
+    let como: Vec<fisica.Estado> = []
+    for y in g { como.push(y.e) }
+    let a = motor.Suerte { h: motor.revuelve(semilla + 4242) }
+    let antes = Balance {}
+    let centro = motor.v3(0.0, 0.0, 0.0)
+    for y in g { antes.sumar(y.masa, y.e); centro = centro.add(y.e.p.mul(y.masa.kg)) }
+    let media = antes.impulso.mul(1.0 / antes.kg)
+    centro = centro.mul(1.0 / antes.kg)
+    let medio = antes.kg / g.len().to_f64()
+    let suma = motor.v3(0.0, 0.0, 0.0)
+    let tiros: Vec<motor.V3> = []
+    for y in g {
+        let r = y.e.p.sub(punto)
+        let lado = r.sub(normal.mul(r.dot(normal)))
+        let azar = a.rumbo()
+        // Lo que estaba más cerca del golpe sale más rápido, y lo chico más que lo grande.
+        let chico = std.f64.clamp(std.f64.pow(medio / motor.most(y.masa.kg, 1.0e-12), 0.16), 0.3, 3.0)
+        let rapido = chico * (0.08 + 0.92 * y.sale * y.sale) * std.f64.pow(0.15 + 0.85 * a.va(), 1.5)
+        let d = lado.unit().mul(0.8).add(r.unit().mul(0.45)).add(azar.mul(0.4)).unit().mul(rapido)
+        tiros.push(d)
+        suma = suma.add(d.mul(y.masa.kg))
+    }
+    suma = suma.mul(1.0 / antes.kg)
+    let e: f64 = 0.0
+    for i in 0..g.len() { let d = tiros[i].sub(suma); e += 0.5 * g[i].masa.kg * d.dot(d) }
+    let k = if e > 0.0 { std.f64.sqrt(energia / e) } else { 0.0 }
+    for i in 0..g.len() {
+        g[i].e.v = media.add(tiros[i].sub(suma).mul(k))
+        g[i].e.w = g[i].e.w.add(a.rumbo().mul(k * tiros[i].len() * a.va() / motor.most(std.f64.cbrt(g[i].masa.kg / 2500.0), 0.0001) * 0.25))
+    }
+    // Lo que falte de vueltas lo pone un giro parejo de toda la nube.
+    for _ in 0..3u64 {
+        let hoy = Balance {}
+        let m: [f64; 6] = [0.0; 6]
+        for y in g {
+            hoy.sumar(y.masa, y.e)
+            let r = y.e.p.sub(centro)
+            m[0] += y.masa.kg * (r.y * r.y + r.z * r.z)
+            m[1] += y.masa.kg * (r.x * r.x + r.z * r.z)
+            m[2] += y.masa.kg * (r.x * r.x + r.y * r.y)
+            m[3] -= y.masa.kg * r.x * r.y
+            m[4] -= y.masa.kg * r.x * r.z
+            m[5] -= y.masa.kg * r.y * r.z
+        }
+        let falta = antes.vueltas.sub(hoy.vueltas)
+        let c0 = motor.v3(m[0], m[3], m[4])
+        let c1 = motor.v3(m[3], m[1], m[5])
+        let c2 = motor.v3(m[4], m[5], m[2])
+        let det = c0.dot(c1.cross(c2))
+        // Casi en fila o casi juntos, ningún giro alcanza.
+        let talla = m[0] + m[1] + m[2]
+        if !(det > talla * talla * talla * 0.00001) { for i in 0..g.len() { g[i].e = como[i] }; return }
+        let w = motor.v3(falta.dot(c1.cross(c2)), c0.dot(falta.cross(c2)), c0.dot(c1.cross(falta))).mul(1.0 / det)
+        for i in 0..g.len() { g[i].e.v = g[i].e.v.add(w.cross(g[i].e.p.sub(centro))) }
+    }
+}

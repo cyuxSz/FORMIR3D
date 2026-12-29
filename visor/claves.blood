@@ -1,0 +1,138 @@
+/// Los campos empiezan con el valor de la toma en ese instante.
+namespace visor.linea
+
+pub struct Campos {
+    pub nombres: Vec<str> = []
+    pub valores: Vec<str> = []
+    pub segundo: f64 = 0.0
+}
+
+priv fn Campos.numero(mut a: Campos, nombre: str, x: f64) {
+    a.nombres.push(nombre.clone())
+    a.valores.push(std.json.encode<f64>(x))
+}
+
+priv fn Campos.vector(mut a: Campos, nombre: str, v: motor.V3) {
+    a.numero("$nombre X", v.x)
+    a.numero("$nombre Y", v.y)
+    a.numero("$nombre Z", v.z)
+}
+
+pub fn Fila.buscar(f: Fila, id: u64) -> Option<Punto> {
+    for p in f.puntos { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn Fila.segundo(f: Fila, c: corto.Corto, i: u64, k: u64) -> f64 fails { escena.Falla } {
+    let inicio = c.inicio(i)
+    if k < inicio || k >= inicio + c.planos[i].cuadros() { fail escena.Falla { por: "pon la aguja dentro del plano elegido" } }
+    return c.segundos(c.planos[i].entra + k - inicio)
+}
+
+priv fn tomas(p: proyecto.Proyecto, cajas: Vec<escena.Caja>, c: corto.Corto) -> Vec<escena.Toma> fails { escena.Falla } {
+    escena.leer(p, cajas, c.ancho.to_f64() / c.alto.to_f64())?
+}
+
+priv fn campos(p: proyecto.Proyecto, cajas: Vec<escena.Caja>, c: corto.Corto, f: Fila, segundo: f64) -> Campos fails { escena.Falla } {
+    let g = escena.Guion.de(p)?
+    let .Some(t) = escena.cual(g.fichas(), f.toma, "") else { fail escena.Falla { por: "falta la toma" } }
+    let filmada = tomas(p, cajas, c)?[t].clone()
+    let instante = filmada.en(segundo)
+    // Se cambia lo escrito en las claves, no lo que sale de sumarle peso o pasos.
+    let pedida = filmada.vista(segundo)
+    let a = Campos { segundo }
+    match f.pista {
+        .Camara => {
+            a.vector("Desde", pedida.desde)
+            a.vector("Hacia", pedida.hacia)
+            a.numero("Abertura °", pedida.abertura)
+        }
+        .Pieza(n) => {
+            for i in 0..cajas.len() {
+                if cajas[i].nombre != n { continue }
+                let l = filmada.escrito(i, segundo)
+                a.vector("Mover", l.mueve)
+                a.numero("Giro °", l.gira)
+                a.vector("Eje", l.eje)
+                a.vector("Centro", l.centro)
+                break
+            }
+        }
+        .Luz(_) => a.numero("Fuerza", instante.luces[f.lugar].fuerza)
+    }
+    if a.valores.len() == 0 { fail escena.Falla { por: "falta la pieza" } }
+    a
+}
+
+priv fn poner(mut g: escena.Guion, f: Fila, a: Campos) -> u64 fails { escena.Falla } {
+    let v: Vec<f64> = []
+    for i in 0..a.valores.len() {
+        let x = try { std.json.decode<f64>(std.text.replace(a.valores[i], ",", "."))? } catch {
+            _ => fail escena.Falla { por: "falta un número en ${a.nombres[i]}" }
+        }
+        v.push(x)
+    }
+    match f.pista {
+        .Camara => g.poner_camara(f.toma, a.segundo, escena.Camara {
+            desde: motor.v3(v[0], v[1], v[2]), hacia: motor.v3(v[3], v[4], v[5]), abertura: v[6], derecha: motor.v3(0.0, 0.0, 0.0)
+        })?
+        .Pieza(n) => g.poner_pieza(f.toma, n, a.segundo, escena.Lugar {
+            mueve: motor.v3(v[0], v[1], v[2]), gira: v[3], eje: motor.v3(v[4], v[5], v[6]), centro: motor.v3(v[7], v[8], v[9])
+        })?
+        .Luz(id) => g.poner_fuerza(id, a.segundo, v[0])?
+    }
+}
+
+pub enum Edicion { Abrir, Aplicar, Mover(u64), Quitar, Curva(u64) }
+
+pub fn Panel.editar(mut l: Panel, mut d: visor.edicion.Abierto, op: Edicion) fails { escena.Falla } {
+    if l.fila >= l.pistas.len() || l.pistas[l.fila].toma == 0 { fail escena.Falla { por: "elige una pista de cámara, pieza o luz" } }
+    let f = l.pistas[l.fila].clone()
+    let p = d.montaje.fuentes[f.fuente].p.clone()
+    let g = escena.Guion.de(p)?
+    let id = l.clave
+    let k = l.k
+    let c = d.montaje.c
+    if l.cargada != .Some(f.fuente) {
+        l.cajas = try { pantalla.Escena.de(p, l.letra)?.cajas() } catch { x => fail escena.Falla { por: x.por.clone() } }
+        l.cargada = .Some(f.fuente)
+    }
+    match op {
+        .Abrir => {
+            let segundo = if f.buscar(id) is .Some(m) { m.segundo } else { f.segundo(c, l.plano, k)? }
+            l.campos = campos(p, l.cajas, c, f, segundo)?
+            return
+        }
+        .Aplicar => {
+            if l.campos.valores.len() == 0 { return }
+            id = poner(mut g, f, l.campos)?
+        }
+        .Mover(destino) => {
+            if destino == k { return }
+            g.mover(id, f.segundo(c, l.plano, destino)?)?
+            k = destino
+        }
+        .Quitar => {
+            if id == 0 { fail escena.Falla { por: "elige una clave" } }
+            g.quitar(id)?
+            id = 0
+        }
+        .Curva(n) => {
+            if n >= escena.CURVAS.len || id == 0 { fail escena.Falla { por: "elige la clave inicial del tramo" } }
+            g.curvar(id, escena.CURVAS[n])?
+        }
+    }
+    g.en(mut p)?
+    let _ = tomas(p, l.cajas, c)?
+    d.cambiar_toma(f.fuente, move p)
+    l.k = k
+    l.clave = id
+    l.campos = Campos {}
+    l.revision += 1
+    l.pistas = filas(d.montaje, l.plano)?
+    // Al crear o quitar la primera clave puede cambiar el orden de las pistas.
+    for j in 0..l.pistas.len() {
+        let q = l.pistas[j]
+        if q.capa == f.capa && q.pista == f.pista { l.fila = j; break }
+    }
+}

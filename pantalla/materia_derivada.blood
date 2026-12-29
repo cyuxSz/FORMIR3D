@@ -1,0 +1,496 @@
+/// La altura de un material y su pendiente exacta en una sola cuenta: la misma fórmula que `en_grad` en `tarjeta/gpu/materia_rapida.inc`.
+/// Apagado por omisión (`FORMIR_MATERIA_DERIVADA`): la pendiente deja de ser el promedio de un tramo y cambia el dibujo del relieve.
+namespace pantalla
+
+/// Un valor y cuánto cambia hacia cada eje.
+@derive(Copy)
+struct Cuesta { v: f64, g: motor.V3 }
+/// Un valor y su derivada.
+@derive(Copy)
+struct Rampa { v: f64, d: f64 }
+
+@inline
+priv fn cuesta(v: f64, x: f64, y: f64, z: f64) -> Cuesta { Cuesta { v, g: motor.v3(x, y, z) } }
+@inline
+priv fn cuesta_de(v: f64, g: motor.V3) -> Cuesta { Cuesta { v, g } }
+@inline
+priv fn rampa(v: f64, d: f64) -> Rampa { Rampa { v, d } }
+
+/// `escalar` con su derivada; plana fuera del tramo.
+priv fn escalar_d(a: f64, b: f64, x: f64) -> Rampa {
+    let u = (x - a) / (b - a)
+    if u <= 0.0 { return rampa(0.0, 0.0) }
+    if u >= 1.0 { return rampa(1.0, 0.0) }
+    return rampa(suave01(u), 6.0 * u * (1.0 - u) / (b - a))
+}
+
+/// `orilla` con su derivada; 0 en los dos quiebres.
+priv fn orilla_d(x: f64, a: f64) -> Rampa {
+    let t = x - std.f64.floor(x / a) * a
+    if t == 0.0 || t == a - t { return rampa(t, 0.0) }
+    if t < a - t { return rampa(t, 1.0) }
+    return rampa(a - t, -1.0)
+}
+
+priv fn signo0(x: f64) -> f64 {
+    if x > 0.0 { return 1.0 }
+    if x < 0.0 { return -1.0 }
+    return 0.0
+}
+
+/// El primero y el segundo eje de la cara que mira hacia `n`, como en `Hecha.plano`.
+priv fn eje_a(m: Hecha, n: motor.V3) -> motor.V3 {
+    let a = std.f64.abs(n.dot(m.u))
+    if a >= std.f64.abs(n.dot(m.v)) && a >= std.f64.abs(n.dot(m.w)) { return m.v }
+    return m.u
+}
+priv fn eje_b(m: Hecha, n: motor.V3) -> motor.V3 {
+    let a = std.f64.abs(n.dot(m.u))
+    let b = std.f64.abs(n.dot(m.v))
+    let c = std.f64.abs(n.dot(m.w))
+    if b >= c || a >= b && a >= c { return m.w }
+    return m.v
+}
+
+/// `ruido` con su pendiente.
+fn ruido_d(p: motor.V3, s: u64, a32: bool) -> Cuesta {
+    let x = entera(p.x)
+    let y = entera(p.y)
+    let z = entera(p.z)
+    let gx = std.f64.clamp(p.x - x, 0.0, 1.0)
+    let gy = std.f64.clamp(p.y - y, 0.0, 1.0)
+    let gz = std.f64.clamp(p.z - z, 0.0, 1.0)
+    let fx = suave01(gx)
+    let fy = suave01(gy)
+    let fz = suave01(gz)
+    let v000 = dado_mat(x, y, z, s, a32)
+    let v100 = dado_mat(x + 1.0, y, z, s, a32)
+    let v010 = dado_mat(x, y + 1.0, z, s, a32)
+    let v110 = dado_mat(x + 1.0, y + 1.0, z, s, a32)
+    let v001 = dado_mat(x, y, z + 1.0, s, a32)
+    let v101 = dado_mat(x + 1.0, y, z + 1.0, s, a32)
+    let v011 = dado_mat(x, y + 1.0, z + 1.0, s, a32)
+    let v111 = dado_mat(x + 1.0, y + 1.0, z + 1.0, s, a32)
+    let x00 = mezclado(v000, v100, fx)
+    let x10 = mezclado(v010, v110, fx)
+    let x01 = mezclado(v001, v101, fx)
+    let x11 = mezclado(v011, v111, fx)
+    let a = mezclado(x00, x10, fy)
+    let b = mezclado(x01, x11, fy)
+    let hx = mezclado(mezclado(v100 - v000, v110 - v010, fy), mezclado(v101 - v001, v111 - v011, fy), fz)
+    let hy = mezclado(x10 - x00, x11 - x01, fz)
+    return cuesta(mezclado(a, b, fz) * 2.0 - 1.0, 12.0 * gx * (1.0 - gx) * hx, 12.0 * gy * (1.0 - gy) * hy, 12.0 * gz * (1.0 - gz) * (b - a))
+}
+
+/// `nubes` con su pendiente: cada capa va girada y se deshace el giro acumulado.
+fn nubes_d(p: motor.V3, capas: u64, s: u64, a32: bool) -> Cuesta {
+    let suma: f64 = 0.0
+    let g = motor.v3(0.0, 0.0, 0.0)
+    let peso: f64 = 0.5
+    let q = p
+    let co: f64 = 1.0
+    let se: f64 = 0.0
+    let zz: f64 = 1.0
+    for i in 0..capas {
+        let r = ruido_d(q, s + i, a32)
+        suma += r.v * peso
+        g = g.add(motor.v3(co * r.g.x - se * r.g.y, se * r.g.x + co * r.g.y, zz * r.g.z).mul(peso))
+        peso *= 0.5
+        q = motor.v3(q.x * 1.62 + q.y * 1.18 + 7.3, q.y * 1.62 - q.x * 1.18 + 3.1, q.z * 2.03 + 1.7)
+        let cn = 1.62 * co - 1.18 * se
+        let sn = 1.62 * se + 1.18 * co
+        co = cn
+        se = sn
+        zz *= 2.03
+    }
+    return cuesta_de(suma, g)
+}
+
+/// `rayones` con su pendiente en los dos ejes de la cara.
+priv fn rayones_d(a: f64, b: f64, gira: f64, e: f64, s: u64, a32: bool) -> Cuesta {
+    let co = std.f64.cos(gira)
+    let se = std.f64.sin(gira)
+    let kx = e * 0.55
+    let ky = e * 0.03
+    let y = (b * co - a * se) / ky
+    let franja = entera(y)
+    let x = (a * co + b * se) / kx + dado_mat(franja, 1.0, 1.0, s, a32) * 7.0
+    let r = dado_mat(franja, entera(x), 2.0, s, a32)
+    if r < 0.86 { return cuesta(0.0, 0.0, 0.0, 0.0) }
+    let largo = 0.15 + 0.35 * dado_mat(franja, entera(x), 3.0, s, a32)
+    let dx = x - std.f64.floor(x) - 0.5
+    let dy = y - std.f64.floor(y) - 0.5
+    let ex = escalar_d(largo * 0.6, largo, std.f64.abs(dx))
+    let ey = escalar_d(0.03, 0.11, std.f64.abs(dy))
+    let punta = 1.0 - ex.v
+    let banda = 1.0 - ey.v
+    let k = (r - 0.86) * 7.0
+    let px = banda * (0.0 - ex.d * signo0(dx)) * k
+    let py = punta * (0.0 - ey.d * signo0(dy)) * k
+    return cuesta(banda * punta * k, px * co / kx - py * se / ky, px * se / kx + py * co / ky, 0.0)
+}
+
+/// `crateres` con su pendiente.
+priv fn crateres_d(p: motor.V3, s: u64, a32: bool) -> Cuesta {
+    let suma: f64 = 0.0
+    let g = motor.v3(0.0, 0.0, 0.0)
+    let x = entera(p.x)
+    let y = entera(p.y)
+    let z = entera(p.z)
+    let fx = [p.x - x, 0.0, x + 1.0 - p.x]
+    let fy = [p.y - y, 0.0, y + 1.0 - p.y]
+    let fz = [p.z - z, 0.0, z + 1.0 - p.z]
+    for i in 0..27u64 {
+        let ex = fx[i % 3]
+        let ey = fy[i / 3 % 3]
+        let ez = fz[i / 9]
+        if ex * ex + ey * ey + ez * ez > 0.4 { continue }
+        let c = motor.v3(x + (i % 3).to_f64() - 1.0, y + (i / 3 % 3).to_f64() - 1.0, z + (i / 9).to_f64() - 1.0)
+        let r = 0.15 + 0.3 * dado_mat(c.x, c.y, c.z, s + 3, a32)
+        let en = c.add(motor.v3(dado_mat(c.x, c.y, c.z, s, a32), dado_mat(c.x, c.y, c.z, s + 1, a32), dado_mat(c.x, c.y, c.z, s + 2, a32)))
+        let hacia = p.sub(en)
+        let largo = hacia.len()
+        let d = largo / r
+        if d < 1.0 {
+            suma += r * (d * d * 1.2 - 1.0)
+            g = g.add(hacia.mul(2.4 / r))
+        } else if d < 1.4 {
+            suma += r * 0.2 * (1.0 - (d - 1.0) / 0.4)
+            g = g.add(hacia.mul(-0.5 / largo))
+        }
+    }
+    return cuesta_de(suma, g)
+}
+
+/// Los filos que pierden la pintura.
+priv fn salta_d(m: Hecha, q: motor.V3, canto: f64, s: u64) -> Cuesta {
+    let k = 30.0 / m.escala
+    let r = nubes_d(q.mul(k), 3, s + 11, m.azar32)
+    let c = escalar_d(0.3, 0.75, canto * (1.0 + 1.6 * r.v))
+    return cuesta_de(c.v * m.desgaste, r.g.mul(c.d * canto * 1.6 * k * m.desgaste))
+}
+
+/// Las clases con derivada propia; las demás siguen midiendo entre dos puntos. El relieve del papel son los escalones entre hojas, y
+/// en un escalón la derivada es 0: se perdería.
+fn Hecha.deriva(m: Hecha) -> bool { m.derivada && m.clase != .Lisa && m.clase != .Planeta && m.clase != .Papel && m.clase != .Proceso }
+
+fn cuesta_madera(m: Hecha, q: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let a32 = m.azar32
+    let u = q.dot(m.u)
+    let v = q.dot(m.v)
+    let w = q.dot(m.w)
+    let r = dado_mat(entera(v / e), 5.0, 1.0, s, a32)
+    let tu = nubes_d(motor.v3(u * 0.011 + r * 61.0, v * 0.045, w * 0.045), 3, s + 1, a32)
+    let ang = v * 0.42 + w * 0.6 + tu.v * 17.0 + r * 40.0
+    let mitad = 0.5 + 0.5 * std.f64.sin(ang)
+    let dv = 6.0 * mitad * (1.0 - mitad) * 0.5 * std.f64.cos(ang)
+    let fi = ruido_d(motor.v3(u * 0.09 + r * 31.0, v * 2.6, w * 2.6), s + 5, a32)
+    let po = ruido_d(motor.v3(u * 0.14, v * 3.7 + r * 11.0, w * 3.7), s + 6, a32)
+    let pd = escalar_d(0.5, 0.85, po.v)
+    let ov = orilla_d(v, e)
+    let jd = escalar_d(0.25, 1.1, ov.v)
+    let r1 = ruido_d(motor.v3(u * 0.03 + v * 0.05, v * 0.33 - u * 0.06, 2.0), s + 17, a32)
+    let e1 = escalar_d(0.955, 0.985, 1.0 - std.f64.abs(r1.v))
+    let raya: f64 = 0.0
+    let ru: f64 = 0.0
+    let rv: f64 = 0.0
+    if e1.v > 0.0 {
+        let r2 = ruido_d(motor.v3(u * 0.03, v * 0.03, 9.0), s + 18, a32)
+        let e2 = escalar_d(0.1, 0.5, r2.v)
+        let k = 0.0 - e1.d * signo0(r1.v)
+        raya = e1.v * e2.v * m.desgaste
+        ru = (k * (r1.g.x * 0.03 - r1.g.y * 0.06) * e2.v + e1.v * e2.d * r2.g.x * 0.03) * m.desgaste
+        rv = (k * (r1.g.x * 0.05 + r1.g.y * 0.33) * e2.v + e1.v * e2.d * r2.g.y * 0.03) * m.desgaste
+    }
+    let alto = 0.035 * fi.v + 0.05 * suave01(mitad) - 0.07 * pd.v - 0.7 * (1.0 - jd.v) - 0.12 * raya
+    let gu = 0.035 * fi.g.x * 0.09 + 0.05 * dv * tu.g.x * 0.011 * 17.0 - 0.07 * pd.d * po.g.x * 0.14 - 0.12 * ru
+    let gv = 0.035 * fi.g.y * 2.6 + 0.05 * dv * (0.42 + tu.g.y * 0.045 * 17.0) - 0.07 * pd.d * po.g.y * 3.7 + 0.7 * jd.d * ov.d - 0.12 * rv
+    let gw = 0.035 * fi.g.z * 2.6 + 0.05 * dv * (0.6 + tu.g.z * 0.045 * 17.0) - 0.07 * pd.d * po.g.z * 3.7
+    return cuesta_de(alto, m.u.mul(gu).add(m.v.mul(gv)).add(m.w.mul(gw)))
+}
+
+fn cuesta_pintura(m: Hecha, q: motor.V3, canto: f64) -> Cuesta {
+    let s = m.semilla * 101
+    let r = ruido_d(q.mul(2.2), s + 7, m.azar32)
+    let f = salta_d(m, q, canto, s)
+    return cuesta_de(0.006 * r.v - 0.02 * f.v, r.g.mul(0.006 * 2.2).sub(f.g.mul(0.02)))
+}
+
+fn cuesta_paneles(m: Hecha, q: motor.V3, mira: motor.V3, canto: f64) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let a32 = m.azar32
+    let ea = eje_a(m, mira)
+    let eb = eje_b(m, mira)
+    let a = q.dot(ea)
+    let b = q.dot(eb)
+    let pa = e
+    let pb = e * 0.62
+    let ca = entera(a / pa)
+    let cb = entera(b / pb)
+    let corte = dado_mat(ca, cb, 3.0, s + 20, a32)
+    if corte > 0.45 {
+        pa *= 0.5
+        ca = entera(a / pa) + 5000.0
+    }
+    if corte > 0.72 {
+        pb *= 0.5
+        cb = entera(b / pb) + 5000.0
+    }
+    let r = dado_mat(ca, cb, 1.0, s + 21, a32)
+    let grueso = e * 0.012
+    let oa = orilla_d(a, pa)
+    let ob = orilla_d(b, pb)
+    let ja = oa.d
+    let jb: f64 = 0.0
+    if ob.v < oa.v {
+        ja = 0.0
+        jb = ob.d
+    } else if ob.v == oa.v {
+        ja = 0.5 * oa.d
+        jb = 0.5 * ob.d
+    }
+    let ej = escalar_d(grueso * 0.4, grueso, std.f64.min(oa.v, ob.v))
+    let rx = oa.v - grueso * 4.0
+    let ry = ob.v - grueso * 4.0
+    let rl = std.f64.sqrt(rx * rx + ry * ry)
+    let er = escalar_d(grueso * 0.7, grueso * 1.1, rl)
+    let ma: f64 = 0.0
+    let mb: f64 = 0.0
+    if rl > 0.0 {
+        ma = 0.0 - er.d * rx / rl * oa.d
+        mb = 0.0 - er.d * ry / rl * ob.d
+    }
+    let p = cuesta_pintura(m, q, canto)
+    let alto = p.v + grueso * (0.5 * (1.0 - er.v) - 1.3 * (1.0 - ej.v) + 0.25 * r)
+    return cuesta_de(alto, p.g.add(ea.mul(grueso * (0.5 * ma + 1.3 * ej.d * ja))).add(eb.mul(grueso * (0.5 * mb + 1.3 * ej.d * jb))))
+}
+
+fn cuesta_metal(m: Hecha, q: motor.V3, mira: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let a32 = m.azar32
+    let u = q.dot(m.u)
+    let v = q.dot(m.v)
+    let w = q.dot(m.w)
+    let r0 = ruido_d(motor.v3(u * 0.05, v * 5.5, w * 5.5), s, a32)
+    let r1 = ruido_d(motor.v3(u * 0.11, v * 13.0, w * 13.0), s + 1, a32)
+    let ea = eje_a(m, mira)
+    let eb = eje_b(m, mira)
+    let a = q.dot(ea)
+    let b = q.dot(eb)
+    let y0 = rayones_d(a, b, 0.31, e, s + 6, a32)
+    let y1 = rayones_d(a, b, 1.27, e, s + 7, a32)
+    let y2 = rayones_d(a, b, -0.86, e, s + 8, a32)
+    // El más hondo manda; en un empate, el promedio.
+    let y = y0
+    if y1.v > y.v { y = y1 } else if y1.v == y.v && y.v > 0.0 { y = cuesta_de(y.v, y.g.add(y1.g).mul(0.5)) }
+    if y2.v > y.v { y = y2 } else if y2.v == y.v && y.v > 0.0 { y = cuesta_de(y.v, y.g.add(y2.g).mul(0.5)) }
+    let gu = 0.6 * r0.g.x * 0.05 + 0.4 * r1.g.x * 0.11
+    let gv = 0.6 * r0.g.y * 5.5 + 0.4 * r1.g.y * 13.0
+    let gw = 0.6 * r0.g.z * 5.5 + 0.4 * r1.g.z * 13.0
+    let raya = m.u.mul(gu).add(m.v.mul(gv)).add(m.w.mul(gw))
+    let rayon = ea.mul(y.g.x).add(eb.mul(y.g.y)).mul(m.desgaste)
+    return cuesta_de(0.004 * (r0.v * 0.6 + r1.v * 0.4) - 0.012 * y.v * m.desgaste, raya.mul(0.004).sub(rayon.mul(0.012)))
+}
+
+fn cuesta_pared(m: Hecha, q: motor.V3, mira: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let a32 = m.azar32
+    let ea = eje_a(m, mira)
+    let eb = eje_b(m, mira)
+    let pn = motor.v3(q.dot(ea), q.dot(eb), 0.0)
+    let gg = nubes_d(pn.mul(0.35), 4, s, a32)
+    let on = nubes_d(pn.mul(1.6 / e), 4, s + 5, a32)
+    let kd = escalar(0.0, 0.05, m.desgaste)
+    let falta: f64 = 0.0
+    let ga = 0.45 * gg.g.x * 0.35 + 0.8 * on.g.x * (1.6 / e)
+    let gb = 0.45 * gg.g.y * 0.35 + 0.8 * on.g.y * (1.6 / e)
+    if kd > 0.0 {
+        let nf = nubes_d(pn.mul(2.7 / e), 5, s + 12, a32)
+        let ef = escalar_d(0.16, 0.2, nf.v - 0.24 * (1.0 - m.desgaste))
+        falta = ef.v * kd
+        ga -= 0.9 * ef.d * nf.g.x * (2.7 / e) * kd
+        gb -= 0.9 * ef.d * nf.g.y * (2.7 / e) * kd
+    }
+    return cuesta_de(0.45 * gg.v + 0.8 * on.v - 0.9 * falta, ea.mul(ga).add(eb.mul(gb)))
+}
+
+fn cuesta_ladrillo(m: Hecha, q: motor.V3, mira: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let a32 = m.azar32
+    let ea = eje_a(m, mira)
+    let eb = eje_b(m, mira)
+    let a = q.dot(ea)
+    let b = q.dot(eb)
+    let pn = motor.v3(a, b, 0.0)
+    let gg = nubes_d(pn.mul(0.35), 4, s, a32)
+    let gga = gg.g.x * 0.35
+    let ggb = gg.g.y * 0.35
+    let alto = e * 0.32
+    let fila = entera(b / alto)
+    let mueve = e * 0.5
+    if std.f64.floor(fila * 0.5) * 2.0 == fila { mueve = 0.0 }
+    let nx = ruido_d(motor.v3(a * 0.05, b * 0.05, 3.0), s + 8, a32)
+    let ny = ruido_d(motor.v3(a * 0.05, b * 0.05, 7.0), s + 9, a32)
+    let kn = 0.05 * e * 0.012
+    let x = a + mueve + nx.v * e * 0.012
+    let y = b + ny.v * e * 0.012
+    let xa = 1.0 + nx.g.x * kn
+    let xb = nx.g.y * kn
+    let ya = ny.g.x * kn
+    let yb = 1.0 + ny.g.y * kn
+    let cual = entera(x / e)
+    let r = dado_mat(cual, fila, 2.0, s + 2, a32)
+    let dx = orilla_d(x, e)
+    let dy = orilla_d(y, alto)
+    let vuelta = e * 0.06
+    let cerca = std.f64.min(dx.v, dy.v)
+    let cx: f64 = 0.5
+    let cy: f64 = 0.5
+    if dx.v < vuelta && dy.v < vuelta {
+        let ux = vuelta - dx.v
+        let uy = vuelta - dy.v
+        let rho = std.f64.sqrt(ux * ux + uy * uy)
+        cerca = vuelta - rho
+        cx = ux / rho
+        cy = uy / rho
+    } else if dx.v < dy.v {
+        cx = 1.0
+        cy = 0.0
+    } else if dy.v < dx.v {
+        cx = 0.0
+        cy = 1.0
+    }
+    let rm = ruido_d(pn.mul(7.0 / e), s + 10, a32)
+    let em = escalar_d(0.1, 0.55, rm.v)
+    let km = (0.3 + m.desgaste) * e * 0.045
+    let borde = cerca - em.v * km + gg.v * e * 0.014
+    let ba = cx * dx.d * xa + cy * dy.d * ya - em.d * rm.g.x * (7.0 / e) * km + gga * e * 0.014
+    let bb = cx * dx.d * xb + cy * dy.d * yb - em.d * rm.g.y * (7.0 / e) * km + ggb * e * 0.014
+    let ej = escalar_d(e * 0.016, e * 0.034, borde)
+    let junta = 1.0 - ej.v
+    let el = escalar_d(e * 0.03, e * 0.085, borde)
+    let p1 = ruido_d(pn.mul(0.8), s + 11, a32)
+    let e1 = escalar_d(0.4, 0.75, p1.v)
+    let poro: f64 = 0.0
+    let poa: f64 = 0.0
+    let pob: f64 = 0.0
+    if e1.v > 0.0 {
+        let p2 = ruido_d(pn.mul(0.12), s + 16, a32)
+        let e2 = escalar_d(-0.2, 0.3, p2.v)
+        poro = e1.v * e2.v
+        poa = e1.d * p1.g.x * 0.8 * e2.v + e1.v * e2.d * p2.g.x * 0.12
+        pob = e1.d * p1.g.y * 0.8 * e2.v + e1.v * e2.d * p2.g.y * 0.12
+    }
+    let sx = dado_mat(cual, fila, 5.0, s + 2, a32) - 0.5
+    let sy = dado_mat(cual, fila, 6.0, s + 2, a32) - 0.5
+    let ladeo = sx * (x / e - cual - 0.5) + sy * (y / alto - std.f64.floor(y / alto) - 0.5)
+    let cuerpo = 0.02 * gg.v + 0.045 * (r - 0.5) + 0.035 * ladeo - 0.022 * (1.0 - el.v) - 0.016 * poro
+    let ca = 0.02 * gga + 0.035 * (sx * xa / e + sy * ya / alto) + 0.022 * el.d * ba - 0.016 * poa
+    let cb = 0.02 * ggb + 0.035 * (sx * xb / e + sy * yb / alto) + 0.022 * el.d * bb - 0.016 * pob
+    let fondo = 0.012 * gg.v - 0.085
+    let ga = e * (ca * (1.0 - junta) + 0.012 * gga * junta - (fondo - cuerpo) * ej.d * ba)
+    let gb = e * (cb * (1.0 - junta) + 0.012 * ggb * junta - (fondo - cuerpo) * ej.d * bb)
+    return cuesta_de(e * mezclado(cuerpo, fondo, junta), ea.mul(ga).add(eb.mul(gb)))
+}
+
+fn cuesta_plano(m: Hecha, q: motor.V3) -> Cuesta {
+    let k = 5.0 / m.escala
+    let r = nubes_d(q.mul(k), 4, m.semilla * 101, m.azar32)
+    return cuesta_de(0.5 * r.v, r.g.mul(0.5 * k))
+}
+
+fn cuesta_tela(m: Hecha, q: motor.V3, mira: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let ea = eje_a(m, mira)
+    let eb = eje_b(m, mira)
+    let a = q.dot(ea)
+    let b = q.dot(eb)
+    let hilo = m.escala * 0.02
+    let k = 2.0 * PI / hilo
+    let ax = a * 2.0 * PI / hilo
+    let bx = b * 2.0 * PI / hilo
+    let r0 = ruido_d(motor.v3(a * 0.4 / hilo, b * 0.05 / hilo, 1.0), s, m.azar32)
+    let r1 = ruido_d(motor.v3(a * 0.05 / hilo, b * 0.4 / hilo, 2.0), s + 1, m.azar32)
+    let alto = hilo * (0.16 * std.f64.sin(ax) * std.f64.sin(bx) + 0.1 * (r0.v + r1.v))
+    let ga = hilo * (0.16 * k * std.f64.cos(ax) * std.f64.sin(bx) + 0.1 * (r0.g.x * 0.4 + r1.g.x * 0.05) / hilo)
+    let gb = hilo * (0.16 * k * std.f64.sin(ax) * std.f64.cos(bx) + 0.1 * (r0.g.y * 0.05 + r1.g.y * 0.4) / hilo)
+    return cuesta_de(alto, ea.mul(ga).add(eb.mul(gb)))
+}
+
+fn cuesta_carton(m: Hecha, q: motor.V3, mira: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let ea = eje_a(m, mira)
+    let eb = eje_b(m, mira)
+    let a = q.dot(ea)
+    let b = q.dot(eb)
+    let fase = a * 2.0 * PI / (e * 0.075)
+    let r0 = ruido_d(motor.v3(a * 9.0 / e, b * 60.0 / e, 1.0), s, m.azar32)
+    let r1 = ruido_d(motor.v3(a * 70.0 / e, b * 14.0 / e, 2.0), s + 1, m.azar32)
+    let go = nubes_d(q.mul(2.6 / e), 4, s + 2, m.azar32)
+    let ga = 0.0003 * std.f64.cos(fase) * 2.0 * PI / 0.075 + 0.0004 * (r0.g.x * 9.0 + 0.6 * r1.g.x * 70.0)
+    let gb = 0.0004 * (r0.g.y * 60.0 + 0.6 * r1.g.y * 14.0)
+    let alto = e * (0.0003 * std.f64.sin(fase) + 0.0004 * (r0.v + 0.6 * r1.v) + 0.009 * go.v)
+    return cuesta_de(alto, ea.mul(ga).add(eb.mul(gb)).add(go.g.mul(0.009 * 2.6)))
+}
+
+fn cuesta_ceramica(m: Hecha, q: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let a32 = m.azar32
+    let on = nubes_d(q.mul(2.2 / e), 3, s, a32)
+    let gon = on.g.mul(2.2 / e)
+    let sube = 0.3 * on.v
+    let g = q.mul(9.0 / e).add(motor.v3(sube, sube, sube))
+    let c = motor.v3(entera(g.x), entera(g.y), entera(g.z))
+    let r = 0.26 * dado_mat(c.x, c.y, c.z, s + 8, a32) - 0.06
+    let peca: f64 = 0.0
+    let gp = motor.v3(0.0, 0.0, 0.0)
+    if r > 0.02 {
+        let en = motor.v3(0.3 + 0.4 * dado_mat(c.x, c.y, c.z, s + 5, a32), 0.3 + 0.4 * dado_mat(c.x, c.y, c.z, s + 6, a32), 0.3 + 0.4 * dado_mat(c.x, c.y, c.z, s + 7, a32))
+        let hacia = g.sub(c).sub(en)
+        let largo = hacia.len()
+        let ep = escalar_d(r * 0.6, r, largo)
+        peca = 1.0 - ep.v
+        if ep.d != 0.0 {
+            let dp = hacia.mul((0.0 - ep.d) / largo)
+            gp = dp.mul(9.0 / e).add(gon.mul(0.3 * (dp.x + dp.y + dp.z)))
+        }
+    }
+    return cuesta_de(e * (0.006 * on.v - 0.0015 * peca), gon.mul(0.006).sub(gp.mul(0.0015)).mul(e))
+}
+
+fn cuesta_roca(m: Hecha, q: motor.V3) -> Cuesta {
+    let s = m.semilla * 101
+    let e = m.escala
+    let d = q.mul(1.0 / e)
+    let h0 = crateres_d(d.mul(1.3), s, m.azar32)
+    let h1 = crateres_d(d.mul(3.7), s + 10, m.azar32)
+    let h2 = crateres_d(d.mul(9.1), s + 20, m.azar32)
+    let fino = nubes_d(d.mul(6.0), 5, s + 40, m.azar32)
+    let g = h0.g.mul(1.3).add(h1.g.mul(0.45 * 3.7)).add(h2.g.mul(0.2 * 9.1)).mul(0.16).add(fino.g.mul(0.03 * 6.0))
+    return cuesta_de(e * (0.16 * (h0.v + 0.45 * h1.v + 0.2 * h2.v) + 0.03 * fino.v), g)
+}
+
+/// Lo mismo que `Hecha.en(...).alto`, con su pendiente respecto a `q`. Solo para lo que dice `deriva`.
+fn Hecha.cuesta(m: Hecha, q: motor.V3, mira: motor.V3, canto: f64) -> Cuesta {
+    let c = cuesta(0.0, 0.0, 0.0, 0.0)
+    if m.clase == .Madera { c = cuesta_madera(m, q) }
+    if m.clase == .Pintura { c = cuesta_pintura(m, q, canto) }
+    if m.clase == .Metal { c = cuesta_metal(m, q, mira) }
+    if m.clase == .Pared { c = cuesta_pared(m, q, mira) }
+    if m.clase == .Ladrillo { c = cuesta_ladrillo(m, q, mira) }
+    if m.clase == .Roca { c = cuesta_roca(m, q) }
+    if m.clase == .Paneles { c = cuesta_paneles(m, q, mira, canto) }
+    if m.clase == .Plano { c = cuesta_plano(m, q) }
+    if m.clase == .Tela { c = cuesta_tela(m, q, mira) }
+    if m.clase == .Carton { c = cuesta_carton(m, q, mira) }
+    if m.clase == .Ceramica { c = cuesta_ceramica(m, q) }
+    return cuesta_de(c.v * m.relieve, c.g.mul(m.relieve))
+}

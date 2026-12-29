@@ -1,0 +1,189 @@
+namespace espacio
+
+const BLOQUE: u64 = 64
+
+@derive(Copy)
+struct Camino { espera: f64, nivel: f64, aire: f64, bandas: Bandas, izq: Oido, der: Oido }
+
+/// Busca la emisión cuyo frente de onda llega al punto o en el instante t.
+fn viaje(e: Escena, f: Fuente, o: motor.V3, t: f64) -> (f64, motor.V3) {
+    let d = lugar(f.posicion, f.recorrido, t).sub(o).len()
+    if f.recorrido.len() > 1 {
+        let a = 0.0
+        let b = d * 8.0
+        for k in 0..40u64 {
+            let m = (a + b) * 0.5
+            let p = lugar(f.posicion, f.recorrido, t - m / (1000.0 * e.velocidad))
+            if p.sub(o).len() > m { a = m } else { b = m }
+        }
+        d = (a + b) * 0.5
+    }
+    let fuente = lugar(f.posicion, f.recorrido, t - d / (1000.0 * e.velocidad))
+    (d, fuente)
+}
+
+fn calcular(r: Ruta, mundo: Mundo, e: Escena, f: Fuente, i: u64) -> Camino {
+    if f.contacto is .Some(m) {
+        let centro = Oido { espera: 0.0, nivel: 0.7071067811865476, agudo: 1.0 }
+        return Camino { bandas: paso(m), izq: centro, der: centro, espera: 0.0, nivel: 1.0, aire: 1.0 }
+    }
+    let t = i.to_f64() / sonido.HZ
+    let o = lugar(e.oyente.posicion, e.oyente.recorrido, t)
+    for k in 0..r.n { o = reflejar(o, mundo.planos[r.planos[k]]) }
+    let (d, fuente) = viaje(e, f, o, t)
+    let delta = fuente.sub(o)
+    let bandas = Bandas {}
+    let nivel = 1.0
+    if r.n == 0 {
+        bandas = pared(e, mundo, o, delta)
+    } else {
+        let (direccion, color, fuerza) = rebote(e, mundo, r, fuente, o)
+        delta = direccion
+        bandas = color
+        nivel = fuerza
+    }
+    let ejes = postura(e.oyente, t)
+    Camino {
+        bandas, izq: oido(e, ejes, delta, -1.0), der: oido(e, ejes, delta, 1.0)
+        espera: d * sonido.HZ / (1000.0 * e.velocidad)
+        nivel: nivel * 1000.0 / std.num.max(d, e.radio)
+        aire: std.f64.exp(-e.perdida_aire * d * 0.001)
+    }
+}
+
+@inline
+fn mono(p: sonido.Pista, k: u64) -> f64 {
+    if k >= p.largo() { return 0.0 }
+    if p.der.len() == 0 { p.izq[k] } else { 0.5 * (p.izq[k] + p.der[k]) }
+}
+
+@inline
+fn mezcla(a: f64, b: f64, u: f64) -> f64 { a + u * (b - a) }
+
+const FASES: u64 = 2048
+
+/// Seno cardinal con ventana de Blackman, normalizado para conservar la continua.
+fn nucleos() -> Vec<f64> {
+    let tabla: Vec<f64> = []
+    for fase in 0..FASES {
+        let total = 0.0
+        for j in 0..16u64 {
+            let x = std.f64.PI * (j.to_f64() - 7.0 - fase.to_f64() / FASES.to_f64())
+            let sinc = if x == 0.0 { 1.0 } else { std.f64.sin(x) / x }
+            let peso = sinc * (0.42 + 0.5 * std.f64.cos(x / 8.0) + 0.08 * std.f64.cos(x / 4.0))
+            tabla.push(peso)
+            total += peso
+        }
+        for j in 0..16u64 { tabla[fase * 16 + j] /= total }
+    }
+    tabla
+}
+
+@derive(Copy)
+struct Lectura { inicio: i64, fila: u64 }
+
+@inline
+fn indice(espera: f64) -> Lectura {
+    let t = -espera
+    let k = std.f64.floor(t)
+    let fase = ((t - k) * FASES.to_f64() + 0.5).to_u64()
+    if fase == FASES { return Lectura { inicio: k.to_i64() - 6, fila: 0 } }
+    Lectura { inicio: k.to_i64() - 7, fila: fase * 16 }
+}
+
+@inline
+fn leer(p: sonido.Pista, tabla: Vec<f64>, i: u64, l: Lectura) -> f64 {
+    let k = i.to_i64() + l.inicio
+    if k + 15 < 0 || k >= p.largo().to_i64() { return 0.0 }
+    let suma = 0.0
+    for j in 0..16u64 {
+        let pos = k + j.to_i64()
+        if pos >= 0 { suma += mono(p, pos.to_u64()) * tabla[l.fila + j] }
+    }
+    suma
+}
+
+@derive(Copy)
+struct Filtro { bajo: f64 = 0.0, sombra: f64 = 0.0, grave: f64 = 0.0, medio: f64 = 0.0 }
+
+fn Filtro.pasar(mut estado: Filtro, x: f64, a: Camino, b: Camino, antes: Oido, luego: Oido, u: f64) -> f64 {
+    estado.bajo += 0.4 * (x - estado.bajo)
+    let y = mezcla(estado.bajo, x, mezcla(a.aire, b.aire, u))
+    estado.grave += 0.04 * (y - estado.grave)
+    estado.medio += 0.28 * (y - estado.medio)
+    let paso = estado.grave * mezcla(a.bandas.g, b.bandas.g, u)
+    paso += (estado.medio - estado.grave) * mezcla(a.bandas.m, b.bandas.m, u)
+    paso += (y - estado.medio) * mezcla(a.bandas.a, b.bandas.a, u)
+    estado.sombra += 0.16 * (paso - estado.sombra)
+    let z = mezcla(estado.sombra, paso, mezcla(antes.agudo, luego.agudo, u))
+    z * mezcla(a.nivel, b.nivel, u) * mezcla(antes.nivel, luego.nivel, u)
+}
+
+fn via_aire(e: Escena, f: Fuente) -> bool {
+    f.contacto.is_none() && (e.modo == Modo.Cine || (e.aire && f.aire))
+}
+
+/// La duración incluye el viaje del sonido y el silencio que se quiera dejar al final.
+pub fn oir(e: Escena, segundos: f64) -> sonido.Pista fails { Falla } {
+    revisar(e, segundos)?
+    let mundo = preparar(e)?
+    let p = sonido.Pista.de(segundos)
+    let hay = false
+    for f in e.fuentes {
+        if via_aire(e, f) {
+            caminos(e, mundo, f, Ruta {}, mut p)
+            hay = true
+        }
+    }
+    if hay { cola(e, mundo, mut p) }
+    // Lo que vibra por contacto no pasa por la sala.
+    for f in e.fuentes {
+        if f.contacto is .Some(_) { sumar_camino(e, mundo, f, Ruta {}, mut p) }
+    }
+    p
+}
+
+/// Cada camino suma directamente al destino. Solo persisten dos filtros.
+fn sumar_camino(e: Escena, mundo: Mundo, f: Fuente, r: Ruta, mut p: sonido.Pista) {
+    let a = calcular(r, mundo, e, f, 0)
+    let fijo = f.recorrido.len() == 0 && e.oyente.recorrido.len() == 0 && e.oyente.giros.len() == 0
+    let inicio = 0u64
+    let izq = Filtro {}
+    let der = Filtro {}
+    let paso = if r.n == 0 { BLOQUE } else { 256u64 }
+    while inicio < p.largo() {
+        let fin = std.num.min(inicio + paso, p.largo())
+        let b = if fijo { a } else { calcular(r, mundo, e, f, fin) }
+        if a.nivel > 0.0 || b.nivel > 0.0 {
+            let desde = a
+            let hasta = b
+            if a.nivel == 0.0 { desde = b; desde.nivel = 0.0 }
+            if b.nivel == 0.0 { hasta = a; hasta.nivel = 0.0 }
+            let li = desde.espera + desde.izq.espera
+            let lf = hasta.espera + hasta.izq.espera
+            let di = desde.espera + desde.der.espera
+            let df = hasta.espera + hasta.der.espera
+            let l = indice(li)
+            let d = indice(di)
+            let comun = li == di && lf == df
+            for i in inicio..fin {
+                let u = (i - inicio).to_f64() / (fin - inicio).to_f64()
+                if li != lf { l = indice(mezcla(li, lf, u)) }
+                let x = leer(f.pista, mundo.tabla, i, l)
+                let y = x
+                if !comun {
+                    if di != df { d = indice(mezcla(di, df, u)) }
+                    y = leer(f.pista, mundo.tabla, i, d)
+                }
+                p.izq[i] += izq.pasar(x, desde, hasta, desde.izq, hasta.izq, u)
+                p.der[i] += der.pasar(y, desde, hasta, desde.der, hasta.der, u)
+            }
+        } else {
+            if fijo { return }
+            izq = Filtro {}
+            der = Filtro {}
+        }
+        inicio = fin
+        a = b
+    }
+}

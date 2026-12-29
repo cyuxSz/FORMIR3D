@@ -23,7 +23,7 @@ La base construye, mide y guarda piezas. Lo demás se instala aparte: lo que no 
 
 ## Hacer un paquete
 
-`./construir.sh paquetes` arma el de `pantalla` después de `orden` y `pantalla`. Para otro módulo se escribe su ficha, como
+`./construir.sh paquetes` arma los de `pantalla` y `fisica` que ya estén compilados. Para otro módulo se escribe su ficha, como
 [pantalla/modulo.json](../pantalla/modulo.json), y se llama a `empacar.py`:
 
 ```sh

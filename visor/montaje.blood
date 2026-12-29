@@ -1,0 +1,106 @@
+/// El corto y los proyectos que comparten sus planos. Las imágenes se leen al filmar.
+namespace visor.edicion
+
+@derive(Eq)
+pub struct Fuente { pub archivo: str, pub p: proyecto.Proyecto }
+
+@derive(Eq)
+pub struct Montaje {
+    pub c: corto.Corto = corto.Corto {}
+    pub fuentes: Vec<Fuente> = []
+}
+
+pub fn base(ruta: str) -> str {
+    let fin: u64 = 0
+    for i in 0..ruta.len { if ruta.byte(i) == 47u8 || ruta.byte(i) == 92u8 { fin = i + 1 } }
+    ruta[0..fin].clone()
+}
+
+pub fn Montaje.buscar(m: Montaje, archivo: str) -> Option<u64> {
+    for i in 0..m.fuentes.len() { if m.fuentes[i].archivo == archivo { return .Some(i) } }
+    .None
+}
+
+/// Hasta guardar se comprueban también los directorios. No seguir enlaces de un corto ajeno.
+priv fn comprobar(dir: str, archivo: str) needs { std.sys.Fs } fails { std.sys.IoError, corto.Falla } {
+    for i in 0..archivo.len {
+        if archivo.byte(i) == 47u8 {
+            let sub = archivo[0..i].clone()
+            if !(std.sys.Fs.stat("$dir$sub")?.kind is .Dir) { fail corto.Falla { por: "«$sub» debe ser una carpeta sin enlaces" } }
+        }
+    }
+    let s = std.sys.Fs.stat("$dir$archivo")?
+    if !(s.kind is .File) || s.len > 16777216 { fail corto.Falla { por: "«$archivo» debe ser un archivo de hasta 16 MiB" } }
+}
+
+pub fn abrir_corto(ruta: str) -> Abierto needs { std.sys.Fs } fails { std.sys.IoError, corto.Falla, proyecto.Falla, escena.Falla } {
+    if std.sys.Fs.stat(ruta)?.len > corto.TOPE { fail corto.Falla { por: "el corto es demasiado grande" } }
+    let datos = std.sys.Fs.read(ruta)?
+    let c = corto.leer(datos)?
+    let dir = base(ruta)
+    let m = Montaje {}
+    let originales: Vec<Vec<u8>> = [move datos]
+    for plano in c.planos {
+        for a in plano.capas {
+            if a.tipo != "toma" || !m.buscar(a.archivo).is_none() { continue }
+            comprobar(dir, a.archivo)?
+            let bytes = std.sys.Fs.read("$dir${a.archivo}")?
+            let p = proyecto.historia.leer(bytes)?
+            let _ = escena.fichas(p)?
+            m.fuentes.push(Fuente { archivo: a.archivo.clone(), p: move p })
+            originales.push(move bytes)
+        }
+    }
+    m.c = move c
+    Abierto { ruta: ruta.clone(), video: true, libre: m.c.siguiente, disco: m.clone(), montaje: move m, originales: move originales }
+}
+
+pub fn Abierto.cambiar_plano(mut d: Abierto, move c: corto.Corto) {
+    if c == d.montaje.c { return }
+    d.anotar()
+    d.libre = std.num.max(d.libre, c.siguiente)
+    d.montaje.c = move c
+    d.cambiado = d.montaje != d.disco
+}
+
+pub fn Abierto.siguiente_plano(d: Abierto) -> u64 { d.libre }
+
+pub fn Abierto.cambiar_toma(mut d: Abierto, i: u64, move p: proyecto.Proyecto) {
+    if p == d.montaje.fuentes[i].p { return }
+    d.anotar()
+    d.montaje.fuentes[i].p = move p
+    d.cambiado = d.montaje != d.disco
+}
+
+/// Cada archivo confirma su propia versión. Si falla el siguiente, se puede reintentar.
+pub fn Abierto.guardar_corto(mut d: Abierto, ahora: i64) needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, corto.Falla, proyecto.Falla } {
+    let dir = base(d.ruta)
+    let cambio = d.montaje.c != d.disco.c
+    if cambio {
+        let _ = corto.de_texto(d.montaje.c.a_texto())?
+        if std.sys.Fs.read(d.ruta)? != d.originales[0] { fail corto.Falla { por: "otra ventana cambió el corto" } }
+    }
+    for i in 0..d.montaje.fuentes.len() {
+        let f = d.montaje.fuentes[i]
+        if f == d.disco.fuentes[i] { continue }
+        comprobar(dir, f.archivo)?
+        if std.sys.Fs.read("$dir${f.archivo}")? != d.originales[i + 1] { fail corto.Falla { por: "cambió ${f.archivo} en disco" } }
+    }
+    for i in 0..d.montaje.fuentes.len() {
+        let f = d.montaje.fuentes[i]
+        if f == d.disco.fuentes[i] { continue }
+        if !proyecto.historia.editar("$dir${f.archivo}", f.p, .Some(d.originales[i + 1].clone()), ahora)? {
+            fail corto.Falla { por: "cambió ${f.archivo} en disco" }
+        }
+        d.originales[i + 1] = std.bytes.of_str(f.p.a_texto())
+        d.disco.fuentes[i] = f.clone()
+    }
+    if cambio {
+        if !corto.guardar(d.ruta, d.montaje.c, .Some(d.originales[0].clone()), "Edición de planos", ahora)? {
+            fail corto.Falla { por: "otra ventana cambió el corto" }
+        }
+        d.originales[0] = std.bytes.of_str(d.montaje.c.a_texto())
+        d.disco.c = d.montaje.c.clone()
+    }
+    d.cambiado = false
+}

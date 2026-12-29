@@ -1,0 +1,165 @@
+/// Lo que un buen oído señalaría de una mezcla, con su momento y su sonido. No decide: avisa, y cada aviso se puede apagar.
+namespace sonido
+
+/// A qué volumen promedio y con qué pico se entrega. Redes baja lo que pasa de -14 LUFS; -23 es la norma europea de emisión.
+@derive(Copy)
+pub struct Perfil { pub meta: f64, pub pico: f64 }
+
+pub fn perfil_de(nombre: str) -> Option<Perfil> {
+    match nombre {
+        "redes" => .Some(Perfil { meta: -14.0, pico: -1.5 }),
+        "juego" => .Some(Perfil { meta: -18.0, pico: -1.5 }),
+        "cine" => .Some(Perfil { meta: -23.0, pico: -2.0 }),
+        _ => .None,
+    }
+}
+
+/// Lo que suena cada décima de segundo en graves, medios y agudos.
+@derive(Copy)
+struct Tramo { bajo: f64 = 0.0, medio: f64 = 0.0, alto: f64 = 0.0 }
+
+fn Tramo.todo(t: Tramo) -> f64 { t.bajo + t.medio + t.alto }
+
+const TRAMO: u64 = 4800
+/// -100 dB: nada.
+const NADA: f64 = 0.00000048
+
+struct Oido { id: u64, pista: str, de: u64, v: Vec<Tramo> }
+
+/// Reparte una onda en tres bandas mientras se suma.
+struct Reparte { a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0 }
+
+fn Reparte.va(mut r: Reparte, x: f64, mut t: Tramo) {
+    r.a += 0.0322 * (x - r.a)
+    r.b += 0.2303 * (x - r.b)
+    let medio = r.b - r.a
+    // Dos veces: con una sola, un grave fuerte se cuela y parece agudo.
+    r.c += 0.2303 * (x - r.b - r.c)
+    let alto = x - r.b - r.c
+    t.bajo += r.a * r.a
+    t.medio += medio * medio
+    t.alto += alto * alto
+}
+
+priv fn seg(tramo: u64) -> str { std.text.fmt_f64_fixed(tramo.to_f64() / 10.0, 1) }
+
+priv fn Oido.en(o: Oido, k: u64) -> Tramo { if k >= o.de && k - o.de < o.v.len() { o.v[k - o.de] } else { Tramo {} } }
+
+/// Los avisos empiezan con su nombre: tapado, voz, junto, hueco, corrido, descanso, clic.
+fn revisar(todo: audio.Buffer, oidos: Vec<Oido>, vacio: Vec<Vacio>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = (todo.frames() + TRAMO - 1) / TRAMO
+    let suma: Vec<Tramo> = Vec.filled(n, Tramo {})
+    for o in oidos { for i in 0..o.v.len() { if o.de + i < n { let t = o.v[i]; suma[o.de + i].bajo += t.bajo; suma[o.de + i].medio += t.medio; suma[o.de + i].alto += t.alto } } }
+    tapados(oidos, suma, mut out)
+    juntos(oidos, n, mut out)
+    // Un silencio entre sonidos, donde sí hay aire, casi siempre es un ambiente que faltó.
+    let primero = n
+    let ultimo: u64 = 0
+    for k in 0..n { if suma[k].todo() > NADA { if primero == n { primero = k }; ultimo = k } }
+    let desde = primero
+    let k = primero
+    while k <= ultimo && k < n {
+        let sin_aire = aire(vacio, k * TRAMO + TRAMO / 2) == 0.0
+        if suma[k].todo() > NADA || sin_aire {
+            if k > desde && k - desde >= 10 { out.push("hueco: de ${seg(desde)} a ${seg(k)} s no hay ni ambiente") }
+            desde = k + 1
+        }
+        k += 1
+    }
+    descanso(suma, mut out)
+    // En una sola bocina, lo que va al revés en cada lado se borra.
+    let malo: Option<u64> = .None
+    let b: u64 = 0
+    while (b + 1) * 48000 <= todo.frames() {
+        let ii = 0.0
+        let dd = 0.0
+        let id = 0.0
+        for i in b * 48000..(b + 1) * 48000 { let x = todo.samples[i * 2].to_f64(); let y = todo.samples[i * 2 + 1].to_f64(); ii += x * x; dd += y * y; id += x * y }
+        if malo is .None { if ii + dd > 3.0 && id < -0.2 * std.f64.sqrt(ii * dd) { malo = .Some(b) } }
+        b += 1
+    }
+    if malo is .Some(s) { out.push("corrido: en el segundo $s los dos lados se cancelan; en un teléfono se perdería") }
+    let clics = audio.analyze_qa(todo, -23.0, 100.0, -1.0).click_count
+    if clics > 0 { out.push("clic: hay $clics saltos bruscos en la onda") }
+    out
+}
+
+/// Un efecto se reconoce en su primer medio segundo. Está tapado si los demás lo pasan por 10 dB en cada banda donde tiene algo.
+priv fn tapados(oidos: Vec<Oido>, suma: Vec<Tramo>, mut out: Vec<str>) {
+    let van: u64 = 0
+    for o in oidos {
+        if o.v.len() == 0 || (o.pista != "efectos" && o.pista != "voz") { continue }
+        if o.pista == "voz" {
+            let suena: u64 = 0
+            let pierde: u64 = 0
+            for i in 0..o.v.len() {
+                let k = o.de + i
+                if k >= suma.len() || o.v[i].todo() < 0.005 { continue }
+                suena += 1
+                // Lo que se entiende de la voz está en los medios.
+                if suma[k].medio - o.v[i].medio > o.v[i].medio { pierde += 1 }
+            }
+            if suena > 0 && pierde * 10 > suena * 3 { out.push("voz: #${o.id} se pierde bajo los demás en ${pierde * 100 / suena} % de lo que dice") }
+            continue
+        }
+        let i0: u64 = 0
+        while i0 < o.v.len() && o.v[i0].todo() <= NADA { i0 += 1 }
+        let yo = Tramo {}
+        let ellos = Tramo {}
+        for i in i0..std.num.min(i0 + 5, o.v.len()) {
+            let k = o.de + i
+            if k >= suma.len() { break }
+            let t = o.v[i]
+            yo.bajo += t.bajo; yo.medio += t.medio; yo.alto += t.alto
+            ellos.bajo += suma[k].bajo - t.bajo; ellos.medio += suma[k].medio - t.medio; ellos.alto += suma[k].alto - t.alto
+        }
+        let tengo = yo.todo()
+        if !(tengo > NADA) { continue }
+        let tapa = true
+        for (mio, suyo) in [(yo.bajo, ellos.bajo), (yo.medio, ellos.medio), (yo.alto, ellos.alto)] { if mio > tengo * 0.1 && suyo < mio * 10.0 { tapa = false } }
+        if !tapa { continue }
+        van += 1
+        if van > 5 { continue }
+        let quien: u64 = 0
+        let mas = 0.0
+        for q in oidos {
+            if q.id == o.id { continue }
+            let e = 0.0
+            for k in o.de + i0..o.de + i0 + 5 { e += q.en(k).todo() }
+            if e > mas { mas = e; quien = q.id }
+        }
+        out.push("tapado: #${o.id} no se distingue a los ${seg(o.de + i0)} s; lo tapa #$quien")
+    }
+    if van > 5 { out.push("tapado: y ${van - 5} más") }
+}
+
+/// Más de cinco efectos fuertes a la vez, medio segundo o más: ninguno se entiende.
+priv fn juntos(oidos: Vec<Oido>, n: u64, mut out: Vec<str>) {
+    let corre: u64 = 0
+    let peor: u64 = 0
+    let donde: u64 = 0
+    for k in 0..n {
+        let mayor = 0.0
+        for o in oidos { if o.pista == "efectos" { mayor = std.num.max(mayor, o.en(k).todo()) } }
+        let cuantos: u64 = 0
+        // Doce decibeles bajo el más fuerte, y que no sea casi silencio.
+        for o in oidos { if o.pista == "efectos" { let e = o.en(k).todo(); if e > 0.05 && e * 16.0 >= mayor { cuantos += 1 } } }
+        corre = if cuantos > 5 { corre + 1 } else { 0u64 }
+        if corre >= 5 && cuantos > peor { peor = cuantos; donde = k }
+    }
+    if peor > 0 { out.push("junto: $peor efectos compiten a los ${seg(donde)} s; quita o baja algunos") }
+}
+
+/// Lo fuerte solo se siente fuerte si antes hubo calma.
+priv fn descanso(suma: Vec<Tramo>, mut out: Vec<str>) {
+    if suma.len() < 200 { return }
+    let v: Vec<f64> = []
+    for t in suma { v.push(t.todo()) }
+    v.sort_by(|x: f64, y: f64| -> Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    let fuerte = v[v.len() * 9 / 10]
+    if !(fuerte > NADA) { return }
+    let corre: u64 = 0
+    for t in suma { corre = if t.todo() * 16.0 < fuerte { corre + 1 } else { 0u64 }; if corre >= 10 { return } }
+    out.push("descanso: nunca baja un segundo completo; deja una pausa antes de lo importante")
+}

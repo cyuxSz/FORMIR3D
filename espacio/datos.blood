@@ -1,0 +1,115 @@
+namespace espacio
+
+@derive(Eq, Show)
+pub struct Falla { pub por: str }
+
+/// Segundos y milímetros. Se mantiene la primera y la última posición fuera del recorrido.
+@derive(Copy)
+pub struct Punto { pub en: f64, pub posicion: motor.V3 }
+
+pub struct Oyente {
+    pub posicion: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub mira: motor.V3 = motor.V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub giros: Vec<Giro> = []
+    pub arriba: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub recorrido: Vec<Punto> = []
+}
+
+/// Un emisor puntual. Para mono basta el canal izquierdo y el derecho vacío.
+pub struct Fuente {
+    /// Si hay vacío en este trayecto, poner aire en falso.
+    pub aire: bool = true
+    /// Vibración transmitida por el material hasta el oyente.
+    pub contacto: Option<Material> = .None
+    pub pista: sonido.Pista
+    pub posicion: motor.V3
+    pub recorrido: Vec<Punto> = []
+}
+
+@derive(Copy, Eq)
+pub enum Modo { Real, Cine }
+
+pub struct Escena {
+    pub modo: Modo = Modo.Real
+    pub aire: bool = true
+    pub oyente: Oyente = Oyente {}
+    pub fuentes: Vec<Fuente> = []
+    pub salida: Salida = Salida.Bocinas
+    pub caras: Vec<Triangulo> = []
+    pub vueltas: u64 = 1
+    pub rayos: u64 = 64
+    pub disco: f64 = 180.0
+    pub radio: f64 = 250.0
+    pub velocidad: f64 = 343.0
+    pub perdida_aire: f64 = 0.012
+}
+
+fn rango(x: f64, a: f64, b: f64, nombre: str) fails { Falla } {
+    if !std.f64.is_finite(x) || x < a || x > b { fail Falla { por: "$nombre debe ser finito entre $a y $b" } }
+}
+
+fn revisar_punto(p: motor.V3) fails { Falla } {
+    rango(p.x, -10000000.0, 10000000.0, "x")?
+    rango(p.y, -10000000.0, 10000000.0, "y")?
+    rango(p.z, -10000000.0, 10000000.0, "z")?
+}
+
+priv fn revisar_ruta(r: Vec<Punto>, velocidad: f64) fails { Falla } {
+    if r.len() > 4096 { fail Falla { por: "Máximo 4096 puntos por recorrido" } }
+    for i in 0..r.len() {
+        rango(r[i].en, 0.0, 86400.0, "segundo")?
+        revisar_punto(r[i].posicion)?
+        if i > 0 {
+            let dt = r[i].en - r[i - 1].en
+            if dt < 0.0001 { fail Falla { por: "Los tiempos deben crecer al menos 0.0001 s" } }
+            if r[i].posicion.sub(r[i - 1].posicion).len() > 500.0 * velocidad * dt {
+                fail Falla { por: "El recorrido supera la mitad de la velocidad del sonido" }
+            }
+        }
+    }
+}
+
+fn revisar(e: Escena, segundos: f64) fails { Falla } {
+    rango(segundos, 0.000021, 600.0, "duración")?
+    rango(e.radio, 1.0, 100000.0, "radio mínimo en mm")?
+    rango(e.velocidad, 1.0, 10000.0, "velocidad en m/s")?
+    rango(e.perdida_aire, 0.0, 10.0, "pérdida por metro")?
+    revisar_punto(e.oyente.posicion)?
+    revisar_punto(e.oyente.mira)?
+    revisar_punto(e.oyente.arriba)?
+    if e.oyente.mira.unit().cross(e.oyente.arriba.unit()).len() < 0.0001 { fail Falla { por: "Mira y arriba deben definir dos direcciones distintas y no paralelas" } }
+    revisar_giros(e.oyente.giros)?
+    revisar_ruta(e.oyente.recorrido, e.velocidad)?
+    if e.fuentes.len() > 256 { fail Falla { por: "Máximo 256 fuentes" } }
+    for f in e.fuentes {
+        if f.contacto is .Some(m) { revisar_material(m)? }
+        revisar_punto(f.posicion)?
+        revisar_ruta(f.recorrido, e.velocidad)?
+        let n = f.pista.largo()
+        if n == 0 || n > 28800000 || (f.pista.der.len() != 0 && f.pista.der.len() != n) { fail Falla { por: "Pista de 1 a 28800000 muestras, mono o con canales iguales de largo" } }
+        for x in f.pista.izq { rango(x, -10000.0, 10000.0, "muestra izquierda")? }
+        for x in f.pista.der { rango(x, -10000.0, 10000.0, "muestra derecha")? }
+    }
+}
+
+/// Tangente compartida entre dos tramos de Hermite. Conserva la velocidad en línea recta.
+priv fn tangente(r: Vec<Punto>, i: u64) -> motor.V3 {
+    let a = r[if i == 0 { i } else { i - 1 }]
+    let b = r[std.num.min(i + 1, r.len() - 1)]
+    b.posicion.sub(a.posicion).mul(1.0 / (b.en - a.en))
+}
+
+fn lugar(p: motor.V3, r: Vec<Punto>, t: f64) -> motor.V3 {
+    if r.len() == 0 { return p }
+    if t <= r[0].en { return r[0].posicion }
+    let i = 0u64
+    let j = r.len() - 1
+    if t >= r[j].en { return r[j].posicion }
+    while j > i + 1 {
+        let k = (i + j) / 2
+        if t < r[k].en { j = k } else { i = k }
+    }
+    let dt = r[j].en - r[i].en
+    let u = (t - r[i].en) / dt
+    r[i].posicion.add(r[j].posicion.sub(r[i].posicion).mul(sonido.suave(u))).add(tangente(r, i).mul(dt * u * (1.0 - u) * (1.0 - u))).sub(tangente(r, j).mul(dt * u * u * (1.0 - u)))
+}
