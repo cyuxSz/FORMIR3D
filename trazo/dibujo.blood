@@ -48,6 +48,7 @@ priv fn Seat.point(k: Seat, p: F3) -> F3 { let d = k.turn(p); f3(d.x + k.o.x, d.
 /// La malla lista para dibujar: triángulos, luces y las aristas que se marcan.
 /// Se guarda una vez aunque se repita; `center`, `half`, `radius` y la sombra son de todas las copias juntas.
 pub struct Solid {
+    pub colores: Vec<u32> = []
     pub pts: Vec<F3> = []
     pub normals: Vec<F3> = []
     pub corners: Vec<Corner> = []
@@ -63,11 +64,23 @@ pub struct Solid {
     pub half: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
     /// Cara completa a la que pertenece cada triángulo; vacía si no se puede elegir.
     pub skin: Vec<u32> = []
+    /// De qué está hecho cada triángulo, como lo da `paint`; vacía si todo lleva el color de la vista.
+    pub paint: Vec<u32> = []
     /// Caras resaltadas. Si una se repite, manda la primera.
     pub marks: [Mark; 3] = [Mark {}, Mark {}, Mark {}]
     pub cut: Cut = Cut {}
     pub places: Vec<Place> = [Place {}]
 }
+
+/// Un color con su acabado en un número: abajo el color, luego metal y brillo en ocho pasos cada uno, si alumbra, y un bit que dice
+/// que sí hay color.
+pub fn paint(color: u32, metal: f64, gloss: f64, glows: bool) -> u32 {
+    let step = 7.0
+    0x80000000u32 | (if glows { 0x40000000u32 } else { 0u32 }) | (std.f64.floor(std.f64.clamp(gloss, 0.0, 1.0) * step + 0.5).to_u32() << 27u32) | (std.f64.floor(std.f64.clamp(metal, 0.0, 1.0) * step + 0.5).to_u32() << 24u32) | (color & 0xffffffu32)
+}
+
+/// Si cada triángulo lleva su color. La tarjeta los recibe detrás de `skin`.
+pub fn Solid.painted(s: Solid) -> bool { s.paint.len() > 0 && s.paint.len() == s.skin.len() && s.paint.len() == s.corners.len() / 3 }
 
 /// Una cara de `skin` teñida en una de las copias: con qué color y qué tanto, de 0 a 1.
 @derive(Copy, Eq)
@@ -78,7 +91,13 @@ pub fn Solid.triangle(s: Solid, i: u64) -> (F3, F3, F3) {
 }
 
 /// La luz de las esquinas del triángulo `i` de una copia, teñida si su cara está resaltada.
-priv fn Solid.tint(s: Solid, copy: u64, i: u64, l: [F3; 3]) -> [F3; 3] {
+priv fn Solid.tint(s: Solid, copy: u64, i: u64, plain: [F3; 3], seat: Seat, look: trazo.tema.Look, painted: bool) -> [F3; 3] {
+    let l = plain
+    // Con color propio o con luces de la toma, la luz ya no depende solo de hacia dónde mira la cara.
+    // Un terreno ya trae un color por punto y lo conserva.
+    if painted || (look.lamps[0].kind > 0.0 && s.colores.len() == 0) {
+        for k in 0..3u64 { let c = s.corners[i * 3 + k]; l[k] = lit(seat.turn(s.normals[c.n.to_u64()]), seat.point(s.pts[c.p.to_u64()]), if painted { s.paint[i] } else { 0u32 }, look) }
+    }
     if s.skin.len() == 0 { return l }
     let own = s.skin[i]
     for m in s.marks {
@@ -175,6 +194,21 @@ pub fn Solid.of(m: motor.Mesh) -> Solid {
     s.half = narrow(hi.sub(lo).mul(0.5))
     s.radius = if r > 0.0 { r.to_f32() } else { 1.0 }
     s.shade = cast(s)
+    s
+}
+
+/// Una hoja con luz suave y un color por punto, como un terreno. El suelo queda a `hondo` de lo más bajo.
+pub fn Solid.hoja(move pts: Vec<F3>, move normals: Vec<F3>, move colores: Vec<u32>, indices: Vec<u64>, hondo: f64) -> Solid {
+    let s = Solid { pts: move pts, normals: move normals, colores: move colores }
+    let lo = s.pts[0]
+    let hi = lo
+    for p in s.pts {
+        lo = f3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = f3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    }
+    for i in indices { s.corners.push(Corner { p: i.to_u32(), n: i.to_u32() }) }
+    s.flat_from = s.normals.len()
+    s.stage(motor.v3(lo.x.to_f64(), lo.y.to_f64(), lo.z.to_f64()), motor.v3(hi.x.to_f64(), hi.y.to_f64(), hi.z.to_f64()), lo.z.to_f64() - hondo)
     s
 }
 
@@ -569,8 +603,53 @@ const EMPTY: u64 = 0xffffffffu64
 /// Estos bits van apagados mientras un píxel muestra una cara por dentro.
 const INSIDE: u64 = 0xff000000u64
 
-/// Color de una cara, de 0 a 255 por canal, según hacia dónde mira. Las luces no se mueven con la cámara.
-priv fn lit(n: F3, look: trazo.tema.Look) -> F3 {
+/// Cuánto llega de una luz a una cara en `p` que mira hacia `n`.
+priv fn reach(m: trazo.tema.Lamp, n: F3, p: F3) -> f32 {
+    let at = f3(m.at[0], m.at[1], m.at[2])
+    if m.kind < 1.5 { return std.f32.max(n.dot(at), 0.0) }
+    let d = f3(at.x - p.x, at.y - p.y, at.z - p.z)
+    let far = std.f32.max(std.f32.sqrt(d.dot(d)), 1.0)
+    let to = f3(d.x / far, d.y / far, d.z / far)
+    if 0.0 - to.dot(f3(m.aim[0], m.aim[1], m.aim[2])) < m.cone { return 0.0 }
+    // A 100 mm un punto alumbra como un sol de su fuerza.
+    std.f32.max(n.dot(to), 0.0) * 10000.0 / (far * far)
+}
+
+/// Color de una cara en `p`, de 0 a 255 por canal, según hacia dónde mira y de qué está hecha. Nada se mueve con la cámara.
+priv fn lit(n: F3, p: F3, stuff: u32, look: trazo.tema.Look) -> F3 {
+    let own = parts(if stuff >= 0x80000000u32 { stuff } else { look.body })
+    if (stuff & 0x40000000u32) != 0u32 { return f3(own[0], own[1], own[2]) }
+    if stuff < 0x80000000u32 && look.lamps[0].kind == 0.0 { return lit_plain(n, look) }
+    let metal = ((stuff >> 24u32) & 7u32).to_f32() / 7.0
+    let gloss = ((stuff >> 27u32) & 7u32).to_f32() / 7.0
+    let up = n.z * 0.5 + 0.5
+    let sun: f32 = 0.0
+    let light: [f32; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3u64 { light[k] = look.ground[k] + (look.sky[k] - look.ground[k]) * up }
+    if look.lamps[0].kind > 0.0 {
+        for k in 0..3u64 { light[k] = light[k] * 0.35 }
+        for m in look.lamps {
+            if m.kind == 0.0 { continue }
+            let l = reach(m, n, p)
+            for k in 0..3u64 { light[k] = light[k] + m.ink[k] * l }
+            sun = std.f32.max(sun, std.f32.min(l, 1.0))
+        }
+    } else {
+        sun = std.f32.max(n.dot(f3(trazo.tema.SUN_X, trazo.tema.SUN_Y, trazo.tema.SUN_Z)), 0.0)
+        let fill = std.f32.max(n.dot(f3(0.82, 0.52, 0.24)), 0.0)
+        for k in 0..3u64 { light[k] = light[k] + look.sun[k] * sun + look.fill[k] * fill }
+    }
+    let s2 = sun * sun
+    let s4 = s2 * s2
+    let shine = gloss * 0.5 * s4 * s4
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    // El brillo de un metal lleva su color; el de lo demás es blanco.
+    for k in 0..3u64 { out[k] = std.f32.clamp(own[k] * light[k] * (1.0 - 0.35 * metal) + (255.0 + (own[k] - 255.0) * metal) * shine + 14.0 * sun, 0.0, 255.0) }
+    f3(out[0], out[1], out[2])
+}
+
+/// Lo mismo sin color propio ni luces de la toma: depende solo de `n`, y se calcula una vez por normal.
+priv fn lit_plain(n: F3, look: trazo.tema.Look) -> F3 {
     let sun = std.f32.max(n.dot(f3(trazo.tema.SUN_X, trazo.tema.SUN_Y, trazo.tema.SUN_Z)), 0.0)
     // El relleno llega bajo y del lado contrario.
     let fill = std.f32.max(n.dot(f3(0.82, 0.52, 0.24)), 0.0)
@@ -641,7 +720,13 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
     o.over.clear()
     if slice.on { for k in seats { for p in s.pts { o.over.push(s.cut.over(k.point(p))) } } }
     o.light.clear()
-    for k in seats { for n in s.normals { o.light.push(lit(k.turn(n), look)) } }
+    for k in seats {
+        for i in 0..nn {
+            let luz = if i < s.colores.len() { trazo.tema.Look { body: s.colores[i], ..look } } else { look }
+            o.light.push(lit_plain(k.turn(s.normals[i]), luz))
+        }
+    }
+    let painted = s.painted()
     let rows = 8
     let bands = (h - 1) / rows + 1
     o.cuts.clear()
@@ -670,7 +755,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
             o.faces.add(shown, least(least(a.y, b.y), c.y), most(most(a.y, b.y), c.y), rows, h)
             if (a.ok || b.ok || c.ok) && !(a.ok && b.ok && c.ok) {
                 eye.cut([eye.see(seat.point(s.pts[c0.p.to_u64()])), eye.see(seat.point(s.pts[c1.p.to_u64()])), eye.see(seat.point(s.pts[c2.p.to_u64()]))],
-                    s.tint(copy, t / 3, [o.light[glow + c0.n.to_u64()], o.light[glow + c1.n.to_u64()], o.light[glow + c2.n.to_u64()]]), seat.alpha, mut o.cuts)
+                    s.tint(copy, t / 3, [o.light[glow + c0.n.to_u64()], o.light[glow + c1.n.to_u64()], o.light[glow + c2.n.to_u64()]], seat, look, painted), seat.alpha, mut o.cuts)
             }
             t += 3
         }
@@ -774,7 +859,7 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
                 let c1 = s.corners[i + 1]
                 let c2 = s.corners[i + 2]
                 let trim = Slice { on: slice.on && (over_by[base + c0.p.to_u64()] > 0.0 || over_by[base + c1.p.to_u64()] > 0.0 || over_by[base + c2.p.to_u64()] > 0.0), ..slice }
-                fill(spots[base + c0.p.to_u64()], spots[base + c1.p.to_u64()], spots[base + c2.p.to_u64()], s.tint(copy, i / 3, [light[glow + c0.n.to_u64()], light[glow + c1.n.to_u64()], light[glow + c2.n.to_u64()]]), alpha, trim, w, top, have, mut band, mut veil)
+                fill(spots[base + c0.p.to_u64()], spots[base + c1.p.to_u64()], spots[base + c2.p.to_u64()], s.tint(copy, i / 3, [light[glow + c0.n.to_u64()], light[glow + c1.n.to_u64()], light[glow + c2.n.to_u64()]], seats[copy], look, painted), alpha, trim, w, top, have, mut band, mut veil)
             }
             if slice.cap && round == 0 { slice.paint(look, scale, w, top, have, mut band) }
             // El suelo solo llena lo que la pieza dejó libre, así que siempre queda detrás.
@@ -1119,14 +1204,14 @@ priv fn Ground.paint(g: Ground, shade: Shade, look: trazo.tema.Look, w: u64, top
 }
 
 /// Lo que miden los datos de `Solid.sheet`.
-pub const SHEET: u64 = 116
+pub const SHEET: u64 = 164
 
 /// Cámara, luces y colores de un cuadro para la tarjeta gráfica, en el orden de `Sheet` en visor/gpu/vista.hlsl.
-pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, scale: f32) -> [f32; 116] {
+pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, scale: f32) -> [f32; 164] {
     let e = Eye.of(s, cam, w.to_f32(), h.to_f32())
     let from = e.from()
     let g = Ground.of(s, e, from, look, scale)
-    let out: [f32; 116] = [0.0f32; 116]
+    let out: [f32; 164] = [0.0f32; 164]
     let (gap, wide) = hatch(scale)
     let at: u64 = 0
     // Fuera de la esfera que rodea la pieza, el plano cercano no la toca.
@@ -1139,11 +1224,14 @@ pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, 
         [trazo.tema.SUN_X, trazo.tema.SUN_Y, trazo.tema.SUN_Z, inside], four(look.sun), four(look.fill), four(look.sky), four(look.ground),
         parts(look.body), parts(look.back), parts(look.line), parts(look.grid), parts(look.strong), parts(look.axis_x), parts(look.axis_y),
         stain(s.marks[0]), stain(s.marks[1]), stain(s.marks[2]), [face(s.marks[0]), face(s.marks[1]), face(s.marks[2]), 0.0f32],
-        [s.marks[0].copy.to_f32(), s.marks[1].copy.to_f32(), s.marks[2].copy.to_f32(), 0.0f32],
+        [s.marks[0].copy.to_f32(), s.marks[1].copy.to_f32(), s.marks[2].copy.to_f32(), if s.painted() { s.skin.len().to_f32() } else { 0.0f32 }],
         [s.cut.n.x, s.cut.n.y, s.cut.n.z, s.cut.at], [parts(look.cap)[0], parts(look.cap)[1], parts(look.cap)[2], gap.to_f32()], [parts(look.hatch)[0], parts(look.hatch)[1], parts(look.hatch)[2], wide.to_f32()],
     ] {
         for v in row { out[at] = v; at += 1 }
     }
+    for m in look.lamps { for v in [m.at[0], m.at[1], m.at[2], m.kind] { out[at] = v; at += 1 } }
+    for m in look.lamps { for v in [m.ink[0], m.ink[1], m.ink[2], 0.0f32] { out[at] = v; at += 1 } }
+    for m in look.lamps { for v in [m.aim[0], m.aim[1], m.aim[2], m.cone] { out[at] = v; at += 1 } }
     out
 }
 /// Si hay que dibujar la tapa: la cámara está en el lado que se quitó.

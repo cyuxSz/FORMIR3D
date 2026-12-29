@@ -76,7 +76,7 @@ case "$1" in
   estudio)
     letras; SALIDA="$(ruta "$AQUI")/salida/formir-estudio$(case "$BLOOD" in *.exe) echo .exe ;; esac)"; "$BLOOD" build --release estudio.main -o "$SALIDA"
     case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" "$(ruta "$AQUI")/visor/recursos/formir3d.ico" ;; esac ;;
-  puente) mkdir -p "$AQUI/salida"; "$BLOOD" build --release puente.main -o "$(ruta "$AQUI")/salida/formir-puente$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  puente) letras; mkdir -p "$AQUI/salida"; "$BLOOD" build --release puente.main -o "$(ruta "$AQUI")/salida/formir-puente$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   paquetes)
     # Empaca los módulos que ya se compilaron. Los deja junto a `formir`, listos para `formir modulos instalar`.
     cd "$AQUI"; EXE="$(case "$BLOOD" in *.exe) echo .exe ;; esac)"; PY="$(command -v python3 || command -v python)"
@@ -101,7 +101,8 @@ case "$1" in
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
     if [ -f "salida/formir-puente$EXE" ]; then
-      set -- "salida/formir-puente$EXE=formir-puente$EXE" puentes/godot/puente.json=puente.json
+      set -- "salida/formir-puente$EXE=formir-puente$EXE" puentes/godot/puente.json=puente.json \
+        visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
       for f in puentes/godot/complemento/*; do set -- "$@" "$f=complemento/$(basename "$f")"; done
       "$PY" modulos/empacar.py puentes/godot/modulo.json "$SISTEMA" salida/paquetes "$@"
     fi ;;

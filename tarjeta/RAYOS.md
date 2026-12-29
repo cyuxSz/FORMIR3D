@@ -89,6 +89,20 @@ Cada lámpara activa ocupa 64 bytes en la lista compartida. El límite de subida
 
 Con Pillow y el ejecutable construido en GitHub, ejecutar desde la raíz `python tarjeta/probar-cielo.py salida/formir-pantalla.exe`. Repetir con `FORMIR_RAYOS=mano` y `FORMIR_RAYOS=tarjeta` en Windows. La prueba exige envíos a la tarjeta en cada cuadro y compara los canales RGB con el procesador.
 
+## Humo
+
+El humo tiene su propio programa, `exponer_humo` (y `exponer_tarjeta_humo`): el amplio, sin parejas, con `gpu/humo.inc` y las partes `#ifdef HUMO` de
+`gpu/camino.inc`. Los programas de siempre no cambian. Se elige con el bit 16 de `sin_mezcla`, que solo se enciende con
+`FORMIR_HUMO_TARJETA=1` y una toma con `volumenes`. Cada volumen son dos lugares al final de `marcos`; los llena
+`pantalla/humo_tarjeta.blood` y los lee `medio_de`. Se suben otra vez en cada tanda, porque el dibujo corre aunque nada se mueva.
+
+`FORMIR_HUMO_RAZON=1` enciende el bit 9 de `n0`. En las sombras, cada intento quita su parte de la luz y nada choca; debajo de 0.1 una ruleta
+corta el camino sin cambiar la media. Lo que ve la cámara sigue chocando como antes.
+
+Se probó una rejilla de 32 por lado con el tope de cada bloque, para saltar los vacíos (commit 25dfa16). La imagen media era la misma, pero a
+1152x648 y 1024 muestras trazar tardó de 1.6 a 1.9 veces más en tres escenas. Se quitó.
+
+
 ## Experimentos de orden y trabajo
 
 Se leen al abrir. Todos apagados conservan el programa de partida, los 80 ms, el número de muestras y el orden de acumulación. Para alternar, abrir un proceso por caso. No se cambia el árbol a mano, el reparto de luces ni el generador aleatorio.

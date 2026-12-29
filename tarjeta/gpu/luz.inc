@@ -20,11 +20,11 @@ static struct {
         double saldo, media;
         uint64_t ultimo;
     } calor;
-    bool abierta; Paso paso, completo, rapida, amplio;
+    bool abierta; Paso paso, completo, rapida, amplio, humo;
     bool pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
     int modo_anterior;
     // Los interruptores de los materiales (FORMIR_MATERIA_*) llevan su propio programa: así los demás no crecen.
-    bool pide_rapida; Caja lista[LISTAS], suma; uint64_t por_envio;
+    bool pide_rapida, pide_humo; Caja lista[LISTAS], suma; uint64_t por_envio;
     // `directa`: las piezas van por separado, en el orden del sólido (FORMIR_PIEZAS). `sin_arbol`: el mundo entero en ese orden (FORMIR_DIRECTA).
     // En los dos casos no hay ramas arriba: si la unidad de rayos falla, `faltan_ramas` pide que las suban.
     bool pide_unidad, directa, conservar, sin_arbol, faltan_ramas;
@@ -142,6 +142,7 @@ void ft_luz_cerrar(void) {
     g_soltar_paso(&L.completo);
     g_soltar_paso(&L.rapida);
     g_soltar_paso(&L.amplio);
+    g_soltar_paso(&L.humo);
     g_cerrar();
     if (L.abierta) vuelta++; // Las poses de los platos anteriores ya no están arriba.
     memset(&reloj, 0, sizeof reloj);
@@ -526,7 +527,7 @@ uint32_t ft_luz_lamparas(const void *d, size_t n) { return n <= 2097152u && llen
 uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 
 // Las estrellas y la nebulosa no dependen de una pieza: las piden los ajustes de cada cuadro.
-static bool va_completo(void) { return L.pide_amplio || L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
+static bool va_completo(void) { return L.pide_humo || L.pide_amplio || L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
 #if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
 static Paso *paso_pareja(bool unidad) {
     unsigned tipo = L.pide_rapida ? 2 : va_completo() ? 1 : 0;
@@ -546,6 +547,15 @@ static Paso *paso_a_mano(void) {
 #if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
     if (L.pide_pareja) return paso_pareja(false);
 #endif
+    if (L.pide_humo) {
+#if !defined(_WIN32) || defined(HAY_exponer_humo)
+        if (!L.humo.paso && !paso_luz(&L.humo, "exponer", CODIGO(exponer_humo, RAYOS, AMPLIO, MATERIA, VOLUMEN, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[11]))) return NULL;
+        return &L.humo;
+#else
+        snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
+        return NULL;
+#endif
+    }
     if (L.pide_amplio) {
 #if !defined(_WIN32) || defined(HAY_exponer_amplio)
         if (!L.amplio.paso && !paso_luz(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
@@ -571,6 +581,14 @@ static Paso *con_unidad(void) {
 #if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
     if (L.pide_pareja) return paso_pareja(true);
 #endif
+    if (L.pide_humo) {
+#if defined(HAY_exponer_tarjeta_humo)
+        if (!R.humo.paso && !paso_luz(&R.humo, "exponer_tarjeta", CODIGO(exponer_tarjeta_humo))) return NULL;
+        return &R.humo;
+#else
+        return NULL;
+#endif
+    }
     if (L.pide_amplio) {
 #ifdef HAY_exponer_tarjeta_amplio
         if (!R.amplio.paso && !paso_luz(&R.amplio, "exponer_tarjeta", CODIGO(exponer_tarjeta_amplio))) return NULL;
@@ -651,14 +669,15 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-15 muestreo.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-15 muestreo, 16 humo.
     L.pide_rapida = (a[27] & 16u) != 0;
-    // El programa amplio no lleva parejas: ahí se saca una sola prueba.
-    if (L.pide_amplio) a[27] &= ~(192u << 8);
+    L.pide_humo = (a[27] & 1u << 16) != 0;
+    // El programa amplio y el de humo no llevan parejas: ahí se saca una sola prueba.
+    if (L.pide_amplio || L.pide_humo) a[27] &= ~(192u << 8);
 #if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
     L.pide_pareja = (a[27] & (192u << 8)) != 0;
 #endif
-    const uint32_t extras = L.pide_amplio ? (7u << 3) | 64u : 0u;
+    const uint32_t extras = L.pide_amplio || L.pide_humo ? (7u << 3) | 64u : 0u;
     a[27] = (a[27] & (1u | 255u << 8 | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
@@ -700,7 +719,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         if (!paso) return 0;
     }
     // El otro programa tarda distinto: se vuelve a tantear desde envíos cortos.
-    int modo = L.pide_amplio ? 2 : va_completo();
+    int modo = L.pide_humo ? 3 : L.pide_amplio ? 2 : va_completo();
     if (modo != L.modo_anterior) { L.modo_anterior = modo; L.por_envio = 1u << 16; }
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = L.muestra, fila = L.fila;

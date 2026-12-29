@@ -41,6 +41,8 @@ El módulo `comodo` lo escribe la app. `manos` lista lo que la persona cambió e
 | `nombre` | Obligatorio |
 | `pasos` | Lista de pasos, en orden. El primero debe `unir` |
 | `x`, `y`, `z` | Dónde va en el proyecto. 0 si se omite |
+| `giro` | `[x, y, z]` en grados: gira primero en X, luego en Y y al final en Z, sobre el origen de la pieza. Se omite si está derecha |
+| `escala` | Cuántas veces el tamaño de sus medidas, de 0.001 a 1000. Se omite si es 1 |
 | `uniones` | Dónde se junta con otras: `[{ "nombre": "boca", "hacia": "arriba", "z": 20 }]`, medido desde la pieza. Dos se unen si miran en sentidos contrarios. Puede omitirse |
 | `id` | Número que no se repite en todo el proyecto. Si se omite, la app pone uno |
 
@@ -79,7 +81,7 @@ Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un ganc
 - La curva debe ser mayor que la mitad de lo que mide la barra hacia ese lado, y caber entre los puntos. Si el recorrido se cruza consigo mismo, falla.
 - Los dos extremos son planos: mételos en la pieza, o sácalos un poco si es un conducto.
 
-El perfil también admite de 2 a 100 puntos. Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
+El perfil admite de 2 a 1000 puntos; al editarlo se pueden agregar hasta llegar a 100. Un `torneado` sirve para perillas, tapones y rodillos. Cada punto de su `perfil` es `[radio, altura]`, de abajo hacia arriba; el cuerpo es
 macizo y se cierra solo hasta el eje:
 
 ```json
@@ -168,6 +170,13 @@ formir --editar asa.formir "mover asa 1,0,0" "poner redondeo radio=3 aristas=bas
 | `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas |
 | `mover Pieza[/paso] dx,dy,dz` | Suma el desplazamiento |
 | `llevar Pieza[/paso] x,y,z` | Fija la posición. La del paso se mide desde la pieza |
+| `girar Pieza grados [eje=z] [centro=x,y,z]` | Suma un giro. Un grupo gira junto. `girar Pieza a=0,0,45` deja ese giro |
+| `escalar Pieza veces` | Multiplica su tamaño, también roscas y paredes. `escalar Pieza a=1` lo regresa |
+| `alinear Pieza [con=Otra] [x=…] [y=…] [z=…]` | La mueve según las cajas que envuelven a las dos: `min`, `centro` o `max` igualan ese lado; `antes` o `despues` la pegan. Sin `con`, respecto al cero: `z=min` la apoya en el piso |
+| `copiar Pieza x,y,z [veces=N]` | Copia la pieza con su aspecto; cada copia queda a esa distancia de la anterior |
+| `agrupar Grupo Pieza Pieza …` | Junta piezas. `mover`, `girar`, `escalar`, `alinear`, `quitar`, `copiar` y `material` aceptan el nombre del grupo |
+| `desagrupar Grupo` | Las piezas dejan de ir juntas y se quedan donde están |
+| `material Pieza[/paso] [listo] [color=#ffcb2e aspereza=0.4 …]` | Pone un material listo, un color o los dos |
 | `punto Pieza/paso N x,y,z` | Cambia el punto N, desde 1 |
 | `punto Pieza/paso +N x,y,z` | Inserta después del punto N |
 | `punto Pieza/paso -N` | Quita el punto N |

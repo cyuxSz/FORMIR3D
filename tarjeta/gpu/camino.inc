@@ -707,6 +707,111 @@ fn par_azul(punto: vec2u, muestra: u32, cual: u32, tabla_par: vec2u) -> vec2f {
   return par(punto, m, cual);
 }
 
+)
+#ifdef HUMO
+TEXTO(
+// `t` es la distancia al primer choque, o -1. `queda` es la fracción que pasa.
+struct Cruce { t: f32, queda: f32 }
+// Woodcock. Con `razon` nada choca: cada intento quita su parte de la luz.
+fn cruzar(m: Medio, o: vec3f, d: vec3f, hasta: f32, azar: vec2u, razon: bool) -> Cruce {
+  let r = recorte(m, o, d, hasta);
+  if (r.a >= r.b) { return Cruce(-1.0, 1.0); }
+  var h = azar; var t = r.a; var queda = 1.0;
+  for (var vuelta = 0u; vuelta < 256u; vuelta++) {
+    h = sigue_azar(h); let u = dos(h);
+    t += vuelo_libre(u.x) / m.tope;
+    if (t >= r.b) { return Cruce(-1.0, queda); }
+    let x = espesura(m, o + d * t);
+    if (razon) {
+      queda *= max(0.0, 1.0 - x / m.tope);
+      if (queda < 0.1) {
+        if (u.y * 0.1 >= queda) { return Cruce(t, 0.0); }
+        queda = 0.1;
+      }
+    } else if (u.y * m.tope < x) { return Cruce(t, 0.0); }
+  }
+  // Si hubo muchos intentos vacíos, lo que falta se recorre paso a paso.
+  let donde = alcanza(m, o, d, t, r.b, vuelo_libre(dos(sigue_azar(h)).x));
+  if (donde < r.b) { return Cruce(donde, 0.0); }
+  return Cruce(-1.0, queda);
+}
+// Cada volumen ocupa dos lugares al final de `marcos`, detrás del aire de los planetas. Qué lleva cada campo lo escribe `medios_planos`.
+fn primer_medio() -> u32 { return aj.primer_aire + aj.aires; }
+fn cuantos_medios() -> u32 { return marcos[primer_medio() + 1u].n4; }
+fn medio_de(i: u32) -> Medio {
+  let a = marcos[primer_medio() + i * 2u]; let b = marcos[primer_medio() + i * 2u + 1u];
+  return Medio(a.x, a.y, a.z, a.o, a.centro, a.n0 & 3u, (a.n0 >> 2u) & 7u, (a.n0 >> 5u) & 15u, vec2u(a.n1, a.n2),
+    bitcast<f32>(a.n3), bitcast<f32>(a.n4), bitcast<f32>(b.n1), bitcast<f32>(b.n3), bitcast<f32>(b.n2), b.centro.x, b.z, b.o, b.x, b.y, bitcast<f32>(b.n0));
+}
+// Un azar propio de este tramo: sale de dónde empieza y hacia dónde va, así que no gasta los números de los demás.
+fn de_rayo(p: vec3f, d: vec3f, sal: u32) -> vec2u {
+  var h = revolver(vec2u(bitcast<u32>(p.x), bitcast<u32>(p.y)) ^ sal_de(sal));
+  h = revolver(h ^ vec2u(bitcast<u32>(p.z), bitcast<u32>(d.x)));
+  return revolver(h ^ vec2u(bitcast<u32>(d.y), bitcast<u32>(d.z)));
+}
+// Lo primero que toca el rayo en el aire; `t` es menor que 0 si nada.
+struct EnAire { t: f32, cual: u32 }
+fn choca_en_aire(o: vec3f, d: vec3f, lejos: f32) -> EnAire {
+  var sale = EnAire(-1.0, 0u); var hasta = lejos;
+  let n = cuantos_medios();
+  for (var vuelta = 0u; vuelta < n; vuelta++) {
+    let t = cruzar(medio_de(vuelta), o, d, hasta, de_rayo(o, d, vuelta + 1u), false).t;
+    if (t >= 0.0) { hasta = t; sale = EnAire(t, vuelta); }
+  }
+  return sale;
+}
+// Qué parte de la luz de una lámpara llega a `p`. Sin el bit 9 cada volumen deja pasar todo o nada, como en el procesador.
+fn deja(p: vec3f, hacia: vec3f, largo: f32) -> f32 {
+  if (!libre(p, hacia, largo)) { return 0.0; }
+  var queda = 1.0; let n = cuantos_medios(); let razon = (marcos[primer_medio()].n0 & 512u) != 0u;
+  for (var vuelta = 0u; vuelta < n; vuelta++) {
+    queda *= cruzar(medio_de(vuelta), p, hacia, largo, de_rayo(p, hacia, vuelta + 7919u), razon).queda;
+    if (queda <= 0.0) { break; }
+  }
+  return queda;
+}
+// Fracción que pasa, en 12 tramos y sin azar: solo guía al limpiador.
+fn velo(o: vec3f, d: vec3f, hasta: f32) -> f32 {
+  var suma = 0.0;
+  let n = cuantos_medios();
+  for (var vuelta = 0u; vuelta < n; vuelta++) {
+    let m = medio_de(vuelta); let r = recorte(m, o, d, hasta);
+    if (r.a >= r.b) { continue; }
+    let paso = (r.b - r.a) / 12.0;
+    for (var i = 0u; i < 12u; i++) { suma += espesura(m, o + d * (r.a + (f32(i) + 0.5) * paso)) * paso; }
+  }
+  return exp(-suma);
+}
+// La luz que recibe un punto del aire, ya multiplicada por `paso`.
+fn dispersa(m: Medio, p: vec3f, d: vec3f, paso: vec3f, azar: vec2f, elige_luz: f32, b: u32) -> vec3f {
+  // La segunda vuelta elige con el mismo número y en el mismo orden.
+  var total = 0.0; var cae = 0.0; var elegida = Prueba(vec3f(0.0), 0.0, vec3f(0.0), 0.0);
+  for (var vuelta = 0u; vuelta < 2u; vuelta++) {
+    if (vuelta == 1u) {
+      if (total <= 0.0000001) { return vec3f(0.0); }
+      cae = elige_luz * total;
+    }
+    for (var i = 0u; i < aj.luces; i++) {
+      let x = desde_luz(lamparas[i], p, azar);
+      let llega = paso * m.tono * x.tono * fase(m.hacia, dot(d, x.mira)); let peso = brillo(llega);
+      if (vuelta == 0u) { total += peso; }
+      else if (peso > 0.0) {
+        elegida = Prueba(x.mira, x.largo, llega, peso); cae -= peso;
+        if (cae <= 0.0) { break; }
+      }
+    }
+  }
+  return aporta(elegida.tono * (total / elegida.peso), b) * deja(p, elegida.mira, elegida.hasta);
+}
+fn rumbo_en_aire(g: f32, d: vec3f, azar: vec2f) -> vec3f {
+  let a = 1.0 - g + 2.0 * g * azar.x;
+  let c = clamp(2.0 * azar.x * (1.0 + g) * (1.0 + g) * (1.0 - g + g * azar.x) / (a * a) - 1.0, -1.0, 1.0);
+  let s = sqrt(1.0 - c * c); let angulo = 2.0 * PI * azar.y; let e = ejes(d);
+  return normalize(d * c + e.a * (s * cos(angulo)) + e.b * (s * sin(angulo)));
+}
+)
+#endif
+TEXTO(
 fn camino(desde: vec3f, hacia: vec3f, h: vec2u, k: u32, azul_par: vec2u) -> Camino {
   var o = desde; var d = hacia; var luz = vec3f(0.0);
   var s = Camino(vec3f(0.0), 0.0, vec3f(1.0), -hacia, 0u, 0u, vec3f(0.0));
@@ -744,7 +849,20 @@ TEXTO(
 TEXTO(
     let golpe = elegir(Rayo(o, select(margen(o), 0.001, b == 0u), d, LEJOS));
     let hay = golpe.id != NADA;
+)
+#ifdef HUMO
+TEXTO(
+    let lejos_pieza = select(1.0e30, golpe.t, hay);
+    var lejos = lejos_pieza;
+    let en_aire = choca_en_aire(o, d, lejos_pieza); let choca = en_aire.t >= 0.0;
+    if (choca) { lejos = en_aire.t; }
+)
+#else
+TEXTO(
     let lejos = select(1.0e30, golpe.t, hay);
+)
+#endif
+TEXTO(
 )
 #if ESCENA < 1
 TEXTO(
@@ -753,9 +871,21 @@ TEXTO(
       if (n > 0u) {
         let cual = min(u32(azar.y * f32(n)), n - 1u);
         let x = desde_luz(lamparas[cual], p, par_azul(h, k, 3u, azul_par));
+)
+#ifdef HUMO
+TEXTO(
+        if (brillo(x.tono) > 0.0) {
+          let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
+          luz += aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n) * deja(p, x.mira, x.largo));
+)
+#else
+TEXTO(
         if (brillo(x.tono) > 0.0 && libre(p, x.mira, x.largo)) {
           let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
           luz += aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
+)
+#endif
+TEXTO(
         }
       }
       paso *= exp(-aj.densidad * largo);
@@ -813,7 +943,17 @@ TEXTO(
     if (reflejo.seguido > 0.0) {
       for (var i = 0u; i < n; i++) {
         let l = lamparas[i]; let hasta = cruza(l, o, d);
+)
+#ifdef HUMO
+TEXTO(
+        if (hasta < 0.0 || ((hay || choca) && lejos <= hasta - margen(o))) { continue; }
+)
+#else
+TEXTO(
         if (hasta < 0.0 || (hay && lejos <= hasta - margen(o))) { continue; }
+)
+#endif
+TEXTO(
         let centro = length(l.lugar - o);
         let tono = reflejo.tono * manda_luz(l, d, centro, ancho_luz(l, centro)) * peso_lampara(l, o, reflejo.seguido, reflejo.mate, true);
         if (brillo(tono) > 0.0) {
@@ -843,6 +983,36 @@ TEXTO(
     @finA
 )
 #endif
+#ifdef HUMO
+TEXTO(
+    // La cámara mira la pieza aunque el rayo choque antes en el aire: con ella se guía al limpiador, sin azar.
+    var c: Choque;
+    if (hay && (b == 0u || !choca)) { c = chocar(golpe.k, o, d, lejos_pieza, b == 0u || espejo, b == 0u, h, k); }
+    if (b == 0u) {
+      if (hay) {
+        let propia = c.t.color * (1.0 - c.t.metal) + vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
+        s.color = select(propia, vec3f(1.0), brillo(c.luz) > 0.0);
+        // En un mundo la lava empieza de a poco, como sin humo.
+        if (c.clase == 16u) { s.color = min(propia + c.luz, vec3f(1.0)); }
+        s.mira = c.n; s.lejos = lejos_pieza;
+        if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
+      }
+      let pasa = velo(o, d, lejos_pieza);
+      s.color = s.color * pasa + vec3f(0.8 * (1.0 - pasa));
+      s.mira = normalize(s.mira * pasa - d * (1.0 - pasa));
+    }
+    if (choca) {
+      let m = medio_de(en_aire.cual); let toca = 4u + b * 5u;
+      o += d * en_aire.t;
+      if (brillo(m.luz) > 0.0) { luz += aporta(paso * m.luz, b); }
+      luz += dispersa(m, o, d, paso, par_azul(h, k, toca + 1u, azul_par), par_azul(h, k, toca + 3u, azul_par).x, b);
+      d = rumbo_en_aire(m.hacia, d, par_azul(h, k, toca + 2u, azul_par));
+      paso *= m.tono; luce = vec3f(0.0); espejo = false;
+      reflejo.seguido = 0.0;
+      continue;
+    }
+)
+#endif
 TEXTO(
     if (!hay) {
       @si
@@ -857,7 +1027,13 @@ TEXTO(
 )
 #endif
 TEXTO(
+)
+#ifndef HUMO
+TEXTO(
     var c = chocar(golpe.k, o, d, lejos, b == 0u || espejo, b == 0u @si , h, k @fin );
+)
+#endif
+TEXTO(
     let brilla = brillo(c.luz) > 0.0;
     if (brilla && !es_foco) { luz += aporta(select(luce, paso, b == 0u) * c.luz, b); }
     let v = -d; var nv = max(dot(c.n, v), 0.0001); let r = max(0.045, c.t.aspereza); let alfa2 = r * r * r * r;
@@ -865,15 +1041,27 @@ TEXTO(
     let cota = select(1.0, cota_acotada(nv, alfa2), pide_muestreo(1u));
     var sup = Superficie(c.n, nv, v, alfa2, c.t.color * (1.0 - c.t.metal), smith(nv, alfa2), f0, cota, 0.0);
     if (pide_muestreo(32u)) { sup.falta = falta_de(perdida(r * r, nv, pide_muestreo(4u)), 1.026); }
+)
+#ifndef HUMO
+TEXTO(
     if (b == 0u) { s.color = select(sup.difusa + f0, vec3f(1.0), brilla); s.mira = c.n; s.lejos = lejos; }
+)
+#endif
+TEXTO(
     if (((aj.sin_mezcla >> 1u) & 3u) != 0u && k == 0u) {
       if (b == 0u) { s.pieza = triangulos[golpe.k].y + 1u; }
       if (b == 1u && sigue_reflejo) { s.reflejada = triangulos[golpe.k].y + 1u; s.objeto = c.p; }
     }
+)
+#ifndef HUMO
+TEXTO(
     @si
     // En un mundo la lava empieza de a poco: un salto en este color dejaría una raya al limpiar el grano.
     if (b == 0u && c.clase == 16u) { s.color = min(sup.difusa + f0 + c.luz, vec3f(1.0)); }
     @fin
+)
+#endif
+TEXTO(
     var p = c.p; let toca_par = 4u + b * 5u;
     let otras = par_azul(h, k, toca_par + 1u, azul_par); let decide = par_azul(h, k, toca_par + 3u, azul_par);
     @si
@@ -1014,7 +1202,19 @@ TEXTO(
       let peso = brillo(llega);
       @amplio
         if (i < primera_otra) {
+)
+#ifdef HUMO
+TEXTO(
+          if (peso > 0.0) {
+            if (lejano && lamparas[i].sol != 0u) { luz += llega; } else { luz += llega * deja(p, x.mira, x.largo); }
+          }
+)
+#else
+TEXTO(
           if (peso > 0.0 && ((lejano && lamparas[i].sol != 0u) || libre(p, x.mira, x.largo))) { luz += llega; }
+)
+#endif
+TEXTO(
         } else if (vuelta == 0u) { total += peso; }
         else if (peso > 0.0) {
           elegida = Prueba(x.mira, x.largo, llega, peso); cual = i; cae -= peso;
@@ -1023,9 +1223,20 @@ TEXTO(
       }
     }
     if (cual < n) {
+)
+#ifdef HUMO
+TEXTO(
+      let llega = aporta(elegida.tono * (total / elegida.peso), b);
+      if (lejano && lamparas[cual].sol != 0u) { luz += llega; } else { luz += llega * deja(p, elegida.mira, elegida.hasta); }
+)
+#else
+TEXTO(
       if ((lejano && lamparas[cual].sol != 0u) || libre(p, elegida.mira, elegida.hasta)) {
         luz += aporta(elegida.tono * (total / elegida.peso), b);
       }
+)
+#endif
+TEXTO(
     }
     @normal
       pruebas[i] = Prueba(x.mira, x.largo, llega, peso);

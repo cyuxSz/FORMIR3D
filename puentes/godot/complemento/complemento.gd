@@ -42,7 +42,7 @@ func _exit_tree() -> void:
 		cliente.disconnect_from_host()
 	remove_debugger_plugin(depurador)
 	# Otro Godot con el mismo proyecto pudo dejar la suya.
-	if FileAccess.get_file_as_string(SESION).contains(clave):
+	if FileAccess.file_exists(SESION) and FileAccess.get_file_as_string(SESION).contains(clave):
 		DirAccess.remove_absolute(SESION)
 
 
@@ -52,16 +52,32 @@ func _disable_plugin() -> void:
 
 ## Primero el archivo vacío y sin permiso para los demás; después la clave.
 func anunciar() -> Error:
-	DirAccess.make_dir_recursive_absolute(SESION.get_base_dir())
-	for texto in ["", JSON.stringify({"puente": VERSION, "puerto": servidor.get_local_port(), "clave": clave})]:
-		var f := FileAccess.open(SESION, FileAccess.WRITE)
-		if f == null:
-			return FileAccess.get_open_error()
-		f.store_string(texto)
-		f.close()
-		if OS.get_name() != "Windows":
-			FileAccess.set_unix_permissions(SESION, FileAccess.UNIX_READ_OWNER | FileAccess.UNIX_WRITE_OWNER)
-	return OK
+	var carpeta := SESION.get_base_dir()
+	var error := DirAccess.make_dir_recursive_absolute(carpeta)
+	if error != OK:
+		return error
+	if OS.get_name() == "Windows":
+		print("FORMIR3D: la clave hereda los permisos de .godot/formir. Si otros usuarios pueden leer esa carpeta, pueden cambiar el proyecto. Restringe su acceso a tu cuenta.")
+	else:
+		error = FileAccess.set_unix_permissions(carpeta, FileAccess.UNIX_READ_OWNER | FileAccess.UNIX_WRITE_OWNER | FileAccess.UNIX_EXECUTE_OWNER)
+		if error != OK:
+			return error
+	var temporal := carpeta.path_join(Crypto.new().generate_random_bytes(12).hex_encode() + ".tmp")
+	# Con WRITE el editor escribe en otro archivo hasta cerrar, y no habría a quién ponerle el permiso.
+	var f := FileAccess.open(temporal, FileAccess.WRITE_READ)
+	if not f:
+		return FileAccess.get_open_error()
+	if OS.get_name() != "Windows":
+		error = FileAccess.set_unix_permissions(temporal, FileAccess.UNIX_READ_OWNER | FileAccess.UNIX_WRITE_OWNER)
+	if error == OK and not f.store_string(JSON.stringify({"puente": VERSION, "puerto": servidor.get_local_port(), "clave": clave})):
+		error = ERR_FILE_CANT_WRITE
+	f.close()
+	if error == OK:
+		error = DirAccess.rename_absolute(temporal, SESION)
+	if error != OK:
+		DirAccess.remove_absolute(temporal)
+		push_error("No se publicó la sesión. Revisa permisos o cierra el archivo en uso.")
+	return error
 
 
 func _process(_delta: float) -> void:
@@ -125,7 +141,7 @@ func completa(o: Variant) -> bool:
 func cumplir(ordenes: Array, dicho: PackedStringArray) -> String:
 	# Importar tarda varios cuadros: se hace antes de tocar la escena.
 	for o in ordenes:
-		if o.que == "pieza":
+		if o.que in ["pieza", "llevar"]:
 			var falla: String = await obra.traer(o)
 			if falla == "" and not ResourceLoader.exists(o.get("escena", "")):
 				falla = fallo_propio(o)

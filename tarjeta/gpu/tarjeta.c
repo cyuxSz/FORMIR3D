@@ -60,6 +60,7 @@ static void al_enviar(void) {
 #include "cine.inc"
 #include "planeta.inc"
 #include "cielo.inc"
+#include "humo.inc"
 static const char *const caminos[] = {
 #include "escenas.inc"
 #define BREVE
@@ -78,6 +79,11 @@ static const char *const caminos[] = {
 #define RAPIDA
 #include "camino.inc"
 #undef RAPIDA
+,
+// El amplio con humo.
+#define HUMO
+#include "camino.inc"
+#undef HUMO
 #undef ESCENA
 };
 

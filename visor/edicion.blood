@@ -21,6 +21,8 @@ pub struct Abierto {
     pub pieza: u64 = 0
     pub paso: Option<u64> = Option.None
     pub indice: u64 = 0
+    /// Los ids de las elegidas con Ctrl + clic, para agruparlas.
+    pub varias: Vec<u64> = []
     pub cambiado: bool = false
     /// La medida que se está escribiendo y su texto, sirva o no todavía.
     priv en: str = ""
@@ -89,12 +91,26 @@ priv fn Cima.fondo(c: Cima, s: proyecto.Paso) -> f64 {
     // Si lo atraviesa no hay fondo: lo nuevo va arriba, como si no hubiera hueco.
     if cabe && s.z + alto >= c.z && s.z < c.z && s.z > c.z - c.alto { s.z } else { c.z }
 }
+/// Hasta dónde sube la cima si `s`, un torneado o una barra, vuelve a llenar el hueco donde caería una figura nueva. Nunca pasa de `tope`,
+/// lo que medía antes de quitarle.
+priv fn Cima.lleno(c: Cima, s: proyecto.Paso, tope: f64) -> f64 {
+    let z = c.z
+    let r = c.ancho / 4.0
+    for q in s.perfil {
+        if std.f64.max(std.f64.abs(s.x - c.x), std.f64.abs(s.y - c.y)) < r + q.radio { z = std.f64.max(z, s.z + q.alto) }
+    }
+    for q in s.puntos {
+        if std.f64.max(std.f64.abs(s.x + q.x - c.x), std.f64.abs(s.y + q.y - c.y)) < r + s.medidas[0].valor / 2.0 { z = std.f64.max(z, s.z + q.z) }
+    }
+    std.f64.min(z, tope)
+}
 priv fn cima(a: proyecto.Pieza) -> Cima {
     let c = Cima { paso: 0, x: 0.0, y: 0.0, z: 0.0, ancho: NUEVA * 2.0, alto: NUEVA }
     let hay = false
+    let tope = 0.0
     for s in a.pasos {
         if s.modo != "unir" || !es_figura(s.tipo) {
-            if hay { let z = c.fondo(s); c.alto -= c.z - z; c.z = z }
+            if hay { let z = if s.modo == "unir" && s.perfil.len() + s.puntos.len() > 0 { c.lleno(s, tope) } else { c.fondo(s) }; c.alto -= c.z - z; c.z = z }
             continue
         }
         let m = s.medidas
@@ -102,6 +118,7 @@ priv fn cima(a: proyecto.Pieza) -> Cima {
         if hay && s.z + alto <= c.z { continue }
         hay = true
         c = Cima { paso: s.id, x: s.x, y: s.y, z: s.z + alto, alto, ancho: if s.tipo == FIGURAS[2] { m[0].valor } else { std.f64.min(m[0].valor, m[1].valor) } }
+        tope = c.z
     }
     c
 }
@@ -128,13 +145,12 @@ pub struct Punto { pub pieza: u64, pub cara: proyecto.Cara, pub at: motor.V3 }
 
 /// Qué cara del proyecto es la que hizo el paso `op` y mira hacia `rumbo`; `marca` es un punto suyo si hay otra igual. Nada si ese paso ya no está o la cara está inclinada.
 pub fn Abierto.punto(d: Abierto, op: u64, rumbo: motor.V3, at: motor.V3, marca: Option<motor.V3> = .None) -> Option<Punto> {
-    let .Some(lado) = proyecto.lado_de(rumbo) else { return .None }
     for i in 0..d.p.piezas.len() {
         let a = d.p.piezas[i]
         if a.buscar(op).is_none() { continue }
-        let lugar = motor.v3(a.x, a.y, a.z)
-        let punto: Option<motor.V3> = if marca is .Some(m) { .Some(m.sub(lugar)) } else { .None }
-        return .Some(Punto { pieza: i, cara: proyecto.Cara { paso: op, lado, punto }, at: at.sub(lugar) })
+        let .Some(lado) = proyecto.lado_de(a.recoger(rumbo)) else { return .None }
+        let punto: Option<motor.V3> = if marca is .Some(m) { .Some(a.dentro(m)) } else { .None }
+        return .Some(Punto { pieza: i, cara: proyecto.Cara { paso: op, lado, punto }, at: a.dentro(at) })
     }
     .None
 }
@@ -267,6 +283,100 @@ pub fn Abierto.borrar(mut d: Abierto) -> str {
     ""
 }
 
+/// Copia esas piezas `lado` milímetros a la derecha y elige la primera copia.
+pub fn Abierto.duplicar(mut d: Abierto, ids: Vec<u64>, lado: f64) -> str {
+    let next = d.copia()
+    let k = next.piezas.len()
+    try { let _ = next.copiar(ids, motor.v3(lado, 0.0, 0.0), 1)? } catch { f => return f.texto() }
+    d.cambiar(next)
+    d.elegir(k, .None)
+    ""
+}
+
+/// Suma una pieza a las elegidas, o la quita si ya estaba. La primera vez entra también la que se estaba editando.
+pub fn Abierto.sumar(mut d: Abierto, i: u64) {
+    if i >= d.p.piezas.len() { return }
+    let id = d.p.piezas[i].id
+    if d.varias.len() == 0 && i != d.pieza && d.pieza < d.p.piezas.len() { d.varias.push(d.p.piezas[d.pieza].id) }
+    let estaba = d.varias.contains(id)
+    let quedan: Vec<u64> = []
+    for x in d.varias { if x != id && d.p.buscar(x).is_some() { quedan.push(x) } }
+    if !estaba { quedan.push(id) }
+    d.varias = quedan
+    d.elegir(i, .None)
+}
+
+/// Alinea en un eje las demás elegidas con la primera, cada una con su grupo. Con una sola pieza, la alinea con el cero.
+pub fn Abierto.alinear(mut d: Abierto, eje: u64, como: proyecto.Alinea, letra: motor.Letter) -> str {
+    if d.pieza >= d.p.piezas.len() { return "elige una pieza" }
+    let next = d.p.clone()
+    let ids: Vec<u64> = []
+    let con: Vec<u64> = []
+    if d.varias.len() > 1 {
+        for x in d.varias { if next.buscar(x).is_some() { if con.len() == 0 { con.push(x) } else { ids.push(x) } } }
+    } else { ids.push(next.piezas[d.pieza].id) }
+    let x: Option<proyecto.Alinea> = if eje == 0 { .Some(como) } else { .None }
+    let y: Option<proyecto.Alinea> = if eje == 1 { .Some(como) } else { .None }
+    let z: Option<proyecto.Alinea> = if eje == 2 { .Some(como) } else { .None }
+    let hechas: Vec<u64> = []
+    for id in ids {
+        if hechas.contains(id) { continue }
+        let van = next.juntas(id)
+        // La que va en el grupo de la primera se mueve sola.
+        if con.len() > 0 { if van.contains(con[0]) { van = [id] } }
+        for k in van { hechas.push(k) }
+        try { next.alinear(van, con, x, y, z, letra)? } catch { f => return f.texto() }
+    }
+    if next != d.p { d.cambiar(next) }
+    ""
+}
+
+pub fn Abierto.agrupar(mut d: Abierto) -> str {
+    let ids: Vec<u64> = []
+    for x in d.varias { if d.p.buscar(x).is_some() { ids.push(x) } }
+    if ids.len() < 2 { return "elige dos piezas o más con Ctrl + clic" }
+    let next = d.p.clone()
+    try { next.agrupar(next.grupo_libre(), ids)? } catch { f => return f.texto() }
+    d.cambiar(next)
+    d.varias.clear()
+    ""
+}
+
+/// Gira o escala la pieza elegida con todo su grupo. Con `eje` en 3 cambia el tamaño.
+pub fn Abierto.torcer(mut d: Abierto, eje: u64, cuanto: f64) -> str {
+    if d.pieza >= d.p.piezas.len() { return "elige una pieza" }
+    let next = d.p.clone()
+    let ids = next.juntas(next.piezas[d.pieza].id)
+    let e = motor.v3(if eje == 0 { 1.0 } else { 0.0 }, if eje == 1 { 1.0 } else { 0.0 }, if eje == 2 { 1.0 } else { 0.0 })
+    try { if eje == 3 { next.escalar(ids, cuanto)? } else { next.girar(ids, e, cuanto)? } } catch { f => return f.texto() }
+    if next != d.p { d.cambiar(next) }
+    ""
+}
+
+pub fn Abierto.separar(mut d: Abierto) -> str {
+    if d.pieza >= d.p.piezas.len() { return "elige una pieza" }
+    let .Some(g) = d.p.grupo_de(d.p.piezas[d.pieza].id) else { return "esa pieza no está en un grupo" }
+    let next = d.p.clone()
+    try { next.desagrupar(g.nombre)? } catch { f => return f.texto() }
+    d.cambiar(next)
+    ""
+}
+
+/// Lo elegido como lo conocen los materiales: `Placa` o `Placa/#4`.
+pub fn Abierto.quien(d: Abierto) -> str {
+    if d.pieza >= d.p.piezas.len() { return "" }
+    let a = d.p.piezas[d.pieza]
+    if d.elegido() is .Some(s) { "${a.nombre}/#${s.id}" } else { a.nombre.clone() }
+}
+
+/// Le pone un material listo o un color a lo elegido.
+pub fn Abierto.vestir(mut d: Abierto, listo: str, color: str) -> str {
+    let next = d.p.clone()
+    try { next.material(d.quien(), listo, color, [])? } catch { f => return f.texto() }
+    if next != d.p { d.cambiar(next) }
+    ""
+}
+
 /// Copia del proyecto para agregarle algo o guardarlo, con ids que no se han usado.
 pub fn Abierto.copia(d: Abierto) -> proyecto.Proyecto {
     let p = d.p.clone()
@@ -333,7 +443,12 @@ priv fn Abierto.encajar(mut d: Abierto) {
     if d.paso is .Some(k) { if k >= pasos { d.paso = if pasos > 0 { .Some(pasos - 1) } else { .None } } }
 }
 
-/// Las medidas que se pueden cambiar en lo elegido, con x, y, z al final.
+const GIROS: [str; 3] = ["giro x", "giro y", "giro z"]
+
+/// En qué se mide un campo.
+pub fn unidad(campo: str) -> str { if campo == "escala" { "×" } else if campo.starts_with("giro ") { "°" } else { "mm" } }
+
+/// Las medidas que se pueden cambiar en lo elegido, con su lugar al final. Una pieza entera también se gira y se escala.
 pub fn Abierto.campos(d: Abierto) -> Vec<str> {
     let out: Vec<str> = []
     if d.pieza >= d.p.piezas.len() { return out }
@@ -341,6 +456,7 @@ pub fn Abierto.campos(d: Abierto) -> Vec<str> {
     // Un acabado trabaja la pieza donde está: no tiene lugar propio.
     if d.elegido() is .Some(s) { for n in ACABADOS { if s.tipo == n { return out } } }
     for n in ["x", "y", "z"] { out.push(n.clone()) }
+    if d.paso.is_none() { for n in GIROS { out.push(n.clone()) }; out.push("escala") }
     out
 }
 
@@ -350,6 +466,12 @@ priv fn Abierto.valor(d: Abierto, nombre: str) -> f64 {
     if d.paso is .Some(k) {
         for m in a.pasos[k].medidas { if m.nombre == nombre { return m.valor } }
         at = (a.pasos[k].x, a.pasos[k].y, a.pasos[k].z)
+    }
+    if d.paso.is_none() {
+        if nombre == "escala" { return a.escala }
+        if nombre == GIROS[0] { return a.giro.x }
+        if nombre == GIROS[1] { return a.giro.y }
+        if nombre == GIROS[2] { return a.giro.z }
     }
     let (x, y, z) = at
     if nombre == "x" { x } else if nombre == "y" { y } else { z }
@@ -371,6 +493,10 @@ pub fn Abierto.escribir(mut d: Abierto, nombre: str, texto: str) -> str {
     let a = next.piezas[d.pieza].id
     if d.paso is .Some(k) {
         try { next.medir(a, next.piezas[d.pieza].pasos[k].id, nombre, v)? } catch { f => return f.texto() }
+    } else if unidad(nombre) != "mm" {
+        let g = next.piezas[d.pieza].giro
+        if nombre == GIROS[0] { g.x = v } else if nombre == GIROS[1] { g.y = v } else if nombre == GIROS[2] { g.z = v }
+        try { if nombre == "escala" { next.fijar_escala(a, v)? } else { next.fijar_giro(a, g)? } } catch { f => return f.texto() }
     } else {
         if !std.f64.is_finite(v) || std.f64.abs(v) > LEJOS { return "$nombre debe estar entre -1000000 y 1000000 mm" }
         if nombre == "x" { next.piezas[d.pieza].x = v } else if nombre == "y" { next.piezas[d.pieza].y = v } else { next.piezas[d.pieza].z = v }
@@ -524,7 +650,8 @@ pub fn Abierto.desplazar(mut d: Abierto, punto: Option<u64>, delta: motor.V3) ->
             next.editar_punto(a, s.id, k, .Cambiar, s.puntos[k].add(delta))?
         } else {
             let id: Option<u64> = if d.elegido() is .Some(s) { .Some(s.id) } else { .None }
-            next.trasladar(a, id, delta, true)?
+            // Una pieza agrupada se lleva a las demás.
+            if id.is_none() { next.mover_juntas(next.juntas(a), delta)? } else { next.trasladar(a, id, delta, true)? }
         }
     } catch { f => return f.texto() }
     if d.p != next { d.cambiar(next); d.indice = punto ?? i }

@@ -109,6 +109,9 @@ pub struct Pieza {
     pub x: f64 = 0.0
     pub y: f64 = 0.0
     pub z: f64 = 0.0
+    /// Grados sobre X, Y y Z, en ese orden, y cuántas veces su tamaño.
+    pub giro: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub escala: f64 = 1.0
 }
 
 /// Lo que guarda en el proyecto una parte de la app que no todos usan, como la electrónica. `datos` es su JSON tal cual: el
@@ -134,7 +137,7 @@ priv struct PasoEscrito { id: u64 = 0, nombre: str = "", tipo: str, modo: str = 
 priv struct UnionEscrita { nombre: str, hacia: str, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct PiezaEscrita { id: u64 = 0, nombre: str, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, pasos: Vec<PasoEscrito>, @std.Json(omit_empty: true, default: true) uniones: Vec<UnionEscrita> }
+priv struct PiezaEscrita { id: u64 = 0, nombre: str, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, @std.Json(omit_empty: true, default: true) giro: Vec<f64>, @std.Json(omit_empty: true, default: true) escala: Option<f64>, pasos: Vec<PasoEscrito>, @std.Json(omit_empty: true, default: true) uniones: Vec<UnionEscrita> }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ModuloEscrito { nombre: str, @std.Json(raw: true) datos: str }
@@ -268,7 +271,8 @@ priv fn Paso.pega(s: Paso) -> str {
     if k == TEXTO && s.texto.len > 400 { return "el texto es demasiado largo" }
     if k != TEXTO && s.texto.len > 0 { return "${s.tipo} no lleva texto" }
     let sigue = k == BARRA || k == RECTANGULAR
-    if s.puntos.len() > 100 || s.perfil.len() > 100 { return "se admiten hasta 100 puntos" }
+    if s.puntos.len() > 100 { return "se admiten hasta 100 puntos" }
+    if s.perfil.len() > motor.MOST_TURNS { return "un perfil admite hasta ${motor.MOST_TURNS} puntos" }
     if sigue && s.puntos.len() < 2 { return "falta decir por qué puntos pasa; al menos dos" }
     if !sigue && s.puntos.len() > 0 { return "${s.tipo} no lleva puntos" }
     for q in s.puntos { for v in [q.x, q.y, q.z] { if !sirve(v) { return "un punto vale ${cifra(v)} y debe estar entre -1000000 y 1000000 mm" } } }
@@ -530,7 +534,9 @@ pub fn Proyecto.poner(mut p: Proyecto, nombre: str, datos: str) fails { Falla } 
 }
 
 pub fn Proyecto.a_texto(p: Proyecto) -> str {
-    let e = Escrito { formato: p.formato, siguiente: p.siguiente, piezas: [] }
+    let gira = false
+    for a in p.piezas { if a.torcida() { gira = true } }
+    let e = Escrito { formato: if gira { std.num.max(p.formato, CON_GIRO) } else { p.formato }, siguiente: p.siguiente, piezas: [] }
     for a in p.piezas {
         let pasos: Vec<PasoEscrito> = []
         for s in a.pasos {
@@ -548,7 +554,7 @@ pub fn Proyecto.a_texto(p: Proyecto) -> str {
         }
         let uniones: Vec<UnionEscrita> = []
         for u in a.uniones { uniones.push(UnionEscrita { nombre: u.nombre.clone(), hacia: u.hacia.nombre(), x: u.x, y: u.y, z: u.z }) }
-        e.piezas.push(PiezaEscrita { id: a.id, nombre: a.nombre.clone(), x: a.x, y: a.y, z: a.z, pasos, uniones })
+        e.piezas.push(PiezaEscrita { id: a.id, nombre: a.nombre.clone(), x: a.x, y: a.y, z: a.z, giro: if a.giro == motor.v3(0.0, 0.0, 0.0) { [] } else { [a.giro.x, a.giro.y, a.giro.z] }, escala: if a.escala == 1.0 { .None } else { .Some(a.escala) }, pasos, uniones })
     }
     for m in p.modulos { e.modulos.push(ModuloEscrito { nombre: m.nombre.clone(), datos: m.datos.clone() }) }
     std.json.encode<Escrito>(e)
@@ -559,11 +565,11 @@ pub fn Proyecto.a_texto(p: Proyecto) -> str {
 pub fn de_texto(texto: str) -> Proyecto fails { Falla } {
     let e = try { std.json.decode<Escrito>(texto)? } catch { b => {
         // Una versión más nueva puede traer campos que aquí no existen.
-        if try { std.json.decode<Version>(texto)?.formato > FORMATO } catch { _ => false } { fail Falla.MuyNuevo }
+        if try { std.json.decode<Version>(texto)?.formato > CON_GIRO } catch { _ => false } { fail Falla.MuyNuevo }
         fail Falla.NoEsProyecto { por: lugar(b, texto) }
     } }
     if e.formato == 0 { fail Falla.NoEsProyecto { por: "«formato» debe ser $FORMATO" } }
-    if e.formato > FORMATO { fail Falla.MuyNuevo }
+    if e.formato > CON_GIRO { fail Falla.MuyNuevo }
     // Primero los ids que ya vienen, para no repetirlos.
     let ids: Vec<u64> = []
     for a in e.piezas { if a.id != 0 { ids.push(a.id) }; for s in a.pasos { if s.id != 0 { ids.push(s.id) } } }
@@ -573,12 +579,21 @@ pub fn de_texto(texto: str) -> Proyecto fails { Falla } {
     // Las caras guardan el id de su paso en 32 bits.
     if next >= SIGUIENTE_MAX || e.siguiente > SIGUIENTE_MAX { fail Falla.NoEsProyecto { por: "un id es demasiado grande" } }
     next = std.num.max<u64>(next + 1, e.siguiente)
-    let p = Proyecto { formato: e.formato }
+    let p = Proyecto { formato: FORMATO }
     for a in e.piezas {
         let id = a.id
         if id == 0 { id = next; next += 1 }
         let pieza = Pieza { id, nombre: a.nombre.clone(), x: a.x, y: a.y, z: a.z }
         for (n, v) in [("x", a.x), ("y", a.y), ("z", a.z)] { if !sirve(v) { fail Falla.PasoMalo { por: "${a.nombre}: «$n» vale ${cifra(v)} y debe estar entre -1000000 y 1000000 mm" } } }
+        if a.giro.len() > 0 {
+            if a.giro.len() != 3 { fail Falla.PasoMalo { por: "${a.nombre}: «giro» lleva tres ángulos, [x, y, z]" } }
+            for v in a.giro { if !sirve(v) { fail Falla.PasoMalo { por: "${a.nombre}: «giro» va en grados" } } }
+            pieza.giro = motor.v3(vuelta(a.giro[0]), vuelta(a.giro[1]), vuelta(a.giro[2]))
+        }
+        if a.escala is .Some(k) {
+            if !std.f64.is_finite(k) || k < ESCALA_MIN || k > ESCALA_MAX { fail Falla.PasoMalo { por: "${a.nombre}: «escala» va de $ESCALA_MIN a $ESCALA_MAX" } }
+            pieza.escala = k
+        }
         for s in a.pasos {
             let own = s.id
             if own == 0 { own = next; next += 1 }
@@ -654,7 +669,7 @@ pub fn lugar(b: std.json.Bad, texto: str) -> str {
     "renglón ${at.line}, columna ${at.column}$campo: $que"
 }
 
-/// La malla de una pieza, sin moverla a su lugar. Cada cara lleva el número del paso que la hizo.
+/// La malla de una pieza, girada y escalada, sin moverla a su lugar. Cada cara lleva el número del paso que la hizo.
 /// `letra` solo hace falta si algún paso es un texto.
 pub fn Pieza.malla(a: Pieza, letra: motor.Letter = motor.Letter {}) -> motor.Mesh fails { Falla } {
     if a.pasos.len() == 0 { fail Falla.NoSale { por: "${a.nombre}: no tiene pasos" } }
@@ -692,6 +707,10 @@ pub fn Pieza.malla(a: Pieza, letra: motor.Letter = motor.Letter {}) -> motor.Mes
         let op = if s.modo == MODOS[0] { motor.Op.Join } else if s.modo == MODOS[1] { motor.Op.Cut } else { motor.Op.Common }
         out = try { motor.combine(out, m, op)? } catch { e => fail Falla.NoSale { por: "${a.llamar(i)}: ${e.text()}" } }
         if out.faces() == 0 { fail Falla.NoSale { por: "${a.llamar(i)}: después de este paso no queda pieza" } }
+    }
+    if a.torcida() {
+        let e = a.ejes()
+        out.place(e[0].mul(a.escala), e[1].mul(a.escala), e[2].mul(a.escala), motor.v3(0.0, 0.0, 0.0))
     }
     out
 }

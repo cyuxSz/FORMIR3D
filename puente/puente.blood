@@ -63,9 +63,10 @@ pub fn conectar(m: Motor, casa: str, proyecto: str) -> str needs { std.sys.Fs } 
             std.sys.Fs.write_atomic("$a/${e.name}", std.sys.Fs.read("$casa/complemento/${e.name}")?.view_of())?
             n += 1
         }
-    } catch { std.sys.IoError { path, .. } => fail Falla { por: "no se pudo copiar el complemento: $path" } }
+    } catch { std.sys.IoError { path, .. } => fail Falla { por: "no se pudo copiar el complemento: $path. Revisa permisos y archivos en uso" } }
     if n == 0 { fail Falla { por: "falta el complemento en $casa; instala el módulo otra vez" } }
-    "Complemento copiado a $a\n${m.encender}\n"
+    let permiso = if std.os.target() is .Windows { "La clave hereda los permisos de $proyecto/${m.sesion}. Si otros usuarios pueden leerla, pueden cambiar el proyecto. Limita el acceso a tu cuenta.\n" } else { "" }
+    "Complemento copiado a $a\n${m.encender}\n$permiso"
 }
 
 /// Los archivos se dicen desde la carpeta de quien llama, y el motor está en otra.
@@ -88,19 +89,50 @@ fn completar(ordenes: Vec<Orden>) -> Vec<Orden> needs { std.sys.Fs } fails { Fal
 }
 
 priv fn entera(ruta: str) -> str needs { std.sys.Fs } fails { Falla } {
-    try { std.sys.Fs.resolve(ruta)? } catch { _ => fail Falla { por: "no se encontró la carpeta de $ruta" } }
+    let absoluta = try { std.sys.Fs.resolve(ruta)? } catch { _ => fail Falla { por: "no se encontró la carpeta de $ruta" } }
+    if std.os.target() is .Windows { std.text.replace(absoluta, "\\", "/") } else { absoluta }
 }
 
 /// Manda las órdenes y espera una respuesta.
-pub fn mandar(m: Motor, proyecto: str, ordenes: Vec<Orden>) -> Respuesta needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Falla } {
-    revisar_proyecto(m, proyecto)?
+pub fn mandar(m: Motor, proyecto: str, ordenes: Vec<Orden>, letras: str = "letras") -> Respuesta needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Falla } {
     let listas = completar(ordenes)?
+    let indice = listas.len()
+    for i in 0..listas.len() {
+        if listas[i].que != "llevar" && listas[i].que != "avisar" { continue }
+        if indice != listas.len() { fail mal_escrita("lleva un proyecto por llamada") }
+        indice = i
+    }
+    if indice == listas.len() { return enviar(m, proyecto, listas)? }
+    let o = listas[indice].clone()
+    let solo = o.que == "avisar"
+    if solo && listas.len() != 1 { fail mal_escrita("avisar va solo") }
+    let toma = ""
+    for v in o.valores { if v.nombre == "toma" { toma = v.valor.clone() } }
+    let entrada = entera(o.nombre)?
+    let r = try { pantalla.preparar_juego(entrada, toma, letras, solo)? } catch { f => fail Falla { por: f.por.clone() } }
+    if solo { return Respuesta { bien: true, texto: r.aviso.clone() } }
+    revisar_proyecto(m, proyecto)?
+    let sesion = "$proyecto/${m.sesion}"
+    if !hay(sesion) { fail Falla { por: "${m.motor} no está abierto con el complemento" } }
+    let huella = std.enc.hex_32(std.crypto.sha256(r.glb.view_of()))
+    let archivo = "$sesion-$huella.glb"
+    try { std.sys.Fs.write_atomic(archivo, r.glb.view_of())? } catch { _ => fail Falla { por: "$archivo: revisa permisos y archivos en uso" } }
+    defer { let _ = try std.sys.Fs.remove(archivo) }
+    listas[indice].dato = entera(archivo)?
+    listas[indice].nombre = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(entrada).view_of()))
+    let respuesta = enviar(m, proyecto, listas)?
+    if respuesta.bien { respuesta.texto.push("\n${r.aviso}") }
+    respuesta
+}
+
+priv fn enviar(m: Motor, proyecto: str, listas: Vec<Orden>) -> Respuesta needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Falla } {
+    revisar_proyecto(m, proyecto)?
     let ruta = "$proyecto/${m.sesion}"
     let cerrado = "${m.motor} no está abierto con este proyecto, o su complemento está apagado. Ábrelo; si falta el complemento: formir ${m.nombre} conectar $proyecto"
     if !hay(ruta) { fail Falla { por: cerrado } }
     let s = try { std.json.decode<Sesion>(leer_archivo(ruta)?)? } catch { _ => fail Falla { por: "$ruta no se entiende; apaga y enciende el complemento" } }
     if s.puente != VERSION { fail Falla { por: "el complemento es de otra versión; cámbialo con: formir ${m.nombre} conectar $proyecto" } }
-    let texto = "${std.json.encode(Pedido { puente: VERSION, clave: s.clave.clone(), ordenes: listas })}\n"
+    let texto = "${std.json.encode(Pedido { puente: VERSION, clave: s.clave.clone(), ordenes: listas.clone() })}\n"
     if texto.len > PEDIDO_MAX { fail Falla { por: "son demasiadas órdenes para una llamada", codigo: 2 } }
     let dicho = try { pedir(s.puerto, texto)? } catch {
         std.sys.IoError { .. } => fail Falla { por: cerrado },

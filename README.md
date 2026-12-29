@@ -48,6 +48,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 | Rueda o Ctrl + central | Acerca y aleja |
 | Doble clic | Encuadra la pieza |
 | Alt + clic | Elige la cara tapada que sigue detrás; al llegar al fondo vuelve al frente |
+| Ctrl + clic | Suma o quita una pieza de las elegidas, para agruparlas o alinearlas con la primera |
 
 | Tecla | Qué hace |
 |---|---|
@@ -62,6 +63,8 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 | `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
 | `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
 | `Esc` | Cierra el menú, cancela el arrastre o suelta la selección |
+| `Ctrl+D` | Duplica la pieza, o todo su grupo, a un lado |
+| `Ctrl+G` | Agrupa las piezas elegidas: después se mueven juntas |
 | `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
 
 Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir.
@@ -103,13 +106,23 @@ Con un proyecto abierto, el panel derecho tiene tres pestañas:
 
 | Pestaña | Qué hay |
 |---|---|
-| Pieza | Medidas del paso elegido y medir |
-| Imagen | La toma, su ambiente (espacio, interior o exterior), cada efecto con su interruptor y sus ajustes, y el render |
+| Pieza | Medidas del paso elegido, girar, escalar, alinear, duplicar, agrupar, material, color, «Ver colores» y medir |
+| Imagen | La toma, su cámara y sus luces, su ambiente (espacio, interior o exterior), cada efecto con su interruptor y sus ajustes, y el render |
 | Módulos | Instalar, encender, apagar y quitar lo que va aparte. Descargar de internet está apagado |
+
+Pulsa **Terreno** para editar el primer terreno activo o crear **Prado** si no hay ninguno. Elige el terreno a la
+izquierda y el pincel, la capa, el radio y la fuerza a la derecha. Arrastra con el botón izquierdo para **Subir**,
+**Bajar**, **Alisar** o **Pintar**. Mantén `Mayús` al empezar para invertir Subir y Bajar o pintar pasto.
+`Esc` cancela la pasada. Al soltar, `Ctrl+Z` la deshace entera y `Ctrl+Y` la rehace. Pulsa **Terreno** para volver a las piezas.
 
 El menú ☰ crea, abre, guarda y exporta. La luna cambia a modo oscuro y el sol vuelve al claro; se recuerda para la próxima vez.
 En el ojo, **Daltonismo** cambia los colores de X, Y y Z por otros que se distinguen sin ver el rojo, el verde o el azul; también se recuerda.
 En la brújula, X es una línea seguida, Y va a rayas y Z a puntos.
+
+Un clic en una cara elige también su pieza: ya se puede mover con las flechas.
+
+**Usar esta vista** pone la cámara de la toma donde estás mirando y **Ver desde ahí** hace lo contrario. **+ Sol** y **+ Punto** ponen una luz
+en ese mismo lugar; al tocarla salen su fuerza, su tono y **Traer aquí**. La vista de la pieza no enseña materiales ni luces: usa **Ver un cuadro**.
 
 **Ver solo este efecto** filma un cuadro con ese efecto y sin los demás. Mientras se filma, sobre la vista se ve cuántos cuadros van, cuánto
 falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`; los cuadros quedan en `<proyecto>.cuadros`.
@@ -159,10 +172,17 @@ Cada llamada guarda todos sus cambios juntos y conserva la versión anterior. Co
 ./salida/formir buscar mi.formir              # resumen corto, con ids
 ./salida/formir hacer mi.formir "medir Caja/base ancho=80" "efecto abrir niebla densidad=0.4" "ambiente abrir exterior"
 ./salida/formir hacer mi.formir deshacer      # deshace el grupo entero
+./salida/formir hacer campo.formir "terreno crear Prado desde=-64,-64 tamano=128,128 celda=1" "terreno subir Prado radio=8 fuerza=2 capa=forma puntos=0,0;2,0"
+./salida/formir hacer campo.formir "terreno pintar Prado radio=6 fuerza=0.6 capa=roca puntos=0,0"
+./salida/formir ver campo.formir terreno Prado
 ./salida/formir ver mi.formir Caja            # números; agrega --imagen caja.png si hace falta verla
 ./salida/formir ver mi.formir abrir segundos=0,1,2 angulos=camara,arriba --imagen lamina.png   # todo en una imagen
 ./salida/formir --mcp mi.formir               # las tres por MCP, para ese proyecto
 ```
+
+En `hacer`, usa `terreno crear`, `terreno ver` o `terreno quitar` seguido del nombre. Para `subir`, `bajar` y `alisar`,
+elige `capa=base`, `forma` o `detalle`. Para `pintar`, elige `pasto`, `tierra`, `roca` o `arena`.
+Cada par de coordenadas en `puntos=0,0;2,0` es una muestra de la misma pasada. La orden usa los puntos tal como los escribes.
 
 `hacer` aplica todas las órdenes o ninguna. `arreglar` solo aplica lo que no cambia la imagen; lo demás lo propone. Lo que se
 cambia en la ventana queda marcado como hecho a mano al guardar: ninguna orden lo cambia, y si lo intenta dice qué era. Se

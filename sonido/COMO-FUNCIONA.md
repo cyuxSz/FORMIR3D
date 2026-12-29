@@ -91,6 +91,10 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 
 **Notas largas que crecen.** `mueve=0:0.2,16:1,24:0.3` en una `voz` sube y baja su volumen: en qué tiempo y cuánto. Con `trato=crece` también se abre su brillo. Es lo que separa una orquesta de un teclado.
 
+**Cada golpe en su cuadro.** A 24 cuadros por segundo un golpe cae entre dos cuadros, y si suena en su instante exacto se oye antes de verse. `proponer` lo pasa al primer cuadro que lo enseña, entre 0 y 15 ms después, y mueve juntos los rebotes de una pieza para que sigan separados casi igual. `--cuadro no` lo apaga. `formir sonido alinear mi.corto` hace lo mismo en un corto ya hecho; lo que una persona fijó se queda.
+
+**Con qué pega.** `golpe acero 45x7x7 madera 900x500x20 choca=1 parte=cabeza` deja que mande la pieza ligera: la cabeza canta, la punta es más aguda y corta, y de lado tabletea. La mesa queda como un golpe grave y breve; `apoya`, de 0 a 1, dice cuánto se oye. `parte=diente` es el diente de un engrane que entra. `proponer` usa la `parte` que diga el contacto, y un metal chico sobre madera sin ese dato cae de lado.
+
 **Alma.** `alma=0.5` en el renglón `musica`, de 0 a 1, la toca como una persona: la frase se demora al empezar y al cerrar, los tiempos fuertes pesan más, los acordes de piano y arpa se abren, la nota de arriba canta y cada voz crece y baja. En 0 todo va parejo, y al revisar se avisa como `plana`.
 
 **Una piedra que cae.** `piedra cae tamano=4000` es una sola piedra que pega y queda entera: un golpe corto. Desde un metro se acomoda después con un rebote corto y más chico; `rebota=si` o `rebota=no` lo decide. `piedra rompe` y `choque` son para lo que se destruye. `proponer` escoge según si la física dice que se partió.
@@ -116,6 +120,7 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 | `hueco` | un segundo o más sin ni siquiera ambiente; el vacío real no cuenta |
 | `descanso` | más de 20 s sin un segundo de calma |
 | `corrido` | los dos lados se cancelan y en una sola bocina se perdería |
+| `adelantado` | un golpe se oye antes del cuadro que lo enseña; `alinear` lo corrige |
 | `plana` | una música de 8 segundos o más sin `alma` |
 | `clic`, `tarde` | un salto brusco en la onda; un sonido que empieza después del final |
 

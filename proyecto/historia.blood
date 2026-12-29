@@ -20,33 +20,74 @@ priv fn texto(b: Vec<u8>) -> str fails { proyecto.Falla } {
     s
 }
 
+/// Solo una ventana u orden de FORMIR a la vez cambia el archivo. Es otro turno que el de sus versiones, que se toma y se suelta en cada una.
+priv fn turno(ruta: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla } {
+    std.sys.Fs.make_dir_all("$ruta$COLA")?
+    versiones.turno("$ruta$COLA")?
+}
+
+/// Si el archivo sigue como en `antes`; nada si no había archivo.
+priv fn sigue(ruta: str, antes: Option<Vec<u8>>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hay = std.sys.Fs.exists(ruta)?
+    if antes is .Some(datos) { hay && std.sys.Fs.read(ruta)?.view_of() == datos.view_of() } else { !hay }
+}
+
+/// Pone `datos` en el archivo solo si sigue como en `antes`. Todo lo lento va primero: se mira justo antes de cambiar el nombre.
+/// Un programa ajeno no respeta el turno, así que solo podría colarse en el instante entre esas dos llamadas.
+priv fn publicar(ruta: str, datos: [u8], antes: Option<Vec<u8>>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(ruta, 420u32)?
+    let (listo, fd) = std.sys.AtomicFile.into_parts(move f)
+    errdefer { try { std.sys.Fs.remove_os(listo)? } catch { _ => {} } }
+    let falla: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, datos)?; std.sys.Fs.sync(fd, .Stable)?; .None } catch { e => .Some(e) }
+    if falla is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(e.kind, ruta)
+    }
+    std.sys.Fs.close(move fd)?
+    if !sigue(ruta, antes)? {
+        try { std.sys.Fs.remove_os(listo)? } catch { _ => {} }
+        return false
+    }
+    let destino = std.path.OsPath.from_str(ruta)
+    std.sys.Fs.rename_os(listo, destino)?
+    if destino.parent_in(std.path.host_flavor()) is .Some(dir) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(dir))? }
+    true
+}
+
 /// Guarda el proyecto y su versión. Primero la versión: si se corta a la mitad, el archivo queda como estaba y no se pierde nada.
 pub fn guardar(ruta: str, p: proyecto.Proyecto, nombre: str, ahora: i64) -> versiones.Version needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
+    let t = turno(ruta)?
+    defer versiones.soltar(move t)
+    let v = anotar(ruta, p, nombre, ahora)?
+    std.sys.Fs.write_durable(ruta, std.bytes.of_str(p.a_texto()).view_of(), .Stable)?
+    v
+}
+
+/// Guarda solo la versión, con el resumen de lo que cambió.
+priv fn anotar(ruta: str, p: proyecto.Proyecto, nombre: str, ahora: i64) -> versiones.Version needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
     let datos = std.bytes.of_str(p.a_texto())
     // Lo que no se podría volver a abrir no se guarda.
     let _ = proyecto.de_texto(p.a_texto())?
     let l = versiones.listar(carpeta(ruta))?
     let resumen = "primera versión"
     if l.versiones.len() > 0 { resumen = try { proyecto.cambios.resumen(proyecto.cambios.entre(version(ruta, l.versiones[0].id)?, p)) } catch { _ => "" } }
-    let v = versiones.guardar(carpeta(ruta), datos.view_of(), nombre, resumen, ahora, versiones.Topes {})?
-    std.sys.Fs.write_durable(ruta, datos.view_of(), .Stable)?
-    v
+    versiones.guardar(carpeta(ruta), datos.view_of(), nombre, resumen, ahora, versiones.Topes {})?
 }
 
 /// Conserva también el original si se escribió fuera de la app. `antes` son los bytes que se leyeron, o nada si no había archivo.
-/// Si el archivo ya no está así, otro lo cambió mientras tanto: no guarda nada y devuelve `false`.
-/// Tampoco guarda si cambia algo que la persona hizo a mano: falla y dice qué.
+/// Si el archivo ya no está así, otro lo cambió mientras tanto: no lo toca y devuelve `false`. Si cambió ya durante el guardado, `p` queda
+/// además entre las versiones. Tampoco guarda si cambia algo que la persona hizo a mano: falla y dice qué.
 pub fn editar(ruta: str, p: proyecto.Proyecto, antes: Option<Vec<u8>>, ahora: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
-    let hay = std.sys.Fs.exists(ruta)?
+    if !sigue(ruta, antes)? { return false }
+    let t = turno(ruta)?
+    defer versiones.soltar(move t)
     if antes is .Some(datos) {
-        if !hay { return false }
-        if std.sys.Fs.read(ruta)?.view_of() != datos.view_of() { return false }
         let pisa = proyecto.manos.pisados(leer(datos)?, p)
         if pisa.len() > 0 { fail proyecto.Falla.NoSale { por: proyecto.manos.aviso(pisa) } }
-        let _ = versiones.guardar(carpeta(ruta), datos.view_of(), "", "antes de editar", ahora, versiones.Topes {})?
-    } else if hay { return false }
-    let _ = guardar(ruta, p, "", ahora)?
-    true
+    }
+    if antes is .Some(datos) { let _ = versiones.guardar(carpeta(ruta), datos.view_of(), "", "antes de editar", ahora, versiones.Topes {})? }
+    let _ = anotar(ruta, p, "", ahora)?
+    publicar(ruta, std.bytes.of_str(p.a_texto()).view_of(), antes)?
 }
 
 /// De la más nueva a la más vieja.
@@ -59,11 +100,19 @@ pub fn version(ruta: str, id: u64) -> proyecto.Proyecto needs { std.sys.Fs } fai
 /// Vuelve a una versión. Lo que había en el archivo queda antes como otra versión, aunque se haya cambiado por fuera.
 pub fn volver(ruta: str, id: u64, ahora: i64) -> proyecto.Proyecto needs { std.sys.Fs } fails { std.sys.IoError, versiones.Falla, proyecto.Falla } {
     let p = version(ruta, id)?
-    if std.sys.Fs.exists(ruta)? {
-        let _ = versiones.guardar(carpeta(ruta), std.sys.Fs.read(ruta)?.view_of(), "", "antes de volver a otra versión", ahora, versiones.Topes {})?
+    let t = turno(ruta)?
+    defer versiones.soltar(move t)
+    // Si otro programa lo cambia mientras se aparta, se aparta también lo nuevo.
+    for _ in 0..3 {
+        let antes: Option<Vec<u8>> = .None
+        if std.sys.Fs.exists(ruta)? {
+            let datos = std.sys.Fs.read(ruta)?
+            let _ = versiones.guardar(carpeta(ruta), datos.view_of(), "", "antes de volver a otra versión", ahora, versiones.Topes {})?
+            antes = .Some(datos)
+        }
+        if publicar(ruta, std.bytes.of_str(p.a_texto()).view_of(), antes)? { return p }
     }
-    std.sys.Fs.write_durable(ruta, std.bytes.of_str(p.a_texto()).view_of(), .Stable)?
-    p
+    fail versiones.Falla.Ocupado
 }
 
 /// Qué cambió de la versión `a` a la `b`.

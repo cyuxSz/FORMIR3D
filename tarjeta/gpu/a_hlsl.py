@@ -21,7 +21,8 @@ tipo = lambda t: TIPOS.get(t.strip(), t.strip())
 def camino(s, variante, parejas=True):
     # Las mismas secciones que selecciona el preprocesador de tarjeta.c.
     rapida = variante == 10
-    if rapida: variante = 0
+    humo = variante == 11
+    if rapida or humo: variante = 0
     contar = variante >= 8
     if contar: variante = (variante - 8) * 4
     pila = [True]
@@ -31,6 +32,8 @@ def camino(s, variante, parejas=True):
         elif l == "#ifndef SIN_PAREJAS": pila.append(parejas)
         elif l == "#ifdef CONTAR": pila.append(contar)
         elif l == "#ifdef RAPIDA": pila.append(rapida)
+        elif l == "#ifdef HUMO": pila.append(humo)
+        elif l == "#ifndef HUMO": pila.append(not humo)
         elif l.startswith("#if ESCENA < "): pila.append(variante % 4 < int(l.split()[-1]))
         elif l == "#else": pila[-1] = not pila[-1]
         elif l == "#endif": pila.pop()

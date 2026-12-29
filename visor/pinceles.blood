@@ -1,0 +1,237 @@
+namespace visor.vista
+
+const MODOS_SUELO: [str; 4] = ["subir", "bajar", "alisar", "pintar"]
+const ALTURAS_SUELO: [str; 3] = ["base", "forma", "detalle"]
+
+pub struct Suelo {
+    pub activo: bool = false
+    nombres: Vec<str> = []
+    elegido: u64 = 0
+    zona: terreno.Zona = terreno.Zona { x: 0.0, y: 0.0, ancho: 1, alto: 1, paso: 1.0 }
+    celda: f64 = 1.0
+    previa: Vec<terreno.Previa> = []
+    modo: u64 = 0
+    altura: u64 = 1
+    material: u64 = 1
+    radio: f64 = 8.0
+    fuerza: f64 = 0.5
+    cursor: Option<terreno.Punto> = .None
+    pixel: Option<(f32, f32)> = .None
+    w: f32 = 0.0, h: f32 = 0.0
+    pub arrastra: bool = false
+    pasada: escena.Pasada = escena.Pasada { modo: "subir", radio: 8.0, fuerza: 0.5, puntos: [] }
+    anterior: Option<terreno.Punto> = .None
+    falta: f64 = 0.0
+}
+
+priv fn App.salir_suelo(mut s: App) {
+    s.suelo = Suelo {}
+    s.drag = .None
+    s.build = true
+    s.fit = true
+    s.menu = NINGUNO
+}
+
+priv fn App.entrar_suelo(mut s: App, indice: u64, crear: bool) fails { escena.Falla } {
+    let lista = escena.terrenos_de(s.doc.p)?
+    let nombres: Vec<str> = []
+    for t in lista { if t.activo { nombres.push(t.nombre.clone()) } }
+    if nombres.len() == 0 && crear {
+        let p = s.doc.p.clone()
+        let nombre = "Prado"
+        let n: u64 = 2
+        while escena.nombre_ocupado(p, nombre)? { nombre = "Prado $n"; n += 1 }
+        escena.crear_terreno(mut p, escena.TerrenoEscrito { nombre: nombre.clone(), desde: [-64.0, -64.0], tamano: [128.0, 128.0], celda: 1.0 })?
+        s.doc.datos(p, "")
+        lista = escena.terrenos_de(p)?
+        nombres.push(nombre)
+    }
+    if nombres.len() == 0 { s.salir_suelo(); return }
+    let elegido = std.num.min(indice, nombres.len() - 1)
+    for t in lista {
+        if t.nombre != nombres[elegido] || !t.activo { continue }
+        let (base, z) = t.abrir()?
+        s.solid = parcela(base, z)?
+        s.suelo.activo = true
+        s.suelo.nombres = nombres.clone()
+        s.suelo.elegido = elegido
+        s.suelo.zona = z.clone()
+        s.suelo.celda = t.celda
+        s.suelo.previa = [terreno.previa(base)]
+        s.suelo.radio = std.f64.clamp(s.suelo.radio, t.celda, 32.0 * t.celda)
+        s.suelo.cursor = .None
+        s.suelo.pixel = .None
+        s.cutting = false
+        s.forget()
+        s.menu = NINGUNO
+        s.right = true
+        s.build = false
+        s.fit = true
+        s.dirty = true
+        s.note = ""
+        return
+    }
+}
+
+/// Subir y bajar van en mm y crecen con la celda; los demás, en fracción.
+fn Suelo.golpe(a: Suelo) -> f64 { if a.modo < 2 { a.fuerza * a.celda } else { a.fuerza } }
+
+priv fn Suelo.iniciar(mut a: Suelo, invertir: bool) {
+    let modo = if invertir && a.modo < 2 { 1 - a.modo } else { a.modo }
+    let capa = if modo == 3 { terreno.MATERIALES[if invertir { 0 } else { a.material }].clone() } else { ALTURAS_SUELO[a.altura].clone() }
+    a.pasada = escena.Pasada { modo: MODOS_SUELO[modo].clone(), radio: a.radio, fuerza: a.golpe(), capa, puntos: [] }
+    a.arrastra = true
+    a.anterior = .None
+    a.pixel = .None
+}
+
+// Conserva el tramo pendiente al cambiar de dirección.
+fn Suelo.muestras(mut a: Suelo, q: terreno.Punto) -> Vec<terreno.Punto> fails { escena.Falla } {
+    let paso = a.radio * 0.25
+    let nuevos: Vec<terreno.Punto> = []
+    if a.anterior is .Some(p) {
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let largo = std.f64.sqrt(dx * dx + dy * dy)
+        while a.falta <= largo && largo > 0.0 {
+            if a.pasada.puntos.len() + nuevos.len() >= 4096 { fail escena.Falla { por: "Caben 4096 puntos. Acorta la pasada o aumenta el radio" } }
+            let u = a.falta / largo
+            nuevos.push(terreno.Punto { x: p.x + dx * u, y: p.y + dy * u })
+            a.falta += paso
+        }
+        a.falta -= largo
+    } else {
+        if a.pasada.puntos.len() >= 4096 { fail escena.Falla { por: "Caben 4096 puntos. Acorta la pasada" } }
+        nuevos.push(q)
+        a.falta = paso
+    }
+    a.anterior = .Some(q)
+    nuevos
+}
+
+priv fn App.pasar_raton(mut s: App, x: f32, y: f32, w: f32, h: f32) fails { escena.Falla } {
+    if s.suelo.pixel == .Some((x, y)) && w == s.suelo.w && h == s.suelo.h { return }
+    s.suelo.pixel = .Some((x, y))
+    s.suelo.w = w
+    s.suelo.h = h
+    s.suelo.cursor = bajo_raton(s.solid, s.suelo.zona, s.cam.ray(s.solid, x, y, w, h))
+    if !s.suelo.arrastra { return }
+    let .Some(q) = s.suelo.cursor else { s.suelo.anterior = .None; return }
+    let nuevos = s.suelo.muestras(q)?
+    if nuevos.len() == 0 { return }
+    let a = escena.Pasada { modo: s.suelo.pasada.modo.clone(), radio: s.suelo.radio, fuerza: s.suelo.pasada.fuerza, capa: s.suelo.pasada.capa.clone(), puntos: [] }
+    for p in nuevos { a.puntos.push([p.x, p.y]) }
+    let (capa, pincel, puntos) = a.pincel("pincel")?
+    if !s.suelo.previa[0].avanzar(capa, pincel, puntos) {
+        // Lo ya hecho se guarda; solo se deja fuera lo que no cabe.
+        s.fin_suelo(true)
+        fail escena.Falla { por: "Hasta aquí cabe: 1024 bloques por terreno. Reduce el radio o aumenta la celda" }
+    }
+    for p in nuevos { s.suelo.pasada.puntos.push([p.x, p.y]) }
+    s.actualizar_parche(nuevos)
+    s.dirty = true
+}
+
+priv fn App.actualizar_parche(mut s: App, puntos: Vec<terreno.Punto>) {
+    let pintura = s.suelo.pasada.modo == "pintar"
+    let margen = s.suelo.radio + s.suelo.celda * (if pintura { 1.0 } else { 2.0 })
+    retocar(mut s.solid, s.suelo.previa[0].vista, s.suelo.zona, puntos, margen, pintura)
+}
+
+fn App.fin_suelo(mut s: App, aceptar: bool) {
+    if !s.suelo.arrastra { return }
+    let guardar = aceptar && s.suelo.pasada.puntos.len() > 0
+    if guardar {
+        let p = s.doc.p.clone()
+        try {
+            let _ = escena.pasar_terreno(mut p, s.suelo.nombres[s.suelo.elegido], s.suelo.pasada, s.suelo.previa)?
+            s.doc.datos(p, "")
+            s.note = ""
+        } catch { f => { s.note = f.por.clone(); guardar = false } }
+    }
+    s.suelo.previa[0].terminar(guardar)
+    if !guardar {
+        let puntos: Vec<terreno.Punto> = []
+        for q in s.suelo.pasada.puntos { puntos.push(terreno.Punto { x: q[0], y: q[1] }) }
+        s.actualizar_parche(puntos)
+        s.dirty = true
+    }
+    s.suelo.pasada.puntos = []
+    s.suelo.arrastra = false
+    s.suelo.anterior = .None
+    s.drag = .None
+}
+
+fn App.gesto_suelo(mut s: App, msg: Msg) -> bool fails { escena.Falla } {
+    if s.suelo.arrastra {
+        match msg {
+            .Move { x, y } | .Fine { x, y } => s.pasar_raton(x, y, s.suelo.w, s.suelo.h)?
+            .Release { x, y, .. } => { s.pasar_raton(x, y, s.suelo.w, s.suelo.h)?; s.fin_suelo(true) }
+            .Up => s.fin_suelo(true)
+            .Lost | .Clear => s.fin_suelo(false)
+            .Quit => { s.fin_suelo(false); return false }
+            .Tick => { s.stale = false }
+            _ => {}
+        }
+        return true
+    }
+    if msg is .ModoSuelo {
+        if s.suelo.activo { s.salir_suelo() } else if s.doc.hay() { s.entrar_suelo(0, true)? }
+        return true
+    }
+    if !s.suelo.activo { return false }
+    match msg {
+        .Down { x, y, w, h, hand, pick, .. } => {
+            s.drag = .On { hand, x, y }
+            s.tall = h
+            if pick { s.suelo.iniciar(hand == .Slide); s.pasar_raton(x, y, w, h)? }
+        }
+        .Hover { x, y, w, h } => s.pasar_raton(x, y, w, h)?
+        .Leave => { s.suelo.cursor = .None; s.suelo.pixel = .None }
+        .ElegirSuelo { i } => s.entrar_suelo(i, false)?
+        .Pincel { i } => { if i < 4 { s.suelo.modo = i } }
+        .CapaSuelo { i } => { if s.suelo.modo == 3 && i < 4 { s.suelo.material = i } else if i < 3 { s.suelo.altura = i } }
+        .Radio { parte } => { s.suelo.radio = (1.0 + 31.0 * std.f64.clamp(parte.to_f64(), 0.0, 1.0)) * s.suelo.celda }
+        .Fuerza { parte } => { s.suelo.fuerza = std.f64.clamp(parte.to_f64(), 0.01, 1.0) }
+        .Undo | .Redo => {
+            let cambio = if msg is .Undo { s.doc.deshacer() } else { s.doc.rehacer() }
+            if cambio { s.entrar_suelo(s.suelo.elegido, false)? }
+        }
+        .Move { .. } | .Fine { .. } | .Wheel { .. } | .Face { .. } | .Nudge { .. } | .Fit | .Left | .Right => {
+            s.suelo.pixel = .None
+            s.suelo.cursor = .None
+            return false
+        }
+        // El render sigue mientras se esculpe: se puede parar, cerrar y ver cómo va.
+        .Comodo { que } => { return !(que is .Leer || que is .Latir || que is .Parar || que is .Cerrar) }
+        .Tick | .Save | .Up | .Release { .. } | .Lost | .New | .Open | .Quit | .Answer { .. } | .Stay | .Theme | .Keep | .Menu { .. } | .Clear => { return false }
+        _ => {}
+    }
+    true
+}
+
+fn pinceles(a: Suelo, mut v: ui.View<Msg>, t: visor.tinta.Tema, w: f32) {
+    heading(mut v, t, "titulo", "Terreno", 15.0, 28.0)
+    let iconos: [visor.iconos.Icon; 4] = [.Add, .Hole, .Fillet, .Finish]
+    for i in 0..4u64 {
+        tool(mut v, t, "p$i", iconos[i], ["Subir", "Bajar", "Alisar", "Pintar"][i], "", w, a.modo == i, .Pincel { i })
+    }
+    let pintar = a.modo == 3
+    heading(mut v, t, "capa", if pintar { "Material" } else { "Capa de altura" }, 13.0, 24.0)
+    for j in 0..2u64 {
+        v.row("fila$j", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 4.0 }) { mut v =>
+            for k in 0..2u64 {
+                let i = 2 * j + k
+                if !pintar && i == 3 { continue }
+                let nombre = if pintar { terreno.MATERIALES[i].clone() } else { ALTURAS_SUELO[i].clone() }
+                chip(mut v, t, "c$i", nombre, "Elegir capa", (w - 4.0) * 0.5, (if pintar { a.material } else { a.altura }) == i, .CapaSuelo { i })
+            }
+        }
+    }
+    measure(mut v, t, "r", "Radio", "${cifra_corta(a.radio)} mm", .None)
+    slider(mut v, t, "radio", "Radio", ((a.radio / a.celda - 1.0) / 31.0).to_f32(), w) { parte => .Radio { parte } }
+    measure(mut v, t, "f", "Fuerza", if a.modo < 2 { "${cifra_corta(a.golpe())} mm" } else { cifra_corta(a.fuerza) }, .None)
+    slider(mut v, t, "fuerza", "Fuerza", a.fuerza.to_f32(), w) { parte => .Fuerza { parte } }
+    renglon(mut v, t, "invertir", if pintar { "Mayús al iniciar vuelve a pasto" } else if a.modo == 2 { "Suaviza el relieve" } else { "Mayús al iniciar invierte" }, w)
+    renglon(mut v, t, "cancelar", "Esc cancela la pasada", w)
+}

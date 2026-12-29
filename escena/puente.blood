@@ -1,0 +1,136 @@
+namespace escena
+
+@derive(std.Json)
+pub struct ClaveJuego { pub s: f64, pub p: Vec<f32>, pub q: Vec<f64>, pub salto: bool }
+
+@derive(std.Json)
+pub struct PistaJuego {
+    pub nombre: str, pub claves: Vec<ClaveJuego> = []
+    pub mm: f64 = 0.0, pub grados: f64 = 0.0
+}
+
+fn metros_juego(p: motor.V3) -> Vec<f32> { motor.a_metros(p).to_vec() }
+
+fn giro_juego(l: Lugar) -> Vec<f64> {
+    let mitad = l.gira * RAD * 0.5
+    let v = motor.arriba_y(l.eje).mul(std.f64.sin(mitad))
+    [v.x, v.y, v.z, std.f64.cos(mitad)]
+}
+
+fn producto_juego(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let x = 0.0
+    for i in 0..4u64 { x += a[i] * b[i] }
+    std.f64.clamp(x, -1.0, 1.0)
+}
+
+/// Ángulo entre la muestra real y la interpolación esférica por el arco corto.
+fn error_giro(a: Vec<f64>, b: Vec<f64>, u: f64, real: Vec<f64>) -> f64 {
+    let d = producto_juego(a, b)
+    let r = std.f64.acos(std.f64.abs(d))
+    let x = if r < 0.0000001 { producto_juego(a, real) } else {
+        let signo = if d < 0.0 { -1.0 } else { 1.0 }
+        (std.f64.sin((1.0 - u) * r) * producto_juego(a, real) + signo * std.f64.sin(u * r) * producto_juego(b, real)) / std.f64.sin(r)
+    }
+    2.0 * std.f64.acos(std.f64.min(1.0, std.f64.abs(x))) / RAD
+}
+
+fn PistaJuego.dividir(mut pista: PistaJuego, m: Movimiento, origen: motor.V3, a: f64, b: f64, salto: bool, nivel: u64) fails { Falla } {
+    let inicio = m.en(a)
+    let fin = m.en(b)
+    let p = inicio.punto(origen)
+    let q = giro_juego(inicio)
+    let mm = 0.0
+    let grados = 0.0
+    if !salto && a < b {
+        let hasta = fin.punto(origen)
+        let otro = giro_juego(fin)
+        for u in [0.25f64, 0.5, 0.75] {
+            let real = m.en(a + u * (b - a))
+            mm = std.f64.max(mm, real.punto(origen).sub(p.mul(1.0 - u).add(hasta.mul(u))).len())
+            grados = std.f64.max(grados, error_giro(q, otro, u, giro_juego(real)))
+        }
+        // Una vuelta entera puede coincidir en todas las muestras.
+        if mm > 0.04 || grados > 0.04 || std.f64.abs(fin.gira - inicio.gira) > 90.0 {
+            if nivel >= 24 || b - a < 0.00002 { fail Falla { por: "${pista.nombre}: claves demasiado juntas; alarga la toma" } }
+            let medio = (a + b) * 0.5
+            pista.dividir(m, origen, a, medio, false, nivel + 1)?
+            pista.dividir(m, origen, medio, b, false, nivel + 1)?
+            return
+        }
+    }
+    if pista.claves.len() >= 100000 { fail Falla { por: "${pista.nombre}: más de 100000 claves; acorta la toma" } }
+    pista.mm = std.f64.max(pista.mm, mm)
+    pista.grados = std.f64.max(pista.grados, grados)
+    pista.claves.push(ClaveJuego { s: a, p: metros_juego(p), q, salto })
+}
+
+pub fn Toma.pista_juego(t: Toma, i: u64, origen: motor.V3) -> PistaJuego fails { Falla } {
+    if i >= t.movimientos.len() { fail Falla { por: "no existe la pieza $i" } }
+    let m = t.movimientos[i]
+    let out = PistaJuego { nombre: t.cajas[i].nombre.clone() }
+    for k in 0..m.tiempos.len() {
+        let a = m.tiempos[k]
+        let b = if k + 1 < m.tiempos.len() { m.tiempos[k + 1] } else { a }
+        out.dividir(m, origen, a, b, m.curvas[k] == .Quieta, 0)?
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct VistaJuego { s: f64, p: Vec<f32>, frente: Vec<f64>, arriba: Vec<f64>, abertura: f64, salto: bool }
+
+@derive(std.Json)
+pub struct FuerzaJuego { s: f64, fuerza: f64, salto: bool }
+
+@derive(std.Json)
+pub struct LuzJuego {
+    sol: bool, lugar: Vec<f32>, frente: Vec<f64>, color: u32, fuerza: f64, cono: f64, tamano: f64
+    claves: Vec<FuerzaJuego> = []
+}
+
+@derive(std.Json)
+pub struct TomaJuego {
+    pub segundos: f64, pub piezas: Vec<PistaJuego> = []
+    camara: Vec<VistaJuego> = [], luces: Vec<LuzJuego> = []
+}
+
+fn direccion_juego(v: motor.V3) -> Vec<f64> {
+    let q = motor.arriba_y(v)
+    [q.x, q.y, q.z]
+}
+
+/// Incluye las claves escritas aunque no coincidan con un cuadro. Solo salta en el corte: antes, la cámara puede seguir viva.
+fn tiempos_juego(t: Vec<f64>, curvas: Vec<Curva>, fin: f64) -> Vec<(f64, bool)> {
+    let out: Vec<(f64, bool)> = []
+    let a = 0.0
+    for i in 0..t.len() + 1 {
+        let b = if i == t.len() { fin } else { t[i] }
+        let n = std.f64.ceil((b - a) * 60.0).to_u64()
+        let salto = i > 0 && i < t.len() && curvas[i - 1] == .Quieta
+        for j in 0..n { out.push((a + (b - a) * j.to_f64() / n.to_f64(), salto && j + 1 == n)) }
+        a = b
+    }
+    out.push((fin, false))
+    out
+}
+
+pub fn Toma.para_juego(t: Toma) -> TomaJuego {
+    let out = TomaJuego { segundos: t.segundos }
+    for (s, salto) in tiempos_juego(t.tiempos, t.curvas, t.segundos) {
+        let c = t.camara_en(s)
+        out.camara.push(VistaJuego { s, p: metros_juego(c.desde), frente: direccion_juego(c.frente()), arriba: direccion_juego(c.arriba()), abertura: c.abertura, salto })
+    }
+    for f in t.focos {
+        let l = f.luz_en(0.0)
+        let sol = l.tipo == .Sol
+        let frente = direccion_juego(if sol { l.direccion.mul(-1.0) } else { l.direccion })
+        let luz = LuzJuego { sol, lugar: metros_juego(l.lugar), frente, color: l.color, fuerza: l.fuerza, cono: l.cono * 0.5, tamano: if sol { l.tamano } else { l.tamano * motor.METROS_POR_MM } }
+        if f.tiempos.len() > 0 {
+            for (s, salto) in tiempos_juego(f.tiempos, f.curvas, t.segundos) {
+                luz.claves.push(FuerzaJuego { s, salto, fuerza: f.luz_en(s).fuerza })
+            }
+        }
+        out.luces.push(luz)
+    }
+    out
+}

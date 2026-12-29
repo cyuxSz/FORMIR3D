@@ -2,10 +2,12 @@
 extends RefCounted
 ## Cambia la escena abierta. Cada grupo de cambios entra completo o no entra, y es un solo paso de «deshacer».
 
-const CAMBIOS := ["pieza", "poner", "cambiar", "quitar"]
+const CAMBIOS := ["llevar", "pieza", "poner", "cambiar", "quitar"]
 const CARPETA := "res://formir"
 const PIEZA_MAX := 256 << 20
 const IMPORTAR_MS := 150000
+const ULTIMO := "_formir_ultimo"
+const ORIGEN := "_formir_origen"
 const MARCA := "formir_pieza"
 const TIPOS := {
 	"nodo": "Node3D", "camara": "Camera3D", "sol": "DirectionalLight3D", "luz": "OmniLight3D", "foco": "SpotLight3D",
@@ -51,17 +53,25 @@ func traer(o: Dictionary) -> String:
 	f.close()
 	if datos.size() < 20 or datos.slice(0, 4).get_string_from_ascii() != "glTF":
 		return "%s no es un .glb" % o.dato
+	if o.que == "llevar":
+		var fin := 20 + datos.decode_u32(12)
+		if fin > datos.size():
+			return "GLB incompleto"
+		var doc: Variant = JSON.parse_string(datos.slice(20, fin).get_string_from_utf8())
+		if not doc is Dictionary or not doc.get("extras") is Dictionary or not doc.extras.get("formir") is Dictionary:
+			return "falta el proyecto en el GLB"
+		o.proyecto = doc.extras.formir
 	var suma := HashingContext.new()
 	suma.start(HashingContext.HASH_SHA256)
 	suma.update(datos)
-	var destino := "%s/%s-%s.glb" % [CARPETA, o.nombre, suma.finish().hex_encode().left(12)]
+	var destino := "%s/%s-%s.glb" % [CARPETA, "Proyecto" if o.que == "llevar" else o.nombre, suma.finish().hex_encode().left(12)]
 	o.escena = destino
 	if ResourceLoader.exists(destino):
 		return ""
 	DirAccess.make_dir_recursive_absolute(CARPETA)
 	var g := FileAccess.open(destino, FileAccess.WRITE)
 	if g == null or not g.store_buffer(datos):
-		return "no se pudo escribir %s" % destino
+		return "no se pudo escribir %s, revisa permisos o si está en uso" % destino
 	g.close()
 	var archivos := EditorInterface.get_resource_filesystem()
 	var arbol := Engine.get_main_loop() as SceneTree
@@ -125,6 +135,14 @@ func uno(o: Dictionary, nuevo: PackedStringArray) -> String:
 			return "no hay un solo nodo «%s»" % valores.en
 		valores.erase("en")
 	match o.que:
+		"llevar":
+			var lote := preload("actualizar.gd").new(self, o.nombre, valores.get("forzar", "no") == "si", nuevo)
+			var escena := (load(o.escena) as PackedScene).instantiate()
+			var resultado: String = lote.recibir(escena, o.proyecto)
+			escena.free()
+			if resultado == "" and not lote.completo:
+				return "no se completó la actualización"
+			return resultado
 		"pieza":
 			return pieza(o, padre, valores, nuevo)
 		"poner":
@@ -142,7 +160,46 @@ func uno(o: Dictionary, nuevo: PackedStringArray) -> String:
 	return propiedades(nodo, valores)
 
 
+func recordar(n: Node, clave: String, valor: Variant) -> void:
+	var antes := [n, "set_meta", [clave, n.get_meta(clave)]] if n.has_meta(clave) else [n, "remove_meta", [clave]]
+	paso([n, "set_meta", [clave, valor]], antes)
+
+
+func igual(a: Variant, b: Variant) -> bool:
+	if typeof(a) != typeof(b):
+		return false
+	match typeof(a):
+		TYPE_FLOAT:
+			return is_equal_approx(a, b)
+		TYPE_VECTOR3, TYPE_COLOR, TYPE_BASIS:
+			return a.is_equal_approx(b)
+		TYPE_QUATERNION:
+			# Con el signo cambiado es el mismo giro, y Godot lo cambia al guardar.
+			return a.is_equal_approx(b) or a.is_equal_approx(-b)
+	return a == b
+
+
+func extras(n: Node) -> String:
+	if n.get_script():
+		return "script"
+	for grupo in n.get_groups():
+		if not str(grupo).begins_with("_"):
+			return "grupo " + str(grupo)
+	for c in n.get_incoming_connections():
+		if c.flags & Object.CONNECT_PERSIST:
+			return "señal"
+	for s in n.get_signal_list():
+		for c in n.get_signal_connection_list(s.name):
+			if c.flags & Object.CONNECT_PERSIST:
+				return "señal " + str(s.name)
+	if n.get_children().any(func(h): return h.owner == raiz()):
+		return "hijos"
+	return ""
+
+
 func pieza(o: Dictionary, padre: Node, valores: Dictionary, nuevo: PackedStringArray) -> String:
+	var forzar: bool = valores.get("forzar", "no") == "si"
+	valores.erase("forzar")
 	var modelo: Node = (load(o.escena) as PackedScene).instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
 	modelo.name = "Modelo"
 	var base := buscar_pieza(raiz(), o.nombre)
@@ -158,14 +215,24 @@ func pieza(o: Dictionary, padre: Node, valores: Dictionary, nuevo: PackedStringA
 	else:
 		var viejo := base.get_node_or_null("Modelo")
 		if viejo:
+			var propio := extras(viejo)
+			if viejo.scene_file_path == "" or (viejo is Node3D and not viejo.transform.is_equal_approx(Transform3D.IDENTITY)):
+				propio = "modelo editado"
+			if not forzar and (propio != "" or raiz().is_editable_instance(viejo)):
+				modelo.free()
+				nuevo.append("%s conserva Modelo editable o con cambios" % base.name)
+				return propiedades(base, valores, nuevo, true, forzar)
 			descolgar(viejo)
 		nuevo.append("Actualizada " + o.nombre)
 	var falla := colgar(base, modelo)
-	return falla if falla != "" else propiedades(base, valores)
+	if falla != "":
+		return falla
+	return propiedades(base, valores, nuevo, true, forzar)
 
 
+## Las que puso «llevar» no cuentan: ya traen su malla.
 func buscar_pieza(nodo: Node, nombre: String) -> Node:
-	if nodo.get_meta(MARCA, "") == nombre:
+	if nodo.get_meta(MARCA, "") == nombre and not nodo.has_meta(ORIGEN):
 		return nodo
 	for h in nodo.get_children():
 		if h.owner == raiz():
@@ -295,7 +362,8 @@ func mover(atras: bool, dicho: PackedStringArray) -> String:
 
 # --- Propiedades ---
 
-func propiedades(nodo: Node, valores: Dictionary) -> String:
+func propiedades(nodo: Node, valores: Dictionary, avisos := PackedStringArray(), seguir := false, forzar := false) -> String:
+	var ultimo: Dictionary = nodo.get_meta(ULTIMO, {}).duplicate()
 	for nombre in valores:
 		var ruta: String = PROPIEDADES.get(nombre, nombre)
 		var partes := ruta.split(":")
@@ -318,9 +386,16 @@ func propiedades(nodo: Node, valores: Dictionary) -> String:
 		var leido := leer(valores[nombre], info.type)
 		if not leido[0]:
 			return "«%s» no sirve para %s: es %s" % [valores[nombre], ruta, type_string(info.type)]
+		if seguir and not forzar and ultimo.has(ruta) and not igual(antes, ultimo[ruta]):
+			avisos.append("%s conserva %s editado" % [nodo.name, ruta])
+			continue
 		paso([dueno, "set", [final, leido[1]]], [dueno, "set", [final, antes]])
+		if seguir:
+			ultimo[ruta] = dueno.get(final)
 		if info.type == TYPE_OBJECT and dueno.get(final) != leido[1]:
 			return "«%s» no sirve para %s" % [valores[nombre], ruta]
+	if seguir:
+		recordar(nodo, ULTIMO, ultimo)
 	return ""
 
 
@@ -372,6 +447,7 @@ func leer(s: String, tipo: int) -> Array:
 # --- Escenas ---
 
 func abrir(ruta: String, crear: bool, dicho: PackedStringArray) -> String:
+	ruta = ruta.replace("\\", "/")
 	if not ruta.begins_with("res://"):
 		ruta = "res://" + ruta
 	if ruta.get_extension() != "tscn" or ruta.contains(".."):

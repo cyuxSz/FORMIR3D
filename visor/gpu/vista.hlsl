@@ -18,9 +18,10 @@ cbuffer Sheet : register(b0) {
     float4 sun; float4 fill; float4 sky; float4 ground;
     float4 body; float4 back; float4 ink; float4 grid; float4 strong; float4 axis_x; float4 axis_y; // De 0 a 255.
     float4 marks[3]; float4 marked; // Color y fuerza de las caras resaltadas, y cuáles son.
-    float4 marked_on;               // En qué copia está cada una.
+    float4 marked_on;               // En qué copia está cada una y, si cada triángulo lleva su color, cuántos son.
     float4 cut;                     // Plano de corte: hacia dónde quita y desde dónde.
     float4 cap; float4 hatch;       // Color de la tapa y de sus rayas; `a` dice cada cuánto van y cuánto miden.
+    float4 lamp_at[4]; float4 lamp_ink[4]; float4 lamp_aim[4]; // Las luces de la toma: ver `Lamp` en trazo/tema.blood.
     uint4 counts;                   // Aristas marcadas, dónde empiezan las normales de las caras y aristas de los dos tipos y pedazos que caben.
 };
 ByteAddressBuffer pts : register(t0);
@@ -81,11 +82,38 @@ float2 spot(float3 v) {
 }
 float2 to_clip(float2 px) { return float2(px.x / size.x * 2.0 - 1.0, 1.0 - px.y / size.y * 2.0); }
 
-float3 lit(float3 n) {
-    float s = max(dot(n, sun_dir), 0.0);
-    float f = max(dot(n, float3(0.82, 0.52, 0.24)), 0.0);
-    float u = n.z * 0.5 + 0.5;
-    return clamp(body.rgb * (ground.rgb + (sky.rgb - ground.rgb) * u + sun.rgb * s + fill.rgb * f) + 14.0 * s, 0.0, 255.0);
+// Cuánto llega de la luz `k` a una cara en `p` que mira hacia `n`.
+float reach(uint k, float3 n, float3 p) {
+    if (lamp_at[k].w < 1.5) return max(dot(n, lamp_at[k].xyz), 0.0);
+    float3 d = lamp_at[k].xyz - p;
+    float far = max(sqrt(dot(d, d)), 1.0);
+    d /= far;
+    if (-dot(d, lamp_aim[k].xyz) < lamp_aim[k].w) return 0.0;
+    return max(dot(n, d), 0.0) * 10000.0 / (far * far);
+}
+// `stuff` es lo que da `paint` en trazo/dibujo.blood; 0 si no lleva color propio.
+float3 lit(float3 n, float3 p, uint stuff) {
+    bool own_ink = stuff >> 31 != 0;
+    float3 own = own_ink ? unpack(stuff) : body.rgb;
+    if (stuff & 0x40000000u) return own;
+    float metal = (stuff >> 24 & 7u) / 7.0, gloss = (stuff >> 27 & 7u) / 7.0;
+    float s, u = n.z * 0.5 + 0.5;
+    float3 light = ground.rgb + (sky.rgb - ground.rgb) * u;
+    if (lamp_at[0].w > 0.0) {
+        light *= 0.35;
+        s = 0.0;
+        for (uint k = 0; k < 4; k++) {
+            if (lamp_at[k].w == 0.0) continue;
+            float l = reach(k, n, p);
+            light += lamp_ink[k].rgb * l;
+            s = max(s, min(l, 1.0));
+        }
+    } else {
+        s = max(dot(n, sun_dir), 0.0);
+        light += sun.rgb * s + fill.rgb * max(dot(n, float3(0.82, 0.52, 0.24)), 0.0);
+    }
+    float s4 = s * s * s * s;
+    return clamp(own * light * (1.0 - 0.35 * metal) + (255.0 + (own - 255.0) * metal) * (gloss * 0.5 * s4 * s4) + 14.0 * s, 0.0, 255.0);
 }
 
 struct Face { float4 pos : SV_Position; noperspective float3 color : COLOR; float3 real : REAL; nointerpolation float split : SPLIT; nointerpolation float alpha : ALPHA; float keep : SV_ClipDistance0; };
@@ -104,9 +132,10 @@ Face cara_vs(uint id : SV_VertexID, uint copy : SV_InstanceID) {
     // Con w = distancia, la profundidad queda en 1 - near/z, igual que `deep`.
     float2 xy = v.z < near_z ? float2(v.x * lens * 2.0 / size.x, v.y * lens * 2.0 / size.y) : to_clip(spot(v)) * v.z;
     o.pos = float4(xy, v.z - near_z, v.z);
-    float3 l = lit(normal_at(s, c.y));
+    uint tri = id / 3;
+    float3 l = lit(normal_at(s, c.y), p, marked_on.w > 0.0 ? skin.Load((tri + (uint)marked_on.w) * 4) : 0u);
     if (any(marked.xyz >= 0.0)) {
-        float own = (float)skin.Load(id / 3 * 4);
+        float own = (float)skin.Load(tri * 4);
         for (uint j = 0; j < 3; j++) if (marked[j] == own && marked_on[j] == (float)copy) { l += (marks[j].rgb - l) * marks[j].a; break; }
     }
     o.color = o.real = l;

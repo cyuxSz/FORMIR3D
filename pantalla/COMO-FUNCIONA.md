@@ -176,7 +176,11 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - `densidad` es cuánto tapa por milímetro: 0.01 en 100 mm deja pasar un tercio. `dispersion` 0 es hollín y 1, vapor blanco.
 - `hacia` de 0 a 0.95 brilla más a contraluz. `escala` son los mm del dibujo y `mueve`, su velocidad.
 - `"activo": false`, `--sin volumenes` y `--solo volumenes` lo apagan o lo dejan solo. `--revisar` avisa si no se ve o si es carísimo.
-- Va solo en el procesador: con `--tarjeta`, una toma con volúmenes lo dice y usa el procesador.
+- De fábrica va en el procesador: con `--tarjeta`, una toma con volúmenes lo dice y usa el procesador. `FORMIR_HUMO_TARJETA=1` lo traza en la
+  tarjeta con las mismas cuentas; el grano cambia y la imagen media no. No se junta con `FORMIR_MATERIA_DERIVADA`. `--revisar` lee el mismo
+  interruptor; la ventana todavía dice que irá al procesador.
+- Con eso encendido, `FORMIR_HUMO_RAZON=1` hace que sus sombras dejen pasar una parte de la luz en vez de todo o nada: quita algo de grano, tarda
+  un poco más y no cambia la imagen media. Va apagado de fábrica.
 
 **Viento.** `"viento": { "va": [900, 0, 0], "rafagas": 0.4, "semilla": 2 }`, en la imagen de la toma, empuja con las mismas ráfagas las partículas
 y el dibujo del humo. `va` son mm/s y la ráfaga llega después a lo que está más lejos. `--sin viento` lo apaga.
