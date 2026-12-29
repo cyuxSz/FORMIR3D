@@ -229,6 +229,8 @@ struct Pliegue {
         for (size_t i = 0; i < v.size(); i++) previa[i] = v[i].mPosition;
     }
     // Después del paso: si algo alcanzó a cruzar, sus cuatro puntos avanzan juntos desde donde estaban, a la velocidad de todos.
+    // En un montón, separar a unos cruza a otros: si en ocho vueltas no se acaba, todos los que se estorban avanzan como un solo grupo,
+    // y por dentro ya no pueden cruzarse.
     void deshacer(SoftBodyMotionProperties *t) const {
         auto &v = t->GetVertices();
         const auto &caras = t->GetFaces();
@@ -245,29 +247,67 @@ struct Pliegue {
             va /= masa, lleva /= masa;
             for (int k = 0; k < 4; k++) v[q[k]].mPosition = previa[q[k]] + va, v[q[k]].mVelocity = lleva;
         };
-        for (int vez = 0; vez < 8; vez++) {
+        std::vector<uint32_t> jefe, en_grupo;
+        const auto manda = [&](uint32_t i) { while (jefe[i] != i) i = jefe[i] = jefe[jefe[i]]; return i; };
+        const auto separa = [&](const uint32_t *q) {
+            if (jefe.empty()) { junta(q); return; }
+            for (int k = 0; k < 4; k++) en_grupo.push_back(q[k]);
+            for (int k = 1; k < 4; k++) jefe[manda(q[k])] = manda(q[0]);
+        };
+        struct Suma { Vec3 va, lleva; float masa; bool fijo; };
+        for (int vez = 0; vez < 40; vez++) {
             bool hubo = false;
+            if (vez == 8) { jefe.resize(v.size()); for (uint32_t i = 0; i < jefe.size(); i++) jefe[i] = i; }
             for (const auto &[i, f] : contra) {
                 const uint32_t *q = caras[f].mVertex;
                 const Vec3 a = v[q[0]].mPosition, ab = v[q[1]].mPosition - a, ac = v[q[2]].mPosition - a, p = v[i].mPosition - a, n = ab.Cross(ac);
                 const Vec3 z = previa[q[0]], m = (previa[q[1]] - z).Cross(previa[q[2]] - z);
-                if (p.Dot(n) * (previa[i] - z).Dot(m) >= 0) continue;
-                const float nn = n.LengthSq(), u = p.Cross(ac).Dot(n), w = ab.Cross(p).Dot(n);
-                if (u < -0.05f * nn || w < -0.05f * nn || u + w > 1.05f * nn) continue;
+                const float era = (previa[i] - z).Dot(m), es = p.Dot(n);
+                if (era * es >= 0) continue;
+                const auto dentro = [](Vec3 p, Vec3 ab, Vec3 ac) {
+                    const Vec3 n = ab.Cross(ac);
+                    const float nn = n.LengthSq(), u = p.Cross(ac).Dot(n), w = ab.Cross(p).Dot(n);
+                    return u >= -0.05f * nn && w >= -0.05f * nn && u + w <= 1.05f * nn;
+                };
+                // También cuenta si pasó por la cara y al final del paso ya se había salido de ella: se mira en el momento en que cruza.
+                const float t = era / (era - es);
+                const Vec3 a0 = z + (a - z) * t;
+                if (!dentro(p, ab, ac) && !dentro(previa[i] + (v[i].mPosition - previa[i]) * t - a0, previa[q[1]] + (v[q[1]].mPosition - previa[q[1]]) * t - a0, previa[q[2]] + (v[q[2]].mPosition - previa[q[2]]) * t - a0)) continue;
                 const uint32_t g[4] = {i, q[0], q[1], q[2]};
-                junta(g), hubo = true;
+                separa(g), hubo = true;
             }
             for (const auto &[e, o] : cruzan) {
                 const uint32_t q[4] = {orillas[e].first, orillas[e].second, orillas[o].first, orillas[o].second};
                 const Vec3 a = v[q[0]].mPosition, x = v[q[1]].mPosition - a, c = v[q[2]].mPosition, y = v[q[3]].mPosition - c, z = a - c;
                 const Vec3 a0 = previa[q[0]], c0 = previa[q[2]];
-                if (z.Dot(x.Cross(y)) * (a0 - c0).Dot((previa[q[1]] - a0).Cross(previa[q[3]] - c0)) >= 0) continue;
-                const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
-                const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
-                if (s < -0.02f * den || s > 1.02f * den || w < -0.02f * den || w > 1.02f * den) continue;
-                junta(q), hubo = true;
+                const Vec3 x0 = previa[q[1]] - a0, y0 = previa[q[3]] - c0;
+                const float era = (a0 - c0).Dot(x0.Cross(y0)), es = z.Dot(x.Cross(y));
+                if (era * es >= 0) continue;
+                const auto tocan = [](Vec3 x, Vec3 y, Vec3 z) {
+                    const float xx = x.LengthSq(), yy = y.LengthSq(), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
+                    const float s = xy * yz - xz * yy, w = xx * yz - xy * xz;
+                    return s >= -0.02f * den && s <= 1.02f * den && w >= -0.02f * den && w <= 1.02f * den;
+                };
+                const float t = era / (era - es);
+                if (!tocan(x, y, z) && !tocan(x0 + (x - x0) * t, y0 + (y - y0) * t, (a0 - c0) * (1 - t) + z * t)) continue;
+                separa(q), hubo = true;
             }
             if (!hubo) return;
+            if (jefe.empty()) continue;
+            std::sort(en_grupo.begin(), en_grupo.end());
+            en_grupo.erase(std::unique(en_grupo.begin(), en_grupo.end()), en_grupo.end());
+            std::map<uint32_t, Suma> grupos;
+            for (uint32_t i : en_grupo) {
+                Suma &g = grupos.emplace(manda(i), Suma{Vec3::sZero(), Vec3::sZero(), 0, false}).first->second;
+                if (v[i].mInvMass <= 0) { g.fijo = true; continue; }
+                const float m = 1 / v[i].mInvMass;
+                g.va += (v[i].mPosition - previa[i]) * m, g.lleva += v[i].mVelocity * m, g.masa += m;
+            }
+            for (uint32_t i : en_grupo) {
+                const Suma &g = grupos.at(manda(i));
+                const bool quieto = g.fijo || g.masa <= 0;
+                v[i].mPosition = quieto ? previa[i] : previa[i] + g.va / g.masa, v[i].mVelocity = quieto ? Vec3::sZero() : g.lleva / g.masa;
+            }
         }
     }
     // Cuántas orillas de la tela pasan por en medio de otra de sus caras.
@@ -300,6 +340,7 @@ struct Pliegue {
 // Lo que una tela o un cuerpo blando toca en este paso, junto por cada cuerpo con el que choca.
 struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma; std::vector<Vec3> dibujo;
     bool tela = false;
+    std::vector<float> topes; // lo más rápido que puede acabar cada punto en este paso
     std::vector<float> largos; // lo más que puede medir cada hilo, al cuadrado
     void medir(const double *p) {
         for (const auto &h : hilos) {
@@ -1098,6 +1139,10 @@ SALE int32_t jf_paso(void *h) {
         for (auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) p.frenar(t, m->dt), p.recordar(v);
         m->enredar(b, l.GetBody());
         for (size_t i = 0; i < v.size(); i++) b.antes[i] = v[i].mVelocity;
+        if (!b.tela) continue;
+        b.topes.resize(v.size());
+        for (size_t i = 0; i < v.size(); i++) b.topes[i] = b.antes[i].LengthSq();
+        for (const auto &h : b.hilos) b.topes[h.first] = std::max(b.topes[h.first], b.antes[h.second].LengthSq()), b.topes[h.second] = std::max(b.topes[h.second], b.antes[h.first].LengthSq());
     }
     std::vector<Vec3> iban(m->migas.size(), Vec3::sZero());
     for (size_t i = 0; i < m->migas.size(); i++) if (m->migas[i] > 0) iban[i] = m->sistema.GetBodyInterfaceNoLock().GetLinearVelocity(m->ids[i]), m->topes[i] = 0;
@@ -1106,6 +1151,27 @@ SALE int32_t jf_paso(void *h) {
     std::vector<RVec3> centro;
     for (const auto &p : m->pliegues) centro.push_back(m->sistema.GetBodyInterfaceNoLock().GetCenterOfMassPosition(m->ids[p.cuerpo]));
     const int32_t r = int32_t(m->sistema.Update(m->dt, 1, &m->memoria, &m->trabajos));
+    // Un montón de tela trabado pide lugares imposibles, y Jolt vuelve velocidad cada intento. Una tela que no se estira no guarda con qué
+    // acelerarse: donde tiene otro pliegue cerca, un punto que nada golpea no acaba más rápido que como iban él o sus vecinos, más lo que
+    // cae en el paso. El resto queda libre: a una capa que gira la jalan de verdad, y frenarla la estira.
+    for (auto &b : m->blandos) {
+        if (!b.tela) continue;
+        const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[b.cuerpo]);
+        if (!l.Succeeded()) continue;
+        auto *t = static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties());
+        std::vector<bool> junto(b.topes.size(), false);
+        for (const auto &p : m->pliegues) if (p.cuerpo == b.cuerpo) for (const auto &[i, f] : p.contra) {
+            junto[i] = true;
+            for (uint32_t k : t->GetFace(f).mVertex) junto[k] = true;
+        }
+        const float mas = 2 * m->sistema.GetGravity().Length() * m->dt;
+        for (size_t i = 0; i < junto.size(); i++) {
+            if (!junto[i]) continue;
+            auto &x = t->GetVertices()[i];
+            const float tope = std::sqrt(b.topes[i]) + mas, va = x.mVelocity.Length();
+            if (va > tope && !x.mHasContact) x.mVelocity *= tope / va;
+        }
+    }
     // Un choque no deja a un trocito más rápido que lo que iba, ni que lo que le pegó: sin esto, uno prensado sale como semilla.
     const float cae = m->sistema.GetGravity().Length() * m->dt;
     for (size_t i = 0; i < m->migas.size(); i++) {
