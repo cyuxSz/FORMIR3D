@@ -103,6 +103,12 @@ struct Pliegue {
     // Llama a `f` con cada punto de la caja, una sola vez.
     template <class F> void cerca(const Array<SoftBodyVertex> &v, Vec3 lo, Vec3 hi, F f) const {
         const uint32_t n = uint32_t(cabeza.size()) - 1;
+        // Una cara muy estirada tocaría millones de casillas: sale más barato ver todos los puntos.
+        const Vec3 l = (hi - lo) / celda + Vec3::sOne();
+        if (!(l.GetX() * l.GetY() * l.GetZ() < float(v.size()) + 512.0f)) {
+            for (uint32_t i = 0; i < v.size(); i++) if (!Vec3::sLess(v[i].mPosition, lo).TestAnyXYZTrue() && !Vec3::sGreater(v[i].mPosition, hi).TestAnyXYZTrue()) f(i);
+            return;
+        }
         for (int x = de(lo.GetX()); x <= de(hi.GetX()); x++) for (int y = de(lo.GetY()); y <= de(hi.GetY()); y++) for (int z = de(lo.GetZ()); z <= de(hi.GetZ()); z++)
             for (uint32_t i = cabeza[llave(x, y, z, n)]; i != UINT32_MAX; i = sigue[i]) {
                 const Vec3 p = v[i].mPosition;
@@ -223,19 +229,21 @@ struct Pliegue {
         for (size_t i = 0; i < v.size(); i++) previa[i] = v[i].mPosition;
     }
     // Después del paso: si algo alcanzó a cruzar, sus cuatro puntos avanzan juntos desde donde estaban, a la velocidad de todos.
-    void deshacer(SoftBodyMotionProperties *t, float dt) const {
+    void deshacer(SoftBodyMotionProperties *t) const {
         auto &v = t->GetVertices();
         const auto &caras = t->GetFaces();
         const auto junta = [&](const uint32_t *q) {
-            Vec3 va = Vec3::sZero();
+            // La velocidad se promedia aparte: Jolt saca de un empujón al punto que se metió en algo, y contarlo como velocidad mete
+            // más energía cuanto más chico es el paso.
+            Vec3 va = Vec3::sZero(), lleva = Vec3::sZero();
             float masa = 0;
             for (int k = 0; k < 4; k++) {
-                if (v[q[k]].mInvMass <= 0) { va = Vec3::sZero(), masa = 1; break; }
+                if (v[q[k]].mInvMass <= 0) { va = lleva = Vec3::sZero(), masa = 1; break; }
                 const float m = 1 / v[q[k]].mInvMass;
-                va += (v[q[k]].mPosition - previa[q[k]]) * m, masa += m;
+                va += (v[q[k]].mPosition - previa[q[k]]) * m, lleva += v[q[k]].mVelocity * m, masa += m;
             }
-            va /= masa;
-            for (int k = 0; k < 4; k++) v[q[k]].mPosition = previa[q[k]] + va, v[q[k]].mVelocity = va / dt;
+            va /= masa, lleva /= masa;
+            for (int k = 0; k < 4; k++) v[q[k]].mPosition = previa[q[k]] + va, v[q[k]].mVelocity = lleva;
         };
         for (int vez = 0; vez < 8; vez++) {
             bool hubo = false;
@@ -290,7 +298,15 @@ struct Pliegue {
 };
 
 // Lo que una tela o un cuerpo blando toca en este paso, junto por cada cuerpo con el que choca.
-struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma; std::vector<Vec3> dibujo; };
+struct Blando { uint32_t cuerpo; std::vector<Vec3> antes; struct Con { BodyID quien; Vec3 punto, normal, lleva; float fuerza; }; std::vector<Con> toca; std::vector<std::pair<uint32_t, uint32_t>> hilos; float calma; std::vector<Vec3> dibujo;
+    std::vector<float> largos; // lo más que puede medir cada hilo, al cuadrado
+    void medir(const double *p) {
+        for (const auto &h : hilos) {
+            const double x = p[h.first * 3] - p[h.second * 3], y = p[h.first * 3 + 1] - p[h.second * 3 + 1], z = p[h.first * 3 + 2] - p[h.second * 3 + 2];
+            largos.push_back(float(100.0 * (x * x + y * y + z * z)));
+        }
+    }
+};
 
 // Jolt solo hace chocar los nudos de una tela, y lo que cabe entre dos la atraviesa. Aquí chocan también sus caras con las puntas de las
 // piezas y con los trocitos. Cada punta recuerda de qué lado de la tela venía: si el paso la pasó al otro, se le regresa.
@@ -781,6 +797,7 @@ SALE int32_t jf_tela(void *h, const double *puntos, uint32_t n, const uint32_t *
     auto &hilos = m->blandos.back().hilos;
     std::sort(hilos.begin(), hilos.end());
     hilos.erase(std::unique(hilos.begin(), hilos.end()), hilos.end());
+    m->blandos.back().medir(puntos);
     {
         Red r{uint32_t(m->ids.size()), float(grueso), float(roce)};
         float celda = 0;
@@ -892,6 +909,7 @@ SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t 
     // La goma y la cuerda también rozan por dentro: sin eso vibran para siempre.
     m->blandos.push_back({uint32_t(m->ids.size()), std::vector<Vec3>(n, Vec3::sZero()), {}, {}, nq ? 120.0f : 30.0f, {}});
     for (uint32_t i = 0; i < no; i++) m->blandos.back().hilos.push_back({orillas[i * 2], orillas[i * 2 + 1]});
+    m->blandos.back().medir(puntos);
     m->ids.push_back(id);
     return int32_t(m->ids.size() - 1);
 }
@@ -1066,7 +1084,14 @@ SALE int32_t jf_paso(void *h) {
         // Los puntos se cuentan desde el centro de la tela, y el centro se movió.
         const Vec3 corre = Vec3(l.GetBody().GetCenterOfMassPosition() - centro[k]);
         for (auto &x : p.previa) x -= corre;
-        p.deshacer(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()), m->dt);
+        p.deshacer(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()));
+    }
+    // Un hilo diez veces más largo ya no es una tela: la cuenta estalló y seguir no sirve.
+    for (const auto &b : m->blandos) {
+        const BodyLockRead l(m->sistema.GetBodyLockInterfaceNoLock(), m->ids[b.cuerpo]);
+        if (!l.Succeeded()) continue;
+        const auto &v = static_cast<const SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties())->GetVertices();
+        for (size_t i = 0; i < b.hilos.size(); i++) if (!((v[b.hilos[i].first].mPosition - v[b.hilos[i].second].mPosition).LengthSq() < b.largos[i])) return -1;
     }
     return r;
 }
