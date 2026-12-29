@@ -5,6 +5,7 @@
 #include <Jolt/Geometry/ClosestPoint.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorderImpl.h>
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <array>
 #include <map>
+#include <thread>
 #include <memory>
 #include <vector>
 
@@ -507,6 +509,8 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     TempAllocatorImplWithMallocFallback memoria{16 * 1024 * 1024};
     // Un solo hilo: el orden no cambia y el resultado tampoco.
     JobSystemSingleThreaded trabajos{cMaxPhysicsJobs};
+    // Varios hilos solo para una tela grande sin nada suelto alrededor: Jolt la parte en grupos que no comparten puntos y el orden da igual.
+    std::unique_ptr<JobSystemThreadPool> varios;
     Capas capas;
     ContraCapa contra_capa;
     ContraCuerpo contra_cuerpo;
@@ -1134,7 +1138,19 @@ SALE void jf_viento(void *h, int32_t i, const double *v, uint32_t n, double aire
 // 0 si pudo; si no, qué se llenó.
 SALE int32_t jf_paso(void *h) {
     auto *m = static_cast<Mundo *>(h);
-    if (!m->listo) { m->sistema.OptimizeBroadPhase(); m->listo = true; }
+    if (!m->listo) {
+        m->sistema.OptimizeBroadPhase(), m->listo = true;
+        bool sola = m->blandos.size() == 1;
+        size_t puntos = 0;
+        for (const BodyID &id : m->ids) {
+            const BodyLockRead l(m->sistema.GetBodyLockInterface(), id);
+            if (!l.Succeeded()) continue;
+            if (l.GetBody().IsSoftBody()) puntos += static_cast<const SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties())->GetVertices().size();
+            else sola = sola && !l.GetBody().IsDynamic();
+        }
+        const int hilos = std::min(int(std::thread::hardware_concurrency()), 4);
+        if (sola && puntos >= 4000 && hilos > 1) m->varios = std::make_unique<JobSystemThreadPool>(cMaxPhysicsJobs, cMaxPhysicsBarriers, hilos - 1);
+    }
     m->toques.clear();
     for (auto &b : m->blandos) {
         b.toca.clear();
@@ -1172,7 +1188,7 @@ SALE int32_t jf_paso(void *h) {
     std::fill(m->hunde.begin(), m->hunde.end(), 0.0f);
     std::vector<RVec3> centro;
     for (const auto &p : m->pliegues) centro.push_back(m->sistema.GetBodyInterfaceNoLock().GetCenterOfMassPosition(m->ids[p.cuerpo]));
-    const int32_t r = int32_t(m->sistema.Update(m->dt, 1, &m->memoria, &m->trabajos));
+    const int32_t r = int32_t(m->sistema.Update(m->dt, 1, &m->memoria, m->varios ? static_cast<JobSystem *>(m->varios.get()) : &m->trabajos));
     // Un montón de tela trabado pide lugares imposibles, y Jolt vuelve velocidad cada intento. Una tela que no se estira no guarda con qué
     // acelerarse: donde tiene otro pliegue cerca, un punto que nada golpea no acaba más rápido que como iban él o sus vecinos, más lo que
     // cae en el paso. El resto queda libre: a una capa que gira la jalan de verdad, y frenarla la estira.
