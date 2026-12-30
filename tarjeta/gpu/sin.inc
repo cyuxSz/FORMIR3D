@@ -8,7 +8,15 @@ uint32_t ft_escena(uint64_t h, const void *r, size_t n, const void *t, size_t m)
 uint32_t ft_trazar(uint64_t h, const void *r, size_t n, void *out, size_t cabe, uint32_t t, uint32_t v) { (void)h; (void)r; (void)n; (void)out; (void)cabe; (void)t; (void)v; return 0; }
 uint64_t ft_medida(uint64_t h, uint32_t c) { (void)h; (void)c; return 0; }
 void ft_luz_cerrar(void) {}
-uint32_t ft_luz_abrir(uint32_t medir) { (void)medir; return 0; }
+uint32_t ft_luz_abrir(uint32_t medir) {
+    (void)medir;
+#ifdef __linux__
+    const char *vulkan = getenv("FORMIR_VULKAN");
+    if (vulkan && !strcmp(vulkan, "1"))
+        fprintf(stderr, "Vulkan: se compiló sin las cabeceras de wgpu necesarias para la luz en Linux.\n");
+#endif
+    return 0;
+}
 uint32_t ft_luz_empezar(uint32_t a, uint32_t b) { (void)a; (void)b; return 0; }
 #define NADA_QUE_LLENAR(f) uint32_t f(const void *d, size_t n) { (void)d; (void)n; return 0; }
 NADA_QUE_LLENAR(ft_luz_locales)

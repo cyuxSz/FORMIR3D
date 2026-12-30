@@ -12,7 +12,13 @@ uint4 vec4u_(uint2 a, uint2 b) { return uint4(a, b); }
 float elige(float f, float t, bool c) { return c ? t : f; } uint elige(uint f, uint t, bool c) { return c ? t : f; }
 float3 elige(float3 f, float3 t, bool c) { return c ? t : f; } uint2 elige(uint2 f, uint2 t, bool c) { return c ? t : f; }
 float3 elige(float3 f, float3 t, bool3 c) { return float3(c.x ? t.x : f.x, c.y ? t.y : f.y, c.z ? t.z : f.z); }
+#ifdef __spirv__
+struct Cuantos_ { uint cuantos_hay; };
+[[vk::push_constant]] Cuantos_ cuantos_pc_;
+#define cuantos_hay cuantos_pc_.cuantos_hay
+#else
 cbuffer Cuantos : register(b7) { uint cuantos_hay; }
+#endif
 """
 FIRMA = '"SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), UAV(u2), UAV(u6), UAV(u7), CBV(b8), RootConstants(num32BitConstants=1, b7), DescriptorTable(SRV(t3, space=1)), SRV(t9), StaticSampler(s4, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT)"'
 TIPOS = {"f32": "float", "u32": "uint", "bool": "bool", "vec2f": "float2", "vec3f": "float3", "vec4f": "float4", "vec2u": "uint2", "vec3u": "uint3", "vec4u": "uint4"}
@@ -81,11 +87,17 @@ def traduce(s):
     s = re.sub(r"@group\(0\) @binding\((\d)\) var (\w+): sampler;", r"SamplerState \2 : register(s\1);", s)
     s = re.sub(r"var<private> (\w+): array<(\w+), (\w+)>;", lambda m: f"static {tipo(m[2])} {m[1]}[{m[3]}];", s)
     s = re.sub(r"var<private> (\w+): (\w+);", lambda m: f"static {tipo(m[2])} {m[1]};", s)
-    s = re.sub(r"var (\w+): array<(\w+), (\w+)>;", lambda m: f"{tipo(m[2])} {m[1]}[{m[3]}] = ({tipo(m[2])}[{m[3]}])0;", s)
+    def arreglo_local(m):
+        ind, nombre, t, n = m[1], m[2], tipo(m[3]), m[4]
+        if n.isdigit():
+            ceros = ", ".join([f"{t}(0)"] * int(n))
+            return f"#ifdef __spirv__\n{ind}{t} {nombre}[{n}] = {{{ceros}}};\n#else\n{ind}{t} {nombre}[{n}] = ({t}[{n}])0;\n#endif"
+        return f"{ind}{t} {nombre}[{n}] = ({t}[{n}])0;"
+    s = re.sub(r"^([ \t]*)var (\w+): array<(\w+), (\w+)>;", arreglo_local, s, flags=re.M)
     s = re.sub(r"\bconst (\w+): (\w+) =", lambda m: f"static const {tipo(m[2])} {m[1]} =", s)
     def entrada(m):
         lados = [x.strip() for x in m[1].split(",")] + ["1", "1"]
-        return f"[RootSignature({FIRMA})]\n[numthreads({', '.join(lados[:3])})]\nvoid {m[2]}(uint3 {m[3]} : SV_DispatchThreadID) {{"
+        return f"#ifndef __spirv__\n[RootSignature({FIRMA})]\n#endif\n[numthreads({', '.join(lados[:3])})]\nvoid {m[2]}(uint3 {m[3]} : SV_DispatchThreadID) {{"
     s = re.sub(r"@compute @workgroup_size\(([\d, ]+)\)\s*fn (\w+)\(@builtin\(global_invocation_id\) (\w+): vec3u\) \{", entrada, s)
     s = re.sub(r"\bfn (\w+)\(([^)]*)\)(?: -> (\w+))? \{", lambda m: f"{tipo(m[3] or 'void')} {m[1]}(" + ", ".join(f"{tipo(t)} {a.strip()}" for a, t in campos(m[2])) + ") {", s)
     # Lo que se cuenta con `vuelta` no se copia una vez por vuelta: con cuerpos grandes el programa crecería sin fin.
@@ -104,7 +116,7 @@ def traduce(s):
 
 def raygen(s):
     # DispatchRays toma las dimensiones exactas, incluida la última franja.
-    entrada = f"[RootSignature({FIRMA})]\n[numthreads(8, 8, 1)]\nvoid exponer(uint3 id : SV_DispatchThreadID) {{"
+    entrada = f"#ifndef __spirv__\n[RootSignature({FIRMA})]\n#endif\n[numthreads(8, 8, 1)]\nvoid exponer(uint3 id : SV_DispatchThreadID) {{"
     punto = "const __decltype(val(golpe.id != NADA)) hay = golpe.id != NADA;"
     assert s.count(entrada) == s.count(punto) == 1
     s = s.replace(entrada, '[shader("raygeneration")]\nvoid ordenar() {\n  uint3 id = DispatchRaysIndex();')
@@ -117,7 +129,16 @@ def raygen(s):
       dx::MaybeReorderThread((finaliza << 11) | ((material & 255u) << 3) | octante, 12u);
     }""")
 
+def para_dxil(programa):
+    # Quitar también las líneas de las directivas para conservar la numeración.
+    def elegir(m):
+        si, _, no = m[2].partition("#else\n")
+        return si if m[1] == "ifndef" else no
+    return re.sub(r"^#(ifdef|ifndef) __spirv__\n(.*?)^#endif\n", elegir, programa, flags=re.M | re.S)
+
 if __name__ == "__main__":
+    spirv = "--spirv" in sys.argv
+    if spirv: sys.argv.remove("--spirv")
     if sys.argv[1] == "--sin-parejas":
         sys.argv.append(sys.argv.pop(1))
     archivos = [arg for arg in sys.argv[2:] if arg != "--sin-parejas"]
@@ -133,8 +154,17 @@ if __name__ == "__main__":
     else:
         programa += traduce("\n".join(texto(r) for r in archivos))
     if sys.argv[2] == "--rayquery":
+        # En SPIR-V `mundo` ocupa el enlace 0; `ramas` queda sin uso pero DXC comprueba choques antes de podar.
+        programa, veces_ramas = re.subn(
+            r"StructuredBuffer<Rama> ramas : register\(t0\);",
+            "#ifdef __spirv__\n[[vk::binding(15, 0)]] StructuredBuffer<Rama> ramas;\n#else\nStructuredBuffer<Rama> ramas : register(t0);\n#endif",
+            programa,
+            count=1,
+        )
+        assert veces_ramas == 1, "ramas debe estar una vez en register(t0)"
         # Las tarjetas con unidad de rayos multiplican 64 bits de una vez. Da los mismos números y las vetas cuestan casi la mitad.
         directo = "uint2 por64(uint2 a, uint2 b) { uint64_t p = (uint64_t(a.x) | (uint64_t(a.y) << 32)) * (uint64_t(b.x) | (uint64_t(b.y) << 32)); return uint2(uint(p), uint(p >> 32)); }"
         programa, veces = re.subn(r"uint2 por64\([^\n]*", lambda m: directo, programa)
         assert veces == 1, "por64 debe estar una vez y en una sola línea"
+    if not spirv: programa = para_dxil(programa)
     open(sys.argv[1], "w", encoding="utf8", newline="\n").write(programa + "\n")

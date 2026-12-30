@@ -318,6 +318,10 @@ Python, con el comando `python` disponible.
 ./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
 ```
 
+Los materiales por fórmula (madera, ladrillo, metal...) llegan a un juego como imágenes si el proyecto lo pide en `pantalla`:
+`"hornear": { "cerca": 1, "tope": 2048, "sin": ["Muro"] }`. `cerca` es a cuántos metros debe verse nítida la pieza, `tope` el lado más
+grande de sus imágenes y `sin` las que se quedan con su color. Cada versión de `--lejos` lleva imágenes más chicas.
+
 La primera vez, `preparar.sh` descarga Blood 0.0.24 a `blood/`, comprueba que sea exactamente la versión esperada y le
 aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.24 ya preparado, indica su carpeta en `BLOOD_DIR`.
 

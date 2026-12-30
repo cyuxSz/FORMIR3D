@@ -84,6 +84,10 @@ static bool asegurar_caja_revelar(Caja *c, uint64_t bytes) {
 }
 
 static bool iniciar_paso_revelar(void) {
+    if (EN_VULKAN) {
+        snprintf(motivo, sizeof motivo, "Vulkan no revela en la tarjeta, se revela en el procesador");
+        return false;
+    }
     if (Rev.listo) return true;
     if (!abrir_dispositivo()) return false;
     uint64_t inicio = ahora();
@@ -262,7 +266,7 @@ uint32_t ft_revelar_foto(const void *r, size_t rn, uint8_t *out, size_t n) {
 }
 
 uint32_t ft_revelar_halo(float *out, size_t n) {
-    if (!out || !Rev.halo_valido || !Rev.ultimo_halo || !Rev.ultimo_halo->r ||
+    if (EN_VULKAN || !out || !Rev.halo_valido || !Rev.ultimo_halo || !Rev.ultimo_halo->r ||
         (uint64_t)Rev.halo_w * Rev.halo_h * 3u != (uint64_t)n) {
         snprintf(motivo, sizeof motivo, "no hay halo disponible para bajar");
         return 0;

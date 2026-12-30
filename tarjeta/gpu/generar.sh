@@ -8,6 +8,8 @@ DXC="${DXC:-/c/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/dxc.exe}
 PY=python; "$PY" -c "" 2>/dev/null || PY=python3
 "$PY" a_blood.py ../../pantalla/orbes.blood planeta.inc cielo.inc
 [ "$1" != blood ] || exit 0
+# El DXIL se puede regenerar aunque falten los programas de Vulkan.
+"$PY" ../vulkan/huellas.py || echo "Vulkan queda pendiente de regenerar." >&2
 obra="$(mktemp -d ./obra.XXXXXX)"; trap '[ -n "$GUARDA" ] || rm -rf "$obra"' EXIT
 # En GitHub se compilan varios a la vez: uno por uno no caben en el tiempo de la corrida. En una PC, de uno en uno.
 juntos() { if [ -n "$GITHUB_ACTIONS" ]; then "$@" & tandas="$tandas $!"; else "$@"; fi; }

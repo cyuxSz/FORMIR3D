@@ -1,0 +1,263 @@
+/// Calcula los materiales de una pieza sobre su superficie y los guarda en imágenes, para un juego que no conoce las fórmulas.
+/// Usa el mismo material que la imagen final; aquí solo se decide dónde mirarlo.
+namespace pantalla
+
+/// Lo que pide el proyecto. Sin esto el .glb sale como siempre.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hornear {
+    /// Desde cuántos metros debe verse nítida la pieza.
+    pub cerca: f64 = 1.0
+    /// El lado más grande de sus imágenes.
+    pub tope: u64 = 2048
+    /// Las piezas que se quedan con su color.
+    pub sin: Vec<str> = []
+}
+
+/// Cuántos puntos de pantalla ocupa un milímetro a un metro, a 1080p y con 75 grados de alto: 540 / tan(37.5°) / 1000.
+const NITIDO: f64 = 0.7037417013342511
+
+pub fn Hornear.revisar(h: Hornear) fails { Falla } {
+    if !(h.cerca >= 0.01 && h.cerca <= 1000.0) { fail Falla { por: "$MODULO.hornear.cerca va de 0.01 a 1000 metros" } }
+    if ![256u64, 512, 1024, 2048, 4096].to_vec().contains(h.tope) { fail Falla { por: "$MODULO.hornear.tope es 256, 512, 1024, 2048 o 4096" } }
+}
+
+/// Las imágenes de una pieza, en PNG. `relieve` va vacío si la superficie es lisa.
+struct Horneada { pieza: u64, hueco: Desdoble, color: Vec<u8>, relieve: Vec<u8>, acabado: Vec<u8> }
+
+/// Lo horneado de una escena para una malla. `local` dice qué lugar tiene cada triángulo de esa malla en el desdoble de su pieza.
+pub struct Horno {
+    hechas: Vec<Horneada> = []
+    local: Vec<u32> = []
+    /// Una línea por pieza: su tamaño o por qué se quedó con su color.
+    pub avisos: Vec<str> = []
+}
+
+fn Horno.de(h: Horno, pieza: u64) -> u32 {
+    for k in 0..h.hechas.len() { if h.hechas[k].pieza == pieza { return k.to_u32() } }
+    NADIE
+}
+
+/// Si el dibujo de esa tinta es una fórmula que se puede dejar en una imagen. El aire y las nubes de un planeta dependen de la cámara.
+fn Escena.se_hornea(e: Escena, t: Tinta) -> bool {
+    let .Some(k) = t.materia else { return false }
+    let tipo = e.materias[k.to_u64()].tipo.clone()
+    tipo != "lisa" && tipo != "plano" && tipo != "planeta" && t.acabado.transparencia == 0.0 && t.textura.is_none()
+}
+
+fn a_un_byte(v: f64) -> u8 { (std.f64.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// La normal con el relieve del material, igual que en `Plato.tocar` de cerca.
+fn Zona.con_relieve(z: Zona, recetas: Vec<procesos.Receta>, t: Toque, ancho: f64) -> motor.V3 {
+    let m = z.pintada.materia
+    if m.relieve <= 0.0 { return z.mira }
+    let (u, v) = ejes(z.mira)
+    let du = 0.0
+    let dv = 0.0
+    if m.deriva() {
+        let g = m.cuesta(z.q, z.mira, z.canto).g
+        du = g.dot(u)
+        dv = g.dot(v)
+    } else {
+        let paso = std.f64.max(ancho * 0.8, FINO)
+        du = (z.toque(recetas, z.q.add(u.mul(paso)), true).alto - t.alto) / paso
+        dv = (z.toque(recetas, z.q.add(v.mul(paso)), true).alto - t.alto) / paso
+    }
+    z.mira.sub(u.mul(std.f64.clamp(du, -1.5, 1.5))).sub(v.mul(std.f64.clamp(dv, -1.5, 1.5))).unit()
+}
+
+/// La tangente de un vértice: hacia dónde crece la imagen a lo ancho, sobre la superficie.
+fn tangente_de(n: motor.V3, derecha: motor.V3) -> motor.V3 {
+    let t = derecha.sub(n.mul(derecha.dot(n)))
+    if t.len() > 1.0e-6 { t.unit() } else { ejes(n).0 }
+}
+
+/// Un triángulo listo para mirarse: sus puntos, sus luces y su material.
+priv struct Gajito { p: [motor.V3; 3], n: [motor.V3; 3], q: [(f64, f64); 3], tinta: u32, trozo: u32, bisel: f64 }
+
+/// Lo que se sabe de un punto de la imagen.
+priv fn mirar_punto(g: Gajito, x: f64, y: f64, pintadas: Vec<Pintada>, recetas: Vec<procesos.Receta>, lugar: motor.V3, centro: motor.V3, ancho: f64) -> (Toque, motor.V3, motor.V3) {
+    let w = pesos_en(g.q[0], g.q[1], g.q[2], x, y) ?? (1.0, 0.0, 0.0)
+    let p = g.p[0].mul(w.0).add(g.p[1].mul(w.1)).add(g.p[2].mul(w.2)).add(lugar)
+    let n = g.n[0].mul(w.0).add(g.n[1].mul(w.1)).add(g.n[2].mul(w.2)).unit()
+    let pintada = pintadas[g.tinta.to_u64()]
+    let m = pintada.materia
+    let canto = con_bisel(std.f64.clamp((1.0 - std.f64.max(n.dot(g.n[0]), std.f64.max(n.dot(g.n[1]), n.dot(g.n[2])))) * 9.0, 0.0, 1.0), g.bisel)
+    let q = if m.clase == .Roca || m.clase == .Plano || m.clase == .Proceso { p.sub(centro) } else { p }
+    let z = Zona { ancho, pintada, q, mira: n, centro, arriba: if m.clase == .Proceso { motor.v3(0.0, 0.0, 1.0) } else { n }, sube: n.z, canto }
+    let t = z.toque(recetas, q)
+    (t, n, z.con_relieve(recetas, t, ancho))
+}
+
+/// Muestras por lado dentro de cada punto. Con una sola, un rayón más fino que el punto sale punteado.
+const FINURA: u64 = 3
+
+/// El promedio de un punto de la imagen. El relieve que ya no cabe en él se vuelve aspereza, como al alejarse.
+priv fn promediar_punto(g: Gajito, x: u64, y: u64, pintadas: Vec<Pintada>, recetas: Vec<procesos.Receta>, lugar: motor.V3, centro: motor.V3, ancho: f64, derecha: motor.V3) -> (Toque, motor.V3) {
+    let cada = 1.0 / FINURA.to_f64()
+    let color = motor.v3(0.0, 0.0, 0.0)
+    let mira = motor.v3(0.0, 0.0, 0.0)
+    let metal = 0.0
+    let alfa = 0.0
+    for j in 0..FINURA { for i in 0..FINURA {
+        let (t, n, r) = mirar_punto(g, x.to_f64() + (i.to_f64() + 0.5) * cada, y.to_f64() + (j.to_f64() + 0.5) * cada, pintadas, recetas, lugar, centro, ancho * cada)
+        let tx = tangente_de(n, derecha)
+        color = color.add(motor.v3(std.f64.clamp(t.color.x, 0.0, 1.0), std.f64.clamp(t.color.y, 0.0, 1.0), std.f64.clamp(t.color.z, 0.0, 1.0)))
+        mira = mira.add(motor.v3(r.dot(tx), r.dot(n.cross(tx)), r.dot(n)))
+        metal += t.metal
+        alfa += t.aspereza * t.aspereza * t.aspereza * t.aspereza
+    } }
+    let parte = cada * cada
+    let largo = mira.len() * parte
+    let aspereza = std.f64.sqrt(std.f64.sqrt(std.f64.clamp(alfa * parte + 2.0 * std.f64.max(1.0 - largo, 0.0), 0.0, 1.0)))
+    (Toque { color: color.mul(parte), metal: metal * parte, aspereza }, if largo > 1.0e-9 { mira.unit() } else { motor.v3(0.0, 0.0, 1.0) })
+}
+
+/// Cada fila lleva por punto cuatro bytes de color, cuatro de relieve y cuatro de acabado. El cuarto del color marca los que ya tienen dueño.
+const POR_PUNTO: u64 = 12
+
+/// Extiende las orillas de cada trozo sobre su margen y deja lo demás con el color promedio, para que de lejos no aparezcan costuras.
+priv fn rellenar(mut a: Vec<u8>, lado: u64) {
+    let orilla: Vec<u64> = []
+    let suma: [u64; 3] = [0, 0, 0]
+    let cuantos: u64 = 0
+    for i in 0..lado * lado {
+        if a[i * POR_PUNTO + 3] == 255u8 { cuantos += 1; for k in 0..3u64 { suma[k] += a[i * POR_PUNTO + k].to_u64() } }
+    }
+    for _ in 0..MARGEN {
+        orilla.truncate(0)
+        for y in 0..lado { for x in 0..lado {
+            let i = y * lado + x
+            if a[i * POR_PUNTO + 3] == 255u8 { continue }
+            let j = if x > 0 && a[(i - 1) * POR_PUNTO + 3] == 255u8 { i - 1 } else if x + 1 < lado && a[(i + 1) * POR_PUNTO + 3] == 255u8 { i + 1 } else if y > 0 && a[(i - lado) * POR_PUNTO + 3] == 255u8 { i - lado } else if y + 1 < lado && a[(i + lado) * POR_PUNTO + 3] == 255u8 { i + lado } else { continue }
+            for k in 0..POR_PUNTO { if k != 3 { a[i * POR_PUNTO + k] = a[j * POR_PUNTO + k] } }
+            orilla.push(i)
+        } }
+        for i in orilla { a[i * POR_PUNTO + 3] = 255u8 }
+    }
+    let medio: [u8; 3] = [0u8, 0u8, 0u8]
+    if cuantos > 0 { for k in 0..3u64 { medio[k] = (suma[k] / cuantos).to_u8() } }
+    for i in 0..lado * lado {
+        if a[i * POR_PUNTO + 3] == 255u8 { continue }
+        for k in 0..3u64 { a[i * POR_PUNTO + k] = medio[k] }
+        a[i * POR_PUNTO + 3] = 255u8
+        for (k, v) in [(4u64, 128u8), (5u64, 128u8), (6u64, 255u8), (7u64, 255u8), (8u64, 255u8), (9u64, 255u8), (10u64, 0u8), (11u64, 255u8)] { a[i * POR_PUNTO + k] = v }
+    }
+}
+
+priv fn sacar_png(a: Vec<u8>, lado: u64, desde: u64) -> Vec<u8> fails { Falla } {
+    let pixels = std.Vec.with_capacity<u8>(lado * lado * 4)
+    for i in 0..lado * lado { for k in 0..4u64 { pixels.push(a[i * POR_PUNTO + desde + k]) } }
+    try { image.png_encode(image.Image { w: lado.to_u32(), h: lado.to_u32(), pixels })? } catch { _ => fail Falla { por: "no se pudo crear la imagen" } }
+}
+
+/// Los triángulos ya acomodados, listos para mirarse.
+priv fn gajitos_de(m: Ligera, suyos: Vec<u64>, d: Desdoble, biseles: Vec<f32>) -> Vec<Gajito> {
+    let out = std.Vec.with_capacity<Gajito>(suyos.len())
+    for i in 0..suyos.len() {
+        let t = suyos[i]
+        let p: [motor.V3; 3] = [m.puntos[m.esquinas[t * 3].to_u64()], m.puntos[m.esquinas[t * 3 + 1].to_u64()], m.puntos[m.esquinas[t * 3 + 2].to_u64()]]
+        let k = d.de[i].to_u64()
+        out.push(Gajito { p, n: [m.normales[m.luces[t * 3].to_u64()], m.normales[m.luces[t * 3 + 1].to_u64()], m.normales[m.luces[t * 3 + 2].to_u64()]], q: [d.sitio(k, p[0]), d.sitio(k, p[1]), d.sitio(k, p[2])], tinta: m.tintas[t], trozo: d.de[i], bisel: if i < biseles.len() { biseles[i].to_f64() } else { 0.0 } })
+    }
+    out
+}
+
+/// Qué triángulo toca cada punto de la imagen.
+priv fn duenos_de(g: Vec<Gajito>, lado: u64) -> Vec<u32> {
+    let dueno = std.Vec.filled<u32>(lado * lado, NADIE)
+    for t in 0..g.len() {
+        let q = g[t].q
+        let (y0, y1) = centros_entre(std.f64.min(q[0].1, std.f64.min(q[1].1, q[2].1)), std.f64.max(q[0].1, std.f64.max(q[1].1, q[2].1)), lado)
+        let (x0, x1) = centros_entre(std.f64.min(q[0].0, std.f64.min(q[1].0, q[2].0)), std.f64.max(q[0].0, std.f64.max(q[1].0, q[2].0)), lado)
+        for y in y0..y1 { for x in x0..x1 {
+            let .Some(w) = pesos_en(q[0], q[1], q[2], x.to_f64() + 0.5, y.to_f64() + 0.5) else { break }
+            if w.0 >= -1.0e-7 && w.1 >= -1.0e-7 && w.2 >= -1.0e-7 && dueno[y * lado + x] == NADIE { dueno[y * lado + x] = t.to_u32() }
+        } }
+    }
+    dueno
+}
+
+/// Hornea las piezas de `m` que llevan un material por fórmula. Una que no se puede se queda con su color y lo dice: nunca impide guardar.
+pub fn Escena.hornear(e: Escena, m: Ligera, h: Hornear, modo: ModoMateria = ModoMateria {}) -> Horno needs { std.tasks.Tasks } fails { Falla } {
+    h.revisar()?
+    let out = Horno { local: std.Vec.filled<u32>(m.triangulos(), NADIE) }
+    let negro = parejo(0.0)
+    let s = Plato { solido: trazo.dibujo.Solid {}, cielo: Cielo { arriba: negro, horizonte: negro, abajo: negro, estrellas: 0.0, nebulosa: 0.0 }, niebla: negro, modo_materia: ModoMateria { azar32: modo.azar32 && !e.dibujo_antes, ..modo } }
+    try { s.preparar_tintas(e, true, modo, false)? } catch { f => { out.avisos.push("Materiales: ${f.por}; el .glb lleva solo colores"); return out } }
+    let pintadas = s.pintadas.clone()
+    let recetas = s.recetas.clone()
+    let entra: Vec<bool> = []
+    for t in e.tintas { entra.push(e.se_hornea(t)) }
+    let por_pieza: Vec<Vec<u64>> = []
+    for _ in e.cosas { por_pieza.push([]) }
+    for t in 0..m.triangulos() { if entra[m.tintas[t].to_u64()] { por_pieza[m.piezas[t].to_u64()].push(t) } }
+    let nuevo = std.Vec.filled<u32>(m.puntos.len(), NADIE)
+    let memoria: u64 = 0
+    for i in 0..e.cosas.len() {
+        let suyos = por_pieza[i].clone()
+        if suyos.len() == 0 { continue }
+        let c = e.cosas[i]
+        if h.sin.contains(c.nombre) { out.avisos.push("${c.nombre}: se queda con su color porque está en hornear.sin"); continue }
+        // Cada pieza cuenta solo sus puntos.
+        let puntos: Vec<motor.V3> = []
+        let esquinas = std.Vec.with_capacity<u32>(suyos.len() * 3)
+        let usados: Vec<u32> = []
+        let solido = trazo.dibujo.Solid {}
+        let ancho_bisel: Vec<f64> = []
+        for t in suyos {
+            for k in 0..3u64 {
+                let q = m.esquinas[t * 3 + k]
+                if nuevo[q.to_u64()] == NADIE { nuevo[q.to_u64()] = puntos.len().to_u32(); puntos.push(m.puntos[q.to_u64()]); solido.pts.push(trazo.dibujo.narrow(m.puntos[q.to_u64()])); usados.push(q) }
+                esquinas.push(nuevo[q.to_u64()])
+                solido.corners.push(trazo.dibujo.Corner { p: nuevo[q.to_u64()], n: 0u32 })
+            }
+            let x = pintadas[m.tintas[t].to_u64()].materia
+            let pide = if x.clase == .Proceso && x.dibujo { recetas[x.receta].dibujo == procesos.Dibujo.Pintura } else { false }
+            ancho_bisel.push(if pide { x.escala * ANCHO_BISEL } else { 0.0 })
+        }
+        for q in usados { nuevo[q.to_u64()] = NADIE }
+        let .Some(d) = desdoblar(puntos, esquinas, NITIDO / h.cerca, h.tope) else { out.avisos.push("${c.nombre}: tiene demasiadas caras sueltas para una imagen de ${h.tope}; se queda con su color"); continue }
+        let gajos = gajitos_de(m, suyos, d, medir_biseles(solido, ancho_bisel))
+        let lado = d.lado
+        let dueno = duenos_de(gajos, lado)
+        let (lo, hi) = c.malla.bounds()
+        let centro = c.centro ?? lo.add(hi).mul(0.5).add(c.lugar)
+        let lugar = c.lugar
+        let ancho = 1.0 / d.por_mm
+        let trozos = d.trozos.clone()
+        let datos = std.Vec.filled<u8>(lado * lado * POR_PUNTO, 0u8)
+        std.tasks.par_for_chunks_mut<u8>(mut datos.view_of_mut(), lado * POR_PUNTO, |y: u64, mut fila: [u8]| -> () {
+            for x in 0..lado {
+                let quien = dueno[y * lado + x]
+                if quien == NADIE { continue }
+                let g = gajos[quien.to_u64()]
+                let (t, r) = promediar_punto(g, x, y, pintadas, recetas, lugar, centro, ancho, trozos[g.trozo.to_u64()].derecha)
+                let k = x * POR_PUNTO
+                fila[k] = a_byte(t.color.x)
+                fila[k + 1] = a_byte(t.color.y)
+                fila[k + 2] = a_byte(t.color.z)
+                fila[k + 3] = 255u8
+                fila[k + 4] = a_un_byte(r.x * 0.5 + 0.5)
+                fila[k + 5] = a_un_byte(r.y * 0.5 + 0.5)
+                fila[k + 6] = a_un_byte(r.z * 0.5 + 0.5)
+                fila[k + 7] = 255u8
+                fila[k + 8] = 255u8
+                fila[k + 9] = a_un_byte(t.aspereza)
+                fila[k + 10] = a_un_byte(t.metal)
+                fila[k + 11] = 255u8
+            }
+        })
+        rellenar(mut datos, lado)
+        let hundido = false
+        for j in 0..lado * lado { if datos[j * POR_PUNTO + 4] != 128u8 || datos[j * POR_PUNTO + 5] != 128u8 { hundido = true; break } }
+        let hecha = try { Horneada { pieza: i, color: sacar_png(datos, lado, 0)?, relieve: if hundido { sacar_png(datos, lado, 4)? } else { [] }, acabado: sacar_png(datos, lado, 8)?, hueco: d } } catch { f => { out.avisos.push("${c.nombre}: ${f.por}; se queda con su color"); continue } }
+        for j in 0..suyos.len() { out.local[suyos[j]] = j.to_u32() }
+        // Sin comprimir y con sus versiones chicas: cuatro bytes por punto y un tercio más.
+        memoria += lado * lado * 4 * (if hundido { 3 } else { 2 }) * 4 / 3
+        out.avisos.push("${c.nombre}: imágenes de $lado × $lado, ${std.text.fmt_f64_fixed(hecha.hueco.por_mm, 2)} puntos por mm, nítida desde ${std.text.fmt_f64_fixed(NITIDO / hecha.hueco.por_mm, 2)} m")
+        out.hechas.push(move hecha)
+    }
+    if out.hechas.len() > 0 { out.avisos.push("Materiales en imágenes: ${(memoria + 1048575) / 1048576} MB de video como mucho, sin comprimir") }
+    out
+}

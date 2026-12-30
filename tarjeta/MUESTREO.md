@@ -4,6 +4,7 @@ Las mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defe
 
 | Variable | Valor | Bit en tarjeta (sobre el 8) | Efecto |
 | --- | --- | --- | --- |
+| `FORMIR_ENTORNO` | `1` | Solo procesador | Busca luz del entorno con un rayo de sombra adicional por superficie, con o sin mapa. Viene apagado. Tanto activarlo como usar `entorno.mapa` lleva la toma al procesador. |
 | `FORMIR_REFLEJO` | `acotado` | `1` | Muestreo acotado de caras visibles (Eto y Tokuyoshi, SIGGRAPH Asia 2023) con densidad especular corregida en rebote y en mezcla con lámparas (MIS). |
 | `FORMIR_PISO` | `0.02` | `2` | Baja el piso del reparto entre reflejo y mate de `0.12` a `0.02` (mantiene el techo `0.9`). |
 | `FORMIR_SOMBRA_CARAS` | `correlada` | `4` | Sombra y ocultación correlacionadas en altura de Smith (Heitz, JCGT 2014, ec. 99). Es corrección física: sube el brillo rasante. |

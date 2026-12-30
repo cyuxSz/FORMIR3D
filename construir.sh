@@ -6,7 +6,7 @@ AQUI="$(cd "$(dirname "$0")" && pwd)"
 case "$1" in revisar | probar | compilar | orden | pantalla | puente | sonido | estudio | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|sonido|estudio|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
 if [ "$1" = revisar ]; then
   # Estos paquetes se usan sin ventana. Conserva las cadenas al quitar los comentarios.
-  (cd "$AQUI" && find agua fisica sonido espacio biblioteca brillos corto filtro modulos orden escena escultura jaula particulas terreno pantalla procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
+  (cd "$AQUI" && find agua fisica sonido espacio biblioteca brillos corto filtro modulos orden escena esqueleto escultura jaula particulas terreno pantalla procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
     /\/\// {
       pos = 1
       while (match(substr($0, pos), /"([^"\\]|\\.)*"|\/\//)) {
@@ -22,7 +22,7 @@ if [ "$1" = revisar ]; then
     END { if (fallo) exit 1 }
   ' {} +) >&2
 fi
-PAQUETES_BASE="motor escultura jaula agua trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla puente sonido espacio estudio"
+PAQUETES_BASE="motor esqueleto escultura jaula agua trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla puente sonido espacio estudio"
 if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in $PAQUETES_BASE simulacion; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
 BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
@@ -34,6 +34,23 @@ for p in $PAQUETES_BASE; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood
 cp -r "$AQUI/estudio/oye" "$BLOOD_DIR/apps/estudio/"
 cp -r "$AQUI/visor/gpu" "$AQUI/visor/recursos/letras" "$BLOOD_DIR/apps/visor/"
 cp -r "$AQUI/tarjeta/gpu" "$BLOOD_DIR/apps/tarjeta/"
+mkdir -p "$BLOOD_DIR/apps/tarjeta/vulkan"
+cp "$AQUI"/tarjeta/vulkan/*.inc "$BLOOD_DIR/apps/tarjeta/vulkan/"
+# Windows trae un python3 falso que abre la tienda: se prueba antes de usarlo.
+PY=python3; "$PY" -c "" 2>/dev/null || PY=python
+# No incorporar huellas viejas de una compilación anterior.
+if [ -f "$BLOOD_DIR/apps/tarjeta/vulkan/huellas.inc" ]; then
+  "$PY" -c "" 2>/dev/null || { echo "Falta Python para comprobar los programas de Vulkan." >&2; exit 1; }
+  "$PY" "$AQUI/tarjeta/vulkan/huellas.py" ||
+    rm -f "$BLOOD_DIR/apps/tarjeta/vulkan/huellas.inc"
+fi
+# Blood no mira CPATH ni deja salir del paquete: las cabeceras de Vulkan se copian al árbol de Blood.
+rm -rf "$BLOOD_DIR/apps/tarjeta/cabeceras"
+if [ -n "$FORMIR_VULKAN_INCLUDE" ]; then
+  [ -f "$FORMIR_VULKAN_INCLUDE/vulkan/vulkan.h" ] || { echo "No hay vulkan/vulkan.h en $FORMIR_VULKAN_INCLUDE" >&2; exit 2; }
+  for d in vulkan vk_video; do mkdir -p "$BLOOD_DIR/apps/tarjeta/cabeceras/$d"; cp "$FORMIR_VULKAN_INCLUDE/$d"/*.h "$BLOOD_DIR/apps/tarjeta/cabeceras/$d/"; done
+  sed 's|"-Wextra"|"-Wextra", "-Icabeceras"|' "$AQUI/tarjeta/package.blood" > "$BLOOD_DIR/apps/tarjeta/package.blood"
+fi
 # Los programas buscan las letras en una carpeta junto a ellos.
 letras() { mkdir -p "$AQUI/salida/letras"; cp "$AQUI"/visor/recursos/letras/* "$AQUI/salida/letras/"; }
 copiar_simulacion() {
@@ -63,6 +80,9 @@ case "$1" in
     fi
     for p in $seleccion; do
       case "$p" in
+        tarjeta) if [ "$1" = test ]; then
+          "$PY" -B "$AQUI/tarjeta/test_vulkan.py"
+        fi ;;
         materiales) sh "$AQUI/materiales/armar.sh" "$BLOOD_DIR" ;;
         simulacion) copiar_simulacion ;;
       esac
@@ -79,7 +99,7 @@ case "$1" in
   puente) letras; mkdir -p "$AQUI/salida"; "$BLOOD" build --release puente.main -o "$(ruta "$AQUI")/salida/formir-puente$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   paquetes)
     # Empaca los módulos que ya se compilaron. Los deja junto a `formir`, listos para `formir modulos instalar`.
-    cd "$AQUI"; EXE="$(case "$BLOOD" in *.exe) echo .exe ;; esac)"; PY="$(command -v python3 || command -v python)"
+    cd "$AQUI"; EXE="$(case "$BLOOD" in *.exe) echo .exe ;; esac)";
     SISTEMA="$(case "$(uname -s)" in Darwin) echo macos ;; Linux) echo linux ;; *) echo windows ;; esac)"
     if [ -f "salida/formir-pantalla$EXE" ]; then
       "$PY" modulos/empacar.py pantalla/modulo.json "$SISTEMA" salida/paquetes "salida/formir-pantalla$EXE=formir-pantalla$EXE" \

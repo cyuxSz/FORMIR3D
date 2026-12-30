@@ -2,9 +2,10 @@
 # Junta la prueba con los materiales de `pantalla` tal como están, para comparar contra ellos y no contra una copia vieja. Uso: materiales/armar.sh [blood]
 set -e
 R="$(cd "$(dirname "$0")/.." && pwd)"; D="${1:-$R/blood}/apps/materiales"
-rm -rf "$D"; mkdir -p "$D/gpu"
+rm -rf "$D"; mkdir -p "$D/gpu" "$D/vulkan"
 cp "$R/materiales/package.blood" "$R/materiales/main.blood" "$D/"
 cp "$R"/materiales/gpu.c "$R"/materiales/*.inc "$R"/tarjeta/gpu/* "$D/gpu/"
+cp "$R"/tarjeta/vulkan/*.inc "$D/vulkan/"
 # Materia valida el mundo con Mundo.hacer. Aquí no se arma la escena.
 for f in materia materia_ladrillo materia_suelo materia_lados materia_modo materia_azar32 materia_dibujo planeta reparto mundo; do
     sed -e 's/^namespace pantalla/namespace materiales/' -e 's|^///|//|' \

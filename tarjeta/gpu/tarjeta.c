@@ -7,6 +7,15 @@
 #include <time.h>
 #include "abrir.h"
 #include "calor.inc"
+#if HAY_TARJETA || defined(_WIN32)
+#if __has_include(<vulkan/vulkan.h>)
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#if defined(VK_VERSION_1_3) && defined(VK_KHR_ray_query) && defined(VK_EXT_memory_budget)
+#define HAY_VULKAN 1
+#endif
+#endif
+#endif
 #ifndef _WIN32
 void ft_luz_salida(const uint8_t *ruta, size_t n) { (void)ruta; (void)n; }
 #endif

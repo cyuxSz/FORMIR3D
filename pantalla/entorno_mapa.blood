@@ -1,0 +1,260 @@
+/// Lectura de mapas Radiance y reparto de la luz que llega desde el infinito.
+namespace pantalla
+
+const PESO_HDR: u64 = 67108864
+
+fn MapaEntorno.revisar(m: MapaEntorno, donde: str) fails { Falla } {
+    if !adentro(m.archivo) || !std.text.ascii_lower_str(m.archivo).ends_with(".hdr") {
+        fail Falla { por: "$donde.archivo debe ser un .hdr de la carpeta del proyecto" }
+    }
+    if !std.f64.is_finite(m.gira) { fail Falla { por: "$donde.gira debe ser un número finito en grados" } }
+    dentro_de(m.fuerza, 0.0, 1000.0, "$donde.fuerza")?
+}
+
+/// Se guarda RGBE incluso después de descomprimir. A tamaño máximo ocupa 32 MiB.
+struct Radiancia { ancho: u64, alto: u64, rgbe: Vec<u8> = [] }
+
+fn Escena.cargar_mapa(mut e: Escena, carpeta: str, m: MapaEntorno) needs { std.sys.Fs } fails { Falla } {
+    m.revisar("entorno.mapa")?
+    let ruta = m.archivo.clone()
+    for (nombre, _) in e.mapas { if nombre == ruta { return } }
+    propio(carpeta, ruta, PESO_HDR)?
+    let bytes = try { std.sys.Fs.read_regular_bounded("$carpeta$ruta", PESO_HDR)? } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" }
+    }
+    let mapa = try { Radiancia.leer(bytes.view_of())? } catch { Falla { por } => fail Falla { por: "$ruta: $por" } }
+    e.mapas.push((ruta, mapa))
+}
+
+priv struct LectorHDR { i: u64 = 0 }
+
+priv fn LectorHDR.linea(mut r: LectorHDR, datos: [u8]) -> str fails { Falla } {
+    let desde = r.i
+    while r.i < datos.len && datos[r.i] != 10u8 {
+        if r.i >= 65536 { fail Falla { por: "cabecera Radiance demasiado larga" } }
+        r.i += 1
+    }
+    if r.i >= datos.len { fail Falla { por: "cabecera Radiance incompleta" } }
+    let fin = r.i
+    if fin > desde && datos[fin - 1] == 13u8 { fin -= 1 }
+    r.i += 1
+    std.text.from_utf8_lossy(datos[desde..fin])
+}
+
+priv fn campos_hdr(s: str) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in std.text.split(std.text.replace(s, "\t", " "), " ") { if x.len() > 0 { v.push(x.clone()) } }
+    v
+}
+
+priv fn LectorHDR.cabecera(mut r: LectorHDR, datos: [u8]) -> Radiancia fails { Falla } {
+    let firma = r.linea(datos)?
+    if firma != "#?RADIANCE" && firma != "#?RGBE" { fail Falla { por: "falta la firma Radiance" } }
+    let formato = false
+    loop {
+        let s = r.linea(datos)?
+        if s.len() == 0 { break }
+        if s.starts_with("FORMAT=") {
+            if formato || s != "FORMAT=32-bit_rle_rgbe" { fail Falla { por: "se espera un solo FORMAT=32-bit_rle_rgbe" } }
+            formato = true
+        }
+        // Los canales RGBE son enteros. Los datos numéricos de la cabecera sí pueden traer valores no finitos.
+        if s.starts_with("EXPOSURE=") || s.starts_with("GAMMA=") || s.starts_with("COLORCORR=") || s.starts_with("PIXASPECT=") || s.starts_with("PRIMARIES=") {
+            let partes = std.text.split(s, "=")
+            if partes.len() != 2 || partes[1].len() == 0 { fail Falla { por: "dato Radiance incompleto" } }
+            for campo in campos_hdr(partes[1]) {
+                let v = std.num.parse_f64(campo) ?? { fail Falla { por: "número Radiance inválido" } }
+                if !std.f64.is_finite(v) { fail Falla { por: "número Radiance no finito" } }
+            }
+        }
+    }
+    if !formato { fail Falla { por: "falta FORMAT=32-bit_rle_rgbe" } }
+    let v = campos_hdr(r.linea(datos)?)
+    if v.len() != 4 || v[0] != "-Y" || v[2] != "+X" { fail Falla { por: "el .hdr debe indicar -Y alto +X ancho" } }
+    let h = try { std.num.parse_u64(v[1])? } catch { _ => fail Falla { por: "alto Radiance inválido" } }
+    let w = try { std.num.parse_u64(v[3])? } catch { _ => fail Falla { por: "ancho Radiance inválido" } }
+    if w == 0 || h == 0 || w > 4096 || h > 2048 { fail Falla { por: "medidas del .hdr fuera de 1×1 a 4096×2048" } }
+    Radiancia { ancho: w, alto: h }
+}
+
+/// En el RLE nuevo cada fila lleva cuatro canales independientes. Primero se recorren
+/// los paquetes sin reservar la imagen. Solo si todos caben se repite para escribirla.
+priv fn LectorHDR.filas(mut r: LectorHDR, datos: [u8], mut m: Radiancia, escribir: bool) fails { Falla } {
+    let w = m.ancho
+    for y in 0..m.alto {
+        if datos.len - r.i < 4 || datos[r.i] != 2u8 || datos[r.i + 1] != 2u8 || datos[r.i + 2].to_u64() * 256 + datos[r.i + 3].to_u64() != w {
+            fail Falla { por: "inicio o ancho incorrecto de fila RLE $y" }
+        }
+        r.i += 4
+        for c in 0..4u64 {
+            let x: u64 = 0
+            while x < w {
+                if r.i == datos.len { fail Falla { por: "fila RLE $y cortada" } }
+                let codigo = datos[r.i].to_u64()
+                r.i += 1
+                let repite = codigo > 128
+                let n = if repite { codigo - 128 } else { codigo }
+                let toma: u64 = if repite { 1 } else { n }
+                if n == 0 || n > w - x || toma > datos.len - r.i { fail Falla { por: "paquete RLE inválido o cortado en la fila $y" } }
+                if escribir {
+                    for j in 0..n { m.rgbe[4 * (y * w + x + j) + c] = datos[r.i + (if repite { 0 } else { j })] }
+                }
+                r.i += toma
+                x += n
+            }
+        }
+    }
+    if r.i != datos.len { fail Falla { por: "sobran datos tras la última fila RLE" } }
+}
+
+fn Radiancia.leer(datos: [u8]) -> Radiancia fails { Falla } {
+    if datos.len > PESO_HDR { fail Falla { por: "el .hdr supera 64 MiB" } }
+    let r = LectorHDR {}
+    let m = r.cabecera(datos)?
+    let inicio = r.i
+    let n = 4 * m.ancho * m.alto
+    if m.ancho >= 8 && datos.len - inicio >= 4 && datos[inicio] == 2u8 && datos[inicio + 1] == 2u8 && datos[inicio + 2] < 128u8 {
+        r.filas(datos, mut m, false)?
+        r.i = inicio
+        m.rgbe = std.Vec.filled<u8>(n, 0u8)
+        r.filas(datos, mut m, true)?
+    } else {
+        if datos.len - inicio != n { fail Falla { por: "longitud incorrecta del .hdr plano, faltan o sobran puntos" } }
+        m.rgbe = datos[inicio..datos.len].to_vec()
+    }
+    m
+}
+
+/// Equirrectangular, Z arriba. El centro mira a +X y un cuarto a la derecha a +Y.
+/// La primera fila mira al polo norte. Se repite solo la longitud.
+priv fn longitud_hdr(d: motor.V3, giro: f64) -> f64 {
+    let u = 0.5 + std.f64.atan2(d.y, d.x) / (2.0 * PI) - giro
+    u - std.f64.floor(u)
+}
+
+priv fn fila_hdr(d: motor.V3, alto: u64) -> u64 {
+    std.num.min((std.f64.acos(std.f64.clamp(d.z, -1.0, 1.0)) / PI * alto.to_f64()).to_u64(), alto - 1)
+}
+
+fn Radiancia.color_de(m: Radiancia, d: motor.V3, giro: f64, fuerza: f64) -> motor.V3 {
+    let x = (longitud_hdr(d, giro) * m.ancho.to_f64()).to_u64() % m.ancho
+    let i = 4 * (fila_hdr(d, m.alto) * m.ancho + x)
+    let e = m.rgbe[i + 3].to_u64()
+    if e == 0 { return parejo(0.0) }
+    // 2 elevado a (e - 128 - 8). El exponente de f64 queda siempre entre 888 y 1142.
+    let escala = std.f64.from_bits((e + 887) << 52u64) * fuerza
+    motor.v3(m.rgbe[i].to_f64(), m.rgbe[i + 1].to_f64(), m.rgbe[i + 2].to_f64()).mul(escala)
+}
+
+/// Una fila por banda de latitud. Cada fila y cada tramo de columnas empiezan en cero.
+const ANCHO_CIELO: u64 = 512
+const ALTO_CIELO: u64 = 256
+struct TablaCielo {
+    filas: Vec<f64> = [], columnas: Vec<f64> = []
+    media: f64 = 0.0, maximo: f64 = 0.0
+}
+
+fn borde_cielo(y: u64) -> f64 { std.f64.cos(PI * y.to_f64() / ALTO_CIELO.to_f64()) }
+
+fn area_cielo(y: u64) -> f64 {
+    (borde_cielo(y) - borde_cielo(y + 1)) * (2.0 * PI / ANCHO_CIELO.to_f64())
+}
+
+fn rumbo_cielo(x: f64, z: f64) -> motor.V3 {
+    let a = (x / ANCHO_CIELO.to_f64() - 0.5) * (2.0 * PI)
+    let r = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+    motor.v3(r * std.f64.cos(a), r * std.f64.sin(a), z)
+}
+
+fn TablaCielo.de(c: Cielo) -> TablaCielo {
+    let k: u64 = 1
+    if c.mapa is .Some(m) { k = std.num.min(8u64, (m.ancho + ANCHO_CIELO - 1) / ANCHO_CIELO) }
+    if c.claros.len() > 0 && k < 2 { k = 2 }
+    let paso = 1.0 / k.to_f64()
+    let t = TablaCielo { filas: std.Vec.filled<f64>(ALTO_CIELO + 1, 0.0), columnas: std.Vec.filled<f64>((ANCHO_CIELO + 1) * ALTO_CIELO, 0.0) }
+    for y in 0..ALTO_CIELO {
+        let norte = borde_cielo(y)
+        let dz = (borde_cielo(y + 1) - norte) * paso
+        let area = area_cielo(y)
+        let base = y * (ANCHO_CIELO + 1)
+        for x in 0..ANCHO_CIELO {
+            // En longitud y Z cada cuadrito cubre el mismo ángulo sólido.
+            let luz: f64 = 0.0
+            for j in 0..k {
+                let z = norte + (j.to_f64() + 0.5) * dz
+                for i in 0..k {
+                    let u = x.to_f64() + (i.to_f64() + 0.5) * paso
+                    luz += brillo(c.luz_de(rumbo_cielo(u, z), false))
+                }
+            }
+            luz = luz / (k * k).to_f64()
+            t.columnas[base + x + 1] = luz
+            t.media += luz * area
+            t.maximo = std.f64.max(t.maximo, luz)
+        }
+    }
+    t.media = t.media / (4.0 * PI)
+    // Tras normalizar queda 98 % de luz y 2 % uniforme en la esfera. Si todo está negro, 100 % uniforme.
+    let piso = if t.media > 0.0 { t.media / 49.0 } else { 1.0 }
+    for y in 0..ALTO_CIELO {
+        let base = y * (ANCHO_CIELO + 1)
+        let suma: f64 = 0.0
+        for x in 1..ANCHO_CIELO + 1 {
+            suma += t.columnas[base + x] + piso
+            t.columnas[base + x] = suma
+        }
+        t.filas[y + 1] = t.filas[y] + suma * area_cielo(y)
+    }
+    t
+}
+
+/// El sobrante dentro del intervalo elegido da una coordenada uniforme en él.
+priv fn intervalo_cielo(v: Vec<f64>, base: u64, n: u64, u: f64) -> (u64, f64) {
+    let busca = u * v[base + n]
+    let a: u64 = 0
+    let b = n
+    while b > a + 1 {
+        let m = (a + b) / 2
+        if busca < v[base + m] { b = m } else { a = m }
+    }
+    let resto = (busca - v[base + a]) / (v[base + b] - v[base + a])
+    (a, std.f64.clamp(resto, 1.0e-10, 1.0 - 1.0e-10))
+}
+
+/// Dentro de la celda se reparte la altura Z, no el ángulo. Así cada estereorradián pesa igual.
+fn TablaCielo.sortear(t: TablaCielo, u: f64, v: f64) -> motor.V3 {
+    let (y, dy) = intervalo_cielo(t.filas, 0, ALTO_CIELO, u)
+    let (x, dx) = intervalo_cielo(t.columnas, y * (ANCHO_CIELO + 1), ANCHO_CIELO, v)
+    let z = borde_cielo(y) + dy * (borde_cielo(y + 1) - borde_cielo(y))
+    rumbo_cielo(x.to_f64() + dx, z)
+}
+
+/// El área de la celda entra en la probabilidad de la fila y se cancela al pasar a densidad.
+fn TablaCielo.densidad(t: TablaCielo, d: motor.V3) -> f64 {
+    let y = fila_hdr(d, ALTO_CIELO)
+    let x = (longitud_hdr(d, 0.0) * ANCHO_CIELO.to_f64()).to_u64() % ANCHO_CIELO
+    let i = y * (ANCHO_CIELO + 1) + x
+    (t.columnas[i + 1] - t.columnas[i]) / t.filas[ALTO_CIELO]
+}
+
+fn peso_cielo(propia: f64, otra: f64) -> f64 {
+    propia * propia / (propia * propia + otra * otra)
+}
+
+/// A partir de 32 veces la media es fácil que unos pocos rayos se lleven casi toda la luz.
+fn Escena.aviso_entorno(mut e: Escena, m: Imagen, carpeta: str) -> str needs { std.sys.Fs } fails { Falla } {
+    e.mapas.clear()
+    if m.entorno.mapa is .Some(mapa) { e.cargar_mapa(carpeta, mapa)? }
+    if e.muestreo.entorno { return "" }
+    let efectiva = m.clone()
+    efectiva.cumplir()
+    let c = Cielo.de(e, efectiva.entorno)?
+    let t = TablaCielo.de(c)
+    let pico = t.maximo
+    // Una ventana más chica que una celda puede caer entre dos centros.
+    for v in c.claros { pico = std.f64.max(pico, brillo(c.luz_de(v.hacia, false))) }
+    if pico > 0.0 && pico >= 32.0 * t.media {
+        return "  Nota. El entorno tiene luces fuertes. Prueba FORMIR_ENTORNO=1 para reducir el grano.\n"
+    }
+    ""
+}

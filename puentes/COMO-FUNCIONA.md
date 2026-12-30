@@ -37,11 +37,11 @@ Usa comillas simples para nombres con espacios. Los cambios consecutivos entran 
 
 | Resultado | Campos de FORMIR |
 | --- | --- |
-| Igual | piezas, colores, acabados, texturas, figuras, tallas, segundos, nombre, id |
+| Igual | hornear, piezas, colores, acabados, texturas, figuras, tallas, segundos, nombre, id |
 | Aproximado | materiales, terrenos, camara, luces, viva, peso, vibracion, planeta, relieve, movimiento |
 | No pasa | imagen, brillos, capas, andares, andar, particulas, volumenes, viento, relieve_lejos, ambiente, licencias, muestras, rebotes, ruido, minimo, limpiar, detalle, obturador, lente, niebla, entorno, resplandor, tono, vineta, grano, contactos, revision, arriba, horizonte, abajo, fuerza, estrellas, nebulosa, ventanas, arboles, zonas, reparto, reflejos, tope, procesos, humo, fisica, simulacion, sonido, uniones |
 
-El terreno llega como malla. Para conservar el dibujo de un material por fórmula, usa una textura. Revisa la luz y el giro en Godot. El error máximo indicado solo cubre los instantes muestreados.
+El terreno llega como malla. Un material por fórmula pasa con su dibujo si el proyecto lleva `"hornear": {}` en `pantalla`; sin eso pasa solo el color. Revisa la luz y el giro en Godot. El error máximo indicado solo cubre los instantes muestreados.
 
 ## Al volver a llevar el archivo
 

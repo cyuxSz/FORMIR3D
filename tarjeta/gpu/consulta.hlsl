@@ -15,6 +15,11 @@ RayDesc segmento(Rayo r) {
 }
 
 // La unidad descarta sola las caras de atrás: con los vértices en el orden p, p+u, p+v, su frente es el mismo que `det > 0`.
+#ifdef __spirv__
+// Solo hay triángulos. Pedir SkipProceduralPrimitives añadiría la capacidad
+// RayTraversalPrimitiveCullingKHR del pipeline de rayos a una consulta de cómputo.
+#define RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES 0u
+#endif
 Golpe elegir_tarjeta(Rayo r) {
     Golpe nada = hace_Golpe(NADA, LEJOS, 0u);
     if (r.far <= r.near) return nada;
@@ -41,7 +46,9 @@ StructuredBuffer<Rayo> rayos : register(t2);
 struct Par { uint mano, tarjeta; float a, b; uint sombra_a, sombra_b; };
 RWStructuredBuffer<Par> pares : register(u7);
 
+#ifndef __spirv__
 [RootSignature(FIRMA)]
+#endif
 [numthreads(64, 1, 1)]
 void contrastar(uint3 i : SV_DispatchThreadID) {
     if (i.x >= cuantos_hay) return;

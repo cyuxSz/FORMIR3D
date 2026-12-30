@@ -39,11 +39,13 @@ static void g_cerrar(void) {
     ft_cerrar((uint64_t)(uintptr_t)G); G = NULL;
 }
 static bool g_abrir(void) {
-    if (G) return true;
-    if (!(G = abrir())) return false;
+    if (!G) G = abrir();
+    if (!G) return false;
+    if (g_ajustes) return true;
     g_ajustes = caja(G, 192, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
-    if (!g_ajustes || fallo) { g_cerrar(); return false; }
-    return true;
+    if (g_ajustes && !fallo) return true;
+    g_cerrar();
+    return false;
 }
 static void g_soltar(Caja *c) { if (c->r) wgpuBufferRelease((WGPUBuffer)c->r); c->r = NULL; c->bytes = 0; }
 static bool g_caja(Caja *c, uint64_t bytes) {

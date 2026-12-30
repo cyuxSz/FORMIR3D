@@ -88,7 +88,7 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
 #endif
     if ((L.abierta && !V.listo) || (V.listo && (V.a.w != w || V.a.h != h ||
         V.a.piezas != piezas || V.a.directo != directo))) ft_luz_cerrar();
-    if (directo && !ft_luz_abrir(0)) return 0;
+    if (directo && !abrir_luz(0, false)) return 0;
     if (!directo && !V.listo) atomic_store(&parada, 0);
     nuevo_revelado(w, h, true);
     if (bytes_revelado()) g_limitar_lectura(12u*w*h);

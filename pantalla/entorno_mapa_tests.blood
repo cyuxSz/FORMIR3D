@@ -1,0 +1,173 @@
+/// Mapas Radiance y búsqueda de luz en el procesador.
+namespace pantalla
+
+priv fn escribir_hdr(medidas: str, datos: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n$medidas\n")
+    for b in datos { bytes.push(b) }
+    std.sys.Fs.write("estudio.hdr", bytes)?
+}
+
+test "un punto del mapa plano pasa de +X a +Y al girar 90 grados y se puede ocultar a la cámara" {
+    provide { std.sys.MemFs } {
+        let datos = std.Vec.filled<u8>(20, 0u8)
+        datos[8] = 128u8
+        datos[9] = 64u8
+        datos[11] = 130u8
+        escribir_hdr("-Y 1 +X 5", datos)?
+        let e = Escena {}
+        let m = MapaEntorno { archivo: "estudio.hdr", fuerza: 2.0 }
+        e.cargar_mapa("", m)?
+        let x = motor.v3(1.0, 0.0, 0.0)
+        let y = motor.v3(0.0, 1.0, 0.0)
+        let antes = Cielo.de(e, Entorno { mapa: .Some(m.clone()) })?
+        assert antes.luz_de(x, true).x == 4.0 && antes.luz_de(x, false).y == 2.0
+        assert antes.luz_de(y, false).x == 0.0
+        m.gira = 90.0
+        let gira = Cielo.de(e, Entorno { mapa: .Some(m.clone()) })?
+        assert gira.luz_de(x, false).x == 0.0 && gira.luz_de(y, true).x == 4.0
+        m.se_ve = false
+        let oculto = Cielo.de(e, Entorno { horizonte: "#ffffff", fuerza: 0.5, mapa: .Some(m) })?
+        assert oculto.luz_de(y, true).x == 0.5 && oculto.luz_de(y, false).x == 4.0
+    }
+}
+
+test "Radiance lee paquetes literales y repetidos y rechaza filas cortadas y medidas inválidas" {
+    provide { std.sys.MemFs } {
+        let fila: Vec<u8> = [2, 2, 0, 8, 136, 128, 2, 32, 64, 134, 96, 136, 0, 136, 129]
+        escribir_hdr("-Y 1 +X 8", fila)?
+        let bytes = std.sys.Fs.read("estudio.hdr")?
+        let m = Radiancia.leer(bytes.view_of())?
+        assert m.ancho == 8 && m.alto == 1 && m.rgbe.len() == 32
+        assert m.rgbe[1] == 32u8 && m.rgbe[5] == 64u8 && m.rgbe[29] == 96u8
+        assert m.rgbe[28] == 128u8 && m.rgbe[30] == 0u8 && m.rgbe[31] == 129u8
+        let corta = try { let _ = Radiancia.leer(bytes[0..bytes.len() - 1])?; false } catch { _ => true }
+        assert corta
+        for medidas in ["-Y 1 +X 2", "-Y 0 +X 1", "-Y 1 +X 4097", "-Y 2049 +X 1", "+Y 1 +X 1"] {
+            escribir_hdr(medidas, [128, 0, 0, 129])?
+            let mal = std.sys.Fs.read("estudio.hdr")?
+            let error = try { let _ = Radiancia.leer(mal.view_of())?; "" } catch { f => f.por.clone() }
+            assert error.len() > 0
+            if medidas == "-Y 1 +X 2" { assert error.contains("longitud") }
+            if medidas.contains("4097") || medidas.contains("2049") { assert error.contains("medidas") }
+        }
+    }
+}
+
+priv fn sector_hdr(d: motor.V3) -> u64 {
+    let i: u64 = 0
+    if d.x > 0.0 { i += 1 }
+    if d.y > 0.0 { i += 2 }
+    if d.z > 0.0 { i += 4 }
+    i
+}
+
+test "la tabla promedia dos columnas por celda y la densidad integrada predice los sorteos por octante" {
+    provide { std.sys.MemFs } {
+        let datos = std.Vec.filled<u8>(1024 * 2 * 4, 0u8)
+        // Una sola columna encendida en el norte y otra de doble intensidad en el sur.
+        for i in [600u64, 1024 + 101] {
+            datos[4 * i] = 128u8
+            datos[4 * i + 3] = if i == 600 { 129u8 } else { 130u8 }
+        }
+        escribir_hdr("-Y 2 +X 1024", datos)?
+        let e = Escena {}
+        let mapa = MapaEntorno { archivo: "estudio.hdr" }
+        e.cargar_mapa("", mapa)?
+        let t = TablaCielo.de(Cielo.de(e, Entorno { mapa: .Some(mapa) })?)
+        assert std.f64.abs(t.media - 0.2126 * 3.0 / 2048.0) < 1.0e-9
+        let masa = std.Vec.filled<f64>(8, 0.0)
+        let veces = std.Vec.filled<u64>(8, 0)
+        let total: f64 = 0.0
+        for y in 0..ALTO_CIELO {
+            let z = (borde_cielo(y) + borde_cielo(y + 1)) * 0.5
+            for x in 0..ANCHO_CIELO {
+                let d = rumbo_cielo(x.to_f64() + 0.5, z)
+                let p = t.densidad(d) * area_cielo(y)
+                assert p > 0.0
+                masa[sector_hdr(d)] += p
+                total += p
+            }
+        }
+        assert std.f64.abs(total - 1.0) < 0.01
+        for k in 0..8192u64 {
+            let (u, v) = Reparto { punto: 37, muestra: k.to_u32() }.par(BUSCA_CIELO)
+            veces[sector_hdr(t.sortear(u, v))] += 1
+        }
+        for i in 0..8u64 { assert std.f64.abs(veces[i].to_f64() / 8192.0 - masa[i]) < 0.01 }
+    }
+}
+
+priv const VENTANA: str = "{\"arriba\":\"#101010\",\"horizonte\":\"#101010\",\"abajo\":\"#101010\",\"fuerza\":0.2,\"ventanas\":[{\"direccion\":[0,0.6,0.8],\"ancho\":12,\"fuerza\":7}]}"
+priv const PAREJO: str = "{\"arriba\":\"#808080\",\"horizonte\":\"#808080\",\"abajo\":\"#808080\",\"fuerza\":1}"
+
+/// Un piso que llena el cuadro, alumbrado casi solo por el entorno. Los tres primeros campos son la luz de cada punto.
+priv fn piso_de(acabado: str, entorno: str, brillos: str, muestras: u64, busca: bool, sin: Vec<str> = ["tope"]) -> Capas needs { std.tasks.Tasks } fails { proyecto.Falla, Falla, escena.Falla } {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Piso\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":400,\"fondo\":400,\"alto\":2}}]},{\"nombre\":\"Bloque\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":12,\"fondo\":12,\"alto\":12},\"z\":2}]}]}")?
+    p.poner("pantalla", "{\"colores\":{\"Piso\":\"#a0a0a0\"},\"acabados\":{\"Piso\":$acabado},\"brillos\":{$brillos},\"imagen\":{\"mesa\":{\"muestras\":$muestras,\"rebotes\":2,\"limpiar\":0,\"entorno\":$entorno}}}")?
+    p.poner("escena", "{\"tomas\":[{\"nombre\":\"mesa\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[0,-60,40],\"hacia\":[0,0,2],\"abertura\":30}],\"luces\":[{\"tipo\":\"punto\",\"lugar\":[0,0,60],\"tamano\":16,\"fuerza\":0.001}]}]}")?
+    let e = Escena.de(p)?
+    e.muestreo = OpcionesMuestreo { entorno: busca }
+    let r = Rodaje.final(e, escena.leer(p, e.cajas(), 1.5)?[0].clone(), sin)?
+    let c = Capas { pedidas: pedir_capas("directa,rebotes,emision")? }
+    let _ = r.con_capas(0.4, 24, 16, mut c)
+    c
+}
+
+priv fn media_piso(c: Capas) -> f64 {
+    let suma: f64 = 0.0
+    for i in 0..24 * 16u64 { for k in 0..3u64 { suma += c.datos[i * c.paso() + k].to_f64() } }
+    suma / (c.muestras * 1152.0)
+}
+
+priv fn desvio_piso(a: Capas, bien: Capas) -> f64 {
+    let suma: f64 = 0.0
+    for i in 0..24 * 16u64 { for k in 0..3u64 {
+        let x = a.datos[i * a.paso() + k].to_f64() / a.muestras - bien.datos[i * bien.paso() + k].to_f64() / bien.muestras
+        suma += x * x
+    } }
+    suma
+}
+
+test "buscar la luz del entorno no cambia la media en mate, reflejo áspero ni barniz, y un entorno parejo queda igual" {
+    provide { std.tasks.PoolTasks } {
+        let mate = "{\"metal\":0,\"aspereza\":0.9}"
+        let metal = "{\"metal\":1,\"aspereza\":0.35}"
+        let capa = "\"Piso\":{\"tipo\":\"cepillado\",\"barniz\":0.1}"
+        let cera = "\"Piso\":{\"tipo\":\"cera\"}"
+        for (acabado, entorno, brillos) in [(mate.clone(), PAREJO.clone(), "".clone()), (mate.clone(), VENTANA.clone(), "".clone()), (metal.clone(), VENTANA.clone(), "".clone()), (metal.clone(), PAREJO.clone(), "".clone()), (metal.clone(), VENTANA.clone(), capa.clone()), (mate.clone(), VENTANA.clone(), cera.clone())] {
+            // Sin buscar hacen falta muchas más muestras para que el ruido no tape la comparación.
+            let antes = media_piso(piso_de(acabado, entorno, brillos, 16384, false)?)
+            let ahora = media_piso(piso_de(acabado, entorno, brillos, 1024, true)?)
+            provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("CUENTA entorno: media $antes sin buscar, $ahora buscando") }
+            assert antes > 0.001 && std.f64.abs(ahora - antes) < 0.01 * antes
+        }
+    }
+}
+
+test "con una ventana chica y fuerte la varianza sobre un mate baja al menos cuatro veces" {
+    provide { std.tasks.PoolTasks } {
+        let mate = "{\"metal\":0,\"aspereza\":0.9}"
+        let bien = piso_de(mate, VENTANA, "", 2048, true)?
+        let antes = desvio_piso(piso_de(mate, VENTANA, "", 16, false)?, bien)
+        let ahora = desvio_piso(piso_de(mate, VENTANA, "", 16, true)?, bien)
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("CUENTA entorno: varianza $antes sin buscar, $ahora buscando") }
+        assert ahora * 4.0 < antes
+    }
+}
+
+test "revisar recomienda buscar la luz con una ventana fuerte y calla si ya se busca o el entorno es parejo" {
+    provide { std.sys.MemFs } {
+        let e = Escena {}
+        let m = Imagen {}
+        m.entorno.ventanas = [Ventana { direccion: [0.0, 0.0, 1.0], ancho: 10.0, fuerza: 50.0 }]
+        assert e.aviso_entorno(m, "")?.contains("FORMIR_ENTORNO=1")
+        e.muestreo.entorno = true
+        assert e.aviso_entorno(m, "")? == ""
+        e.muestreo.entorno = false
+        m.entorno.ventanas.clear()
+        assert e.aviso_entorno(m, "")? == ""
+        m.entorno.mapa = .Some(MapaEntorno { archivo: "falta.hdr" })
+        let falta = try { let _ = e.aviso_entorno(m, "")?; "" } catch { f => f.por.clone() }
+        assert falta.contains("falta.hdr")
+    }
+}

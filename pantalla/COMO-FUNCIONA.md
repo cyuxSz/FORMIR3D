@@ -117,6 +117,7 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   "vineta": 0.2, "grano": 0.05 } }
 ```
 
+- `entorno.mapa` admite `{"archivo":"estudio.hdr","gira":0,"fuerza":1,"se_ve":true}`. La ruta es relativa al proyecto. La imagen equirrectangular tiene Z arriba y +X al centro. Con `gira` de 90° la luz de +X pasa a +Y. Con `se_ve` en `false` la cámara ve el degradado y el mapa sigue iluminando y reflejándose. Las ventanas se suman en ambos casos.
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
