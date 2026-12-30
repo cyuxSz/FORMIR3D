@@ -192,6 +192,27 @@ Con la ventana abierta en el mismo proyecto, lo que hace una orden aparece ahí 
 cambios sin guardar no se toca nada y al guardar se avisa. Las medidas van en milímetros y los ángulos, en grados. `ver` no
 escribe sobre una imagen que ya existe sin `--reemplazar`.
 
+## Escultura libre
+
+```sh
+./salida/formir hacer bicho.formir "escultura parte Bicho nombre=Cuerpo forma=bola centro=0,0,30 radios=20,30,18" "esculpir Bicho inflar en=Cuerpo.arriba radio=6 fuerza=2"
+./salida/formir ver bicho.formir Bicho --imagen bicho.png
+```
+
+La foto muestra frente y derecha arriba, atrás y esquina abajo. En cada casilla, las marcas indican cuartos.
+`en=foto:frente:0.5,0.5` señala el centro de la primera. Los trazos que nombran una zona la siguen al moverla.
+Para partir de una pieza existente usa `escultura desde Pieza detalle=1`. Por MCP pide a `buscar` «ayuda escultura» o «ayuda esculpir».
+
+Una `jaula` hace superficies lisas, como una carrocería, con pocos puntos. `vista=franjas` muestra reflejos para comprobar que corren sin quiebres:
+
+```sh
+./salida/formir hacer cofre.formir "jaula red Cofre filas=2 espejo=x grueso=2 puntos=0,0,40;60,0,30;0,90,44;60,90,30" "jaula ajustar Cofre detalle=2"
+./salida/formir ver cofre.formir Cofre angulos=esquina,arriba vista=franjas --imagen franjas.png
+```
+
+`jaula panel Cofre Tapa desde=arriba puntos=x,y;x,y;...` corta una puerta o un vidrio con su ranura y su bisel, y lo deja como pieza
+aparte que sigue a la jaula. Necesita una jaula cerrada.
+
 ## Cómo funciona
 
 ```

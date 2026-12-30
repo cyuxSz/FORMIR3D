@@ -1,0 +1,122 @@
+/// Medidas, zonas y foto de una misma obra.
+namespace orden
+
+priv fn malla_final(a: proyecto.Pieza, letra: motor.Letter, j: u64, obra: escultura.Obra) -> motor.Mesh fails { proyecto.Falla } {
+    if j + 1 < a.pasos.len() { return a.malla(letra)? }
+    let m = obra.malla()
+    orientar(mut m, a)
+    m
+}
+
+priv fn validar_tomas(p: proyecto.Proyecto, letra: motor.Letter, taller: Taller) fails { escena.Falla } {
+    let pisos = escena.suelos(p)
+    if taller.obras.len() == 0 || (p.modulo(pantalla.MODULO).is_some() && pisos.len() > 0) {
+        let _ = tomas_para_editar(p, letra)?
+        return
+    }
+    let cajas: Vec<escena.Caja> = []
+    for a in p.piezas {
+        let m = try { taller.malla(a, letra)? } catch { f => fail escena.Falla { por: f.texto() } }
+        cajas.push(escena.Caja.de(a.nombre, m, motor.v3(a.x, a.y, a.z), pisos))
+    }
+    for b in escena.terrenos_de(p)? {
+        if !b.activo { continue }
+        let m = b.malla()?
+        let bajo = motor.v3(m.puntos[0].x, m.puntos[0].y, m.puntos[0].z)
+        let alto = bajo
+        for q in m.puntos {
+            let v = motor.v3(q.x, q.y, q.z)
+            bajo = bajo.low(v)
+            alto = alto.high(v)
+        }
+        bajo.z -= b.grueso
+        cajas.push(escena.Caja { nombre: b.nombre.clone(), bajo, alto })
+    }
+    let _ = escena.leer(p, cajas, 16.0 / 9.0)?
+}
+
+priv fn zonas_de(m: motor.Mesh, op: u32, e: escultura.Escrita) -> str {
+    let n = e.partes.len()
+    let bajo = std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0))
+    let alto = bajo.clone()
+    let hay = std.Vec.filled<bool>(n, false)
+    for f in 0..m.faces() {
+        let tag = m.tags[f]
+        if tag.op != op || tag.part == 0u32 || tag.part.to_u64() > n { continue }
+        let k = tag.part.to_u64() - 1
+        for j in m.from(f)..m.to(f) {
+            let q = m.at(j)
+            if !hay[k] { bajo[k] = q; alto[k] = q; hay[k] = true }
+            bajo[k] = bajo[k].low(q)
+            alto[k] = alto[k].high(q)
+        }
+    }
+    let out = ""
+    for i in 0..n {
+        let b = e.partes[i]
+        out.push("zona ${b.nombre} · centro=${escultura.senalar.coordenada(escultura.senalar.centro_de(b))}")
+        if hay[i] { out.push(" · caja ${escultura.senalar.coordenada(bajo[i])} a ${escultura.senalar.coordenada(alto[i])} mm\n") }
+        else { out.push(" · sin caras visibles\n") }
+    }
+    out
+}
+
+priv fn ver_talla(a: proyecto.Pieza, letra: motor.Letter, l: Lamina, foto: bool) -> (str, Vec<u8>) needs { std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    let (j, obra) = a.obra(letra)?
+    let e = obra.escrita()
+    let m = obra.malla()
+    let zonas = zonas_de(m, a.pasos[j].id.to_u32(), e)
+    orientar(mut m, a)
+    let (lo, hi) = m.bounds()
+    let t = hi.sub(lo)
+    let tope = if e.tope == 0 { escultura.TOPE } else { e.tope }
+    let out = "${a.nombre} · ${fmt(t.x)} × ${fmt(t.y)} × ${fmt(t.z)} mm · ${obra.triangulos()} triángulos · tope $tope · detalle=${proyecto.cifra(a.pasos[j].medidas[0].valor)}\n$zonas"
+    if j + 1 < a.pasos.len() { out.push("Vista del paso de escultura, antes de los pasos posteriores.\n") }
+    let n = e.trazos.len()
+    for i in n - std.num.min(n, 8u64)..n {
+        let tr = e.trazos[i]
+        let sitio = tr.zona.clone()
+        if tr.puntos.len() > 0 {
+            let v = tr.puntos[0]
+            let q = motor.v3(v[0], v[1], v[2])
+            if e.zona(tr.zona) is .Some(k) { q = q.add(escultura.senalar.centro_de(e.partes[k])); sitio.push(" ") }
+            sitio.push(escultura.senalar.coordenada(q))
+        }
+        out.push("#${tr.id} ${tr.pincel} en $sitio radio=${proyecto.cifra(tr.radio)} fuerza=${proyecto.cifra(tr.fuerza)}\n")
+    }
+    for aviso in obra.revisar() { out.push("$aviso\n") }
+    if !foto { return (out, []) }
+    let (png, dice) = lamina_talla(m, l)?
+    out.push(dice)
+    (out, png)
+}
+
+priv fn consulta(a: Abierta, que: Vec<str>, l: Lamina, foto: bool) -> (str, Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    if que.len() == 1 {
+        for x in a.p.piezas {
+            if x.nombre == que[0] && paso_talla(x).is_some() { return ver_talla(x, a.letra, l, foto)? }
+            // Una superficie lisa se juzga en barro, sin líneas.
+            if x.nombre == que[0] && foto && paso_jaula(x).is_some() {
+                let sin = motor.Mesh.new()
+                let (texto, _) = mirar(a, que, false, mut sin)?
+                let (png, dice) = lamina_talla(x.malla(a.letra)?, l)?
+                texto.push(dice)
+                return (texto, png)
+            }
+        }
+    }
+    let todo = motor.Mesh.new()
+    let juntar = foto && que.len() == 0
+    let (texto, sola) = mirar(a, que, juntar, mut todo)?
+    if !foto { return (texto, []) }
+    if juntar {
+        let s = trazo.dibujo.Solid.of(todo)
+        if !l.hay() { return (texto, pintar_foto(s)?) }
+        let (png, dice) = l.dibujar(a.p, a.letra, "", .Some(move s))?
+        texto.push(dice)
+        return (texto, png)
+    }
+    let (png, dice) = ilustrar(a, l, que, sola)?
+    texto.push(dice)
+    (texto, png)
+}

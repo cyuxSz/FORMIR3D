@@ -1,0 +1,134 @@
+/// Todos los puntos se eligen antes de dar el primer sello.
+namespace orden
+
+priv struct Recorrido { en: str = "", puntos: str = "", hacia: str = "", donde: str = "", recto: bool = false }
+
+priv fn pincel(v: Vec<str>, id: u64, mut r: Recorrido) -> escultura.Trazo fails { Sintaxis } {
+    let t = escultura.Trazo { id, pincel: v[2].clone(), zona: "", puntos: [], radio: 0.0, fuerza: 1.0, simetria: "" }
+    for (k, x) in campos(v, 3)? {
+        if k == "en" { r.en = x.clone() }
+        else if k == "puntos" { r.puntos = x.clone() }
+        else if k == "hacia" { r.hacia = x.clone() }
+        else if k == "camino" && t.pincel != "jalar" {
+            if x != "curvo" && x != "recto" { fail Sintaxis { por: "usa camino=curvo o camino=recto" } }
+            r.recto = x == "recto"
+        }
+        else if k == "radio" { t.radio = real(x)? }
+        else if k == "radio_fin" { t.radio_fin = real(x)? }
+        else if k == "fuerza" { t.fuerza = real(x)? }
+        else if k == "caida" { t.caida = x.clone() }
+        else if k == "simetria" { t.simetria = x.clone() }
+        else if k == "detalle" { t.detalle = real(x)? }
+        else if k == "semilla" && t.pincel == "ruido" { t.semilla = entero(x)? }
+        else if k == "escala" && t.pincel == "ruido" { t.escala = real(x)? }
+        else { fail Sintaxis { por: "${t.pincel} no lleva «$k»" } }
+    }
+    if !escultura.PINCELES.to_vec().contains(t.pincel) { fail Sintaxis { por: "usa ${std.text.join(escultura.PINCELES.to_vec(), ", ")}" } }
+    if t.radio < 0.001 { fail Sintaxis { por: "indica radio=6, al menos 0.001 mm" } }
+    if (r.en.len == 0) == (r.puntos.len == 0) { fail Sintaxis { por: "elige solo en=Zona.arriba o puntos=x,y,z;x,y,z" } }
+    if r.hacia.len > 0 && (t.pincel != "jalar" || r.en.len == 0) { fail Sintaxis { por: "hacia solo va con jalar en=Zona.arriba hacia=0,0,5" } }
+    if t.pincel == "jalar" && r.en.len > 0 && r.hacia.len == 0 { fail Sintaxis { por: "agrega hacia=0,0,5 o usa puntos=Zona.arriba;0,0,50" } }
+    t
+}
+
+priv fn anclar(mut t: escultura.Trazo, e: escultura.Escrita, nombre: str) -> u64 fails { Sintaxis } {
+    let .Some(i) = e.zona(nombre) else {
+        let nombres: Vec<str> = []
+        for p in e.partes { nombres.push(p.nombre.clone()) }
+        fail Sintaxis { por: "no hay zona «$nombre»${los_que_hay(nombres)}. Usa en=x,y,z o Pieza.arriba" }
+    }
+    if t.zona.len > 0 && t.zona != nombre { fail Sintaxis { por: "cada trazo sigue una sola zona, usa coordenadas o separa los trazos" } }
+    t.zona = nombre.clone()
+    i
+}
+
+priv fn por_nombre(m: motor.Mesh, a: proyecto.Pieza, op: u32, e: escultura.Escrita, mut t: escultura.Trazo, texto: str) -> motor.V3 fails { Sintaxis, escultura.Falla } {
+    let grados = texto.contains("@") && texto.contains("/")
+    let v = std.text.split(texto, if grados { "@" } else { "." })
+    if v.len() != 2 { fail Sintaxis { por: "usa Zona.arriba, Zona@30/20 o x,y,z" } }
+    let centro = motor.v3(0.0, 0.0, 0.0)
+    let parte = 0u32
+    if v[0] == a.nombre && !grados {
+        let (lo, hi) = m.bounds()
+        centro = lo.add(hi).mul(0.5)
+    } else {
+        let i = anclar(mut t, e, v[0])?
+        centro = escultura.senalar.centro_de(e.partes[i])
+        parte = (i + 1).to_u32()
+    }
+    if grados {
+        if !v[1].contains("/") { fail Sintaxis { por: "usa Zona@30/20 en grados" } }
+        let ang = angulo_de(v[1])?
+        return escultura.senalar.angular(m, centro, ang.giro, ang.altura)?
+    }
+    escultura.senalar.extremo(m, op, parte, centro, escultura.senalar.lado(v[1])?)?
+}
+
+priv fn resolver(m: motor.Mesh, inicio: Vec<motor.V3>, a: proyecto.Pieza, op: u32, e: escultura.Escrita, mut t: escultura.Trazo, mut r: Recorrido) fails { Sintaxis, escultura.Falla } {
+    if r.en.len > 0 && !r.en.contains(".") && !r.en.contains(",") && !r.en.contains("/") {
+        if t.pincel == "jalar" { fail Sintaxis { por: "para jalar usa en=${r.en}.arriba hacia=0,0,5" } }
+        let _ = anclar(mut t, e, r.en)?
+        r.donde = r.en.clone()
+        return
+    }
+    let sitios: Vec<str> = if r.en.len > 0 { [r.en.clone()] } else { std.text.split(r.puntos, ";") }
+    if sitios.len() > 4096 { fail Sintaxis { por: "divide el recorrido en trazos de hasta 4096 puntos" } }
+    let foto = motor.Mesh.new()
+    let marco = motor.Mesh.new()
+    let puntos: Vec<motor.V3> = []
+    let caidas: Vec<str> = []
+    for i in 0..sitios.len() {
+        let x = sitios[i]
+        let q = if x.starts_with("foto:") {
+            if foto.faces() == 0 { foto = m.clone_flat(); orientar(mut foto, a); marco.pts = inicio.clone(); orientar(mut marco, a) }
+            de_foto(foto, marco, a, x)?
+        } else if x.contains(",") {
+            let p = lugar(x, false)?
+            if t.pincel == "jalar" && i > 0 { p } else {
+                let (pegado, d) = escultura.senalar.pegar(m, p, if sitios.len() > 1 { t.radio * 3.0 } else { t.radio })?
+                caidas.push("${escultura.senalar.coordenada(pegado)} a ${std.text.fmt_f64_fixed(d, 3)} mm")
+                pegado
+            }
+        } else { por_nombre(m, a, op, e, mut t, x)? }
+        puntos.push(q)
+    }
+    if puntos.len() == 0 { fail Sintaxis { por: "usa en=Zona.arriba" } }
+    if r.hacia.len > 0 {
+        let fin = puntos[0].add(lugar(r.hacia, false)?)
+        puntos.push(fin)
+    }
+    r.donde = escultura.senalar.coordenada(puntos[0])
+    if caidas.len() > 0 {
+        if sitios.len() == 1 { r.donde = caidas[0].clone() }
+        else { r.donde.push(" (${std.text.join(caidas, ", ")})") }
+    }
+    if t.pincel != "jalar" { puntos = camino_piel(m, puntos, t.radio * 0.75, r.recto)? }
+    let centro = motor.v3(0.0, 0.0, 0.0)
+    if e.zona(t.zona) is .Some(i) { centro = escultura.senalar.centro_de(e.partes[i]) }
+    for q in puntos { t.puntos.push(terna(q.sub(centro))) }
+}
+
+priv fn esculpir(mut p: proyecto.Proyecto, letra: motor.Letter, v: Vec<str>, mut taller: Taller, mut notas: str) fails { Sintaxis, proyecto.Falla } {
+    if v.len() < 4 { fail Sintaxis { por: "usa esculpir Pieza inflar en=Zona.arriba radio=6" } }
+    let i = pieza(p, v[1])?
+    let a = p.piezas[i].clone()
+    let .Some(j) = paso_talla(a) else { fail Sintaxis { por: "primero usa escultura desde '${a.nombre}' detalle=1" } }
+    let .Some(e) = a.pasos[j].escultura else { fail Sintaxis { por: "usa ayuda escultura" } }
+    let r = Recorrido {}
+    let t = pincel(v, e.siguiente(), mut r)?
+    let k = taller.abrir(a, letra)?
+    let h = try {
+        resolver(taller.obras[k].obra.malla(), taller.obras[k].inicio, a, a.pasos[j].id.to_u32(), e, mut t, mut r)?
+        taller.obras[k].obra.trazar(t)?
+    } catch {
+        escultura.Falla { por } => fail Sintaxis { por },
+        Sintaxis { por } => fail Sintaxis { por },
+    }
+    let s = a.pasos[j].clone()
+    s.escultura = .Some(taller.obras[k].obra.escrita())
+    p.cambiar(i, j, s)?
+    taller.obras[k].pieza = p.piezas[i].clone()
+    notas.push("#${t.id} ${t.pincel} en ${r.donde} · ${h.movidos} puntos · +${h.nuevos} triángulos")
+    if h.movidos == 0 { notas.push(" · no movió nada") }
+    notas.push("\n")
+}

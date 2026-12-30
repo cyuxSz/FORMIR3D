@@ -22,7 +22,7 @@ ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z ap
 
 | Campo | Qué es |
 |---|---|
-| `formato` | Siempre `1`. Obligatorio |
+| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura; `4` si hay una jaula. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
 | `piezas` | Lista de piezas. Obligatorio |
 | `siguiente` | Próximo id libre. Lo lleva la app; a mano se omite |
 | `modulos` | Datos de partes de la app que no todos usan, como la electrónica: `[{ "nombre": "electrónica", "datos": { … } }]`. Puede omitirse |
@@ -70,6 +70,8 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
 | `barra rectangular` | `ancho`, `alto` y `curva`. También lleva `puntos` |
 | `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
+| `jaula` | `detalle`, el lado de los cuadros de la superficie. Lleva el campo `jaula` con `puntos` y `caras` |
+| `escultura` | `detalle`, el lado de los triángulos antes de esculpir. Lleva el campo `escultura` con `partes` y `trazos` |
 
 Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un gancho; con `quitar`, un conducto para un cable:
 
@@ -94,6 +96,54 @@ macizo y se cierra solo hasta el eje:
 Una `barra rectangular` lleva su `alto` hacia arriba y su `ancho` de lado; si empieza vertical, `ancho` va en X y `alto` en Y. Una canaleta son
 dos: una de fuera y otra más angosta que se quita, más arriba y más larga por las dos puntas. Está en `ejemplos/canaleta.formir`.
 Dobla a los lados o hacia arriba y abajo, pero no las dos cosas en la misma esquina: así su alto sigue derecho.
+
+Una `jaula` guarda pocas caras que gobiernan una superficie lisa, nunca sus triángulos, y eleva `formato` a `4`:
+
+```json
+{
+  "nombre": "forma",
+  "tipo": "jaula",
+  "medidas": { "detalle": 10 },
+  "jaula": {
+    "espejo": "x",
+    "puntos": [[0, 0, 40], [60, 0, 30], [60, 90, 30], [0, 90, 44]],
+    "caras": [[1, 2, 3, 4]],
+    "filos": [{ "puntos": [2, 3], "radio": 4 }],
+    "puntas": [2, 3],
+    "zonas": [{ "nombre": "Cofre", "caras": [1] }],
+    "grueso": 2
+  }
+}
+```
+
+- Los puntos y las caras se cuentan desde 1. Una cara lleva de 3 a 64 puntos; las de cuatro quedan más parejas.
+- Con `espejo`, `x` negativa se dibuja sola y lo que toca `x = 0` queda sin costura.
+- Un `filo` va por aristas seguidas; su `radio` es lo redondo que queda, y 0 es lo más vivo que permite el detalle. Una `punta` es una esquina.
+- Si la superficie queda abierta lleva `grueso`, hacia dentro; cerrada es maciza.
+- `paneles` son contornos vistos desde un lado (`desde`), con `esquina`, `ranura`, `bisel`, `grueso` y `fondo`. La superficie queda con
+  su hueco y la tapa es otra pieza, cuya jaula es una copia con `solo`, el nombre del panel, y `de`, el id de la pieza de la que sale.
+
+Una `escultura` guarda partes y trazos de pincel, nunca triángulos, y eleva `formato` a `3` para que una versión anterior no la abra sin conocerla. Si es el primer paso de la pieza, nace fundiendo sus `partes` (`bola`, `capsula` o `caja`, con `suavidad` y `quita` opcionales); si va después de otros pasos, esculpe la pieza que ya hay y no lleva `partes`.
+
+```json
+{
+  "nombre": "forma",
+  "tipo": "escultura",
+  "medidas": { "detalle": 2 },
+  "escultura": {
+    "partes": [
+      { "nombre": "Cuerpo", "forma": "bola", "centro": [0, 0, 20], "radios": [20, 30, 18] }
+    ],
+    "trazos": [
+      { "id": 1, "pincel": "inflar", "zona": "Cuerpo", "puntos": [[0, 0, 18]], "radio": 6, "fuerza": 2, "simetria": "x" }
+    ]
+  }
+}
+```
+
+- Los pinceles son `jalar`, `inflar`, `alisar`, `pellizcar`, `aplanar`, `surco` y `ruido`, con caída `suave`, `lineal`, `punta` o `plana`.
+- Con `zona`, los `puntos` se miden desde el centro de esa parte y la siguen si se mueve; sin `puntos`, el pincel abarca toda la zona con `radio` en su orilla.
+- `tope` fija el máximo de triángulos del paso (si es 0 usa 1,000,000, hasta 2,000,000). No lleva `modo` ni posición.
 
 ## Acabados
 

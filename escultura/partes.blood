@@ -1,0 +1,305 @@
+namespace escultura
+
+// Reducción a un cuarto de vuelta y serie hasta grado 17.
+priv fn seno(g: f64) -> f64 {
+    let a = g - 360.0 * std.f64.floor((g + 180.0) / 360.0)
+    if a > 90.0 { a = 180.0 - a }
+    if a < -90.0 { a = -180.0 - a }
+    let x = a * 0.017453292519943295
+    let t = x
+    let s = x
+    for k in 1..9u64 {
+        let n = 2.0 * k.to_f64()
+        t *= -x * x / (n * (n + 1.0))
+        s += t
+    }
+    s
+}
+
+priv fn rotar(p: motor.V3, g: motor.V3) -> motor.V3 {
+    let y = p.y * seno(g.x + 90.0) - p.z * seno(g.x)
+    let z = p.z * seno(g.x + 90.0) + p.y * seno(g.x)
+    let x = p.x * seno(g.y + 90.0) + z * seno(g.y)
+    motor.v3(x * seno(g.z + 90.0) - y * seno(g.z), y * seno(g.z + 90.0) + x * seno(g.z),
+        z * seno(g.y + 90.0) - p.x * seno(g.y))
+}
+
+@derive(Copy)
+priv struct Forma {
+    c: motor.V3, r: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3
+    eje: motor.V3, radio: f64, fin: f64, suave: f64, caja: bool, capsula: bool, quita: bool
+}
+
+priv fn forma(p: Parte) -> Forma {
+    let c = vector(p.centro)
+    let g = if p.giro.len() == 3 { vector(p.giro) } else { cero() }
+    let eje = if p.hasta.len() == 3 { vector(p.hasta).sub(c) } else { cero() }
+    let r = if p.radios.len() == 3 { vector(p.radios) } else { cero() }
+    let fin = if p.radio_fin > 0.0 { p.radio_fin } else { p.radio }
+    Forma { c, r, x: rotar(motor.v3(1.0, 0.0, 0.0), g), y: rotar(motor.v3(0.0, 1.0, 0.0), g),
+        z: rotar(motor.v3(0.0, 0.0, 1.0), g), eje, radio: p.radio, fin, suave: p.suavidad,
+        caja: p.forma == "caja", capsula: p.forma == "capsula", quita: p.quita }
+}
+
+@inline priv fn cociente(a: f64, b: f64) -> f64 { if a == 0.0 { 0.0 } else { a / b } }
+
+// Pie de la normal sobre el elipsoide. En el plano medio puede caer fuera del plano.
+priv fn elipsoide(q: motor.V3, r: motor.V3) -> f64 {
+    if r.x == r.y && r.y == r.z { return q.len() - r.x }
+    let a = motor.v3(r.x * r.x, r.y * r.y, r.z * r.z)
+    let s = std.f64.min(a.x, std.f64.min(a.y, a.z))
+    let b = motor.v3(r.x * q.x, r.y * q.y, r.z * q.z)
+    let fuera = motor.v3(q.x / r.x, q.y / r.y, q.z / r.z).len() >= 1.0
+    // La función baja y es convexa: Newton desde la izquierda llega sin pasarse.
+    let t = std.f64.max(if fuera { 0.0 } else { -s }, std.f64.max(b.x - a.x, std.f64.max(b.y - a.y, b.z - a.z)))
+    let u = cero()
+    for k in 0..24u64 {
+        u = motor.v3(cociente(b.x, a.x + t), cociente(b.y, a.y + t), cociente(b.z, a.z + t))
+        let falta = u.dot(u) - 1.0
+        if falta <= 1.0e-14 { break }
+        t += falta * 0.5 / (cociente(u.x * u.x, a.x + t) + cociente(u.y * u.y, a.y + t) + cociente(u.z * u.z, a.z + t))
+    }
+    let d = motor.v3(u.x * r.x, u.y * r.y, u.z * r.z).sub(q)
+    if fuera { d.len() } else { -std.f64.sqrt(d.dot(d) + s * std.f64.max(0.0, 1.0 - u.dot(u))) }
+}
+
+priv fn distancia(f: Forma, p: motor.V3) -> f64 {
+    let v = p.sub(f.c)
+    if f.capsula {
+        let l = f.eje.len()
+        let dr = f.fin - f.radio
+        if l <= std.f64.abs(dr) { return std.f64.min(v.len() - f.radio, v.sub(f.eje).len() - f.fin) }
+        let h = v.dot(f.eje) / l
+        let ancho = v.sub(f.eje.mul(h / l)).len()
+        let t = std.f64.clamp((h + ancho * dr / std.f64.sqrt(l * l - dr * dr)) / l, 0.0, 1.0)
+        return v.sub(f.eje.mul(t)).len() - f.radio - dr * t
+    }
+    let q = motor.v3(std.f64.abs(v.dot(f.x)), std.f64.abs(v.dot(f.y)), std.f64.abs(v.dot(f.z)))
+    if !f.caja { return elipsoide(q, f.r) }
+    let d = q.sub(f.r).add(motor.v3(f.radio, f.radio, f.radio))
+    d.high(cero()).len() + std.f64.min(0.0, std.f64.max(d.x, std.f64.max(d.y, d.z))) - f.radio
+}
+
+priv fn campo(fs: Vec<Forma>, p: motor.V3) -> f64 {
+    let d = 1.0e30
+    for f in fs {
+        let b = distancia(f, p)
+        let a = if f.quita { -d } else { d }
+        let k = f.suave
+        let h = std.f64.max(k - std.f64.abs(a - b), 0.0)
+        d = std.f64.min(a, b)
+        if h > 0.0 { d -= 0.25 * h * h / k }
+        if f.quita { d = -d }
+    }
+    d
+}
+
+priv fn cercana(fs: Vec<Forma>, p: motor.V3) -> u32 {
+    let d = 1.0e30
+    let z: u32 = 0u32
+    for i in 0..fs.len() {
+        let a = std.f64.abs(distancia(fs[i], p))
+        if a < d { d = a; z = (i + 1).to_u32() }
+    }
+    z
+}
+
+// El doble del centro identifica cada arista de la retícula, incluso las diagonales.
+@derive(Copy)
+priv struct Corte { clave: motor.V3, sigue: u32 }
+priv struct Rejilla {
+    paso: f64, tope: u64, fs: Vec<Forma>
+    cabeza: Vec<u32>, cortes: Vec<Corte> = []
+    m: Malla = Malla {}
+}
+
+@derive(Copy)
+priv struct Nodo { p: motor.V3, d: f64 }
+
+priv fn cruce(mut g: Rejilla, a: Nodo, b: Nodo) -> u32 {
+    let clave = a.p.add(b.p)
+    let hash = motor.revuelve(motor.order_key(clave.x)) ^ motor.revuelve(motor.order_key(clave.y) ^ 31u64) ^ motor.revuelve(motor.order_key(clave.z) ^ 71u64)
+    let k = hash % g.cabeza.len()
+    let sigue = g.cabeza[k]
+    let i = sigue.to_u64()
+    while i > 0 {
+        let c = g.cortes[i - 1]
+        if c.clave == clave { return (i - 1).to_u32() }
+        i = c.sigue.to_u64()
+    }
+    let t = std.f64.clamp(a.d / (a.d - b.d), 0.08, 0.92)
+    let p = a.p.add(b.p.sub(a.p).mul(t)).mul(g.paso)
+    g.cortes.push(Corte { clave, sigue })
+    g.cabeza[k] = g.cortes.len().to_u32()
+    punto(mut g.m, p)
+}
+
+priv fn emitir(mut g: Rejilla, a: u32, b: u32, c: u32, fuera: motor.V3) {
+    let p = pos(g.m, a.to_u64())
+    let q = pos(g.m, b.to_u64())
+    let r = pos(g.m, c.to_u64())
+    let z = cercana(g.fs, p.add(q).add(r).mul(1.0 / 3.0))
+    if area(p, q, r).dot(fuera) > 0.0 { triangulo(mut g.m, a, b, c, z) }
+    else { triangulo(mut g.m, a, c, b, z) }
+}
+
+priv fn tetra(mut g: Rejilla, nodos: [Nodo; 4]) {
+    let dentro = nodos
+    let fuera = nodos
+    let n: u64 = 0
+    let m: u64 = 0
+    for p in nodos {
+        if p.d < 0.0 { dentro[n] = p; n += 1 } else { fuera[m] = p; m += 1 }
+    }
+    if n == 0 || m == 0 { return }
+    let dir = fuera[0].p.sub(dentro[0].p)
+    let a = cruce(mut g, dentro[0], fuera[0])
+    if n == 1 {
+        let b = cruce(mut g, dentro[0], fuera[1])
+        let c = cruce(mut g, dentro[0], fuera[2])
+        emitir(mut g, a, b, c, dir)
+    } else if m == 1 {
+        let b = cruce(mut g, dentro[1], fuera[0])
+        let c = cruce(mut g, dentro[2], fuera[0])
+        emitir(mut g, a, b, c, dir)
+    } else {
+        let b = cruce(mut g, dentro[0], fuera[1])
+        let c = cruce(mut g, dentro[1], fuera[1])
+        let d = cruce(mut g, dentro[1], fuera[0])
+        emitir(mut g, a, b, c, dir)
+        emitir(mut g, a, c, d, dir)
+    }
+}
+
+priv fn esquina(i: u64) -> motor.V3 {
+    motor.v3((i % 2).to_f64(), (i / 2 % 2).to_f64(), (i / 4).to_f64())
+}
+
+priv fn orientar(x: f64, d: f64) -> f64 { if x < 0.0 { x + 1.0 - d } else { x + d } }
+
+priv fn bloque(mut g: Rejilla, o: motor.V3, lado: f64) fails { Falla } {
+    let h = lado * 0.5
+    let c = o.add(motor.v3(h, h, h)).mul(g.paso)
+    if std.f64.abs(campo(g.fs, c)) > 1.733 * h * g.paso { return }
+    if lado > 1.0 {
+        for i in 0..8u64 { bloque(mut g, o.add(esquina(i).mul(h)), h)? }
+        return
+    }
+    // Se refleja la diagonal al pasar por cada plano de simetría.
+    let vacio = Nodo { p: cero(), d: 0.0 }
+    let v: [Nodo; 8] = [vacio, vacio, vacio, vacio, vacio, vacio, vacio, vacio]
+    let n: u64 = 0
+    for i in 0..8u64 {
+        let a = esquina(i)
+        let p = motor.v3(orientar(o.x, a.x), orientar(o.y, a.y), orientar(o.z, a.z))
+        let d = campo(g.fs, p.mul(g.paso))
+        v[i] = Nodo { p, d }
+        if d < 0.0 { n += 1 }
+    }
+    if n == 0 || n == 8 { return }
+    for i in [1u64, 2u64, 4u64] {
+        for j in [1u64, 2u64, 4u64] {
+            if i != j { tetra(mut g, [v[0], v[i], v[i + j], v[7]]) }
+        }
+    }
+    if g.m.zona.len() > g.tope {
+        fail Falla { por: "las partes piden al menos ${g.m.zona.len()} triángulos, tope ${g.tope}. Aumenta detalle" }
+    }
+}
+
+/// Lo que un punto puede moverse sin voltear una cara, aunque los demás se muevan también.
+priv fn holgura(m: Malla, i: u64, paso: f64) -> f64 {
+    let e = m.inicio[i].to_u64()
+    let limite = paso
+    loop {
+        let base = en(m, ant(e)).sub(en(m, sig(e))).len()
+        limite = std.f64.min(limite, 0.22 * cara(m, e).len() / base)
+        e = vuelta(m, e)
+        if e == m.inicio[i].to_u64() { break }
+    }
+    limite
+}
+
+@inline priv fn al_paso(x: f64, k: f64) -> f64 { (if x < 0.0 { -std.f64.floor(0.5 - x * k) } else { std.f64.floor(x * k + 0.5) }) / k }
+
+/// Redondea a una cuadrícula muy fina: así un punto y su reflejo dan exactamente lo mismo aunque se sumen en otro orden.
+priv fn fino(p: motor.V3, paso: f64) -> Sitio {
+    let k = 65536.0 / paso
+    corto(motor.v3(al_paso(p.x, k), al_paso(p.y, k), al_paso(p.z, k)))
+}
+
+/// Lleva cada punto hacia el centro de sus vecinos sin despegarlo de la superficie.
+priv fn repartir(mut m: Malla, paso: f64) {
+    let nuevos: Vec<Sitio> = []
+    for i in 0..m.p.len() {
+        let p = pos(m, i)
+        let n = normal_punto(m, i)
+        let v = promedio_vecinos(m, i).sub(p)
+        v = v.sub(n.mul(v.dot(n))).mul(0.7)
+        let l = v.len()
+        let limite = holgura(m, i, paso)
+        nuevos.push(fino(p.add(if l > limite { v.mul(limite / l) } else { v }), paso))
+    }
+    m.p = move nuevos
+}
+
+priv fn derivada(fs: Vec<Forma>, p: motor.V3, v: motor.V3) -> f64 {
+    campo(fs, p.add(v)) - campo(fs, p.sub(v))
+}
+
+// Cada punto avanza menos de un cuarto de la altura menor de sus caras.
+// `exacto` mide hacia dónde queda la superficie; si no, usa la normal de la malla, que cuesta mucho menos.
+priv fn acercar(mut m: Malla, fs: Vec<Forma>, paso: f64, exacto: bool) {
+    let h = paso * 0.001
+    let nuevos: Vec<Sitio> = []
+    for i in 0..m.p.len() {
+        let p = pos(m, i)
+        let n = if exacto {
+            motor.v3(derivada(fs, p, motor.v3(h, 0.0, 0.0)), derivada(fs, p, motor.v3(0.0, h, 0.0)),
+                derivada(fs, p, motor.v3(0.0, 0.0, h))).unit()
+        } else { normal_punto(m, i) }
+        let limite = holgura(m, i, paso)
+        let d = std.f64.clamp(campo(fs, p), -limite, limite)
+        nuevos.push(fino(p.sub(n.mul(d)), paso))
+    }
+    m.p = move nuevos
+}
+
+/// Los tetraedros parten cada celda: sus triángulos miden cerca de 0.44 de la celda. Con esta celda, el lado medio queda en `detalle`.
+const CELDA: f64 = 2.2
+
+fn fundir(partes: Vec<Parte>, detalle: f64, tope: u64) -> Malla fails { Falla } {
+    let paso = detalle * CELDA
+    let g = Rejilla { paso, tope, fs: [], cabeza: std.Vec.filled<u32>(std.num.min(tope, 1048576u64) + 1, 0u32) }
+    let radio = 0.0f64
+    let margen = 0.0f64
+    for p in partes {
+        let f = forma(p)
+        g.fs.push(f)
+        if !f.quita {
+            radio = std.f64.max(radio, f.c.len() + f.eje.len() + f.r.len() + std.f64.max(f.radio, f.fin))
+            margen += f.suave * 0.25
+        }
+    }
+    let alcance = (radio + margen) / paso + 2.0
+    if alcance > 1.0e14 { fail Falla { por: "detalle demasiado fino para estas coordenadas" } }
+    let l = 1.0f64
+    while l < alcance { l *= 2.0 }
+    bloque(mut g, motor.v3(-l, -l, -l), 2.0 * l)?
+    if g.m.zona.len() == 0 { fail Falla { por: "no queda superficie, revisa las restas y el detalle" } }
+    coser(mut g.m)?
+    acercar(mut g.m, g.fs, paso, true)
+    emparejar(mut g.m)
+    // La cuadrícula deja triángulos muy delgados, que se ven como marcas: los puntos se reparten sobre la superficie.
+    for k in 0..3u64 {
+        for _ in 0..4u64 { repartir(mut g.m, paso) }
+        emparejar(mut g.m)
+        acercar(mut g.m, g.fs, paso, k == 2)
+    }
+    for i in 0..g.m.zona.len() {
+        let e = i * 3
+        let c = en(g.m, e).add(en(g.m, e + 1)).add(en(g.m, e + 2)).mul(1.0 / 3.0)
+        g.m.zona[i] = cercana(g.fs, c)
+    }
+    move g.m
+}
