@@ -13,7 +13,7 @@ formir puente-godot mi-juego jugar "captura juego.png" errores detener
 # formir puente-godot mi-juego "llevar puentes/godot/giro.formir toma=Vuelta forzar=si" guardar
 ```
 
-**Desde la ventana de FORMIR**, guarda el archivo y abre la escena de destino en Godot con el complemento activo. En **Módulos**, con `puente-godot` instalado y encendido, pulsa **Elegir juego…** y selecciona `project.godot`. **Llevar o actualizar** envía las piezas. **Con toma** incluye la elegida en **Imagen**. Pulsa **Más avisos** si hay más páginas. Guarda la escena en Godot.
+**Desde la ventana de FORMIR**, guarda el archivo y abre la escena de destino en Godot con el complemento activo. En **Módulos**, con `puente-godot` instalado y encendido, pulsa **Elegir juego…** y selecciona `project.godot`. **Materiales en imágenes** calcula los materiales por fórmula para el juego y deja elegir desde qué distancia se ven nítidos y el tamaño de sus imágenes; se guarda en el proyecto. **Llevar o actualizar** envía las piezas. **Con toma** incluye la elegida en **Imagen**. Pulsa **Más avisos** si hay más páginas. Guarda la escena en Godot.
 
 ## Órdenes
 
