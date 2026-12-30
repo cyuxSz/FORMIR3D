@@ -18,7 +18,7 @@ o posterior. Los dos deben salir de los mismos fuentes que `programas.inc` y `un
 
 El guion traduce con `a_hlsl.py` y compila las siguientes fuentes en `tarjeta/gpu`.
 
-- `programas.inc` y `unidad.inc` usan `rayos.inc`, `materia.inc` y `camino.inc`.
+- `programas.inc` y `unidad.inc` usan `rayos.inc`, `vuelta.inc`, `materia.inc` y `camino.inc`.
   Las variantes completas añaden `modo.inc`, `brillos.inc`, `procesos.inc`, `cielo.inc`
   y `planeta.inc`. Las rápidas, que solo se usan con `FORMIR_MATERIA_DERIVADA=1`, suman `materia_rapida.inc`. La unidad de rayos añade `consulta.hlsl`.
 - `programas-video.inc` usa `video.inc`.

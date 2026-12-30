@@ -24,7 +24,7 @@ static struct {
     AjustesVideo a;
     uint64_t bytes;
     uint32_t siguiente, van;
-    bool listo, compensado;
+    bool listo;
     // Cuadros ya trazados. Los lugares 0 y 1 son el centro y la vecina de `trabajo`, los demás son copias aparte.
     // Se guardan preparados (después de `preparar`): las fases 6, 7 y 8 solo los leen y el centro y la vecina
     // se preparan igual, así que sirven en cualquiera de los dos papeles sin repetir tampoco esa cuenta.
@@ -84,8 +84,6 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
         V.a.piezas != piezas || V.a.directo != directo))) ft_luz_cerrar();
     if (directo && !ft_luz_abrir(0)) return 0;
     if (!directo && !V.listo) atomic_store(&parada, 0);
-    nuevo_revelado(w, h, true);
-    if (bytes_revelado()) g_limitar_lectura(12u*w*h);
     if (!V.listo) {
         if (!abrir_dispositivo()) return error_video(NULL);
         uint64_t inicio = ahora();
@@ -125,7 +123,6 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
     empezar_cuentas();
     L.tope = 0;
     V.siguiente = 0;
-    V.compensado = false;
     return 1;
 }
 static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
@@ -151,7 +148,7 @@ static uint32_t recibir_franja(const float *v, size_t n, const float *pose, size
     if (!V.listo || (!v != !!a->directo) || !a->w || p != a->pose || n > a->b || n % (25*a->w) || !(muestras > 0))
         return error_video("guías de video incompletas");
     uint32_t alto = (uint32_t)n / (25*a->w);
-    if (inicio > desde || desde >= hasta || (!a->directo && hasta-desde > 64) || hasta > a->h || alto < hasta-inicio || alto > a->h-inicio)
+    if (inicio > desde || desde >= hasta || (!a->directo && hasta-desde > 64) || hasta > a->h || inicio+alto < hasta || inicio+alto > a->h)
         return error_video("franja fuera del cuadro");
     if (!central && !a->alto) return error_video("falta el centro de video");
     if (central) {
@@ -276,28 +273,13 @@ uint32_t ft_video_mezclar(void) {
     if (!fase_video(8, V.a.w, V.a.hasta-V.a.desde)) return error_video(NULL);
     V.siguiente = V.a.hasta;
     V.a.alto = 0;
-    V.compensado = false;
     return 1;
 }
-static bool video_compensar(void) {
-    if (!V.listo) return error_video("cuadro de video incompleto") != 0;
-    if (V.compensado) return true;
-    if (V.siguiente != V.a.h) return error_video("cuadro de video incompleto") != 0;
-    V.siguiente = 0;
-    if (!fase_video(9, 1, V.a.h) || !fase_video(10, 1, 1) || !fase_video(11, V.a.w, V.a.h)) return error_video(NULL) != 0;
-    V.compensado = true;
-    return true;
-}
 uint64_t ft_video_bajar(float *out, size_t n) {
-    if (!V.listo || n != 3*V.a.w*V.a.h) return error_video("cuadro de video incompleto");
-    if (!video_compensar()) return 0;
-    uint64_t t0 = ahora();
-    // La reserva de vídeo cubre una lectura RGB o dos búferes RGBA, no los tres.
-    if (bytes_revelado()) soltar_revelar();
-    if (!g_leer(&V.rgb, out, 4*n)) return error_video(NULL);
-    L.bajar_us += ahora() - t0;
-    L.bajada_bytes += 4 * (uint64_t)n;
-    V.compensado = false;
+    if (!V.listo || V.siguiente != V.a.h || n != 3*V.a.w*V.a.h) return error_video("cuadro de video incompleto");
+    V.siguiente = 0;
+    if (!fase_video(9, 1, V.a.h) || !fase_video(10, 1, 1) ||
+        !fase_video(11, V.a.w, V.a.h) || !g_leer(&V.rgb, out, 4*n)) return error_video(NULL);
 #ifdef _WIN32
     dejar_de_vigilar();
 #endif

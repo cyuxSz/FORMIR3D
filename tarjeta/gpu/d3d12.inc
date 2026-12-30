@@ -202,20 +202,13 @@ static bool g_borrar(Caja *c) {
     ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(G.lista, g, b, (ID3D12Resource *)c->r, ceros, 0, NULL);
     return g_envia();
 }
-static void g_limitar_lectura(uint64_t tope) {
-    if (G.baja_bytes > alinear_copia(tope)) { SUELTA(G.baja); G.baja_bytes = 0; }
-}
 static bool g_bajada(uint64_t bytes) {
     bytes = alinear_copia(bytes);
     if (bytes > G.baja_bytes) { SUELTA(G.baja); G.baja = bloque(bytes, D3D12_HEAP_TYPE_READBACK); G.baja_bytes = G.baja ? bytes : 0; if (!G.baja) return false; }
     return true;
 }
 static bool g_leer(Caja *c, void *out, uint64_t bytes) {
-    if (!c || !c->r || !out || !bytes || bytes > c->bytes || bytes % 4u) {
-        snprintf(motivo, sizeof motivo, "lectura fuera del búfer");
-        return false;
-    }
-    if (FAILED(G.cierre) || !g_bajada(bytes)) return false;
+    if (!g_bajada(bytes)) return false;
     if (!transferir(G.baja, 0, c->r, alinear_copia(bytes), false)) return false;
     void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)bytes}, nada = {0, 0};
     if (mal(ID3D12Resource_Map(G.baja, 0, &todo, &p), "no se pudo bajar")) return false;

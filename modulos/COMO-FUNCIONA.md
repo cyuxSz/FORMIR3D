@@ -15,7 +15,6 @@ La base construye, mide y guarda piezas. Lo demás se instala aparte: lo que no 
 - Un módulo es un programa, o solo datos, en su propia carpeta junto a `formir`: `modulos/pantalla/`. La base nunca lo carga dentro:
   abre su programa, espera y devuelve su mismo código de salida. No le pasa lo que se escriba en el teclado.
 - Si usas uno que falta, `formir` dice cuánto pesa, su licencia y cómo instalarlo.
-- Un corto con sonidos de receta abre, cambia y se guarda sin el módulo `sonido`; `formir corto` avisa que falta o que está apagado.
 - **Al instalar** se comprueban el tamaño y la huella SHA-256 antes de escribir. Un paquete con rutas que salen de su carpeta se rechaza.
   La versión nueva se arma aparte y entra de una vez: si algo falla, queda la que había.
 - La huella dice que el paquete es el de la lista, no que la lista sea de confianza: un módulo es un programa y corre con tus permisos.
@@ -24,7 +23,7 @@ La base construye, mide y guarda piezas. Lo demás se instala aparte: lo que no 
 
 ## Hacer un paquete
 
-`./construir.sh paquetes` arma los que ya se compilaron: `pantalla`, `fisica`, `sonido`, `estudio` y `puente`. Para otro módulo se escribe su ficha, como
+`./construir.sh paquetes` arma los de `pantalla` y `fisica` que ya estén compilados. Para otro módulo se escribe su ficha, como
 [pantalla/modulo.json](../pantalla/modulo.json), y se llama a `empacar.py`:
 
 ```sh

@@ -52,6 +52,7 @@ def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
 
 def traduce(s):
     s = re.sub(r"//[^\n]*", "", s)
+    s = re.sub(r"\bconst (\w+): array<vec2f, (\d+)> = array<vec2f, \d+>\((.*?)\);", lambda m: f"static const float2 {m[1]}[{m[2]}] = {{{m[3].replace('vec2f(', 'float2(')}}};", s, flags=re.S)
     # Ver `modo.inc`: qué partes son del programa completo y cuáles del sencillo.
     parte = 1 if "const COMPLETO" in s else 2
     s = re.sub(r"@si\b(.*?)(?:@no\b(.*?))?@fin\b", lambda m: m[parte] or "", s, flags=re.S)

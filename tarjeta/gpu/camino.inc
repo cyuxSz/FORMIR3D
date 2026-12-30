@@ -146,6 +146,16 @@ fn perdida(alfa: f32, nv: f32, correlada: bool) -> f32 {
   return clamp(suma, 0.0, 0.9);
 }
 fn falta_de(pierde: f32, cuida: f32) -> f32 { return max(1.0 / (cuida * (1.0 - pierde)) - 1.0, 0.0); }
+// Lo que devuelve el reflejo ya no sale por el mate. Las cuentas están en `pantalla/muestreo.blood`.
+fn fila_vuelta() -> u32 { return select(0u, 16u, pide_muestreo(4u)); }
+fn devuelve(f0: vec3f, alfa: f32, m: f32) -> vec3f { let e = vuelta_ggx(alfa, m, fila_vuelta()); return clamp(f0 * e.x + vec3f(e.y), vec3f(0.0), vec3f(1.0)); }
+fn emparejar(s: Superficie) -> vec3f {
+  if (s.f0.x + s.f0.y + s.f0.z <= 0.0) { return s.difusa; }
+  let alfa = sqrt(s.alfa2); let e = vuelta_media(alfa, fila_vuelta());
+  var arriba = devuelve(s.f0, alfa, s.nv);
+  if (s.falta > 0.0) { arriba = min(arriba + arriba * s.f0 * s.falta, vec3f(1.0)); }
+  return s.difusa * (1.0 - arriba) / max(1.0 - (s.f0 * e.x + vec3f(e.y)), vec3f(0.01));
+}
 fn manda(s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   let nl = dot(s.n, hacia);
   if (nl <= 0.0) { return Manda(vec3f(0.0), 0.0, vec3f(0.0)); }
@@ -162,7 +172,9 @@ fn manda(s: Superficie, hacia: vec3f, parte: f32) -> Manda {
   var reflejo = fresnel * (visto * smith(nl, s.alfa2));
   if (pide_muestreo(4u)) { reflejo = fresnel * (ndf * smith_g2_correlada(s.nv, nl, s.alfa2) / (4.0 * s.nv)); }
   if (s.falta > 0.0) { reflejo += reflejo * s.f0 * s.falta; }
-  return Manda(s.difusa * (1.0 - fresnel) * nl, parte * pdf_reflejo + (1.0 - parte) * nl, reflejo);
+  var pasa = 1.0 - fresnel;
+  if (pide_muestreo(2048u) && s.f0.x + s.f0.y + s.f0.z > 0.0) { pasa = 1.0 - devuelve(s.f0, sqrt(s.alfa2), nl); }
+  return Manda(s.difusa * pasa * nl, parte * pdf_reflejo + (1.0 - parte) * nl, reflejo);
 }
 fn cara_vista(v: vec3f, alfa: f32, p: vec2f) -> vec3f {
   let e = normalize(vec3f(v.xy * alfa, v.z));
@@ -576,7 +588,7 @@ fn lustre_de(m: Hecha, marco: Marco, c: Choque) -> Lustre {
   let r = max(t.aspereza - c.gana, 0.045); let k = sqrt(sqrt(1.0 - 0.96 * m.escala)); let y = cross(n, x);
   let rx = abierta(r * k, c.varia, dot(x, c.eu), dot(x, c.ev)); let ry = abierta(min(r / k, 1.0), c.varia, dot(y, c.eu), dot(y, c.ev));
   let color = clamp(t.color, vec3f(0.0), vec3f(1.0));
-  var b = Lustre(x, m.relieve, y, m.desgaste, m.v, 0.0, color, m.polvo, vec3f(0.0), 0u, anchos_de(rx, ry));
+  var b = Lustre(x, m.relieve, y, m.desgaste, m.v, 0.0, color, m.polvo, vec3f(0.0), 0u, anchos_de(rx, ry), select(0u, 1u, pide_muestreo(4096u)));
   // Donde asoma pintura u óxido no hay metal que cepillar.
   if (m.clase == 1u) { b.con = m.relieve * clamp(t.metal, 0.0, 1.0); b.parte = 1.0; b.f0 = color; b.color = vec3f(0.0); b.espejo = 1u; }
   if (m.clase == 3u) { b.parte = 0.0; b.pelo = m.desgaste; b.tono = m.v; }
@@ -1101,6 +1113,7 @@ TEXTO(
       } else { piel = lustre_de(suyo, marcos[triangulos[golpe.k].y], c); }
     }
     @fin
+    if (pide_muestreo(2048u)) { sup.difusa = emparejar(sup); }
     let lado = 1.0 - min(nv, 1.0);
     let borde = f0 + (1.0 - f0) * (lado * lado * lado * lado * lado * (1.0 - r * 0.7));
     let mate = brillo(sup.difusa);

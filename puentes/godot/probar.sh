@@ -29,9 +29,6 @@ no() { local dice="$1"; shift; if puente "$@" > "$T/no.txt" 2>&1; then echo "No 
 tiene() { puente ver > "$T/ver.txt"; grep -qF -- "$1" "$T/ver.txt" || { echo "Falta «$1» en:"; cat "$T/ver.txt"; exit 1; }; }
 falta() { puente ver > "$T/ver.txt"; if grep -qF -- "$1" "$T/ver.txt"; then echo "Sobra «$1» en:"; cat "$T/ver.txt"; exit 1; fi; }
 
-# Lo que Godot dijo del complemento. Sin pantalla no puede hacer la miniatura al guardar, y ese error es de Godot.
-quejas() { awk '/^[A-Z ]*(ERROR|WARNING):/ {suyo=0} /servers\/rendering\/dummy/ {suyo=1} /res:\/\/addons\/formir/ && !suyo {print; n=1} END {exit !n}' "$T/godot.txt"; }
-
 "$FORMIR" puente-godot conectar "$J"
 grep -q "MIT License" "$J/addons/formir/LICENSE"
 no "no está abierto" ver
@@ -215,11 +212,11 @@ test -s "$T/respuesta"
 cp "$S" "$T/anterior"; parar
 
 echo "== El complemento no se quejó"
-quejas && { echo "El complemento falló"; exit 1; } || true
+grep "res://addons/formir" "$T/godot.txt" && { echo "El complemento falló"; exit 1; } || true
 driver=opengl3
 if [ -n "$EXE" ]; then driver=opengl3_angle; fi
 if ! iniciar --rendering-driver "$driver"; then
-  if [ -n "$EXE" ] && ! quejas > /dev/null; then
+  if [ -n "$EXE" ] && ! grep -q "res://addons/formir" "$T/godot.txt"; then
     tail -30 "$T/godot.txt"
     echo "::warning::Sin pantalla ANGLE en Windows. Captura y juego NO comprobados."
     exit 0
@@ -246,5 +243,5 @@ no "en pausa" "captura no.png"
 puente detener
 
 parar
-quejas && { echo "El complemento falló"; exit 1; } || true
+grep "res://addons/formir" "$T/godot.txt" && { echo "El complemento falló"; exit 1; } || true
 echo Bien

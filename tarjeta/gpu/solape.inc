@@ -102,19 +102,3 @@ void ft_fin_serie(void) {}
 void ft_marca(void) {}
 uint32_t ft_parada(uint32_t causa) { return causa; }
 #endif
-
-// El escritor comparte la reserva del solape incluso cuando FORMIR_SOLAPE=0.
-// Descontar sus imágenes y el PNG antes de calcular si caben dos cuadros.
-uint32_t ft_guardado(uint64_t puntos, uint64_t bytes) {
-    const char *limite = getenv("FORMIR_SOLAPE_RAM_MIB");
-    uint64_t mib = limite ? strtoull(limite, NULL, 10) : 1024;
-    if (mib > 1024) mib = 1024;
-    uint64_t usados = (bytes + MIB - 1) / MIB;
-    if (usados >= mib) return 0;
-#if HAY_TARJETA || defined(_WIN32)
-    uint64_t ram = disponible();
-#else
-    uint64_t ram = UINT64_MAX;
-#endif
-    return ram > bytes && ft_plazas(puntos, 0, ram - bytes, mib - usados) == 2;
-}

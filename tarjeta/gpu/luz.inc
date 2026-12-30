@@ -44,9 +44,6 @@ static struct {
     uint64_t abrir_us, programas_us, subir_us, trazar_us, bajar_us, envios, descanso_us, azul_bytes; int tope;
     // Lo que duraron los envíos y cuáles coincidieron con el revelado del cuadro anterior.
     uint64_t ocupado_us, simultaneos, solapado_us;
-    bool solo_final;
-    uint32_t ancho, alto;
-    uint64_t revelar_us, bajada_bytes;
 } L;
 #include "residencia.inc"
 // Copias aparte de los dos cuadros que ya caben en `V.trabajo`: ver limpiar.inc.
@@ -125,7 +122,6 @@ static void cerrar_linea(void) {
 void ft_luz_cerrar(void) {
     uint64_t inicio = instante();
     cerrar_linea();
-    soltar_revelar();
     soltar_video();
     olvidar_listas();
 #ifdef _WIN32
@@ -164,7 +160,7 @@ static Codigo codigo_luz(unsigned escena, bool unidad) {
 #endif
 #else
     (void)unidad; (void)i;
-    return CODIGO(exponer, RAYOS, MATERIA, caminos[i]);
+    return CODIGO(exponer, RAYOS, VUELTA_GGX, MATERIA, caminos[i]);
 #endif
 }
 #ifdef _WIN32
@@ -181,7 +177,6 @@ static void empezar_cuentas(void) {
     memset(&L.linea, 0, sizeof L.linea);
     L.linea.activa = activo("FORMIR_LINEA");
     if (L.linea.activa) numero_cuadro++;
-    L.revelar_us = L.bajada_bytes = 0;
     L.ocupado_us = L.simultaneos = L.solapado_us = 0;
     memset(L.subidos, 0, sizeof L.subidos);
     memset(L.cuentas, 0, sizeof L.cuentas);
@@ -402,16 +397,12 @@ static bool enfriar(Lote lote) {
 
 // Empieza un cuadro: borra lo que se midió y lo que se sumó.
 uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
-    if (!L.abierta || !ancho || !alto || ancho > 3840u || alto > 3840u) return 0;
     soltar_video();
-    nuevo_revelado(ancho, alto, false);
-    L.ancho = ancho; L.alto = alto;
     uint64_t bytes = (uint64_t)ancho * alto * 52; // 13 números por punto: `CAMPOS` en trazador.blood
     if (L.contar) bytes += (uint64_t)ancho * alto * 8 * sizeof(float);
     empezar_cuentas();
     L.tope = 0;
     if (!enfriar((Lote){.fase=-1})) return 0;
-    L.solo_final = false;
     if (bytes != L.suma.bytes) { g_soltar(&L.suma); if (!g_caja(&L.suma, bytes)) return 0; }
     return g_borrar(&L.suma);
 }
@@ -558,7 +549,7 @@ static Paso *paso_a_mano(void) {
 #endif
     if (L.pide_humo) {
 #if !defined(_WIN32) || defined(HAY_exponer_humo)
-        if (!L.humo.paso && !paso_luz(&L.humo, "exponer", CODIGO(exponer_humo, RAYOS, AMPLIO, MATERIA, VOLUMEN, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[11]))) return NULL;
+        if (!L.humo.paso && !paso_luz(&L.humo, "exponer", CODIGO(exponer_humo, RAYOS, AMPLIO, VUELTA_GGX, MATERIA, VOLUMEN, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[11]))) return NULL;
         return &L.humo;
 #else
         snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
@@ -567,7 +558,7 @@ static Paso *paso_a_mano(void) {
     }
     if (L.pide_amplio) {
 #if !defined(_WIN32) || defined(HAY_exponer_amplio)
-        if (!L.amplio.paso && !paso_luz(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
+        if (!L.amplio.paso && !paso_luz(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, VUELTA_GGX, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
         return &L.amplio;
 #else
         snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
@@ -575,14 +566,14 @@ static Paso *paso_a_mano(void) {
 #endif
     }
     if (L.pide_rapida) {
-        if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
+        if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, VUELTA_GGX, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
         return &L.rapida;
     }
     if (!va_completo()) {
-        if (!L.paso.paso && !paso_luz(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, caminos[0]))) return NULL;
+        if (!L.paso.paso && !paso_luz(&L.paso, "exponer", CODIGO(exponer, RAYOS, VUELTA_GGX, MATERIA, caminos[0]))) return NULL;
         return &L.paso;
     }
-    if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[0]))) return NULL;
+    if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, VUELTA_GGX, MATERIA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[0]))) return NULL;
     return &L.completo;
 }
 #ifdef _WIN32
@@ -660,11 +651,6 @@ static Paso *preparar_variante(Paso *p, Caja **cajas, uint32_t *a, bool unidad) 
 #endif
     return paso_a_mano();
 }
-void ft_luz_solo_final(uint32_t si) {
-    L.solo_final = si != 0;
-    if (si) g_limitar_lectura((uint64_t)L.ancho * L.alto * 4u);
-    else if (bytes_revelado()) soltar_revelar();
-}
 // Suma las muestras que piden los ajustes. Las reparte en envíos cortos: varias muestras de toda la imagen, o una por franjas.
 static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t video) {
     if (n != 1 || !L.abierta || !destino->bytes) return 0;
@@ -678,13 +664,12 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     if (a[27] & (192u << 8)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
 #endif
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
-    if (!video && (ancho != L.ancho || alto != L.alto)) return 0;
     if (a[22] > L.lista[5].bytes / MIDE[5]) return 0;
     L.pide_amplio = a[22] > 8u || L.semilla_larga || (a[27] & 64u);
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-15 muestreo, 16 humo.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-15 muestreo, 16 humo, 19 mate, 20 barniz.
     L.pide_rapida = (a[27] & 16u) != 0;
     L.pide_humo = (a[27] & 1u << 16) != 0;
     // El programa amplio y el de humo no llevan parejas: ahí se saca una sola prueba.
@@ -693,11 +678,11 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_pareja = (a[27] & (192u << 8)) != 0;
 #endif
     const uint32_t extras = L.pide_amplio || L.pide_humo ? (7u << 3) | 64u : 0u;
-    a[27] = (a[27] & (1u | 255u << 8 | extras)) | (video << 1);
+    a[27] = (a[27] & (1u | 255u << 8 | 3u << 19 | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32
-    if (R.disp && ((!vuelo.base && !g_subida(256)) || (!video && !g_bajada(L.solo_final ? (uint64_t)ancho * alto * 4u : destino->bytes)) || !dxr_preparar())) return 0;
+    if (R.disp && ((!vuelo.base && !g_subida(256)) || (!video && !g_bajada(destino->bytes)) || !dxr_preparar())) return 0;
     bool unidad = R.mundo.r != NULL;
 #else
     const bool unidad = false;
@@ -874,7 +859,6 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
 uint32_t ft_luz_bajar(float *out, size_t n) {
     uint64_t t0 = ahora();
     bool bien;
-    if (!out || !n || n > L.suma.bytes / 4u) return 0;
     if (en_vuelo && !seguir()) return 0;
     if (L.contar) {
         if (n % 13 || n / 13 * 84 != L.suma.bytes) return 0;
@@ -895,14 +879,10 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
     dejar_de_vigilar();
 #endif
     if (detenido()) return 0;
-    if (bien) L.bajada_bytes += L.suma.bytes;
     return bien;
 }
 // En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso del cuadro. 7 los grados más altos, 8 cuántas veces se subió la escena completa.
 uint64_t ft_luz_medida(uint32_t cual) {
-    if (cual == 87) return L.revelar_us;
-    if (cual == 88) return L.bajada_bytes;
-    if (cual == 89) return L.contar;
     if (cual >= 80 && cual <= 86) return medida_vecinos(cual);
     if (cual == 52) return L.programas_us;
     if (cual == 67) return L.conservar;
@@ -941,7 +921,7 @@ uint64_t ft_luz_medida(uint32_t cual) {
     }
     if (cual == 20) return L.escena;
     if (cual == 19) return L.breve && !L.apartada;
-    uint64_t bytes = L.suma.bytes + L.azul_bytes + bytes_revelado();
+    uint64_t bytes = L.suma.bytes + L.azul_bytes;
     for (int i = 0; i < LISTAS; i++) bytes += L.lista[i].bytes;
 #ifdef _WIN32
     uint64_t mallas = R.malla.bytes + P.bytes;

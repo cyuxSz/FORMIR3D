@@ -2,9 +2,9 @@
 static const char *const BRILLOS = TEXTO(
 const VUELTA: f32 = 6.283185307179586;
 // `anchos` son las asperezas del hilo al cuadrado. `barniz` en negativo es sin capa. `con` es qué parte de la luz lo sigue.
-struct Lustre { x: vec3f, con: f32, y: vec3f, parte: f32, f0: vec3f, pelo: f32, color: vec3f, barniz: f32, tono: vec3f, espejo: u32, anchos: vec2f }
+struct Lustre { x: vec3f, con: f32, y: vec3f, parte: f32, f0: vec3f, pelo: f32, color: vec3f, barniz: f32, tono: vec3f, espejo: u32, anchos: vec2f, justa: u32 }
 struct Rebote { luz: vec3f, seguido: f32 }
-fn sin_lustre() -> Lustre { return Lustre(vec3f(0.0), 0.0, vec3f(0.0), 0.0, vec3f(0.0), 0.0, vec3f(0.0), -1.0, vec3f(0.0), 0u, vec2f(1.0)); }
+fn sin_lustre() -> Lustre { return Lustre(vec3f(0.0), 0.0, vec3f(0.0), 0.0, vec3f(0.0), 0.0, vec3f(0.0), -1.0, vec3f(0.0), 0u, vec2f(1.0), 0u); }
 fn quinta(c: f32) -> f32 { let t = 1.0 - clamp(c, 0.0, 1.0); return t * t * t * t * t; }
 fn rasante(z: f32) -> f32 { let s = max(0.0, 1.0 - z * z); return s * s * s; }
 fn anchos_de(x: f32, y: f32) -> vec2f { let a = max(0.045, x); let b = max(0.045, y); return vec2f(a * a, b * b); }
@@ -56,6 +56,11 @@ fn lustre_manda(b: Lustre, v: vec3f, l: vec3f) -> Rebote {
   let abajo = fondo_manda(b, v, l);
   if (b.barniz < 0.0) { return abajo; }
   let arriba = caras_manda(anchos_de(b.barniz, b.barniz), vec3f(1.0), v, l);
+  if (b.justa != 0u) {
+    let a = anchos_de(b.barniz, b.barniz).x; let ev = vuelta_ggx(a, v.z, 0u); let el = vuelta_ggx(a, l.z, 0u);
+    let pasa = clamp(1.0 - max(0.04 * ev.x + ev.y, 0.04 * el.x + el.y), 0.0, 1.0);
+    return Rebote(arriba.luz * (0.04 + 0.96 * quinta(dot(v, normalize(v + l)))) + abajo.luz * pasa, 0.25 * arriba.seguido + 0.75 * abajo.seguido);
+  }
   let fv = 0.04 + 0.96 * quinta(v.z); let fl = 0.04 + 0.96 * quinta(l.z);
   return Rebote(arriba.luz * min(fv, fl) + abajo.luz * ((1.0 - fv) * (1.0 - fl)), 0.25 * arriba.seguido + 0.75 * abajo.seguido);
 }

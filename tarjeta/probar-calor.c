@@ -91,10 +91,6 @@ static struct { bool pedir; unsigned n; double activo, huecos; uint64_t medidos;
 static void g_reloj(void) {}
 static void g_tiempos(void) {}
 static void soltar_video(void);
-static void soltar_revelar(void) {}
-static void nuevo_revelado(uint32_t w, uint32_t h, bool video) { (void)w; (void)h; (void)video; }
-static uint64_t bytes_revelado(void) { return 0; }
-static void g_limitar_lectura(uint64_t tope) { (void)tope; }
 static bool ceder_vecino(void);
 static bool g_memoria(uint64_t *concedida, uint64_t *libre) { (void)concedida; (void)libre; return false; }
 static bool g_abrir(void) { return true; }

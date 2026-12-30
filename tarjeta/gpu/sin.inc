@@ -16,6 +16,5 @@ NADA_QUE_LLENAR(ft_luz_ramas) NADA_QUE_LLENAR(ft_luz_triangulos) NADA_QUE_LLENAR
 NADA_QUE_LLENAR(ft_luz_marcos) NADA_QUE_LLENAR(ft_luz_lamparas) NADA_QUE_LLENAR(ft_luz_claros) NADA_QUE_LLENAR(ft_luz_trazar)
 #define NADA_QUE_CAMBIAR(f) uint32_t f(uint64_t desde, const void *d, size_t n) { (void)desde; (void)d; (void)n; return 0; }
 NADA_QUE_CAMBIAR(ft_luz_cambia_ramas) NADA_QUE_CAMBIAR(ft_luz_cambia_triangulos) NADA_QUE_CAMBIAR(ft_luz_cambia_normales)
-void ft_luz_solo_final(uint32_t si) { (void)si; }
 uint32_t ft_luz_bajar(float *out, size_t n) { (void)out; (void)n; return 0; }
 uint64_t ft_luz_medida(uint32_t c) { (void)c; return 0; }

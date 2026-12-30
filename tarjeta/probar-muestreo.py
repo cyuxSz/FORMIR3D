@@ -640,8 +640,8 @@ def prueba_estatica():
     # Traducción a_hlsl.py de los 4 programas de generar.sh
     with tempfile.TemporaryDirectory() as td:
         for args in [
-            ["luz.hlsl", "rayos.inc:RAYOS", "materia.inc", "camino.inc"],
-            ["unidad.hlsl", "--rayquery", "rayos.inc:RAYOS", "materia.inc", "camino.inc"],
+            ["luz.hlsl", "rayos.inc:RAYOS", "vuelta.inc", "materia.inc", "camino.inc"],
+            ["unidad.hlsl", "--rayquery", "rayos.inc:RAYOS", "vuelta.inc", "materia.inc", "camino.inc"],
             ["contraste.hlsl", "--contrastar", "rayos.inc:RAYOS"],
             ["materia.hlsl", "materia.inc", "../../materiales/gpu.c:PRUEBA"],
         ]:

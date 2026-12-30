@@ -204,7 +204,7 @@ priv fn Plato.ajustes(s: Plato, c: escena.Camara, ancho: u64, alto: u64, van: u6
     let h = s.semilla_de_rayos(semilla).wrapping_mul(0xd1342543de82ef95u64)
     // Fuera del caso de una sola lámpara de área se conserva el programa habitual.
     let bits = s.muestreo.mascara()
-    if s.luces.len() != 1 || s.luces[0].sol || s.luces[0].radio <= 0.0 || s.sin_mezcla || m.rebotes < 2 { bits = bits & 63u32 }
+    if s.luces.len() != 1 || s.luces[0].sol || s.luces[0].radio <= 0.0 || s.sin_mezcla || m.rebotes < 2 { bits = bits & (63u32 | 2048u32 | 4096u32) }
     tarjeta.Ajustes {
         desde: corto3(c.desde), alza: c.pendiente().to_f32(), frente: corto3(c.frente()), aspecto: (ancho.to_f64() / alto.to_f64()).to_f32()
         derecha: corto3(c.derecha), boca: (m.lente.apertura * 0.5).to_f32(), arriba: corto3(c.arriba()), foco: foco.to_f32()
@@ -319,7 +319,7 @@ fn notas_envios(mut notas: Vec<str>) needs { tarjeta.Luz } {
 struct Exposicion { inicio: u64, armar: u64, semilla: u64, muestras: f64, borroso: f64, directas: bool }
 
 /// Traza un cuadro y lo deja en la tarjeta. `proximo` es el segundo del siguiente, si conviene acomodarlo antes de bajar este.
-fn Plato.exponer_en_tarjeta(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, capas: Capas, mut notas: Vec<str>, mut preparada: Option<Pose>, adelantar: bool, proximo: Option<f64>, solo_final: bool = false) -> Option<Exposicion> needs { std.tasks.Tasks, tarjeta.Luz } {
+fn Plato.exponer_en_tarjeta(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, capas: Capas, mut notas: Vec<str>, mut preparada: Option<Pose>, adelantar: bool, proximo: Option<f64>) -> Option<Exposicion> needs { std.tasks.Tasks, tarjeta.Luz } {
     let falta = s.falta_en_tarjeta(capas)
     if falta.len() > 0 { notas.push("tarjeta: ${escena.tarjeta.aviso(toma.nombre, falta)}"); return .None }
     let t0 = std.perf.now_ns()
@@ -328,7 +328,6 @@ fn Plato.exponer_en_tarjeta(mut s: Plato, toma: escena.Toma, segundo: f64, ancho
     let tiempo = s.tiempo_tarjeta(toma, segundo, ancho, alto)
     let total = tiempo.tandas * tiempo.cada
     let bien = tarjeta.empezar(ancho, alto) && s.subir_fondo()
-    if bien && solo_final && tarjeta.medida(89u32) == 0 { tarjeta.solo_final(true) }
     let directas = s.por_piezas(mut notas)
     let semilla = segundo.to_bits()
     let serie = s.semilla(segundo)
@@ -365,61 +364,23 @@ fn Plato.soltar_foto(mut s: Plato, mut notas: Vec<str>) needs { tarjeta.Luz } {
 
 /// Lo mismo que `Plato.foto`. Da `None` si la escena no cabe o la tarjeta falla: entonces el cuadro completo se hace en el procesador.
 fn Plato.foto_en_tarjeta(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, capas: Capas, mut notas: Vec<str>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
-    let destino: Vec<u8> = []
-    s.foto_con_destino(toma, segundo, ancho, alto, capas, mut notas, false, mut destino)
-}
-
-fn Plato.foto_con_destino(mut s: Plato, toma: escena.Toma, segundo: f64, ancho: u64, alto: u64, capas: Capas, mut notas: Vec<str>, activo: bool, mut destino: Vec<u8>) -> Option<Vec<u8>> needs { std.tasks.Tasks, tarjeta.Luz } {
     let preparada: Option<Pose> = .None
-    let causa = causa_revelado(activo, false, s.imagen, capas.pedidas.len(), s.muestreo, false, false)
-    if activo { nota_revelado(mut notas, causa) }
-    let .Some(x) = s.exponer_en_tarjeta(toma, segundo, ancho, alto, capas, mut notas, mut preparada, false, .None, causa.len() == 0) else { return .None }
-    if causa.len() == 0 && tarjeta.medida(89u32) != 0 {
-        causa = causa_revelado(true, false, s.imagen, 0, s.muestreo, true, false)
-        nota_revelado(mut notas, causa)
-    }
+    let .Some(x) = s.exponer_en_tarjeta(toma, segundo, ancho, alto, capas, mut notas, mut preparada, false, .None) else { return .None }
+    let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
+    if !tarjeta.bajar(mut suma) { s.soltar_foto(mut notas); return .None }
+    if s.medir { notas.push("arranque us copiar_a_tarjeta=${tarjeta.medida(1u32)}") }
     let m = s.imagen.clone()
     let t2 = std.perf.now_ns()
-    let limpio = t2
-    let out: Vec<u8> = []
-    let modo_revelado = "procesador"
-    if causa.len() == 0 {
-        let estado = revelar_foto_tarjeta(m, ancho, alto, x.muestras, x.semilla, mut destino)
-        if estado == 2u8 || tarjeta.parada() != 0u32 { s.soltar_foto(mut notas); return .None }
-        if estado == 1u8 {
-            out = std.mem.take<Vec<u8>>(mut destino)
-            modo_revelado = "tarjeta"
-        } else {
-            destino = []
-            nota_revelado(mut notas, "falló la salida de foto en tarjeta (${tarjeta.por_que()})")
-        }
-    }
-    if out.len() == 0 {
-        let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
-        if !tarjeta.bajar(mut suma) { s.soltar_foto(mut notas); return .None }
-        t2 = std.perf.now_ns()
-        s.anotar_luz(suma, ancho, alto, x.muestras, mut notas)
-        let luz = limpiar(suma, ancho, alto, x.muestras, m.limpiar, x.borroso)
-        if activo {
-            for c in luz {
-                if !std.f32.is_finite(c) {
-                    notas.push("tarjeta: luz no finita, se usa el procesador")
-                    s.soltar_foto(mut notas)
-                    return .None
-                }
-            }
-        }
-        limpio = std.perf.now_ns()
-        out = s.terminar_luz_en(mut luz, m, ancho, alto, x.semilla, mut destino)
-    }
-    if s.medir { notas.push("arranque us copiar_a_tarjeta=${tarjeta.medida(1u32)}") }
+    s.anotar_luz(suma, ancho, alto, x.muestras, mut notas)
+    let luz = limpiar(suma, ancho, alto, x.muestras, m.limpiar, x.borroso)
+    let limpio = std.perf.now_ns()
+    let out = s.terminar_luz(mut luz, m, ancho, alto, x.semilla)
     let t3 = std.perf.now_ns()
     notas.push("salida: limpiar_us=${(limpio - t2) / 1000} convertir_us=${(t3 - limpio) / 1000} rgba_bytes=${out.len()}")
     anotar_rayos(mut notas, x.directas)
     let trazar = tarjeta.medida(2u32)
     let preparar = std.num.max(x.armar / 1000, trazar) - trazar
     notas.push("tarjeta: us abrir=${tarjeta.medida(0u32)} armar_y_subir=$preparar subir=${tarjeta.medida(1u32)} trazar=${tarjeta.medida(2u32)} descanso=${tarjeta.medida(6u32)} grados=${tarjeta.medida(7u32)} envios=${tarjeta.medida(5u32)} bajar=${tarjeta.medida(3u32)} limpiar_y_revelar=${(t3 - t2) / 1000} total=${(t3 - x.inicio) / 1000} bytes=${tarjeta.medida(4u32)}")
-    notas.push("tarjeta: revelado=$modo_revelado bajada_bytes=${tarjeta.medida(88u32)} revelar_us=${tarjeta.medida(87u32)}")
     .Some(out)
 }
 
