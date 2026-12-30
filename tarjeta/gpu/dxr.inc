@@ -6,7 +6,7 @@ enum { SIN_NIVEL = 1, SIN_MODELO, SIN_MEMORIA, SIN_PROGRAMA, SIN_MALLA, SOLO_MAN
 static struct {
     ID3D12Device5 *disp;
     ID3D12GraphicsCommandList4 *lista;
-    Paso paso, completo, rapida, amplio, humo;
+    Paso paso, dibujo, completo, rapida, amplio, humo;
     Caja malla, mundo;
     Vertices *vertices;
     size_t n;
@@ -21,6 +21,7 @@ static void dxr_soltar(void) {
     g_soltar(&R.malla);
     g_soltar(&R.mundo);
     g_soltar_paso(&R.paso);
+    g_soltar_paso(&R.dibujo);
     g_soltar_paso(&R.completo);
     g_soltar_paso(&R.rapida);
     g_soltar_paso(&R.amplio);

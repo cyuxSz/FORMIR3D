@@ -19,16 +19,17 @@ for linea in (gpu / "generar.sh").read_text(encoding="utf8").splitlines():
                 orden = shlex.split(linea.replace("$v", str(v)).replace("$opcion", opcion))[2:]
                 # La salida va primero; `a_hlsl.py` admite la opción al final.
                 ordenes.append(orden[1:] + orden[:1] if orden[0] == "--sin-parejas" else orden)
-# Diez de luz en sus dos versiones, el contraste, el vídeo, el revelado, el banco, ocho de `ser` y nueve variantes en sus dos recorridos.
-assert len(ordenes) == 50
+# Doce de luz en sus dos versiones, el contraste, el vídeo, el revelado, el banco, ocho de `ser` y nueve variantes en sus dos recorridos.
+assert len(ordenes) == 54
 assert sum("modo.inc:AMPLIO" in orden for orden in ordenes) == 8
+assert sum("modo.inc:DIBUJO" in orden for orden in ordenes) == 4
 with TemporaryDirectory(dir=gpu) as carpeta:
     for archivo, *args in ordenes:
         destino = Path(carpeta) / Path(archivo).name
         subprocess.run([sys.executable, "a_hlsl.py", destino, *args], check=True, cwd=gpu)
         texto = destino.read_text(encoding="utf8")
         assert texto.count("{") == texto.count("}")
-        assert not re.search(r"@si|@no|@fin|@amplio|#include_|(?:let|var|fn) \w+|(?:uint|float)\d? val =", texto)
+        assert not re.search(r"@si|@no|@dib|@medio|@base|@fin|@amplio|#include_|(?:let|var|fn) \w+|(?:uint|float)\d? val =", texto)
         # WGSL deja usar una función antes de declararla; HLSL no.
         limpio = re.sub(r"//[^\n]*", "", texto)
         declaradas = {}
@@ -38,6 +39,17 @@ with TemporaryDirectory(dir=gpu) as carpeta:
             assert m.start() >= declaradas.get(m[1], 0), f"{m[1]} se usa antes de declararse en {archivo}"
         if "--contrastar" in args or "video.inc" in args or "revelar_gpu.inc" in args:
             continue
+        # Lo que se llama debe existir: así un nombre viejo no llega a dxc.
+        for nombre in ("madera_en", "dibujo_en", "tabla_nueva", "ladrillo_nuevo"):
+            assert nombre in declaradas or not re.search(rf"\b{nombre}\(", limpio), f"falta {nombre} en {archivo}"
+        dibujo = "modo.inc:DIBUJO" in args
+        completo = "modo.inc:COMPLETO" in args or "modo.inc:AMPLIO" in args
+        for nombre in ("tabla_nueva", "ladrillo_nuevo", "dibujo_en"):
+            assert (nombre in declaradas) == (dibujo or completo)
+        if dibujo:
+            assert limpio.count("dibujo_en(") == 2
+            assert "con_bisel" in declaradas
+            assert not {"historia", "globo", "suelo", "pared_lados", "vidrio_deja", "manda_piel"} & declaradas.keys()
         # Con unidad de rayos `por64` siempre usa enteros de 64 bits.
         amplio = "modo.inc:AMPLIO" in args
         assert ("struct Reflejo {" in texto) == amplio

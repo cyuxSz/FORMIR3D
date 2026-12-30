@@ -174,10 +174,14 @@ static Tarjeta *abrir(void) {
 static size_t elegir_modo(char *s, size_t n) {
     bool completo = strstr(s, "const COMPLETO") != NULL, va = true;
     bool amplio = strstr(s, "const AMPLIO") != NULL, usar = true;
+    bool dibujo = strstr(s, "const DIBUJO") != NULL;
     size_t j = 0;
     for (size_t i = 0; i < n;) {
         if (!strncmp(s + i, "@si ", 4)) { va = completo; i += 4; }
         else if (!strncmp(s + i, "@no ", 4)) { va = !completo; i += 4; }
+        else if (!strncmp(s + i, "@dib ", 5)) { va = completo || dibujo; i += 5; }
+        else if (!strncmp(s + i, "@medio ", 7)) { va = dibujo; i += 7; }
+        else if (!strncmp(s + i, "@base ", 6)) { va = !completo && !dibujo; i += 6; }
         else if (!strncmp(s + i, "@amplio ", 8)) { usar = amplio; i += 8; }
         else if (!strncmp(s + i, "@normal ", 8)) { usar = !amplio; i += 8; }
         else if (!strncmp(s + i, "@finA", 5)) { usar = true; i += 5; }

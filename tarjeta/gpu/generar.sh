@@ -29,8 +29,8 @@ hacer() { # salida programa.hlsl modelo entradas...
   } > "$obra/$fuente.salida"
   mv "$obra/$fuente.salida" "$salida"
 }
-# El amplio también sabe calcular la derivada de los materiales. El de humo es el amplio con volúmenes. Ninguno de los dos lleva parejas.
-cinco() { # salida modelo entrada
+# El amplio también sabe calcular la derivada de los materiales. El de humo es el amplio con volúmenes. El de dibujo es el sencillo con la madera y el ladrillo nuevos. Ninguno de los tres lleva parejas.
+seis() { # salida modelo entrada
   juntos hacer "$obra/a.inc" sencillo.hlsl "$2" "$3"
   juntos hacer "$obra/b.inc" completo.hlsl "$2" "$3_completo"
   juntos hacer "$obra/c.inc" rapida.hlsl "$2" "$3_rapida"
@@ -39,6 +39,7 @@ cinco() { # salida modelo entrada
     sed 's/dx_exponer/dx_pareja_exponer/g; s/GUIAS_25_exponer/GUIAS_25_pareja_exponer/' "$obra/a.inc" "$obra/b.inc" "$obra/c.inc" >> "$1"
     return
   fi
+  juntos hacer "$obra/f.inc" dibujo.hlsl "$2" "$3_dibujo"
   juntos hacer "$obra/d.inc" amplio.hlsl "$2" "$3_amplio"
   juntos hacer "$obra/e.inc" humo.hlsl "$2" "$3_humo"
   esperar
@@ -55,6 +56,7 @@ cinco() { # salida modelo entrada
     sed 1d "$obra/c.inc"
     sed 1d "$obra/d.inc"
     sed 1d "$obra/e.inc"
+    sed 1d "$obra/f.inc"
     echo "#define HAY_${3}_amplio 1"
     echo "#define HAY_${3}_humo 1"
   } > "$1"
@@ -92,7 +94,9 @@ if [ "$1" != variantes ]; then
     sed -i 's/\bvoid exponer(/void exponer_amplio(/' "$obra/amplio.hlsl"
     "$PY" a_hlsl.py $opcion "$obra/humo.hlsl" rayos.inc:RAYOS modo.inc:AMPLIO materia.inc humo.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:11
     sed -i 's/\bvoid exponer(/void exponer_humo(/' "$obra/humo.hlsl"
-    cinco programas.inc cs_6_0 exponer
+    "$PY" a_hlsl.py $opcion "$obra/dibujo.hlsl" rayos.inc:RAYOS modo.inc:DIBUJO materia.inc camino.inc
+    sed -i 's/\bvoid exponer(/void exponer_dibujo(/' "$obra/dibujo.hlsl"
+    seis programas.inc cs_6_0 exponer
     "$PY" a_hlsl.py $opcion "$obra/sencillo.hlsl" --rayquery rayos.inc:RAYOS materia.inc camino.inc
     "$PY" a_hlsl.py $opcion "$obra/completo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:COMPLETO materia.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc
     sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_completo/' "$obra/completo.hlsl"
@@ -102,7 +106,9 @@ if [ "$1" != variantes ]; then
     sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_amplio/' "$obra/amplio.hlsl"
     "$PY" a_hlsl.py $opcion "$obra/humo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:AMPLIO materia.inc humo.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:11
     sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_humo/' "$obra/humo.hlsl"
-    cinco unidad.inc cs_6_5 exponer_tarjeta
+    "$PY" a_hlsl.py $opcion "$obra/dibujo.hlsl" --rayquery rayos.inc:RAYOS modo.inc:DIBUJO materia.inc camino.inc
+    sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_dibujo/' "$obra/dibujo.hlsl"
+    seis unidad.inc cs_6_5 exponer_tarjeta
   done
 fi
 # Las variantes quedan aparte para admitir también un árbol sin regenerar.

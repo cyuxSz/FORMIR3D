@@ -16,7 +16,7 @@ PAPEL = 11  # conserva las diferencias: ver `deriva` en materia_rapida.inc
 
 def expresiones(texto):
     texto = re.sub(r"@amplio\b(.*?)(?:@normal\b(.*?))?@finA\b", lambda m: m[2] or "", texto, flags=re.S)
-    texto = re.sub(r"//[^\n]*|@si|@fin|struct \w+ \{[^}]*\}", "", texto)
+    texto = re.sub(r"//[^\n]*|@si|@dib|@fin|struct \w+ \{[^}]*\}", "", texto)
     texto = re.sub(r"fn por_niveles.*?(?=const ORIGEN)", "", texto, flags=re.S)
     texto = re.sub(r"fn (\w+)\((.*?)\) -> \w+", lambda m:
                    "def " + m[1] + "(" + re.sub(r": \w+", "", m[2]) + ")", texto)

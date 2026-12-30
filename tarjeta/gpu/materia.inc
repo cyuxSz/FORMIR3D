@@ -169,6 +169,7 @@ fn crateres(p: vec3f, s: u32, a32: bool) -> f32 {
   return suma;
 }
 
+@dib
 // Una clave por pieza. Los cuatro bytes eligen el centro, la inclinación y el tono.
 fn clave_tabla(x: f32, y: f32, z: f32, s: u32) -> u32 {
   return pcg32(casilla(entera(x)) ^ pcg32(casilla(entera(y)) ^ pcg32(casilla(entera(z)) ^ pcg32(s))));
@@ -412,6 +413,7 @@ fn dibujo_en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32,
   return termina_materia(m, t, q, sube, canto, solo);
 }
 
+@si
 fn pesos_lados(m: Hecha, n: vec3f) -> vec3f {
   let a = abs(dot(n, m.u)); let b = abs(dot(n, m.v)); let c = abs(dot(n, m.w));
   let mayor = max(a, max(b, c)); let menor = min(a, min(b, c));

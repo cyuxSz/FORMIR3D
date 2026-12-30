@@ -311,11 +311,13 @@ fn escurrir(receta: u32, l: Lugar, fin: u32, e: Estado) -> f32 {
   }
   return aporte * length(cuesta);
 }
+@dib
 // El canto que da la luz de las esquinas o, si la cara es un filo o un rincón plano, el suyo.
 fn con_bisel(canto: f32, bisel: f32) -> f32 {
   if (bisel == 0.0) { return canto; }
   return select(bisel, max(canto, bisel), bisel > 0.0);
 }
+@si
 fn historia(m: Hecha, q: vec3f, n: vec3f, arriba: vec3f, canto: f32, ancho: f32, lejano: bool) -> Toca {
   let k = m.escala / 50.0;
   let dibujo = select(0u, pintadas[m.n1].m.n0 >> 1u, (aj.sin_mezcla & 128u) != 0u);
@@ -546,7 +548,7 @@ TEXTO(
   if (pinta.m.clase != 0u@si && pinta.m.clase != VIDRIO @fin && veta) {
     let marco = marcos[f.y];
     var q = vuelve(marco, p - marco.o);
-    let canto =@si con_bisel( @fin clamp((1.0 - max(dot(n, na), max(dot(n, nb), dot(n, nc)))) * 9.0, 0.0, 1.0)@si , normales[f.id * 3u].w) @fin;
+    let canto =@dib con_bisel( @fin clamp((1.0 - max(dot(n, na), max(dot(n, nb), dot(n, nc)))) * 9.0, 0.0, 1.0)@dib , normales[f.id * 3u].w) @fin;
     let local = vuelve(marco, n);
     if (pinta.m.clase == 9u @si || pinta.m.clase == 7u || pinta.m.clase == 14u @fin) { q -= marco.centro; }
     @si
@@ -663,7 +665,29 @@ TEXTO(
       let propia = max(t.aspereza, 0.045);
       t.aspereza = ensanchar(propia, varia); gana = t.aspereza - propia;
     }
-    @no
+    @medio
+    let ancho = lejos * aj.punto;
+    let paso = max(ancho * 0.8, 0.015);
+    let e = ejes(local);
+    let hay = relieve && pinta.m.relieve > 0.0;
+    let nuevo = (pinta.m.clase == 1u || pinta.m.clase == 5u) && (pinta.m.n1 & 16u) != 0u;
+    var hu = 0.0;
+    // Una sola copia de cada material para el punto y las dos alturas.
+    for (var vuelta = 0u; vuelta < select(1u, 3u, hay); vuelta++) {
+      var aqui = q;
+      if (vuelta == 1u) { aqui += e.a * paso; }
+      if (vuelta == 2u) { aqui += e.b * paso; }
+      var x = base;
+      if (nuevo) { x = dibujo_en(pinta.m, base, aqui, local, n.z, canto, ancho, false, vuelta > 0u); }
+      else { x = en(pinta.m, base, aqui, local, n.z, canto, vuelta > 0u); }
+      if (vuelta == 0u) { t = x; }
+      if (vuelta == 1u) { hu = clamp((x.alto - t.alto) / paso, -1.5, 1.5); }
+      if (vuelta == 2u) {
+        let hv = clamp((x.alto - t.alto) / paso, -1.5, 1.5);
+        n = gira(marco, normalize(local - e.a * hu - e.b * hv));
+      }
+    }
+    @base
     t = en(pinta.m, base, q, local, n.z, canto, false);
 )
 #if ESCENA < 2
