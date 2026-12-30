@@ -8,7 +8,8 @@ typedef struct {
     Caja caja;
     size_t inicio, n;
     uint32_t id;
-    bool sucia, actualizar;
+    // `viva`: cambia de forma seguido (una tela, un grupo de partículas). No se compacta: habría que hacerlo en cada cuadro.
+    bool sucia, actualizar, viva;
     unsigned ajustes;
     double escala, recorrido;
     uint64_t original;
@@ -29,8 +30,36 @@ static void piezas_soltar(void) {
     P.n = P.antes = P.bytes = 0;
 }
 
-// Con la misma partición, solo se invalidan las piezas cuyos vértices locales cambian.
 // La suma de desplazamientos máximos acota cuánto se apartan las hojas del último armado.
+static bool pieza_forma(PiezaAS *p, const Local *v, bool nueva) {
+    double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    double paso = 0;
+    for (size_t j = 0; j < p->n; j++) {
+        Vertices *a = &R.vertices[p->inicio + j];
+        const Vertices *b = &v[j].v;
+        const float *x[] = {a->p, a->b, a->c}, *y[] = {b->p, b->b, b->c};
+        for (int k = 0; k < 3; k++) for (int d = 0; d < 3; d++) {
+            double t = y[k][d];
+            if (!isfinite(t)) return false;
+            if (!nueva) paso = fmax(paso, fabs(t - x[k][d]));
+            lo[d] = fmin(lo[d], t);
+            hi[d] = fmax(hi[d], t);
+        }
+        *a = *b;
+    }
+    if (!nueva && !paso) return true;
+    R.pendiente = p->sucia = true;
+    p->recorrido += paso;
+    p->actualizar = p->caja.r && p->ajustes < 16 && p->recorrido < p->escala * 0.25;
+    if (!p->actualizar) {
+        p->escala = fmax(hi[0]-lo[0], fmax(hi[1]-lo[1], hi[2]-lo[2]));
+        p->recorrido = 0;
+        p->ajustes = 0;
+    }
+    return true;
+}
+
+// Con la misma partición, solo se invalidan las piezas cuyos vértices locales cambian.
 static bool piezas_locales(const Local *v, size_t n) {
     if (!R.disp || !n || n > (1u << 24)) return false;
     size_t grupos = 1;
@@ -60,32 +89,22 @@ static bool piezas_locales(const Local *v, size_t n) {
             p->n = i - p->inicio;
         }
     }
-    for (size_t i = 0; i < P.n; i++) {
-        PiezaAS *p = &P.p[i];
-        double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-        double paso = 0;
-        for (size_t j = p->inicio; j < p->inicio + p->n; j++) {
-            Vertices *a = &R.vertices[j];
-            const Vertices *b = &v[j].v;
-            const float *x[] = {a->p, a->b, a->c}, *y[] = {b->p, b->b, b->c};
-            for (int k = 0; k < 3; k++) for (int d = 0; d < 3; d++) {
-                double t = y[k][d];
-                if (!isfinite(t)) return false;
-                if (!nueva) paso = fmax(paso, fabs(t - x[k][d]));
-                lo[d] = fmin(lo[d], t);
-                hi[d] = fmax(hi[d], t);
-            }
-            *a = *b;
-        }
-        if (!nueva && !paso) continue;
-        R.pendiente = p->sucia = true;
-        p->recorrido += paso;
-        p->actualizar = p->caja.r && p->ajustes < 16 && p->recorrido < p->escala * 0.25;
-        if (!p->actualizar) {
-            p->escala = fmax(hi[0]-lo[0], fmax(hi[1]-lo[1], hi[2]-lo[2]));
-            p->recorrido = 0;
-            p->ajustes = 0;
-        }
+    for (size_t i = 0; i < P.n; i++) if (!pieza_forma(&P.p[i], v + P.p[i].inicio, nueva)) return false;
+    return true;
+}
+
+// Cambia la forma de piezas enteras; las demás conservan su malla.
+static bool piezas_cambiar(size_t desde, const Local *v, size_t n) {
+    if (!R.disp || !n || desde > R.n || n > R.n - desde) return false;
+    size_t i = 0;
+    while (i < P.n && P.p[i].inicio < desde) i++;
+    for (size_t j = 0; j < n;) {
+        PiezaAS *p = i < P.n ? &P.p[i++] : NULL;
+        if (!p || p->inicio != desde + j || p->n > n - j) return false;
+        for (size_t k = 0; k < p->n; k++) if (v[j + k].pieza != p->id) return false;
+        p->viva = true;
+        if (!pieza_forma(p, v + j, false)) return false;
+        j += p->n;
     }
     return true;
 }
@@ -135,7 +154,7 @@ static bool compactar(Caja info, size_t cuantas) {
     size_t j = 0;
     for (size_t i = 0; i < P.n; i++) {
         PiezaAS *p = &P.p[i];
-        if (!p->sucia || p->actualizar) continue;
+        if (!p->sucia || p->actualizar || p->viva) continue;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC d = {
             .DestBuffer = direccion(info) + 8 * j++,
             .InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
@@ -148,7 +167,7 @@ static bool compactar(Caja info, size_t cuantas) {
     j = 0;
     for (size_t i = 0; bien && i < P.n; i++) {
         PiezaAS *p = &P.p[i];
-        if (!p->sucia || p->actualizar) continue;
+        if (!p->sucia || p->actualizar || p->viva) continue;
         uint64_t bytes = tamanos[j++];
         if (!bytes || alinear_as(bytes) >= p->caja.bytes || !dxr_resultado(&otras[i], bytes)) continue;
         ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure(R.lista, direccion(otras[i]),
@@ -191,11 +210,13 @@ static bool piezas_armar(void) {
         ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(R.disp, &e, &a);
         if (!a.ResultDataMaxSizeInBytes) return dxr_mano(SIN_MALLA);
         if (!p->actualizar) {
-            g_soltar(&p->caja);
-            if (!dxr_resultado(&p->caja, a.ResultDataMaxSizeInBytes)) return dxr_memoria();
+            // Una pieza viva se rehace en su mismo lugar si cabe.
+            if (!p->viva || p->caja.bytes < alinear_as(a.ResultDataMaxSizeInBytes)) {
+                g_soltar(&p->caja);
+                if (!dxr_resultado(&p->caja, a.ResultDataMaxSizeInBytes)) return dxr_memoria();
+            }
             p->original = p->caja.bytes;
-            sin_compactar += p->caja.bytes;
-            nuevas++;
+            if (!p->viva) { sin_compactar += p->caja.bytes; nuevas++; }
         }
         uint64_t u = p->actualizar ? a.UpdateScratchDataSizeInBytes : a.ScratchDataSizeInBytes;
         if (u > scratch) scratch = u;

@@ -476,6 +476,14 @@ uint32_t ft_luz_locales(const void *d, size_t n) {
 #endif
     return 0;
 }
+uint32_t ft_luz_cambia_locales(uint64_t desde, const void *d, size_t n) {
+#ifdef _WIN32
+    return L.directa && piezas_cambiar(desde, d, n);
+#else
+    (void)desde; (void)d; (void)n;
+    return 0;
+#endif
+}
 uint32_t ft_luz_ramas(const void *d, size_t n) {
     vuelta++;
 #ifdef _WIN32

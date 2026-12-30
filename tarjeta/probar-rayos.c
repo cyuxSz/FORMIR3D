@@ -130,6 +130,28 @@ static void probar_piezas(void) {
     v[1].v.b[0] += 1;
     EXIGE(ft_luz_locales(v, 2) && dxr_preparar());
     EXIGE(ft_luz_medida(61) == 3 && ft_luz_medida(62) == 1);
+    // Una pieza viva se ajusta o se rehace sola: ni otra subida completa ni otra compactación, y la quieta conserva su malla.
+    uint64_t compactas = ft_luz_medida(64), completas = ft_luz_medida(8);
+    D3D12_GPU_VIRTUAL_ADDRESS quieta = direccion(P.p[0].caja);
+    for (int i = 0; i < 3; i++) {
+        v[1].v.b[0] += 0.01f;
+        EXIGE(ft_luz_cambia_locales(1, v + 1, 1) && dxr_preparar());
+    }
+    EXIGE(ft_luz_medida(61) == 3 && ft_luz_medida(62) == 4);
+    for (int i = 0; i < 3; i++) {
+        v[1].v.p[0] += 3; v[1].v.b[0] += 3; v[1].v.c[0] += 3;
+        EXIGE(ft_luz_cambia_locales(1, v + 1, 1) && dxr_preparar());
+    }
+    EXIGE(ft_luz_medida(61) == 6 && ft_luz_medida(64) == compactas && ft_luz_medida(8) == completas);
+    EXIGE(direccion(P.p[0].caja) == quieta);
+    TrianguloPlano lejos = cara(17,0,1);
+    Rayo otros[] = {{{0.25f,0.25f,1},0,{0,0,-1},3}, {{17.25f,0.25f,1},0,{0,0,-1},3}, {{8.25f,0.25f,1},0,{0,0,-1},3}};
+    Par tres[3];
+    EXIGE(ft_luz_cambia_triangulos(1, &lejos, 1));
+    comparar(otros, 3, tres);
+    EXIGE(tres[0].tarjeta == 0 && tres[1].tarjeta == 1 && tres[2].tarjeta == UINT32_MAX);
+    // Un pedazo de pieza, otra pieza o fuera de la lista no se aceptan.
+    EXIGE(!ft_luz_cambia_locales(0, v + 1, 1) && !ft_luz_cambia_locales(2, v + 1, 1) && !ft_luz_cambia_locales(1, v, 2));
     ft_luz_cerrar();
 }
 
