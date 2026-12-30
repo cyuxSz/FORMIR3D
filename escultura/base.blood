@@ -6,10 +6,19 @@ pub struct Cruda { pub pts: Vec<motor.V3> = [], pub idx: Vec<u32> = [] }
 
 /// Lo que se hizo para dejarla sana.
 @derive(Copy, Eq, Show)
-pub struct Reparo { pub sueltos: u64 = 0, pub huecos: u64 = 0, pub nulos: u64 = 0, pub cosidas: u64 = 0 }
+pub struct Reparo {
+    pub sueltos: u64 = 0, pub volteados: u64 = 0, pub rescatados: u64 = 0
+    pub huecos: u64 = 0, pub nulos: u64 = 0, pub cosidas: u64 = 0
+}
 
 const NADA: u32 = 4294967295u32
 const SUELTO: f64 = 0.01
+const MIGA: f64 = 0.0001
+const CONTACTO: f64 = 0.005
+const CUERPO: f64 = 0.008
+const ESPEJO: f64 = 0.005
+const HOLGURA_ESPEJO: f64 = 0.25
+const PARECIDO: f64 = 0.12
 const CUADROS: f64 = 262144.0
 
 priv fn otra_malla(por: str) -> Falla { Falla { por: "la malla importada $por" } }
@@ -251,7 +260,363 @@ priv fn partir_arista(mut c: Cruda, mut par: Vec<u32>, e: u64) {
     par[nuevas[0]] = f.to_u32()
 }
 
-/// Deja una piel cerrada y sin pedazos sueltos: une, cose, tapa huecos y quita lo que mide menos de la centésima parte del pedazo mayor o queda escondido dentro.
+priv struct Pedazo {
+    caja: Caja
+    sup: f64 = 0.0
+    vol: f64 = 0.0
+    caras: Vec<u32> = []
+}
+
+priv fn en_cruda(c: Cruda, e: u64) -> motor.V3 { c.pts[c.idx[e].to_u64()] }
+
+priv fn medir_pedazos(c: Cruda, de: Vec<u32>, n: u64) -> Vec<Pedazo> {
+    let ps: Vec<Pedazo> = []
+    for _ in 0..n { ps.push(Pedazo { caja: vacia() }) }
+    for t in 0..de.len() {
+        let k = de[t].to_u64()
+        let a = en_cruda(c, t * 3)
+        let b = en_cruda(c, t * 3 + 1)
+        let d = en_cruda(c, t * 3 + 2)
+        ps[k].caras.push(t.to_u32())
+        ps[k].caja.lo = ps[k].caja.lo.low(a).low(b).low(d)
+        ps[k].caja.hi = ps[k].caja.hi.high(a).high(b).high(d)
+        let normal = area(a, b, d)
+        ps[k].sup += normal.len() * 0.5
+        let o = en_cruda(c, ps[k].caras[0].to_u64() * 3)
+        ps[k].vol += a.sub(o).dot(normal) / 6.0
+    }
+    move ps
+}
+
+// En la proyección, una arista compartida cuenta solo en uno de sus dos sentidos.
+priv fn borde_rayo(a: Punto2, b: Punto2) -> bool {
+    let d = a.x * b.y - a.y * b.x
+    d > 0.0 || (d == 0.0 && (a.y < b.y || (a.y == b.y && a.x > b.x)))
+}
+
+priv fn cruza_rayo(c: Cruda, t: u64, p: motor.V3, eje: u64, dir: motor.V3) -> bool {
+    let a = en_cruda(c, t * 3).sub(p)
+    let b = en_cruda(c, t * 3 + 1).sub(p)
+    let d = en_cruda(c, t * 3 + 2).sub(p)
+    let n = area(a, b, d)
+    if n.dot(dir) * n.dot(a) <= 0.0 { return false }
+    let x = quitar_eje(a, eje)
+    let y = quitar_eje(b, eje)
+    let z = quitar_eje(d, eje)
+    let lado = borde_rayo(x, y)
+    lado == borde_rayo(y, z) && lado == borde_rayo(z, x)
+}
+
+@derive(Copy)
+priv struct CeldaBase { caja: Caja, desde: u64, hasta: u64, salto: u64 }
+priv struct RejillaBase { orden: Vec<motor.Ranked> = [], celdas: Vec<CeldaBase> = [] }
+
+// Diez bits por eje, intercalados. Cada prefijo agrupa las ocho celdas hijas.
+priv fn casilla_base(x: f64) -> u64 {
+    let v = std.f64.floor(std.f64.clamp(x, 0.0, 1023.0)).to_u64()
+    v = (v | (v << 16u64)) & 0x30000ffu64
+    v = (v | (v << 8u64)) & 0x300f00fu64
+    v = (v | (v << 4u64)) & 0x30c30c3u64
+    (v | (v << 2u64)) & 0x9249249u64
+}
+
+// Si la rejilla no distingue los centros, ordena por su eje más largo y desempata por índice.
+priv fn ordenar_centros(mut orden: Vec<motor.Ranked>, cajas: Vec<Caja>, i: u64, fin: u64) {
+    let centros = vacia()
+    for j in i..fin {
+        let p = centro_caja(cajas[orden[j].id.to_u64()])
+        centros.lo = centros.lo.low(p)
+        centros.hi = centros.hi.high(p)
+    }
+    let d = centros.hi.sub(centros.lo)
+    let tramo: Vec<motor.Ranked> = []
+    tramo.reserve(fin - i)
+    for j in i..fin {
+        let id = orden[j].id
+        let p = centro_caja(cajas[id.to_u64()])
+        let x: f64 = if d.x >= d.y && d.x >= d.z { p.x } else if d.y >= d.z { p.y } else { p.z }
+        tramo.push(motor.Ranked { key: motor.order_key(x), id })
+    }
+    tramo.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
+    for j in i..fin { orden[j].id = tramo[j - i].id }
+}
+
+// Se guarda cada cara una sola vez por su centro. La caja incluye la cara completa.
+priv fn reunir_celdas(mut g: RejillaBase, cajas: Vec<Caja>, i: u64, fin: u64, bits: u64) -> Caja {
+    let caja = vacia()
+    let pos = g.celdas.len()
+    g.celdas.push(CeldaBase { caja, desde: i, hasta: fin, salto: pos + 1 })
+    if fin - i <= 12 {
+        for j in i..fin {
+            let b = cajas[g.orden[j].id.to_u64()]
+            caja.lo = caja.lo.low(b.lo)
+            caja.hi = caja.hi.high(b.hi)
+        }
+    } else if bits == 0 || g.orden[i].key == g.orden[fin - 1].key {
+        ordenar_centros(mut g.orden, cajas, i, fin)
+        let mitad = i + (fin - i) / 2
+        let a = reunir_celdas(mut g, cajas, i, mitad, 0)
+        let b = reunir_celdas(mut g, cajas, mitad, fin, 0)
+        caja = Caja { lo: a.lo.low(b.lo), hi: a.hi.high(b.hi) }
+    } else {
+        let j = i
+        while j < fin {
+            let k = j + 1
+            let prefijo = g.orden[j].key >> (bits - 3)
+            while k < fin && (g.orden[k].key >> (bits - 3)) == prefijo { k += 1 }
+            let b = reunir_celdas(mut g, cajas, j, k, bits - 3)
+            caja.lo = caja.lo.low(b.lo)
+            caja.hi = caja.hi.high(b.hi)
+            j = k
+        }
+    }
+    let salto = g.celdas.len()
+    g.celdas[pos].salto = salto
+    g.celdas[pos].caja = caja
+    caja
+}
+
+priv fn armar_rejilla(mut g: RejillaBase, cajas: Vec<Caja>) {
+    let total = vacia()
+    for b in cajas { total.lo = total.lo.low(b.lo); total.hi = total.hi.high(b.hi) }
+    let d = total.hi.sub(total.lo)
+    let escala = 1024.0 / std.f64.max(d.x, std.f64.max(d.y, d.z))
+    g.orden.reserve(cajas.len())
+    for i in 0..cajas.len() {
+        let p = centro_caja(cajas[i]).sub(total.lo).mul(escala)
+        let key = casilla_base(p.x) | (casilla_base(p.y) << 1u64) | (casilla_base(p.z) << 2u64)
+        g.orden.push(motor.Ranked { key, id: i.to_u32() })
+    }
+    g.orden.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
+    let _ = reunir_celdas(mut g, cajas, 0, cajas.len(), 30)
+}
+
+priv fn buscar_cajas(g: RejillaBase, caja: Caja, mut ids: Vec<u64>) {
+    ids.clear()
+    let i: u64 = 0
+    while i < g.celdas.len() {
+        let celda = g.celdas[i]
+        if !cajas_vecinas(caja, celda.caja) { i = celda.salto; continue }
+        i += 1
+        if i == celda.salto { for j in celda.desde..celda.hasta { ids.push(g.orden[j].id.to_u64()) } }
+    }
+}
+
+priv fn preparar_piel(mut g: RejillaBase, c: Cruda, piel: Pedazo) {
+    if g.celdas.len() > 0 { return }
+    let cajas: Vec<Caja> = []
+    cajas.reserve(piel.caras.len())
+    for t in piel.caras { cajas.push(caja_cruda(tri_crudo(c, t.to_u64()))) }
+    armar_rejilla(mut g, cajas)
+}
+
+priv fn dentro_de_piel(c: Cruda, piel: Pedazo, g: RejillaBase, p: motor.V3) -> bool {
+    let ids: Vec<u64> = []
+    let votos: u64 = 0
+    for eje in 0..3u64 {
+        let dir = if eje == 0 { motor.v3(1.0, 0.0, 0.0) } else if eje == 1 { motor.v3(0.0, 1.0, 0.0) } else { motor.v3(0.0, 0.0, 1.0) }
+        let impar = false
+        let fin = if eje == 0 { motor.v3(piel.caja.hi.x, p.y, p.z) } else if eje == 1 { motor.v3(p.x, piel.caja.hi.y, p.z) } else { motor.v3(p.x, p.y, piel.caja.hi.z) }
+        buscar_cajas(g, Caja { lo: p, hi: fin }, mut ids)
+        for i in ids { if cruza_rayo(c, piel.caras[i].to_u64(), p, eje, dir) { impar = !impar } }
+        if impar { votos += 1 }
+        if eje == 1 && votos != 1 { break }
+    }
+    votos >= 2
+}
+
+priv fn cabe_caja(a: Caja, b: Caja) -> bool {
+    b.lo.low(a.lo) == b.lo && b.hi.high(a.hi) == b.hi
+}
+
+// Extremos en los tres ejes y en las cuatro diagonales. Basta un extremo fuera para conservar la pieza.
+priv fn encerrado(c: Cruda, chico: Pedazo, piel: Pedazo, mut g: RejillaBase) -> bool {
+    if !cabe_caja(chico.caja, piel.caja) { return false }
+    preparar_piel(mut g, c, piel)
+    for dir in [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0),
+                motor.v3(1.0, 1.0, 1.0), motor.v3(1.0, 1.0, -1.0), motor.v3(1.0, -1.0, 1.0), motor.v3(-1.0, 1.0, 1.0)] {
+        let lo = en_cruda(c, chico.caras[0].to_u64() * 3)
+        let hi = lo
+        for t in chico.caras {
+            for i in 0..3u64 {
+                let q = en_cruda(c, t.to_u64() * 3 + i)
+                if q.dot(dir) < lo.dot(dir) { lo = q }
+                if q.dot(dir) > hi.dot(dir) { hi = q }
+            }
+        }
+        if !dentro_de_piel(c, piel, g, lo) || !dentro_de_piel(c, piel, g, hi) { return false }
+    }
+    // Entre dos extremos puede asomar una cara.
+    !pegada(c, chico, piel, mut g, 0.0)
+}
+
+priv fn centro_caja(a: Caja) -> motor.V3 { a.lo.add(a.hi).mul(0.5) }
+
+priv fn caja_amplia(a: Caja, r: f64) -> Caja {
+    let d = motor.v3(r, r, r)
+    Caja { lo: a.lo.sub(d), hi: a.hi.add(d) }
+}
+
+priv fn cajas_vecinas(a: Caja, b: Caja) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y && a.lo.z <= b.hi.z && b.lo.z <= a.hi.z
+}
+
+priv fn se_parecen(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= PARECIDO * std.f64.max(a, b) }
+
+priv fn gemelas(a: Pedazo, b: Pedazo) -> bool {
+    let u = a.caja.hi.sub(a.caja.lo)
+    let v = b.caja.hi.sub(b.caja.lo)
+    se_parecen(a.sup, b.sup) && se_parecen(std.f64.abs(a.vol), std.f64.abs(b.vol)) &&
+        se_parecen(u.x, v.x) && se_parecen(u.y, v.y) && se_parecen(u.z, v.z)
+}
+
+priv fn tiene_gemelo(ps: Vec<Pedazo>, g: RejillaBase, queda: Vec<bool>, k: u64, zona: Caja, margen: f64) -> bool {
+    if !cabe_caja(ps[k].caja, zona) { return false }
+    let centro = centro_caja(zona)
+    let ids: Vec<u64> = []
+    let a = centro_caja(ps[k].caja).sub(centro)
+    for eje in [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0)] {
+        if std.f64.abs(a.dot(eje)) <= margen { continue }
+        let reflejo = a.sub(eje.mul(2.0 * a.dot(eje)))
+        let q = centro.add(reflejo)
+        buscar_cajas(g, caja_amplia(Caja { lo: q, hi: q }, margen), mut ids)
+        for j in ids {
+            if !queda[j] || j == k || !cabe_caja(ps[j].caja, zona) { continue }
+            let b = centro_caja(ps[j].caja).sub(centro)
+            if std.f64.abs(b.dot(eje)) > margen && b.sub(reflejo).len() <= margen && gemelas(ps[k], ps[j]) { return true }
+        }
+    }
+    false
+}
+
+priv fn tri_crudo(c: Cruda, t: u64) -> [motor.V3; 3] {
+    [en_cruda(c, t * 3), en_cruda(c, t * 3 + 1), en_cruda(c, t * 3 + 2)]
+}
+
+priv fn caja_cruda(q: [motor.V3; 3]) -> Caja {
+    Caja { lo: q[0].low(q[1]).low(q[2]), hi: q[0].high(q[1]).high(q[2]) }
+}
+
+priv fn caras_cerca(a: [motor.V3; 3], b: [motor.V3; 3], r: f64) -> bool {
+    if tris_cruzan(a[0], a[1], a[2], b[0], b[1], b[2]).is_some() { return true }
+    if r == 0.0 { return false }
+    for i in 0..3u64 {
+        if toca_esfera(a[0], a[1], a[2], b[i], r) || toca_esfera(b[0], b[1], b[2], a[i], r) { return true }
+        // El mínimo también puede caer en el interior de dos aristas.
+        let u = a[(i + 1) % 3].sub(a[i])
+        for j in 0..3u64 {
+            let v = b[(j + 1) % 3].sub(b[j])
+            let n = u.cross(v)
+            let nn = n.dot(n)
+            if nn == 0.0 { continue }
+            let d = b[j].sub(a[i])
+            let s = d.cross(v).dot(n)
+            let t = d.cross(u).dot(n)
+            if s > 0.0 && s < nn && t > 0.0 && t < nn && d.dot(n) * d.dot(n) <= r * r * nn { return true }
+        }
+    }
+    false
+}
+
+priv fn cajas_cerca(a: Caja, b: Caja, r: f64) -> bool {
+    if r == 0.0 { return cajas_vecinas(a, b) }
+    let d = a.lo.sub(b.hi).high(b.lo.sub(a.hi)).high(cero())
+    d.dot(d) <= r * r
+}
+
+priv fn pegada(c: Cruda, chico: Pedazo, grande: Pedazo, mut g: RejillaBase, r: f64) -> bool {
+    if !cajas_cerca(chico.caja, grande.caja, r) { return false }
+    preparar_piel(mut g, c, grande)
+    for t in chico.caras {
+        let a = tri_crudo(c, t.to_u64())
+        let caja = caja_cruda(a)
+        let i: u64 = 0
+        while i < g.celdas.len() {
+            let celda = g.celdas[i]
+            if !cajas_cerca(caja, celda.caja, r) { i = celda.salto; continue }
+            i += 1
+            if i != celda.salto { continue }
+            for j in celda.desde..celda.hasta {
+                let b = tri_crudo(c, grande.caras[g.orden[j].id.to_u64()].to_u64())
+                if cajas_cerca(caja, caja_cruda(b), r) && caras_cerca(a, b, r) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn rescatar(c: Cruda, ps: Vec<Pedazo>, limite: f64, g: RejillaBase, mut pieles: Vec<RejillaBase>, mut queda: Vec<bool>) {
+    let modelo = vacia()
+    let chicas: Vec<u64> = []
+    for k in 0..ps.len() {
+        if !queda[k] { continue }
+        let sup = ps[k].sup
+        if sup < limite {
+            if std.f64.abs(ps[k].vol) < CUERPO * sup * std.f64.sqrt(sup) { queda[k] = false }
+            else { chicas.push(k) }
+            continue
+        }
+        modelo.lo = modelo.lo.low(ps[k].caja.lo)
+        modelo.hi = modelo.hi.high(ps[k].caja.hi)
+    }
+    if chicas.len() == 0 { return }
+    let d = modelo.hi.sub(modelo.lo)
+    let mide = std.f64.max(d.x, std.f64.max(d.y, d.z))
+    let zona = caja_amplia(modelo, HOLGURA_ESPEJO * mide)
+    let ids: Vec<u64> = []
+    for k in chicas {
+        if tiene_gemelo(ps, g, queda, k, zona, ESPEJO * mide) { continue }
+        queda[k] = false
+        buscar_cajas(g, caja_amplia(ps[k].caja, CONTACTO * mide), mut ids)
+        for j in ids {
+            if queda[j] && ps[j].sup >= limite && pegada(c, ps[k], ps[j], mut pieles[j], CONTACTO * mide) {
+                queda[k] = true
+                break
+            }
+        }
+    }
+}
+
+priv fn elegir_pedazos(c: Cruda, ps: Vec<Pedazo>, mayor: u64) -> Vec<bool> {
+    let orden: Vec<motor.Ranked> = []
+    for k in 0..ps.len() {
+        if ps[k].sup >= ps[mayor].sup * MIGA && ps[k].vol != 0.0 {
+            orden.push(motor.Ranked { key: motor.order_key(std.f64.abs(ps[k].vol)), id: k.to_u32() })
+        }
+    }
+    orden.sort_unstable_by({ a, b => b.key.cmp(a.key).then(a.id.cmp(b.id)) })
+    let queda = std.Vec.filled<bool>(ps.len(), false)
+    if orden.len() == 1 { queda[mayor] = true; return queda }
+    let cajas: Vec<Caja> = []
+    for a in orden { cajas.push(ps[a.id.to_u64()].caja) }
+    let g = RejillaBase {}
+    armar_rejilla(mut g, cajas)
+    // Las cajas se numeraron por volumen. La búsqueda devuelve el índice original.
+    for i in 0..g.orden.len() {
+        let id = orden[g.orden[i].id.to_u64()].id
+        g.orden[i].id = id
+    }
+    let pieles: Vec<RejillaBase> = []
+    for _ in 0..ps.len() { pieles.push(RejillaBase {}) }
+    let ids: Vec<u64> = []
+    for a in orden {
+        let k = a.id.to_u64()
+        let p = centro_caja(ps[k].caja)
+        buscar_cajas(g, Caja { lo: p, hi: p }, mut ids)
+        queda[k] = true
+        for h in ids {
+            if !queda[h] || std.f64.abs(ps[h].vol) <= std.f64.abs(ps[k].vol) { continue }
+            if ps[h].vol * ps[k].vol < 0.0 && encerrado(c, ps[k], ps[h], mut pieles[h]) {
+                queda[k] = false
+                break
+            }
+        }
+    }
+    rescatar(c, ps, ps[mayor].sup * SUELTO, g, mut pieles, mut queda)
+    move queda
+}
+
+/// Une, cose, tapa huecos y orienta hacia fuera cada piel que se conserva.
 pub fn Cruda.reparar(mut c: Cruda) -> Reparo fails { Falla } {
     if c.idx.len() < 12 || c.idx.len() % 3 != 0 { fail otra_malla("está vacía") }
     for p in c.pts { if !std.f64.is_finite(p.x + p.y + p.z) { fail otra_malla("tiene puntos sin valor") } }
@@ -266,23 +631,18 @@ pub fn Cruda.reparar(mut c: Cruda) -> Reparo fails { Falla } {
     let huecos = tapar(mut c, mut par)?
     despegar_pieles(mut c, mut par)?
     let (de, n) = pedazos(par)
-    let sup = std.Vec.filled<f64>(n, 0.0)
-    let vol = std.Vec.filled<f64>(n, 0.0)
-    for t in 0..de.len() {
-        let a = c.pts[c.idx[t * 3].to_u64()]
-        let b = c.pts[c.idx[t * 3 + 1].to_u64()]
-        let d = c.pts[c.idx[t * 3 + 2].to_u64()]
-        let k = de[t].to_u64()
-        sup[k] += area(a, b, d).len()
-        vol[k] += a.dot(b.cross(d))
-    }
+    let ps = medir_pedazos(c, de, n)
     let mayor: u64 = 0
-    for k in 0..n { if sup[k] > sup[mayor] { mayor = k } }
-    if vol[mayor] == 0.0 { fail otra_malla("no tiene volumen") }
-    let lado = if vol[mayor] < 0.0 { -1.0 } else { 1.0 }
-    let sueltos: u64 = 0
-    let queda = std.Vec.filled<bool>(n, false)
-    for k in 0..n { queda[k] = sup[k] >= sup[mayor] * SUELTO && vol[k] * lado > 0.0; if !queda[k] { sueltos += 1 } }
+    for k in 0..n { if std.f64.abs(ps[k].vol) > std.f64.abs(ps[mayor].vol) { mayor = k } }
+    if ps[mayor].vol == 0.0 { fail otra_malla("no tiene volumen") }
+    let queda = elegir_pedazos(c, ps, mayor)
+    let r = Reparo { huecos, nulos, cosidas }
+    for k in 0..n {
+        if !queda[k] { r.sueltos += 1; continue }
+        // Cuenta el cambio respecto al archivo, incluido el volteo previo a coser.
+        if (ps[k].vol < 0.0) != (total < 0.0) { r.volteados += 1 }
+        if ps[k].sup < ps[mayor].sup * SUELTO { r.rescatados += 1 }
+    }
     // Cada abanico de caras se lleva su propio punto: así dos pedazos que solo se tocan quedan aparte.
     let out = Cruda {}
     let vale: Vec<bool> = []
@@ -290,13 +650,15 @@ pub fn Cruda.reparar(mut c: Cruda) -> Reparo fails { Falla } {
     let (nuevo, origen) = abanicos(par, vale)
     for e in origen { out.pts.push(c.pts[c.idx[e.to_u64()].to_u64()]) }
     for t in 0..de.len() {
-        if !queda[de[t].to_u64()] { continue }
+        let k = de[t].to_u64()
+        if !queda[k] { continue }
+        let lado = ps[k].vol
         out.idx.push(nuevo[t * 3])
         out.idx.push(nuevo[t * 3 + (if lado > 0.0 { 1u64 } else { 2u64 })])
         out.idx.push(nuevo[t * 3 + (if lado > 0.0 { 2u64 } else { 1u64 })])
     }
     c = move out
-    Reparo { sueltos, huecos, nulos, cosidas }
+    r
 }
 
 /// La gira de Y arriba a Z arriba, la lleva a `mide` milímetros en su lado mayor, la centra y la apoya en el suelo.

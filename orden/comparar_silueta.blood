@@ -44,17 +44,24 @@ priv fn coincidencia(a: Vec<u8>, b: Vec<u8>) -> (f64, u64) {
     (comun.to_f64() / std.num.max(1u64, total).to_f64(), total)
 }
 
-// Cada cámara escribe una sola nota. En empates gana siempre la primera.
-priv fn mejor_vista(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, lado: u64, vistas: Vec<Angulo>) -> Angulo needs { std.tasks.Tasks } {
+const INTENTOS: u64 = 6
+
+/// La nota de cada cámara. De lejos, mirar desde arriba o desde atrás y abajo da la misma silueta: sin ángulo pedido gana la de arriba.
+priv fn notas_vistas(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, lado: u64, vistas: Vec<Angulo>, libre: bool) -> Vec<f64> needs { std.tasks.Tasks } {
     let notas = std.Vec.filled<f64>(vistas.len(), 0.0)
     std.tasks.par_for_chunks_mut<f64>(mut notas.view_of_mut(), 1, |i: u64, mut nota: [f64]| -> () {
         let pieza = proyectar(m.pts, indices, s, vistas[i], lado)
         let (valor, _) = coincidencia(foto, pieza)
-        nota[0] = valor
+        nota[0] = if libre && vistas[i].altura < 0.0 { valor - 0.03 } else { valor }
     })
+    notas
+}
+
+// En empates gana siempre la primera.
+priv fn la_mejor(notas: Vec<f64>) -> u64 {
     let mejor: u64 = 0
     for i in 1..notas.len() { if notas[i] > notas[mejor] { mejor = i } }
-    vistas[mejor].clone()
+    mejor
 }
 
 priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>) -> Option<Comparacion> needs { std.tasks.Tasks } {
@@ -65,15 +72,41 @@ priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>)
     if s.radius <= 0.0 || indices.len() == 0 { return .None }
     let foto = normalizar(mascara, LADO_SILUETA)
     if !foto.contains(1u8) { return .None }
-    let mejor = if cerca is .Some(a) { a.clone() } else {
+    let libre = cerca.is_none()
+    // Las patas delgadas engañan a la vuelta gruesa: se afinan varias salidas separadas y gana la mejor.
+    let salidas: Vec<Angulo> = []
+    if cerca is .Some(a) { salidas.push(a.clone()) } else {
         let vistas: Vec<Angulo> = []
         for altura in [0.0f64, 20.0, -20.0, 40.0, -40.0, 60.0, -60.0] {
             for i in 0..18u64 { vistas.push(Angulo { nombre: "", giro: i.to_f64() * 20.0, altura }) }
         }
-        mejor_vista(m, indices, s, normalizar(mascara, 96), 96, vistas)
+        let notas = notas_vistas(m, indices, s, normalizar(mascara, 96), 96, vistas, true)
+        for _ in 0..INTENTOS {
+            let k = la_mejor(notas)
+            salidas.push(vistas[k].clone())
+            for i in 0..vistas.len() {
+                let d = std.f64.abs(vistas[i].giro - vistas[k].giro)
+                if std.f64.min(d, 360.0 - d) < 30.0 && std.f64.abs(vistas[i].altura - vistas[k].altura) < 30.0 { notas[i] = -2.0 }
+            }
+        }
     }
+    let mejor = salidas[0].clone()
+    let nota = -2.0f64
+    for salida in salidas {
+        let (a, n) = afinar_vista(m, indices, s, foto, salida, libre)
+        if n > nota { nota = n; mejor = a.clone() }
+    }
+    let pieza = proyectar(m.pts, indices, s, mejor, LADO_SILUETA)
+    if !pieza.contains(1u8) { return .None }
+    let (valor, total) = coincidencia(foto, pieza)
+    .Some(Comparacion { angulo: mejor, referencia: foto, pieza, valor, total })
+}
+
+priv fn afinar_vista(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, desde: Angulo, libre: bool) -> (Angulo, f64) needs { std.tasks.Tasks } {
+    let mejor = desde.clone()
+    let nota = 0.0f64
     for paso in [10.0f64, 5.0, 2.0, 1.0] {
-        if cerca.is_some() && paso > 5.0 { continue }
+        if !libre && paso > 5.0 { continue }
         let vistas: Vec<Angulo> = [mejor.clone()]
         for dx in [-1.0f64, 0.0, 1.0] {
             for dy in [-1.0f64, 0.0, 1.0] {
@@ -82,14 +115,14 @@ priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>)
                 if std.f64.abs(altura) > 90.0 { continue }
                 let giro = mejor.giro + dx * paso
                 if giro >= 360.0 { giro -= 360.0 }
-                if giro < -360.0 || (cerca.is_none() && giro < 0.0) { giro += 360.0 }
+                if giro < -360.0 || (libre && giro < 0.0) { giro += 360.0 }
                 vistas.push(Angulo { nombre: "", giro, altura })
             }
         }
-        mejor = mejor_vista(m, indices, s, foto, LADO_SILUETA, vistas)
+        let notas = notas_vistas(m, indices, s, foto, LADO_SILUETA, vistas, libre)
+        let k = la_mejor(notas)
+        nota = notas[k]
+        mejor = vistas[k].clone()
     }
-    let pieza = proyectar(m.pts, indices, s, mejor, LADO_SILUETA)
-    if !pieza.contains(1u8) { return .None }
-    let (valor, total) = coincidencia(foto, pieza)
-    .Some(Comparacion { angulo: mejor, referencia: foto, pieza, valor, total })
+    (move mejor, nota)
 }
