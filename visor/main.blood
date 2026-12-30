@@ -15,6 +15,50 @@ pub fn grid(n: u64, size: motor.V3) -> Vec<trazo.dibujo.Place> {
     out
 }
 
+priv fn hacer(a: proyecto.Pieza, letra: motor.Letter) -> motor.Mesh fails { proyecto.Falla } {
+    let one = a.malla(letra)?
+    one.move_by(motor.v3(a.x, a.y, a.z))
+    one
+}
+
+/// Dónde queda `one` en la malla de todas, y su caja.
+priv fn situar(all: motor.Mesh, a: proyecto.Pieza, one: motor.Mesh, us: u64) -> visor.vecinos.Pieza {
+    let (lo, hi) = one.bounds()
+    let p = all.pts.len()
+    let f = all.faces()
+    visor.vecinos.Pieza { id: a.id, nombre: a.nombre.clone(), lo, hi, us, tramo: trazo.dibujo.Tramo { p0: p.to_u32(), p1: (p + one.pts.len()).to_u32(), f0: f.to_u32(), f1: (f + one.faces()).to_u32() } }
+}
+
+/// Rehace solo la pieza que se está cambiando, para verla mientras se arrastra. Si no llega a tiempo, lo que sigue va en silueta.
+fn rehacer(mut app: visor.vista.App, parts: Vec<motor.Part>, letra: motor.Letter) -> bool {
+    let .Some(m) = app.mano else { return false }
+    if parts.len() != app.doc.p.piezas.len() { return false }
+    let t0 = std.perf.now_ns()
+    try {
+        let a = app.doc.como_queda(m)?.piezas[app.doc.pieza].clone()
+        let all = motor.Mesh.new()
+        for i in 0..parts.len() { if i == app.doc.pieza { all.append(hacer(a, letra)?) } else { all.append(parts[i].m) } }
+        let antes = app.solid.places.clone()
+        // El suelo y la rejilla no brincan mientras se arrastra.
+        let (centro, media, radio) = (app.solid.center, app.solid.half, app.solid.radius)
+        let nueva = trazo.dibujo.Solid.of(all)
+        nueva.center = centro
+        nueva.half = media
+        nueva.radius = radio
+        app.solid = move nueva
+        app.solid.places = antes
+        app.picker = visor.elegir.Picker.new(all, mut app.solid)
+        app.over = .None
+        app.first = .None
+        app.second = .None
+        app.repintar()
+        app.vivo.rehecha = true
+    } catch { _ => return false }
+    app.dirty = true
+    if (std.perf.now_ns() - t0) / 1000 > 2 * visor.vista.A_TIEMPO { app.vivo.modo = .Silueta }
+    true
+}
+
 /// Dónde guardar; vacío si se canceló.
 priv fn pick(name: str) -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
     let got = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Guardar pieza"), default_name: .Some("$name.3mf"), allowed_extensions: ["3mf", "stl", "glb"] })?
@@ -46,6 +90,7 @@ pub fn open(mut app: visor.vista.App, path: str) needs { std.sys.Fs } {
             app.linea = visor.linea.Panel { revision }
             app.doc = move d
             app.suelo = visor.vista.Suelo {}
+            app.talla = visor.vista.Talla {}
             app.linea.elegir(app.doc.montaje, 0)
             app.forget()
             app.wanted = 0
@@ -67,6 +112,7 @@ pub fn open(mut app: visor.vista.App, path: str) needs { std.sys.Fs } {
         let p = proyecto.historia.abrir(path)?
         app.doc = visor.edicion.Abierto.de(path, p)
         app.suelo = visor.vista.Suelo {}
+        app.talla = visor.vista.Talla {}
         app.com.avisado = false
         app.linea.corre = false
         app.build = true
@@ -131,6 +177,7 @@ pub fn create(mut app: visor.vista.App, path: str, now: i64) -> bool needs { std
     app.fit = true
     app.note = ""
     app.suelo = visor.vista.Suelo {}
+    app.talla = visor.vista.Talla {}
     true
 }
 
@@ -215,6 +262,8 @@ pub fn main() -> u8 {
         let parts: Vec<motor.Part> = []
         let letter = motor.Letter {}
         let lettered = false
+        // Las piezas de las que salió `parts`, en el mismo orden.
+        let hechas: Vec<proyecto.Pieza> = []
         let intento = false
         // Un proyecto conserva la opacidad que ya hay, así que la pedida se pone antes de construirlo.
         if asked.alpha < 100 { visor.vista.update(mut app, .Fade { alpha: asked.alpha.to_f32() / 100.0 }) }
@@ -262,7 +311,7 @@ pub fn main() -> u8 {
                 // Solo mientras falta mostrar algo; quieta, la ventana no gasta.
                 if s.dirty || s.stale || s.wanted != 0 || s.build || (s.doc.video && (s.linea.corre || s.linea.falta)) { sh.every("reloj", std.time.millis(16), .Tick) }
                 // Durante la pasada se ignoran ambos avisos y cada pulso volvería a dibujar el aro.
-                if !s.suelo.arrastra {
+                if !s.suelo.arrastra && !s.talla.arrastra {
                     // Una mirada al archivo cada tres segundos, para ver lo que cambie una orden.
                     if s.doc.hay() && !s.doc.video { sh.every("archivo", std.time.millis(3000), .Comodo { que: .Latir }) }
                     // El avance se lee del disco: con dos veces por segundo basta.
@@ -393,9 +442,11 @@ pub fn main() -> u8 {
             }
             if app.build {
                 app.suelo = visor.vista.Suelo {}
+                app.talla = visor.vista.Talla {}
                 app.build = false
                 app.stale = true
-                parts.truncate(0)
+                let viejas = parts
+                parts = []
                 try {
                     if app.doc.p.lleva_texto() && !lettered { letter = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)?; lettered = true; app.com.letra = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)? }
                 } catch { _ => {} }
@@ -403,12 +454,20 @@ pub fn main() -> u8 {
                 try {
                     let made: Vec<motor.Part> = []
                     let all = motor.Mesh.new()
+                    let sitios: Vec<visor.vecinos.Pieza> = []
                     for a in app.doc.p.piezas {
-                        let one = a.malla(letter)?
-                        one.move_by(motor.v3(a.x, a.y, a.z))
+                        // Lo que no cambió ya está hecho.
+                        let ya: Option<u64> = .None
+                        for i in 0..hechas.len() { if hechas[i] == a && i < viejas.len() { ya = .Some(i) } }
+                        let t1 = std.perf.now_ns()
+                        let one = if ya is .Some(i) { viejas[i].m.clone() } else { hacer(a, letter)? }
+                        let us = if ya is .Some(i) { app.piezas[i].us } else { (std.perf.now_ns() - t1) / 1000 }
+                        sitios.push(situar(all, a, one, us))
                         all.append(one)
                         made.push(motor.Part { name: a.nombre.clone(), m: one })
                     }
+                    app.piezas = sitios
+                    hechas = app.doc.p.piezas.clone()
                     let ms = (std.perf.now_ns() - t0) / 1000000
                     let antes = app.solid.places.clone()
                     parts = made
@@ -425,6 +484,11 @@ pub fn main() -> u8 {
                     if captura { app.captura(asked); captura = false }
                 } catch { f => { app.note = "No se puede construir: ${f.texto()}"; captura = false } }
             }
+            if app.vivo.rehacer {
+                app.vivo.rehacer = false
+                if rehacer(mut app, parts, letter) { gpu.renew() }
+            }
+            if app.vivo.subir { app.vivo.subir = false; gpu.renew() }
             if app.wanted != 0 {
                 let n = app.wanted
                 app.wanted = 0
@@ -459,6 +523,8 @@ pub fn main() -> u8 {
                 }
                 app.stale = true
             }
+            app.tallar()
+            if app.talla.subir { app.talla.subir = false; gpu.renew() }
             if app.al_dia() { gpu.renew() }
             let size = ui.PixelSize { w: 0u32, h: 0u32 }
             let _ = r.with_window(ui.app.MAIN) { mut win => size = win.pixel_size() }
@@ -503,7 +569,7 @@ pub fn main() -> u8 {
             let took: Vec<u64> = []
             for _ in 0..(if asked.timed { TIMES } else { 1 }) {
                 let t0 = std.perf.now_ns()
-                picture.draw(app.solid, app.cam, w, h, app.mirada(), scale)
+                picture.con_suelto(mut app.solid, app.cam, w, h, app.mirada(), scale)
                 took.push((std.perf.now_ns() - t0) / 1000)
             }
             if asked.timed { std.sys.Stdio.eprintln("procesador: ${w}x$h, ${app.solid.triangles()} triángulos × ${app.solid.places.len()}, ${middle(mut took)} us") }

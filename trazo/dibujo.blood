@@ -70,6 +70,8 @@ pub struct Solid {
     pub marks: [Mark; 3] = [Mark {}, Mark {}, Mark {}]
     pub cut: Cut = Cut {}
     pub places: Vec<Place> = [Place {}]
+    /// Lo que se está arrastrando.
+    pub suelto: Suelto = Suelto {}
 }
 
 /// Un color con su acabado en un número: abajo el color, luego metal y brillo en ocho pasos cada uno, si alumbra, y un bit que dice
@@ -81,6 +83,97 @@ pub fn paint(color: u32, metal: f64, gloss: f64, glows: bool) -> u32 {
 
 /// Si cada triángulo lleva su color. La tarjeta los recibe detrás de `skin`.
 pub fn Solid.painted(s: Solid) -> bool { s.paint.len() > 0 && s.paint.len() == s.skin.len() && s.paint.len() == s.corners.len() / 3 }
+
+/// Cuántos tramos de la malla se pueden mover juntos sin volver a subirla.
+pub const TRAMOS: u64 = 8
+
+/// Una parte de la malla: sus puntos y sus caras, de `p0` a `p1` y de `f0` a `f1`.
+@derive(Copy, Eq)
+pub struct Tramo { pub p0: u32 = 0u32, pub p1: u32 = 0u32, pub f0: u32 = 0u32, pub f1: u32 = 0u32 }
+
+/// Lo que se mueve mientras se arrastra, sin tocar la malla: a cada punto le toca `x`, `y`, `z` como renglones y luego `o`.
+pub struct Suelto {
+    pub tramos: Vec<Tramo> = []
+    pub x: F3 = F3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub y: F3 = F3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub z: F3 = F3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub o: F3 = F3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Lo más que se aleja un punto de donde estaba: la cámara lo cuenta para no recortarlo.
+    vuelo: f32 = 0.0
+    /// Su sombra aparte, y la de todo para cuando se suelte.
+    pub sombra: Shade = Shade {}
+    entera: Shade = Shade {}
+}
+pub fn Suelto.hay(s: Suelto) -> bool { s.tramos.len() > 0 }
+priv fn Suelto.punto(s: Suelto, i: u32) -> bool { for t in s.tramos { if i >= t.p0 && i < t.p1 { return true } }; false }
+priv fn Suelto.cara(s: Suelto, i: u32) -> bool { for t in s.tramos { if i >= t.f0 && i < t.f1 { return true } }; false }
+priv fn Suelto.derecho(s: Suelto) -> bool { s.x == f3(1.0, 0.0, 0.0) && s.y == f3(0.0, 1.0, 0.0) && s.z == f3(0.0, 0.0, 1.0) }
+
+/// Separa esos tramos para moverlos. Su sombra se aparta una sola vez, aquí.
+pub fn Solid.despegar(mut s: Solid, tramos: Vec<Tramo>) {
+    s.pegar()
+    if tramos.len() == 0 || tramos.len() > TRAMOS { return }
+    let entera = Shade { x: s.shade.x, y: s.shade.y, cell: s.shade.cell, cover: s.shade.cover.clone() }
+    s.suelto = Suelto { tramos: tramos.clone(), entera }
+    let quieta = cast(s, .Quieto)
+    let suya = cast(s, .Suelto)
+    s.shade = move quieta
+    s.suelto.sombra = move suya
+}
+
+/// Deja todo en su sitio, como si no se hubiera movido.
+pub fn Solid.pegar(mut s: Solid) {
+    if !s.suelto.hay() { return }
+    let e = Shade { x: s.suelto.entera.x, y: s.suelto.entera.y, cell: s.suelto.entera.cell, cover: s.suelto.entera.cover.clone() }
+    s.shade = move e
+    s.suelto = Suelto {}
+}
+
+/// Lleva lo separado a otro sitio: sus ejes por renglones y lo que se corre. No toca la malla.
+pub fn Solid.llevar(mut s: Solid, x: motor.V3, y: motor.V3, z: motor.V3, o: motor.V3) {
+    s.suelto.x = narrow(x)
+    s.suelto.y = narrow(y)
+    s.suelto.z = narrow(z)
+    s.suelto.o = narrow(o)
+    let lejos: f32 = 0.0
+    // Basta con las ocho esquinas de la caja: lo demás queda entre ellas.
+    for i in 0..8u64 {
+        let p = f3(s.center.x + (if i % 2 == 0 { s.half.x } else { 0.0 - s.half.x }), s.center.y + (if i / 2 % 2 == 0 { s.half.y } else { 0.0 - s.half.y }), s.center.z + (if i / 4 == 0 { s.half.z } else { 0.0 - s.half.z }))
+        let q = s.suelto.lleva(p)
+        let d = f3(q.x - p.x, q.y - p.y, q.z - p.z)
+        lejos = std.f32.max(lejos, std.f32.sqrt(d.dot(d)))
+    }
+    s.suelto.vuelo = lejos
+}
+priv fn Suelto.lleva(s: Suelto, p: F3) -> F3 { f3(s.x.dot(p) + s.o.x, s.y.dot(p) + s.o.y, s.z.dot(p) + s.o.z) }
+
+/// Mueve de verdad lo separado, para dibujarlo sin tarjeta. Devuelve los puntos y las luces de antes.
+priv fn Solid.asentar(mut s: Solid) -> (Vec<F3>, Vec<F3>, Shade) {
+    let pts = s.pts.clone()
+    let normals = s.normals.clone()
+    let shade = Shade { x: s.shade.x, y: s.shade.y, cell: s.shade.cell, cover: s.shade.cover.clone() }
+    for i in 0..s.pts.len() { if s.suelto.punto(i.to_u32()) { s.pts[i] = s.suelto.lleva(s.pts[i]) } }
+    for i in 0..s.normals.len() {
+        let suya = if i < s.flat_from { s.suelto.punto(i.to_u32()) } else { s.suelto.cara((i - s.flat_from).to_u32()) }
+        if !suya { continue }
+        let n = s.normals[i]
+        let v = f3(s.suelto.x.dot(n), s.suelto.y.dot(n), s.suelto.z.dot(n))
+        let l = std.f32.sqrt(v.dot(v))
+        if l > 0.0 { s.normals[i] = f3(v.x / l, v.y / l, v.z / l) }
+    }
+    s.shade = cast(s, .Todo)
+    (move pts, move normals, move shade)
+}
+
+/// Dibuja también lo que se está moviendo.
+pub fn Picture.con_suelto(mut o: Picture, mut s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look = trazo.tema.Look {}, scale: f32 = 1.0) needs { std.tasks.Tasks } {
+    if !s.suelto.hay() { o.draw(s, cam, w, h, look, scale); return }
+    let (pts, normals, shade) = s.asentar()
+    o.draw(s, cam, w, h, look, scale)
+    s.pts = move pts
+    s.normals = move normals
+    s.shade = move shade
+}
 
 /// Una cara de `skin` teñida en una de las copias: con qué color y qué tanto, de 0 a 1.
 @derive(Copy, Eq)
@@ -226,8 +319,12 @@ pub fn Solid.stage(mut s: Solid, lo: motor.V3, hi: motor.V3, floor: f64) {
 /// Cuadros por lado de la sombra.
 const SIDE: u64 = 384
 
+/// De quién es una sombra mientras algo se mueve.
+@derive(Copy, Eq)
+priv enum Parte { Todo, Quieto, Suelto }
+
 /// Proyecta sobre el suelo las caras que ven el sol. Se hace una vez por pieza.
-priv fn cast(s: Solid) -> Shade {
+priv fn cast(s: Solid, parte: Parte = .Todo) -> Shade {
     if s.corners.len() == 0 { return Shade {} }
     let kx = trazo.tema.SUN_X / trazo.tema.SUN_Z
     let ky = trazo.tema.SUN_Y / trazo.tema.SUN_Z
@@ -239,10 +336,11 @@ priv fn cast(s: Solid) -> Shade {
     let y1 = 0.0 - NEVER
     for k in s.places {
         let seat = Seat.of(k)
-        for o in s.pts {
-            let p = seat.point(o)
+        for i in 0..s.pts.len() {
+            let p = seat.point(s.pts[i])
             let up = p.z - floor
             let q = f3(p.x - kx * up, p.y - ky * up, 0.0)
+            if parte != .Todo && s.suelto.punto(i.to_u32()) != (parte == .Suelto) { at.push(q); continue }
             x0 = std.f32.min(x0, q.x); x1 = std.f32.max(x1, q.x)
             y0 = std.f32.min(y0, q.y); y1 = std.f32.max(y1, q.y)
             at.push(q)
@@ -259,8 +357,10 @@ priv fn cast(s: Solid) -> Shade {
     let base: u64 = 0
     while base < at.len() {
         let v: [F3; 3] = [at[base + s.corners[t].p.to_u64()], at[base + s.corners[t + 1].p.to_u64()], at[base + s.corners[t + 2].p.to_u64()]]
+        let ajena = parte != .Todo && s.suelto.punto(s.corners[t].p) != (parte == .Suelto)
         t += 3
         if t == s.corners.len() { t = 0; base += s.pts.len() }
+        if ajena { continue }
         // Vista desde el sol, una cara iluminada gira en sentido antihorario. Las demás repetirían la misma sombra.
         if (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[1].y - v[0].y) * (v[2].x - v[0].x) <= 0.0 { continue }
         let low = std.f32.min(v[0].y, std.f32.min(v[1].y, v[2].y))
@@ -493,7 +593,7 @@ priv fn Eye.of(s: Solid, cam: Orbit, w: f32, h: f32) -> Eye {
     let a = cam.axes()
     // El plano cercano se queda a medio camino de la pieza: así la profundidad conserva detalle.
     let far = f3(cam.to.x + a.out.x * cam.dist - s.center.x, cam.to.y + a.out.y * cam.dist - s.center.y, cam.to.z + a.out.z * cam.dist - s.center.z)
-    let free = (std.f32.sqrt(far.dot(far)) - s.radius) * 0.5
+    let free = (std.f32.sqrt(far.dot(far)) - s.radius - s.suelto.vuelo) * 0.5
     let near = if free > s.radius * 0.02 { free } else { s.radius * 0.02 }
     Eye { a, to: cam.to, dist: cam.dist, near, lens: h * cam.lens, w, h }
 }
@@ -1204,14 +1304,14 @@ priv fn Ground.paint(g: Ground, shade: Shade, look: trazo.tema.Look, w: u64, top
 }
 
 /// Lo que miden los datos de `Solid.sheet`.
-pub const SHEET: u64 = 164
+pub const SHEET: u64 = 216
 
 /// Cámara, luces y colores de un cuadro para la tarjeta gráfica, en el orden de `Sheet` en visor/gpu/vista.hlsl.
-pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, scale: f32) -> [f32; 164] {
+pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, scale: f32) -> [f32; 216] {
     let e = Eye.of(s, cam, w.to_f32(), h.to_f32())
     let from = e.from()
     let g = Ground.of(s, e, from, look, scale)
-    let out: [f32; 164] = [0.0f32; 164]
+    let out: [f32; 216] = [0.0f32; 216]
     let (gap, wide) = hatch(scale)
     let at: u64 = 0
     // Fuera de la esfera que rodea la pieza, el plano cercano no la toca.
@@ -1232,6 +1332,17 @@ pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, 
     for m in look.lamps { for v in [m.at[0], m.at[1], m.at[2], m.kind] { out[at] = v; at += 1 } }
     for m in look.lamps { for v in [m.ink[0], m.ink[1], m.ink[2], 0.0f32] { out[at] = v; at += 1 } }
     for m in look.lamps { for v in [m.aim[0], m.aim[1], m.aim[2], m.cone] { out[at] = v; at += 1 } }
+    let q = s.suelto
+    if !q.hay() { return out }
+    // Al moverse sin girar, su sombra solo se corre: lo que sube la aleja del sol. Girada o de otro tamaño ya no es la misma y no se pinta.
+    let sombra: f32 = if q.derecho() && q.sombra.cover.len() > 0 { 1.0 } else { 0.0 }
+    let kx = trazo.tema.SUN_X / trazo.tema.SUN_Z
+    let ky = trazo.tema.SUN_Y / trazo.tema.SUN_Z
+    for row in [[q.x.x, q.x.y, q.x.z, q.o.x], [q.y.x, q.y.y, q.y.z, q.o.y], [q.z.x, q.z.y, q.z.z, q.o.z],
+        [q.tramos.len().to_f32(), sombra, 0.0f32, 0.0f32], [q.sombra.x + q.o.x - kx * q.o.z, q.sombra.y + q.o.y - ky * q.o.z, q.sombra.cell, 0.0f32]] {
+        for v in row { out[at] = v; at += 1 }
+    }
+    for t in q.tramos { for v in [t.p0, t.p1, t.f0, t.f1] { out[at] = v.to_f32(); at += 1 } }
     out
 }
 /// Si hay que dibujar la tapa: la cámara está en el lado que se quitó.

@@ -22,6 +22,10 @@ cbuffer Sheet : register(b0) {
     float4 cut;                     // Plano de corte: hacia dónde quita y desde dónde.
     float4 cap; float4 hatch;       // Color de la tapa y de sus rayas; `a` dice cada cuánto van y cuánto miden.
     float4 lamp_at[4]; float4 lamp_ink[4]; float4 lamp_aim[4]; // Las luces de la toma: ver `Lamp` en trazo/tema.blood.
+    float4 mueve[3];                // Lo que se arrastra: tres renglones con sus ejes y lo que se corre.
+    float4 suelto;                  // Cuántos tramos se mueven y si su sombra se pinta.
+    float4 sombra2;                 // Esquina de esa sombra y lo que mide un cuadro.
+    float4 tramos[8];               // Puntos y caras de cada tramo, de dónde a dónde.
     uint4 counts;                   // Aristas marcadas, dónde empiezan las normales de las caras y aristas de los dos tipos y pedazos que caben.
 };
 ByteAddressBuffer pts : register(t0);
@@ -62,12 +66,26 @@ Seat seat_at(uint k) {
     s.alpha = asfloat(places.Load(k * 64 + 48));
     return s;
 }
+bool punto_suelto(uint i) {
+    for (uint j = 0; j < (uint)suelto.x; j++) if (i >= (uint)tramos[j].x && i < (uint)tramos[j].y) return true;
+    return false;
+}
+bool cara_suelta(uint i) {
+    for (uint j = 0; j < (uint)suelto.x; j++) if (i >= (uint)tramos[j].z && i < (uint)tramos[j].w) return true;
+    return false;
+}
 float3 point_at(Seat s, uint i) {
     float3 p = asfloat(pts.Load3(i * 12));
+    if (suelto.x > 0.0 && punto_suelto(i)) p = float3(dot(mueve[0].xyz, p) + mueve[0].w, dot(mueve[1].xyz, p) + mueve[1].w, dot(mueve[2].xyz, p) + mueve[2].w);
     return float3(dot(s.x.xyz, p) + s.x.w, dot(s.y.xyz, p) + s.y.w, dot(s.z.xyz, p) + s.z.w);
 }
 float3 normal_at(Seat s, uint i) {
     float3 n = asfloat(normals.Load3(i * 12));
+    if (suelto.x > 0.0 && (i < counts.y ? punto_suelto(i) : cara_suelta(i - counts.y))) {
+        n = float3(dot(mueve[0].xyz, n), dot(mueve[1].xyz, n), dot(mueve[2].xyz, n));
+        float l = length(n);
+        if (l > 0.0) n /= l;
+    }
     return float3(dot(s.x.xyz, n), dot(s.y.xyz, n), dot(s.z.xyz, n));
 }
 
@@ -231,10 +249,11 @@ float4 suelo_vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3
 
 float cell_at(uint k) { return (float)((cover.Load(k & ~3u) >> ((k & 3u) * 8u)) & 255u); }
 
-float shade_at(float x, float y, float foot) {
+// `base`: dónde empieza esa sombra en `cover`.
+float shade_at(float3 shade, float has, uint base, float x, float y, float foot) {
     float u = (x - shade.x) / shade.z - 0.5, v = (y - shade.y) / shade.z - 0.5;
-    if (has_shade == 0.0 || !(u >= 0.0 && v >= 0.0 && u < shade_side - 1.0 && v < shade_side - 1.0)) return 0.0;
-    uint side = (uint)shade_side, i = (uint)u, j = (uint)v, k = j * side + i;
+    if (has == 0.0 || !(u >= 0.0 && v >= 0.0 && u < shade_side - 1.0 && v < shade_side - 1.0)) return 0.0;
+    uint side = (uint)shade_side, i = (uint)u, j = (uint)v, k = base + j * side + i;
     float fu = u - i, fv = v - j;
     float a = cell_at(k) * (1.0 - fu) + cell_at(k + 1) * fu;
     float b = cell_at(k + side) * (1.0 - fu) + cell_at(k + side + 1) * fu;
@@ -318,6 +337,10 @@ float4 suelo_ps(float4 pos : SV_Position) : SV_Target {
     v = over(v, strong.rgb, bold * fade);
     v = over(v, axis_x.rgb, clamp(thick * 1.6 + 0.5 - abs(g.y) / f.y, 0.0, 1.0) * fade);
     v = over(v, axis_y.rgb, clamp(thick * 1.6 + 0.5 - abs(g.x) / f.x, 0.0, 1.0) * fade);
-    if (shade_alpha > 0.0 && high > 0.0) v = over(v, 0.0, shade_at(g.x, g.y, max(f.x, f.y)) * shade_alpha);
+    if (shade_alpha > 0.0 && high > 0.0) {
+        float s = shade_at(shade, has_shade, 0, g.x, g.y, max(f.x, f.y));
+        if (suelto.y > 0.0) s = max(s, shade_at(sombra2.xyz, 1.0, (uint)shade_side * (uint)shade_side, g.x, g.y, max(f.x, f.y)));
+        v = over(v, 0.0, s * shade_alpha);
+    }
     return float4(v / 255.0, 1.0);
 }

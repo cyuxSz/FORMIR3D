@@ -52,7 +52,7 @@ void fg_plain(void) {}
 #define PARTS 7 // Puntos, normales, esquinas, aristas, aristas suaves, sombra y cara de cada triángulo.
 #define BACK 60  // Dónde empieza el color de fondo en `sheet`.
 #define SEAT 16  // Números por copia en `Solid.seats`.
-#define SHEET 164 // Números de `Solid.sheet`; detrás van cuatro enteros.
+#define SHEET 216 // Números de `Solid.sheet`; detrás van cuatro enteros.
 #define FLOOR 1u // Lo que pide `fg_draw`: el suelo y la tapa del corte.
 #define CAP 2u
 #define GLASS 4u

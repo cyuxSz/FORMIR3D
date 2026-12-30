@@ -32,6 +32,9 @@ pub enum Msg {
     ElegirSuelo { i: u64 }
     Pincel { i: u64 }
     CapaSuelo { i: u64 }
+    ModoTalla
+    /// Refleja las pasadas en X, Y o Z.
+    Espejo { i: u64 }
     Radio { parte: f32 }
     Fuerza { parte: f32 }
     /// `w` y `h` son lo que mide la vista en puntos. `pick`: si se suelta sin arrastrar, elige lo que haya ahí.
@@ -46,6 +49,9 @@ pub enum Msg {
     Move { x: f32, y: f32 }
     Fine { x: f32, y: f32 }
     Release { x: f32, y: f32, fine: bool }
+    /// Una tecla que escribe la medida al arrastrar: su letra, u 8 para borrar. `Fijar` la acepta y suelta.
+    Cifra { ch: u32 }
+    Fijar
     Up
     /// La ventana perdió el ratón a medio arrastre: no cuenta como clic.
     Lost
@@ -133,6 +139,7 @@ pub const MENUS: [str; 5] = ["", "archivo", "agregar", "acabado", "ver"]
 
 pub struct App {
     pub suelo: Suelo = Suelo {}
+    pub talla: Talla = Talla {}
     pub linea: visor.linea.Panel = visor.linea.Panel {}
     pub solid: trazo.dibujo.Solid
     pub cam: trazo.dibujo.Orbit = trazo.dibujo.Orbit {}
@@ -147,6 +154,9 @@ pub struct App {
     pub volume: f64 = 0.0
     pub note: str = ""
     pub mano: Option<visor.arrastre.Agarre> = .None
+    /// Lo que se ve mientras se arrastra, y las piezas como están en la malla.
+    pub vivo: Vivo = Vivo {}
+    pub piezas: Vec<visor.vecinos.Pieza> = []
     pub copia: u64 = 0
     pub drag: Drag = Drag.None
     pub picker: visor.elegir.Picker = visor.elegir.Picker {}
@@ -236,6 +246,8 @@ pub struct Start {
     pub daltonismo: bool = false
     /// El menú que se abre: uno de `MENUS`.
     pub menu: u64 = 0
+    /// Abre la primera pieza lista para esculpir.
+    pub esculpir: bool = false
 }
 
 /// Lee los argumentos. Lo que no se entiende se ignora.
@@ -247,6 +259,7 @@ pub fn start(args: Vec<str>) -> Start {
         if args[i] == "--procesador" { out.cpu = true }
         if args[i] == "--medir" { out.timed = true }
         if args[i] == "--daltonismo" { out.daltonismo = true }
+        if args[i] == "--esculpir" { out.esculpir = true }
         let piece = args[i] == "--pieza"
         let side = args[i] == "--vista"
         let cut = args[i] == "--corte"
@@ -321,7 +334,7 @@ priv fn App.shine(mut s: App) {
 }
 
 /// Otra pieza: lo elegido en la anterior ya no vale.
-pub fn App.forget(mut s: App) { s.mano = .None; s.drag = .None; if s.copia >= s.solid.places.len() { s.copia = 0 }; s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.pintada = false; s.shine(); s.slice() }
+pub fn App.forget(mut s: App) { s.mano = .None; s.vivo = Vivo {}; s.drag = .None; if s.copia >= s.solid.places.len() { s.copia = 0 }; s.over = .None; s.first = .None; s.second = .None; s.tap = .None; s.pintada = false; s.shine(); s.slice() }
 
 /// Lleva el corte a la pieza. Lo elegido que quedó en la parte quitada se suelta.
 priv fn App.slice(mut s: App) {
@@ -390,7 +403,9 @@ priv fn App.soltar(mut s: App) {
     s.drag = .None
     if s.mano is .Some(m) {
         s.mano = .None
-        if m.delta.len() > 0.0 { let why = s.doc.desplazar(m.punto, m.delta); s.changed(why) }
+        let ajusta = m.cambia()
+        s.cerrar_vivo()
+        if ajusta { let why = s.doc.soltar_mano(m); s.changed(why) }
     } else if s.tap is .Some((x, y, w, h)) {
         s.tap = .None
         let halla = if s.doc.hay() { s.picker.clic(s.solid, s.cam, x, y, w, h) } else { s.picker.hit(s.solid, s.cam, x, y, w, h) }
@@ -416,6 +431,12 @@ priv fn App.trabajar(mut s: App, nuevo: Option<u64>) {
 
 pub fn App.captura(mut s: App, pedido: Start) {
     if s.doc.p.piezas.len() == 0 { return }
+    if pedido.esculpir {
+        update(mut s, .ModoTalla)
+        s.cam = s.cam.fit(s.solid, 800.0, 800.0)
+        update(mut s, .Hover { x: 400.0, y: 400.0, w: 800.0, h: 800.0 })
+        return
+    }
     if pedido.arista.len > 0 {
         let hit = s.picker.buscar(s.doc.p.piezas[0], pedido.arista)
         s.choose(hit)
@@ -424,11 +445,19 @@ pub fn App.captura(mut s: App, pedido: Start) {
     if pedido.arrastre is .Some(delta) {
         if visor.arrastre.guias(s.doc) is .Some(g) {
             s.mano = .Some(visor.arrastre.Agarre { vista: s.vista(1.0, 1.0), inicio: g.base, lugar: g.lugar, delta, ejes: g.ejes, escala: g.escala })
+            s.empezar_vivo(g)
+            s.seguir_vivo(true)
         }
     }
 }
 
 pub fn update(mut s: App, msg: Msg) {
+    if !s.doc.video && s.ask is .None && (s.talla.activo || msg is .ModoTalla) {
+        try { if s.gesto_talla(msg)? { return } } catch {
+            escultura.Falla { por } => { s.fin_talla(false); s.note = "No se puede: $por"; return },
+            f => { s.fin_talla(false); s.note = "No se puede: ${f.texto()}"; return },
+        }
+    }
     if !s.doc.video && s.ask is .None && (s.suelo.activo || msg is .ModoSuelo) {
         try { if s.gesto_suelo(msg)? { return } } catch { f => { s.fin_suelo(false); s.note = f.por.clone(); return } }
     }
@@ -465,12 +494,13 @@ pub fn update(mut s: App, msg: Msg) {
     }
     if s.mano is .Some(m) {
         match msg {
-            .Move { x, y } => { s.mano = .Some(m.mover(s.solid, x, y, false)) }
-            .Fine { x, y } => { s.mano = .Some(m.mover(s.solid, x, y, true)) }
-            .Release { x, y, fine } => { s.mano = .Some(m.mover(s.solid, x, y, fine)); s.soltar() }
-            .Up => s.soltar()
-            .Clear | .Lost => { s.mano = .None; s.drag = .None; s.tap = .None }
-            .Quit => { s.mano = .None; s.drag = .None; s.leave(.Quit) }
+            .Move { x, y } => { s.mano = .Some(m.mover(s.solid, x, y, false)); s.seguir_vivo(false) }
+            .Fine { x, y } => { s.mano = .Some(m.mover(s.solid, x, y, true)); s.seguir_vivo(true) }
+            .Release { x, y, fine } => { s.mano = .Some(m.mover(s.solid, x, y, fine)); s.seguir_vivo(fine); s.soltar() }
+            .Cifra { ch } => s.teclear(ch)
+            .Up | .Fijar => s.soltar()
+            .Clear | .Lost => { s.mano = .None; s.drag = .None; s.tap = .None; s.cerrar_vivo() }
+            .Quit => { s.mano = .None; s.drag = .None; s.cerrar_vivo(); s.leave(.Quit) }
             .Comodo { que: .Parar } => s.atender(.Parar)
             .Tick => { s.stale = false }
             _ => {}
@@ -493,6 +523,7 @@ pub fn update(mut s: App, msg: Msg) {
                         s.mano = .Some(m)
                         s.tap = .None
                         if m.punto is .Some(k) { s.doc.marcar(k) }
+                        s.empezar_vivo(g)
                         return
                     }
                 }
@@ -607,8 +638,8 @@ pub fn update(mut s: App, msg: Msg) {
         .Daltonismo => { s.daltonismo = !s.daltonismo; s.recuerda = true; s.dirty = true }
         .Comodo { que } => s.atender(que)
         .Armar { que } => s.armar(que)
-        .ModoSuelo | .ElegirSuelo { .. } | .Pincel { .. } | .CapaSuelo { .. } | .Radio { .. } | .Fuerza { .. } => {}
-        .Tiempo { .. } | .Tocar { .. } | .Valor { .. } => {}
+        .ModoTalla | .Espejo { .. } | .ModoSuelo | .ElegirSuelo { .. } | .Pincel { .. } | .CapaSuelo { .. } | .Radio { .. } | .Fuerza { .. } => {}
+        .Tiempo { .. } | .Tocar { .. } | .Valor { .. } | .Cifra { .. } | .Fijar => {}
         .Tick => { s.stale = false }
     }
 }
@@ -653,9 +684,14 @@ priv fn listen(busy: bool, w: f32, h: f32, move e: ui.InputEvent) -> ui.Reply<Ms
 }
 
 priv fn keys(s: App, mut v: ui.View<Msg>) {
-    if !s.mano.is_none() || s.suelo.arrastra {
+    if !s.mano.is_none() || s.suelo.arrastra || s.talla.arrastra {
         v.key(.Escape, ui.Mods {}, .Clear)
         v.key(.Escape, ui.Mods { shift: true }, .Clear)
+        if !s.mano.is_none() {
+            for ch in [44u32, 45u32, 46u32, 48u32, 49u32, 50u32, 51u32, 52u32, 53u32, 54u32, 55u32, 56u32, 57u32] { v.key(.Char { ch }, ui.Mods {}, .Cifra { ch }) }
+            v.key(.Backspace, ui.Mods {}, .Cifra { ch: 8u32 })
+            v.key(.Enter, ui.Mods {}, .Fijar)
+        }
         return
     }
     let ctrl = ui.Mods { cmd: true }
@@ -778,6 +814,10 @@ priv fn step_text(step: f32) -> str { if step >= 1.0 { "${(step + 0.5).to_u64()}
 
 priv fn list(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
     let t = s.tema()
+    if s.talla.activo {
+        v.col("piezas", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: .all(PAD), gap: 6.0 }) { mut v => lista_talla(s.talla, mut v, t, z.w - 2.0 * PAD) }
+        return
+    }
     if s.suelo.activo {
         v.col("piezas", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: .all(PAD), gap: 6.0 }) { mut v =>
             heading(mut v, t, "titulo", "Terrenos", 15.0, 30.0)
@@ -1118,16 +1158,10 @@ priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     let clip = v.style(ui.Style { bg: .Some(visor.tinta.ink(s.mirada().back)), radius: 6.0, clip_children: true })
     v.stack("vista", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: clip }) { mut v =>
         scene(s, mut v, z)
-        if !s.suelo.activo && s.com.hay_foto() { foto(s, mut v, z) }
-        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => if !(s.ask is .None) { question(s, mut v) }; avanza(s, mut v); if !s.suelo.activo && !s.com.hay_foto() { strips(s, mut v) } }
+        if !s.suelo.activo && !s.talla.activo && s.com.hay_foto() { foto(s, mut v, z) }
+        v.col("tiras", ui.Box { w: .Hug, h: .Hug, gap: 6.0, pad: .all(PAD) }) { mut v => if !(s.ask is .None) { question(s, mut v) }; avanza(s, mut v); if !s.suelo.activo && !s.talla.activo && !s.com.hay_foto() { strips(s, mut v) } }
         menus(s, mut v, z)
     }
-}
-
-priv fn medida_arrastre(m: visor.arrastre.Agarre) -> str {
-    let q = m.lugar.add(m.delta)
-    let d = m.delta
-    "Δ ${proyecto.cifra(d.x)}, ${proyecto.cifra(d.y)}, ${proyecto.cifra(d.z)} mm · ${proyecto.cifra(q.x)}, ${proyecto.cifra(q.y)}, ${proyecto.cifra(q.z)}"
 }
 
 /// La imagen de la pieza y lo que hace el ratón en ella.
@@ -1142,7 +1176,8 @@ priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
         }
         if s.suelo.activo {
             if s.suelo.cursor is .Some(q) { visor.iconos.borde(mut v, ui.Size { w: z.w, h: z.h }, aro(s.solid, s.cam, s.suelo.zona, q, s.suelo.radio, z.w, z.h)) }
-        } else if visor.arrastre.guias(s.doc) is .Some(g) { visor.iconos.controles(mut v, t, s.vista(z.w, z.h), s.solid, g, s.doc.indice, s.mano) }
+        } else if s.talla.activo { visor.iconos.borde(mut v, ui.Size { w: z.w, h: z.h }, aro_talla(s.talla, s.solid, s.cam, z.w, z.h)) }
+        else if visor.arrastre.guias(s.doc) is .Some(g) { visor.iconos.controles(mut v, t, s.vista(z.w, z.h), s.solid, g, s.doc.indice, s.mano, s.rayas(), if s.vivo.cerca is .Some(c) { [c.desde, c.hasta] } else { [] }) }
         visor.iconos.del_suelo(mut v, t, ui.Size { w: z.w, h: z.h }, s.solid, s.cam)
         v.row("pie", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), align: .End, pad: .all(PAD) }) { mut v =>
             visor.iconos.compass(mut v, t, 76.0, s.cam)
@@ -1150,8 +1185,8 @@ priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
             let pill = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.paper)), radius: 4.0 })
             let small = v.style(letter(13.0, visor.tinta.TEXT, t.muted))
             v.row("nota", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: .xy(9.0, 0.0), style: pill }) { mut v =>
-                let grid = if s.suelo.activo { "Radio ${proyecto.cifra(s.suelo.radio)} mm · Fuerza ${proyecto.cifra(s.suelo.fuerza)}" } else { "Rejilla de ${step_text(trazo.tema.grid_step(s.solid.radius))}" }
-                v.text_box("texto", if s.mano is .Some(m) { medida_arrastre(m) } else if std.text.starts_with(s.note, "No ") { s.note.clone() } else if s.note.len > 0 { "${s.note} · $grid" } else { grid }, .Hug, .Fixed(18.0), small)
+                let grid = if s.suelo.activo { "Radio ${proyecto.cifra(s.suelo.radio)} mm · Fuerza ${proyecto.cifra(s.suelo.fuerza)}" } else if s.talla.activo { "${NOMBRES_TALLA[s.talla.modo]} · Radio ${proyecto.cifra(s.talla.radio)} mm" } else { "Rejilla de ${step_text(trazo.tema.grid_step(s.solid.radius))}" }
+                v.text_box("texto", if !s.mano.is_none() { s.dice_mano() } else if std.text.starts_with(s.note, "No ") { s.note.clone() } else if s.note.len > 0 { "${s.note} · $grid" } else { grid }, .Hug, .Fixed(18.0), small)
             }
         }
     }
@@ -1185,6 +1220,10 @@ priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
         v.col("propiedades", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: .all(PAD), gap: 5.0 }) { mut v =>
             pinceles(s.suelo, mut v, t, w)
         }
+        return
+    }
+    if s.talla.activo {
+        v.col("propiedades", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: .all(PAD), gap: 4.0 }) { mut v => cinceles(s.talla, mut v, t, w) }
         return
     }
     let line = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.rule)) })
@@ -1239,6 +1278,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             }
             v.text_box("nombre", if s.doc.hay() { "${s.doc.nombre()}${if s.doc.cambiado { " (sin guardar)" } else { "" }}" } else { NAMES[s.piece - 1].clone() }, .Hug, .Fixed(24.0), name)
             v.space()
+            if s.doc.hay() { chip(mut v, t, "esculpir", "Esculpir", "Esculpir la pieza elegida con el ratón", 80.0, s.talla.activo, .ModoTalla) }
             if s.doc.hay() { chip(mut v, t, "terreno", "Terreno", "Editar o crear un terreno", 80.0, s.suelo.activo, .ModoSuelo) }
             v.row("paneles", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 2.0 }) { mut v =>
                 switch(mut v, t, "tema", if s.oscuro { .Sun } else { .Moon }, false, if s.oscuro { "Cambiar a modo claro" } else { "Cambiar a modo oscuro" }, .Theme)

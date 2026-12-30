@@ -115,6 +115,11 @@ izquierda y el pincel, la capa, el radio y la fuerza a la derecha. Arrastra con 
 **Bajar**, **Alisar** o **Pintar**. Mantén `Mayús` al empezar para invertir Subir y Bajar o pintar pasto.
 `Esc` cancela la pasada. Al soltar, `Ctrl+Z` la deshace entera y `Ctrl+Y` la rehace. Pulsa **Terreno** para volver a las piezas.
 
+Pulsa **Esculpir** para trabajar la pieza elegida como si fuera barro. Se ve sola y sin girar; sin piezas, empiezas con una bola.
+Elige pincel, radio, fuerza y simetría a la derecha y arrastra sobre ella; fuera de la pieza, arrastrar gira la vista.
+**Jalar** estira hacia donde lleves el ratón. En **Inflar**, **Surco** y **Ruido**, `Mayús` al empezar invierte. `Esc` cancela la pasada y
+`Ctrl+Z` la quita entera. Cada pasada queda en el proyecto como un trazo, igual que con la orden `esculpir`, así que tú y una IA pueden seguir la misma pieza.
+
 El menú ☰ crea, abre, guarda y exporta. La luna cambia a modo oscuro y el sol vuelve al claro; se recuerda para la próxima vez.
 En el ojo, **Daltonismo** cambia los colores de X, Y y Z por otros que se distinguen sin ver el rojo, el verde o el azul; también se recuerda.
 En la brújula, X es una línea seguida, Y va a rayas y Z a puntos.
@@ -129,7 +134,7 @@ falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`;
 
 `--panel imagen` o `--panel modulos` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
 `--tema claro` u `--tema oscuro` elige el modo y `--menu archivo`, `agregar`, `acabado` o `ver` abre ese menú.
-`--daltonismo` abre con esos colores.
+`--daltonismo` abre con esos colores. `--esculpir` abre la primera pieza lista para esculpir.
 
 Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
 `--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.
