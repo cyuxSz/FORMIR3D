@@ -21,7 +21,7 @@ const VECES: u32 = 16u;
 fn mueve(i: u32) -> vec3f { return vec3f(0.37, 0.21, 0.13) * f32(i); }
 fn base(p: Punto) -> Toca { return Toca(p.color, p.metal, p.aspereza, 0.0); }
 fn en_banco(m: Hecha, fondo: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
-  if (m.clase == 1u && (m.n1 & 16u) != 0u) { return madera_en(m, fondo, q, mira, sube, canto, 0.0, false, solo); }
+  if ((m.clase == 1u || m.clase == 5u) && (m.n1 & 16u) != 0u) { return dibujo_en(m, fondo, q, mira, sube, canto, 0.0, false, solo); }
   return en(m, fondo, q, mira, sube, canto, solo);
 }
 @compute @workgroup_size(64) fn comparar(@builtin(global_invocation_id) id: vec3u) {

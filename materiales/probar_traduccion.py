@@ -38,6 +38,9 @@ with TemporaryDirectory(dir=gpu) as carpeta:
             assert m.start() >= declaradas.get(m[1], 0), f"{m[1]} se usa antes de declararse en {archivo}"
         if "--contrastar" in args or "video.inc" in args or "revelar_gpu.inc" in args:
             continue
+        # Lo que se llama debe existir: así un nombre viejo no llega a dxc.
+        for nombre in ("madera_en", "dibujo_en", "tabla_nueva", "ladrillo_nuevo"):
+            assert nombre in declaradas or not re.search(rf"\b{nombre}\(", limpio), f"falta {nombre} en {archivo}"
         # Con unidad de rayos `por64` siempre usa enteros de 64 bits.
         amplio = "modo.inc:AMPLIO" in args
         assert ("struct Reflejo {" in texto) == amplio
