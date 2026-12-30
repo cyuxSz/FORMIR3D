@@ -1,6 +1,6 @@
 /// Bisel y redondeo de bordes con curvas: el contorno de una cara plana, la boca de un agujero o un arco que termina en esquinas.
-/// La sección recorre el borde con un inglete en cada punto, así que en una curva sale de una pieza. Todas las paredes deben tener
-/// la misma inclinación respecto a la cara.
+/// La sección recorre el borde con un inglete en cada punto, así que en una curva sale de una pieza. Si las paredes no tienen todas la
+/// misma inclinación respecto a la cara, sigue `declives.blood`.
 namespace motor
 
 /// Un tramo del borde de una cara, en sentido antihorario visto desde ella. `wall` es la cara de la malla del otro lado.
@@ -51,6 +51,10 @@ priv struct Rim {
     run: Vec<u64> = []
     /// Si el borde no da la vuelta, los planos de las caras donde empieza y termina.
     ends: Vec<V3> = []
+    /// Lo mismo que `c`, de cada tramo, solo si las paredes no están todas igual de inclinadas.
+    cs: Vec<f64> = []
+    /// Con ellas, el filo de cada esquina en la pieza; ver `rim_filos`.
+    filo: Vec<V3> = []
     /// El borde corrido hacia dentro de la cara y, si la pared se abre, hacia fuera.
     inner: Vec<Stage> = []
     outer: Vec<Stage> = []
@@ -61,6 +65,13 @@ priv struct Stage { s: f64, p: Vec<V3>, miter: Vec<V3>, lift: Vec<V3> }
 
 /// Si las paredes suben de la cara, como al pie de una torre: ahí se agrega material.
 @inline priv fn Rim.up(r: Rim) -> bool { r.rise > 0.0 }
+
+/// Hacia dónde mira la pared del tramo `i`.
+priv fn rim_wall(r: Rim, i: u64) -> V3 {
+    let c = if r.cs.len() > 0 { r.cs[i] } else { r.c }
+    let rise = std.f64.sqrt(1.0 - c * c)
+    r.u[i].mul(c).add(r.n.mul(if r.up() { rise } else { -rise })).cross(r.d[i])
+}
 
 priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>, open: bool) -> Rim fails { CutError } {
     let n = t.patches[x].dir
@@ -79,8 +90,16 @@ priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>, open: bool) -> Rim fails { CutEr
         if area > big { big = area; c = -w.dot(n) }
     }
     if rises != 0 && rises != total { fail CutError.MixedRim }
-    for l in laps { if std.f64.abs(t.m.normal(l.wall.to_u64()).dot(n) + c) > 0.000001 { fail CutError.Uneven } }
-    if std.f64.abs(c) > 0.9999 { fail CutError.NoCorner }
+    // De una pared plana manda su pedazo más grande; de una curva, el de cada tramo.
+    let each: Vec<f64> = []
+    let even = true
+    for l in laps {
+        let wall = t.patches[t.of[l.wall.to_u64()].to_u64()]
+        let own = -(if wall.tag.kind == .Flat { wall.dir } else { t.m.normal(l.wall.to_u64()) }).dot(n)
+        if std.f64.abs(t.m.normal(l.wall.to_u64()).dot(n) + c) > 0.000001 { even = false }
+        if std.f64.abs(own) > 0.9999 { fail CutError.NoCorner }
+        each.push(if std.f64.abs(own) < 0.000001 { 0.0 } else { own })
+    }
     if std.f64.abs(c) < 0.000001 { c = 0.0 }
     let rise = std.f64.sqrt(1.0 - c * c)
     let r = Rim { n, c, rise: if rises > 0 { rise } else { -rise } }
@@ -104,11 +123,13 @@ priv fn Rim.of(t: Topo, x: u64, laps: Vec<Lap>, open: bool) -> Rim fails { CutEr
             let old = r.p[r.p.len() - 1]
             let e = t.m.pts[l.b.to_u64()].sub(old).unit()
             let o = p.sub(old)
-            if o.len() <= tol || o.sub(e.mul(o.dot(e))).len() <= tol { continue }
+            let same = even || std.f64.abs(each[(first + k) % total] - r.cs[r.cs.len() - 1]) < 0.000001
+            if same && (o.len() <= tol || o.sub(e.mul(o.dot(e))).len() <= tol) { continue }
         }
         r.p.push(p)
         r.kind.push(t.patches[t.of[l.wall.to_u64()].to_u64()].tag.kind)
         r.wall.push(t.of[l.wall.to_u64()])
+        if !even { r.cs.push(each[(first + k) % total]) }
     }
     let k = r.p.len()
     if open { r.p.push(t.m.pts[laps[total - 1].b.to_u64()]) } else if k < 3 { fail CutError.NotClean }
@@ -288,6 +309,11 @@ priv fn finish_laps(t: Topo, x: u64, laps: Vec<Lap>, arc: Option<Edge>, size: f6
             r.ends.push(planes[0].n)
         }
     }
+    if r.cs.len() > 0 {
+        r.filo = rim_filos(r, t.m, t.tol * 0.01)
+        let (tool, rest) = sweep_uneven(r, t, size, segs, tag, t.tol * 0.01)?
+        return finish_with(t, r, tool, rest)?
+    }
     let open = std.f64.acos(r.c)
     let reach = if segs == 0 { size } else { size / std.f64.tan(open / 2.0) }
     r.inner = r.shift(reach, true, t.tol * 0.01)?
@@ -308,11 +334,16 @@ priv fn finish_laps(t: Topo, x: u64, laps: Vec<Lap>, arc: Option<Edge>, size: f6
     }
     shape.go(r, foot, edge_at, .Wall)
     let tool = r.sweep(shape, segs > 0, tag, t.tol * 0.01)?
+    finish_with(t, r, tool, tool)?
+}
+
+/// Aplica la herramienta si todo lo que debe apoyarse, `rest`, está sobre la pieza.
+priv fn finish_with(t: Topo, r: Rim, tool: Mesh, rest: Mesh) -> Mesh fails { CutError } {
     let volume = tool.volume()
-    if !(volume > 0.0) || !covers(t.m, tool, r.n, r.n.dot(r.p[0]), t.tol) { fail CutError.NotClean }
-    for i in 0..k {
-        let w = r.u[i].mul(r.c).add(r.n.mul(r.rise)).cross(r.d[i])
-        if !covers(t.m, tool, w, w.dot(r.p[i]), t.tol) { fail CutError.NotClean }
+    if !(volume > 0.0) || !covers(t.m, rest, r.n, r.n.dot(r.p[0]), t.tol) { fail CutError.NotClean }
+    for i in 0..r.d.len() {
+        let w = rim_wall(r, i)
+        if !covers(t.m, rest, w, w.dot(r.p[i]), t.tol) { fail CutError.NotClean }
     }
     // Lo mismo que en una arista recta: la herramienta entera dentro de la pieza, o entera fuera si agrega.
     let out = attempt_closed(t.m, tool, if r.up() { .Join } else { .Cut })?

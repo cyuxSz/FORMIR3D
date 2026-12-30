@@ -17,6 +17,7 @@ formir pantalla mi.corto video                           # los cuadros y la orde
 - `capas.blood`: sonidos armados con grabaciones y recetas, en un archivo `.capas` que se corrige a mano.
 - `oye.blood`: por dónde llega un sonido y qué se calla en el vacío.
 - `musica.blood`: música escrita como texto y tocada con instrumentos SFZ.
+- `limpia.blood`: copias de un instrumento grabado sin retumbo ni ruido de fondo.
 - `sinte.blood`: instrumentos por código y tratamientos para la música.
 - `lugar.blood`: de qué lado y qué tan lejos se oye cada sonido, según la cámara.
 - `revision.blood`: volumen final y avisos de la mezcla.
@@ -94,6 +95,14 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 **Cada golpe en su cuadro.** A 24 cuadros por segundo un golpe cae entre dos cuadros, y si suena en su instante exacto se oye antes de verse. `proponer` lo pasa al primer cuadro que lo enseña, entre 0 y 15 ms después, y mueve juntos los rebotes de una pieza para que sigan separados casi igual. `--cuadro no` lo apaga. `formir sonido alinear mi.corto` hace lo mismo en un corto ya hecho; lo que una persona fijó se queda.
 
 **Con qué pega.** `golpe acero 45x7x7 madera 900x500x20 choca=1 parte=cabeza` deja que mande la pieza ligera: la cabeza canta, la punta es más aguda y corta, y de lado tabletea. La mesa queda como un golpe grave y breve; `apoya`, de 0 a 1, dice cuánto se oye. `parte=diente` es el diente de un engrane que entra. `proponer` usa la `parte` que diga el contacto, y un metal chico sobre madera sin ese dato cae de lado.
+
+**Una máquina que camina.** Cada pata es su propio golpe con `parte=pata`: llega de punta y se acuesta. Suena en su instante exacto, sin esperar al cuadro, porque baja frenando. Mientras va en el aire, `articula dura=0.2 gira=22` es su junta: el tono sube y baja con su velocidad. En el registro de contactos es `tipo: "articula"`.
+
+**Industrial de cine.** `proponer … --estilo industrial` cambia toda la escena: a cada golpe con `parte` le suma una masa grave y la cola de una estructura de acero en una nave grande; a los engranes les pone `engrana`, su carga continua que sube hasta que entra cada diente; y al fondo, `fabrica`. `--cine 0..1` dice cuánto (0.6 de fábrica). También sirve suelto: `cine=0.6` en un golpe con `parte`, `articula` o `engrana`. Sin el estilo nada cambia.
+
+**Cuerdas que siguen sonando.** `resuena=si` en una `voz` de guitarra, arpa o vibráfono deja sonar cada nota hasta que se vuelve a tocar su cuerda. Sin él la nota se apaga al acabar su tiempo y se oye el corte; al revisar se avisa como `cortada`.
+
+**Grabaciones limpias.** `limpiar guitarra.sfz limpia.sfz` escribe una copia del instrumento y no toca las originales. A cada nota le quita lo que suena debajo de ella (la sala), le baja el soplido que queda entre sus armónicos, la termina antes de un ruido ajeno y empareja su fuerza con las de su capa; la ganancia queda en `volume=`, para corregirla a mano. `--soplido 0..40` dice cuántos decibeles bajarlo (30 de fábrica; 0 lo deja). Es para lo que tiene nota: a un platillo o un tambor no se le quita soplido. En arcos y vientos usa poco, porque el aire y la cerda son parte del sonido. Una nota que truena al empezar, mucho más seca que sus vecinas, se cambia por la de al lado. Si una cuerda o lámina trae soplido, al revisar se avisa como `soplido`; si trae un salto seco al empezar, como `chasquido`.
 
 **Alma.** `alma=0.5` en el renglón `musica`, de 0 a 1, la toca como una persona: la frase se demora al empezar y al cerrar, los tiempos fuertes pesan más, los acordes de piano y arpa se abren, la nota de arriba canta y cada voz crece y baja. En 0 todo va parejo, y al revisar se avisa como `plana`.
 

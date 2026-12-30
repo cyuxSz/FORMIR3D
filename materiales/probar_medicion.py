@@ -20,6 +20,16 @@ class Medicion(unittest.TestCase):
     def test_interruptores(self):
         valores = {tuple(entorno(m)["FORMIR_MATERIA_" + b] for b in BITS) for m in range(4)}
         self.assertEqual(len(valores), 4)
+        self.assertEqual(tuple(entorno(2)["FORMIR_MATERIA_" + b] for b in BITS), ("0", "1", "0"))
+        self.assertEqual(tuple(entorno(4)["FORMIR_MATERIA_" + b] for b in BITS), ("0", "1", "1"))
+
+    def test_punto_y_lados(self):
+        for modo in range(7):
+            self.assertEqual(entorno(modo)["FORMIR_MATERIA_PUNTO"], str(int(modo == 5)))
+            self.assertEqual(entorno(modo)["FORMIR_MATERIA_LADOS"], str(int(modo == 6)))
+        with TemporaryDirectory(dir=Path(__file__).parent) as d:
+            nombres = {Path(r).stem for r, _ in escenas(Path(d))}
+            self.assertTrue({"concreto", "tierra", "suelos_lejos", "pared", "fundido"} <= nombres)
 
     def test_diferencia(self):
         with TemporaryDirectory(dir=Path(__file__).parent) as d:

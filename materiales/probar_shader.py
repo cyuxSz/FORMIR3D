@@ -16,7 +16,7 @@ PAPEL = 11  # conserva las diferencias: ver `deriva` en materia_rapida.inc
 
 def expresiones(texto):
     texto = re.sub(r"@amplio\b(.*?)(?:@normal\b(.*?))?@finA\b", lambda m: m[2] or "", texto, flags=re.S)
-    texto = re.sub(r"//[^\n]*|@si|@fin|struct \w+ \{[^}]*\}", "", texto)
+    texto = re.sub(r"//[^\n]*|@si|@dib|@fin|struct \w+ \{[^}]*\}", "", texto)
     texto = re.sub(r"fn por_niveles.*?(?=const ORIGEN)", "", texto, flags=re.S)
     texto = re.sub(r"fn (\w+)\((.*?)\) -> \w+", lambda m:
                    "def " + m[1] + "(" + re.sub(r": \w+", "", m[2]) + ")", texto)
@@ -56,7 +56,7 @@ def shader(real):
                    sin=np.sin, cos=np.cos, atan2=np.arctan2, sqrt=np.sqrt, clamp=np.clip,
                    length=lambda v: np.sqrt(np.dot(v, v)), select=lambda a,b,c: b if c else a,
                    mix=lambda a,b,t: a + (b-a)*t,
-                   TocaGrad=registro("t grad"), EjesPlano=registro("ea eb a b"))
+                   Toca=registro("color metal aspereza alto"), TocaGrad=registro("t grad"), EjesPlano=registro("ea eb a b"))
     for nombre in ("materia.inc", "materia_rapida.inc"):
         fuente = (GPU / nombre).read_text(encoding="utf8").split("TEXTO(\n")[1].split("\n);")[0]
         exec("\n".join(expresiones(fuente)), entorno)

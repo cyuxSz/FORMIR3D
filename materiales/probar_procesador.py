@@ -26,6 +26,8 @@ def expresion(x):
     x = re.sub(r"\((i[^()]*)\)\.to_f64\(\)", r"float(\1)", x)
     x = re.sub(r"\bi / ", "i // ", x)
     x = re.sub(r"m\.clase ([!=]=) \.(\w+)", r"m.clase \1 '\2'", x)
+    x = re.sub(r"\.wrapping_(add|mul)\((\w+?)(?:u64)?\)", lambda m: (" + " if m[1] == "add" else " * ") + m[2], x)
+    x = re.sub(r"!(?!=)", "not ", x).replace("false", "False")
     return x.replace("&&", "and").replace("||", "or").replace("std.f64.", "")
 
 
@@ -82,7 +84,7 @@ def principal():
             q = rng.uniform(-3, 3, 3) * e if i % 8 else np.round(rng.uniform(-3, 3, 3)) * e
             mira, canto = (m.u, m.v, m.w)[i % 3], f((.42, .55, 0., .7)[i % 4])
             h = SimpleNamespace(u=V3(*m.u), v=V3(*m.v), w=V3(*m.w), clase=NOMBRES[cl], escala=e, semilla=i,
-                                relieve=m.relieve, desgaste=m.desgaste, azar32=bool(m.n1 & 4), derivada=True)
+                                relieve=m.relieve, desgaste=m.desgaste, azar32=bool(m.n1 & 4), derivada=True, lados=False, dibujo=False)
             assert p.deriva(h) == s.deriva(m) == (cl != PAPEL)
             if cl == PAPEL:
                 continue

@@ -12,7 +12,9 @@ Las mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defe
 | `FORMIR_ENERGIA` | `1` | `32` | Devuelve al metal áspero la luz que rebota varias veces entre sus caras. Aclara y satura el metal áspero; lo pulido no cambia. En el cepillado vale sin barniz; el raso y la tela se quedan como están. |
 | `FORMIR_PAREJA_LUZ` | `1` | `64` | En los rebotes, prueba la lámpara dos veces con azar opuesto y promedia: menos ruido, un rayo de sombra más. Solo con una lámpara de área y metal sin barniz. El programa amplio no la lleva. |
 | `FORMIR_PAREJA_MATERIAL` | `1` | `128` | Lo mismo con la dirección del reflejo, en los mismos casos. El programa amplio no la lleva. |
+| `FORMIR_PESO` | `potencia` | `512` | Pondera por las densidades al cuadrado en toda mezcla con lámparas, incluso en metal y rebotes. |
 | `FORMIR_REFERENCIA` | `1` | — | Cambia la semilla de la secuencia para generar una referencia independiente de 2048 muestras. |
+| `FORMIR_ORILLAS` | `1` | — | Con reparto por zonas, el procesador decide para ambos trazados. Si el brillo del color en 3×3 abarca más de 0.05, suma al punto la cota de varianza `(c-a)(b-c)(luz/c)²` dividida entre sus muestras. Se usan el mínimo, la media del punto y el máximo con el mismo 0.02 de protección. El piso descarta degradados de hasta 0.025 por píxel en un eje, donde suponer solo dos colores exageraría la variación. |
 | `FORMIR_ZONAS` | `1` | — | Imprime las 16 medias lineales (`zona x y valor`, rejilla 4×4) antes de limpiar, revelar o añadir grano, sin alterar el PNG. |
 | `FORMIR_CRUDO` | `1` | — | Guarda junto a cada cuadro su luz lineal sin limpiar ni revelar (`cuadro-0000.luz`: ancho y alto en `u32`, luego RGB en `f32`). |
 

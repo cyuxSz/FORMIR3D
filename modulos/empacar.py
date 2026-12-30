@@ -1,5 +1,6 @@
 """Arma el paquete de un módulo y lo anota en lista.json.
-Uso: python empacar.py modulo.json sistema carpeta_de_paquetes archivo=nombre_adentro [...]"""
+Uso: python empacar.py modulo.json sistema carpeta_de_paquetes archivo=nombre_adentro [...]
+Con FORMIR_DESCARGA=https://... la lista también dice de dónde se descarga."""
 import hashlib, json, os, sys, zipfile
 
 ficha, sistema, destino, *archivos = sys.argv[1:]
@@ -19,6 +20,8 @@ with zipfile.ZipFile(ruta, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
 with open(ruta, "rb") as f:
     todo = f.read()
 paquete = {"sistema": sistema, "archivo": nombre, "bytes": len(todo), "sha256": hashlib.sha256(todo).hexdigest()}
+if os.environ.get("FORMIR_DESCARGA"):
+    paquete["url"] = os.environ["FORMIR_DESCARGA"].rstrip("/") + "/" + nombre
 
 lista = os.path.join(destino, "lista.json")
 datos = {"lista": 1, "modulos": []}
