@@ -185,7 +185,7 @@ static bool g_poner(Caja *c, uint64_t desde, const void *datos, uint64_t bytes) 
     if (mal(ID3D12Resource_Map(G.sube, 0, &nada, &p), "no se pudo subir")) return false;
     memcpy(p, datos, bytes);
     ID3D12Resource_Unmap(G.sube, 0, &todo);
-    return transferir(c->r, desde, G.sube, bytes, true);
+    return transferir(c->r, desde, G.sube, 0, bytes, true);
 }
 static bool g_borrar(Caja *c) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC u = {.Format = DXGI_FORMAT_R32_TYPELESS, .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.NumElements = (UINT)(c->bytes / 4), .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
@@ -206,23 +206,28 @@ static void g_limitar_lectura(uint64_t tope) {
     if (G.baja_bytes > alinear_copia(tope)) { SUELTA(G.baja); G.baja_bytes = 0; }
 }
 static bool g_bajada(uint64_t bytes) {
-    bytes = alinear_copia(bytes);
+    bytes = alinear_copia(bytes < TROZO_BAJADA ? bytes : TROZO_BAJADA);
     if (bytes > G.baja_bytes) { SUELTA(G.baja); G.baja = bloque(bytes, D3D12_HEAP_TYPE_READBACK); G.baja_bytes = G.baja ? bytes : 0; if (!G.baja) return false; }
     return true;
 }
-static bool g_leer(Caja *c, void *out, uint64_t bytes) {
-    if (!c || !c->r || !out || !bytes || bytes > c->bytes || bytes % 4u) {
+// Baja por trozos: así la memoria del controlador no crece con la imagen.
+static bool g_leer_desde(Caja *c, uint64_t desde, void *out, uint64_t bytes) {
+    if (!c || !c->r || !out || !bytes || bytes % 4u || desde % 4u || desde > c->bytes || bytes > c->bytes - desde) {
         snprintf(motivo, sizeof motivo, "lectura fuera del búfer");
         return false;
     }
     if (FAILED(G.cierre) || !g_bajada(bytes)) return false;
-    if (!transferir(G.baja, 0, c->r, alinear_copia(bytes), false)) return false;
-    void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)bytes}, nada = {0, 0};
-    if (mal(ID3D12Resource_Map(G.baja, 0, &todo, &p), "no se pudo bajar")) return false;
-    memcpy(out, p, bytes);
-    ID3D12Resource_Unmap(G.baja, 0, &nada);
+    for (uint64_t va = 0, n; va < bytes; va += n) {
+        n = bytes - va < TROZO_BAJADA ? bytes - va : TROZO_BAJADA;
+        if (!transferir(G.baja, 0, c->r, desde + va, alinear_copia(n), false)) return false;
+        void *p = NULL; D3D12_RANGE todo = {0, (SIZE_T)n}, nada = {0, 0};
+        if (mal(ID3D12Resource_Map(G.baja, 0, &todo, &p), "no se pudo bajar")) return false;
+        memcpy((uint8_t *)out + va, p, n);
+        ID3D12Resource_Unmap(G.baja, 0, &nada);
+    }
     return true;
 }
+static bool g_leer(Caja *c, void *out, uint64_t bytes) { return g_leer_desde(c, 0, out, bytes); }
 static void g_soltar_paso(Paso *p) { SUELTA(p->paso); }
 static bool g_azul(const void *datos, uint64_t bytes) {
     g_soltar(&G.azul);

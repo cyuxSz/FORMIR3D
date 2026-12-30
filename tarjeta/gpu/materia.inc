@@ -168,6 +168,368 @@ fn crateres(p: vec3f, s: u32, a32: bool) -> f32 {
   }
   return suma;
 }
+
+@dib
+// Una clave por pieza. Los cuatro bytes eligen el centro, la inclinación y el tono.
+fn clave_tabla(x: f32, y: f32, z: f32, s: u32) -> u32 {
+  return pcg32(casilla(entera(x)) ^ pcg32(casilla(entera(y)) ^ pcg32(casilla(entera(z)) ^ pcg32(s))));
+}
+fn parte_tabla(h: u32, i: u32) -> f32 {
+  return f32((h >> i) & 255u) / 255.0;
+}
+fn cabe_tabla(ciclos: f32) -> f32 {
+  return 1.0 - escalar(0.5, 1.1, ciclos);
+}
+fn fibra_tabla(p: vec3f, s: u32, peso: f32) -> f32 {
+  if (peso <= 0.0) { return 0.0; }
+  return ruido32(p, s) * peso;
+}
+fn perdida_tabla(peso: f32, pendiente: f32) -> f32 {
+  return 0.4415 * pendiente * pendiente * (1.0 - peso * peso);
+}
+fn tabla_nueva(m: Hecha, base: Toca, u: f32, v: f32, w: f32, axial: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
+  var t = base;
+  let s = m.semilla;
+  let e = m.escala;
+  let nudos = (m.n1 >> 7u) & 511u;
+  let largo = f32(m.n1 >> 16u) / 64.0;
+  let testa = escalar(0.65, 0.95, abs(axial));
+  let fila = entera(v / e);
+  var indice = 0.0;
+  var ul = u;
+  var junta = 1.0 - escalar(0.25, 1.1 + ancho * 0.5, orilla(v, e));
+  if (largo > 0.0) {
+    let tramo = e * largo;
+    let uu = u + dado32(fila, 5.0, 1.0, s) * tramo;
+    indice = entera(uu / tramo);
+    ul = uu - (indice + 0.5) * tramo;
+    junta = max(junta, (1.0 - testa) * (1.0 - escalar(0.25, 1.0 + ancho * 0.5, orilla(uu, tramo))));
+  }
+  junta *= 1.0 - 0.8 * testa;
+  let h = clave_tabla(fila, indice, 7.0, s + 2u);
+  let b = pcg32(h);
+  let tono = parte_tabla(h, 0u);
+  let giro = parte_tabla(h, 16u) - 0.5;
+  let vc = v - (fila + 0.5) * e;
+  let dv = vc - (parte_tabla(h, 8u) - 0.5) * 1.5 * e - giro * 0.10 * ul;
+  let dw = w + (0.35 + 1.5 * parte_tabla(h, 24u)) * e - (parte_tabla(b, 16u) - 0.5) * 0.16 * ul;
+  let tu = nubes_mat(vec3f(u * 0.007 + tono * 61.0, v * 0.03, w * 0.03), 2u, s + 1u, true);
+  var radio = sqrt(dv * dv + dw * dw + 4.0) + tu * e * 0.14;
+  var vv = v + u * giro * 0.03;
+  var nudo = 0.0;
+  var borde = 0.0;
+  if (nudos > 0u && testa < 1.0) {
+    let paso = 3.4 * e;
+    let pos = u + parte_tabla(b, 24u) * paso;
+    let celda_n = entera(pos / paso);
+    let k = clave_tabla(celda_n, fila, 9.0, s + 3u);
+    if ((k & 255u) < nudos) {
+      let r = e * (0.045 + 0.075 * parte_tabla(k, 24u));
+      let du = (pos - (celda_n + 0.5 + (parte_tabla(k, 8u) - 0.5) * 0.35) * paso) / 1.45;
+      let dn = vc - (parte_tabla(k, 16u) - 0.5) * 0.5 * e;
+      let d = sqrt(du * du + dn * dn) / r;
+      let empuje = max(0.0, 1.0 - d * d / 17.64);
+      let curva = empuje * empuje * r * (1.0 - testa);
+      radio += curva * 2.6;
+      vv += curva * 1.6 * clamp(dn / r, -1.0, 1.0);
+      nudo = (1.0 - escalar(0.75, 1.02, d)) * (1.0 - testa);
+      borde = (1.0 - escalar(0.0, 0.22, abs(d - 1.0))) * (1.0 - testa);
+    }
+  }
+  let periodo = 2.0 + 3.6 * parte_tabla(b, 0u);
+  let va = cabe_tabla(ancho / periodo);
+  var veta = 0.33;
+  if (va > 0.0) {
+    let fase = radio / periodo;
+    let aro = floor(fase);
+    let x = fase - aro;
+    let tinte = 0.45 + 0.75 * dado32(aro, fila, indice, s + 4u);
+    veta = mix(0.33, escalar(0.25, 0.90, x) * (1.0 - escalar(0.93, 1.0, x)) * tinte, va);
+  }
+  let vf = cabe_tabla(ancho * 1.9);
+  let vm = cabe_tabla(ancho * 6.67);
+  let vp = cabe_tabla(ancho * 4.2);
+  let fibra = fibra_tabla(vec3f(u * 0.05 + tono * 31.0, vv * 1.9, w * 1.9), s + 5u, vf);
+  let fina = fibra_tabla(vec3f(u * 0.32, vv * 6.67 + tono * 17.0, w * 6.67), s + 7u, vm);
+  var poro = 0.0;
+  if (vp > 0.0) {
+    poro = vp * (1.0 - 0.45 * veta) * 0.55 * escalar(0.30, 0.86, ruido32(vec3f(u * 0.12, vv * 4.2 + tono * 11.0, w * 4.2), s + 6u));
+  }
+  var raya = 0.0;
+  let vr = cabe_tabla(ancho * 3.0);
+  if (vr > 0.0 && m.desgaste > 0.0 && testa < 1.0) {
+    let a = u / 32.0;
+    let c = v / 14.0;
+    let g = clave_tabla(a, c, fila, s + 17u);
+    if ((g & 255u) < 40u) {
+      let dx = a - floor(a) - 0.35 - parte_tabla(g, 8u) * 0.3;
+      let dy = c - floor(c) - 0.2 - parte_tabla(g, 16u) * 0.6;
+      let dist = abs(dy + dx * (parte_tabla(g, 24u) - 0.5)) * 14.0;
+      raya = vr * m.desgaste * (1.0 - testa) * (1.0 - escalar(0.03, 0.18, dist)) * (1.0 - escalar(0.12, 0.3, abs(dx)));
+    }
+  }
+  var grieta = 0.0;
+  let vg = cabe_tabla(ancho * 0.5);
+  if (vg > 0.0 && testa > 0.0 && dv * dv + dw * dw > 0.000001) {
+    let ang = atan2(dv, dw) * 7.0 + 3.0;
+    let sector = floor(ang);
+    let corte = dado32(sector, fila, indice, s + 6u);
+    if (corte > 0.8) {
+      let dist = abs(ang - sector - 0.5 - tu * 0.6) * radio / 7.0;
+      grieta = vg * testa * (1.0 - escalar(0.0, 0.55 + ancho * 0.4, dist)) * escalar(0.35 * e, 0.8 * e, radio * (0.6 + corte));
+    }
+  }
+  t.alto = 0.035 * fibra + 0.012 * fina - 0.045 * veta - 0.055 * poro - 0.7 * junta - 0.08 * raya + 0.10 * nudo - 0.12 * borde - 0.3 * grieta;
+  if (solo) { return t; }
+  let hilo = 0.20 * fibra + 0.26 * fina;
+  var gasto = 0.0;
+  var mancha = 0.0;
+  if (m.desgaste > 0.0) {
+    gasto = escalar(0.02, 0.34, nubes_mat(vec3f(u * 0.017, v * 0.02, w * 0.02), 3u, s + 9u, true) + hilo * 0.48) * m.desgaste;
+    mancha = escalar(0.12, 0.4, nubes_mat(vec3f(u * 0.023, v * 0.03, 4.0), 3u, s + 14u, true) - hilo * 0.6) * m.desgaste;
+  }
+  let albura = escalar(0.75 * e, 1.1 * e, radio);
+  let calidez = parte_tabla(b, 8u) - 0.5;
+  let color = base.color * vec3f(1.0 + 0.05 * calidez, 1.0 - 0.1 * calidez, 1.0 - 0.3 * calidez);
+  let oscuro = base.color * vec3f(0.42, 0.3, 0.22);
+  t.color = color * ((1.08 - 0.50 * veta) * (1.0 + hilo) * (0.78 + 0.42 * tono) * (1.0 - 0.55 * poro) * (1.0 + 0.16 * albura));
+  t.color = mix(mix(t.color, oscuro, 0.85 * nudo), oscuro * 0.45, 0.6 * borde);
+  t.color = mix(t.color, m.otro, (0.38 * gasto + 0.35 * raya) * (1.0 - testa)) * ((1.0 - 0.4 * mancha) * (1.0 - 0.85 * junta) * (1.0 - 0.36 * testa) * (1.0 - 0.6 * grieta));
+  t.color = clamp(t.color, vec3f(0.0), vec3f(1.0));
+  t.aspereza = clamp(base.aspereza + 0.16 * gasto - 0.12 * mancha + 0.16 * poro + 0.31 * hilo - 0.10 * veta + 0.2 * testa, 0.1, 1.0);
+  if (!lejano) {
+    let perdida = perdida_tabla(vf, 0.035 * 1.9) + perdida_tabla(vm, 0.012 * 6.67) + perdida_tabla(vp, 0.03 * 4.2) + perdida_tabla(va, 0.045 / periodo);
+    let alfa = t.aspereza * t.aspereza;
+    t.aspereza = sqrt(sqrt(min(1.0, alfa * alfa + 2.0 * min(0.0225, perdida * m.relieve * m.relieve))));
+  }
+  return t;
+}
+
+fn termina_materia(m: Hecha, valor: Toca, q: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
+  var t = valor;
+  if (m.polvo > 0.0 && sube > 0.0 && !solo) {
+    let cae = clamp(sube * sube * m.polvo * (0.55 + 0.45 * escalar(-0.25, 0.3, nubes_mat(q * 0.09, 4u, m.semilla + 200u, (m.n1 & 4u) != 0u)) + 0.5 * clamp(-canto, 0.0, 1.0)), 0.0, 0.9);
+    t.color = mix(t.color, vec3f(0.36, 0.33, 0.29), cae);
+    t.aspereza = mix(t.aspereza, 0.95, cae);
+    t.metal *= 1.0 - cae;
+  }
+  t.alto *= m.relieve;
+  return t;
+}
+
+// Las capas de `nubes32` que caben en el punto. Las demás ni se calculan.
+fn nubes_punto(p: vec3f, capas: u32, s: u32, ancho: f32) -> f32 {
+  var suma = 0.0;
+  var peso = 0.5;
+  var ciclos = ancho;
+  var q = p;
+  for (var i = 0u; i < capas; i++) {
+    let v = cabe_tabla(ciclos);
+    if (v == 0.0) { break; }
+    suma += ruido32(q, s + i) * peso * v;
+    peso *= 0.5;
+    ciclos *= 2.0;
+    q = vec3f(q.x * 1.62 + q.y * 1.18 + 7.3, q.y * 1.62 - q.x * 1.18 + 3.1, q.z * 2.03 + 1.7);
+  }
+  return suma;
+}
+
+fn plano_ladrillo(m: Hecha, q: vec3f, n: vec3f) -> vec2f {
+  if ((m.n1 & 65536u) != 0u && max(abs(dot(n, m.u)), abs(dot(n, m.v))) >= abs(dot(n, m.w))) { return vec2f(dot(q, m.u) + dot(q, m.v), dot(q, m.w)); }
+  return plano_de(m, q, n);
+}
+
+// Cada junta se corre un poco: de ahí salen hiladas y piezas de otro tamaño. `nudos` lleva la variedad, de 0 a 256.
+fn ladrillo_nuevo(m: Hecha, base: Toca, a: f32, b: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
+  var t = base;
+  let s = m.semilla;
+  let e = m.escala;
+  let d = m.desgaste;
+  let varia = f32((m.n1 >> 7u) & 511u) / 256.0;
+  // El grano mide lo mismo en milímetros en cualquier ladrillo. Si su altura creciera con la pieza, un muro parecería alfombra.
+  let g = min(e, 24.0);
+  let alto = e * 0.32;
+  let grano = nubes_punto(vec3f(a * 0.35, b * 0.35, 0.0), 4u, s, ancho * 0.35);
+  let y = b + ruido32(vec3f(a * 0.035, b * 0.035, 7.0), s + 9u) * e * 0.014;
+  let kb = entera(y / alto + 0.5);
+  let jb = (kb + (dado32(kb, 1.0, 1.0, s + 3u) - 0.5) * 0.17 * varia) * alto;
+  let fila = select(kb - 1.0, kb, y > jb);
+  let dy = abs(y - jb);
+  let x = a + select(e * 0.5, 0.0, floor(fila * 0.5) * 2.0 == fila);
+  let ka = entera(x / e + 0.5);
+  let hv = clave_tabla(ka, fila, 2.0, s + 4u);
+  let ja = (ka + (parte_tabla(hv, 0u) - 0.5) * 0.26 * varia) * e + (parte_tabla(hv, 8u) - 0.5) * 0.3 * varia * (y - (fila + 0.5) * alto);
+  let cual = select(ka - 1.0, ka, x > ja);
+  let dx = abs(x - ja);
+  // Una clave por pieza. De ella salen el tono, el ladeo, las cuatro esquinas y la porosidad.
+  let h = clave_tabla(cual, fila, 3.0, s + 2u);
+  let h2 = pcg32(h);
+  let h3 = pcg32(h2);
+  let r = 0.5 + (parte_tabla(h, 0u) - 0.5) * varia;
+  let r2 = 0.5 + (parte_tabla(h, 8u) - 0.5) * varia;
+  let i1 = (parte_tabla(h, 16u) - 0.5) * varia;
+  let i2 = (parte_tabla(h, 24u) - 0.5) * varia;
+  let sale = (parte_tabla(h3, 8u) - 0.5) * varia;
+  let esquina = select(0u, 8u, x > (cual + 0.5) * e) + select(0u, 16u, y > (fila + 0.5) * alto);
+  let gasta = parte_tabla(h2, esquina);
+  let vuelta = e * min(0.12, 0.025 + 0.13 * gasta * gasta * (0.45 + d));
+  var cerca = min(dx, dy);
+  if (dx < vuelta && dy < vuelta) { cerca = vuelta - sqrt((vuelta - dx) * (vuelta - dx) + (vuelta - dy) * (vuelta - dy)); }
+  let bulto = ruido32(vec3f(a * 5.5 / e, b * 5.5 / e, 0.0), s + 10u);
+  let borde = cerca - escalar(0.18, 0.7, bulto) * (0.15 + 1.3 * d * parte_tabla(h3, 16u)) * e * 0.055 + grano * g * 0.016;
+  let medio = max(e * 0.018, ancho * 0.9) * 0.5;
+  let junta = 1.0 - escalar(e * 0.027 - medio, e * 0.027 + medio, borde);
+  let lomo = escalar(e * 0.03, e * 0.10, borde);
+  // Un solo ruido fino: arena en el mortero, poros en la pieza. Vale 0 donde cambia de uno a otro.
+  let arena = junta > 0.5;
+  let ritmo = select(0.75, 1.5, arena);
+  let vf = cabe_tabla(ancho * ritmo);
+  let fino = abs(2.0 * junta - 1.0) * fibra_tabla(select(vec3f(a * 0.525, b * 0.75, 0.0), vec3f(a * 1.5, b * 1.5, 5.0), arena), s + 11u, vf);
+  let poro = escalar(0.35, 0.8, fino) * (0.2 + 0.8 * parte_tabla(h3, 0u));
+  let ladeo = i1 * (x / e - cual - 0.5) + i2 * (y / alto - fila - 0.5);
+  // El mortero queda a ras en unas partes y hundido en otras.
+  let fondo = e * (0.0 - 0.045 - 0.04 * escalar(-0.25, 0.35, grano * g / e + 0.25 * bulto) - 0.005 * escalar(0.0, 0.03 * e, e * 0.027 - borde));
+  let cuerpo = e * (0.05 * sale + 0.05 * ladeo - 0.03 * (1.0 - lomo) * (1.0 - lomo)) + g * (0.022 * grano - 0.014 * poro - 0.004 * fino) + (e - g) * 0.004 * bulto;
+  t.alto = mix(cuerpo, fondo + g * (0.007 * fino + 0.012 * grano), junta);
+  if (solo) { return t; }
+  let quemado = escalar(0.84, 0.93, r);
+  let lado = select(0.0, escalar(-0.5, 0.6, (x / e - cual - 0.5) * select(-1.0, 1.0, i1 > 0.0) + 0.5 * grano), sale > 0.05);
+  let valor = (0.60 + 0.62 * r) * (1.0 - 0.62 * quemado) * (1.0 - 0.30 * lado) * (1.0 + 0.42 * grano) * (1.0 - 0.4 * poro) * (1.0 + 0.07 * fino) * (1.0 + 0.22 * (1.0 - lomo) * (1.0 - quemado));
+  var barro = base.color * vec3f(1.0 + 0.22 * (r2 - 0.5), 1.0 + 0.34 * max(r2 - 0.5, 0.0), 1.0 - 0.25 * (r2 - 0.5)) * valor;
+  if (d > 0.0) {
+    let sal = escalar(0.02, 0.42, nubes_punto(vec3f(a * 2.2 / e, b * 2.2 / e, 0.0), 3u, s + 15u, ancho * 2.2 / e) + 0.30 * (1.0 - escalar(0.0, e * 0.16, cerca))) * d * 0.22;
+    barro = mix(barro, m.otro * 1.05, sal);
+  }
+  let mortero = m.otro * ((0.93 + 0.32 * grano + 0.16 * fino) * (1.0 - 0.12 * escalar(-0.004 * e, 0.026 * e, borde)));
+  t.color = mix(barro, mortero, junta);
+  if (d > 0.0) { t.color *= (1.0 - 0.35 * d * escalar(0.0, 0.45, nubes_punto(vec3f(a * 5.0 / e, b * 0.7 / e, 1.0), 3u, s + 13u, ancho * 5.0 / e))); }
+  t.color = clamp(t.color, vec3f(0.0), vec3f(1.0));
+  t.aspereza = clamp(base.aspereza + 0.08 * grano + 0.05 * junta, 0.3, 1.0);
+  if (!lejano) {
+    let perdida = perdida_tabla(vf, g * mix(0.004, 0.007, junta) * ritmo);
+    let alfa = t.aspereza * t.aspereza;
+    t.aspereza = sqrt(sqrt(min(1.0, alfa * alfa + 2.0 * min(0.0225, perdida * m.relieve * m.relieve))));
+  }
+  return t;
+}
+
+fn dibujo_en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
+  var t = base;
+  if (m.clase == 5u) { let ab = plano_ladrillo(m, q, mira); t = ladrillo_nuevo(m, base, ab.x, ab.y, ancho, lejano, solo); }
+  else { t = tabla_nueva(m, base, dot(q, m.u), dot(q, m.v), dot(q, m.w), dot(mira, m.u), ancho, lejano, solo); }
+  return termina_materia(m, t, q, sube, canto, solo);
+}
+
+@si
+fn pesos_lados(m: Hecha, n: vec3f) -> vec3f {
+  let a = abs(dot(n, m.u)); let b = abs(dot(n, m.v)); let c = abs(dot(n, m.w));
+  let mayor = max(a, max(b, c)); let menor = min(a, min(b, c));
+  if (mayor == 0.0) { return vec3f(1.0 / 3.0); }
+  let corte = max(0.7 * mayor, min(menor, mayor - 0.08));
+  let x = max(0.0, a - corte); let y = max(0.0, b - corte); let z = max(0.0, c - corte);
+  let p = vec3f(x * x, y * y, z * z);
+  return p / (p.x + p.y + p.z);
+}
+
+fn inclusion(a: f32, b: f32, tam: f32, ancho: f32, densidad: f32, s: u32) -> f32 {
+  let media = 0.050 * densidad;
+  let peso = cabe_tabla(ancho / (0.19 * tam));
+  if (peso == 0.0 || densidad == 0.0) { return media; }
+  let u = a / tam; let v = b / tam;
+  let h = clave_tabla(u, v, 0.0, s);
+  if (parte_tabla(h, 0u) >= densidad) { return media * (1.0 - peso); }
+  let k = pcg32(h);
+  let r = 0.085 + 0.235 * parte_tabla(h, 8u);
+  let x = (u - floor(u) - 0.5 - (0.98 - 2.0 * r) * (parte_tabla(h, 16u) - 0.5)) / r;
+  let y = (v - floor(v) - 0.5 - (0.98 - 2.0 * r) * (parte_tabla(h, 24u) - 0.5)) / r;
+  let giro = parte_tabla(k, 0u) * 3.14159265;
+  let d = (x * cos(giro) + y * sin(giro)) * parte_tabla(k, 8u);
+  let f = 1.0 - escalar(0.04, 1.0, x * x + y * y + 1.7 * d * d);
+  return mix(media, f, peso);
+}
+
+fn granos(a: f32, b: f32, ancho: f32, densidad: f32, s: u32, tierra: bool) -> f32 {
+  let grande = select(4.6, 8.7, tierra); let fino = select(0.96, 2.85, tierra);
+  return inclusion(a, b, grande, ancho, densidad, s) + 0.55 * inclusion(0.8 * a + 0.6 * b, 0.8 * b - 0.6 * a, fino, ancho, densidad, s + 1u);
+}
+
+fn suelo(m: Hecha, q: vec3f, n: vec3f, canto: f32, ancho: f32, lejano: bool) -> Toca {
+  let k = m.escala / 50.0;
+  let p = q / k; let huella = ancho / k;
+  let s = m.semilla; let tierra = m.clase == 19u; let densidad = m.otro.y;
+  let ab = plano_de(m, p, n);
+  var piedras = 0.0;
+  if ((m.n1 & 32u) != 0u) {
+    let pesos = pesos_lados(m, n);
+    let u = dot(p, m.u); let v = dot(p, m.v); let w = dot(p, m.w);
+    for (var i = 0u; i < 3u; i++) {
+      let x = select(u, v, i == 0u); let y = select(w, v, i == 2u);
+      if (pesos[i] > 0.0) { piedras += pesos[i] * granos(x, y, huella, densidad, s + 6u, tierra); }
+    }
+  } else { piedras = granos(ab.x, ab.y, huella, densidad, s + 6u, tierra); }
+  let vf = cabe_tabla(huella * 6.25); let vg = cabe_tabla(huella * 1.65); let vt = cabe_tabla(huella * 0.19);
+  let fino = fibra_tabla(p * 6.25, s + 1u, vf);
+  let grano = fibra_tabla(p * 1.65, s + 2u, vg);
+  let masa = fibra_tabla(p * 0.19, s + 3u, vt);
+  let mancha = fibra_tabla(p * 0.016, s + 4u, cabe_tabla(huella * 0.016));
+  let veta = fibra_tabla(p * 0.053, s + 5u, cabe_tabla(huella * 0.053));
+  let agua = m.otro.x * escalar(-0.52, 0.42, mancha + 0.43 * veta + 0.14 * masa);
+  var t = Toca(vec3f(0.0), 0.0, 0.0, 0.0);
+  var perdida = perdida_tabla(vf, 0.012 * 6.25) + perdida_tabla(vg, 0.05 * 1.65);
+  if (tierra) {
+    let terron = escalar(-0.22, 0.61, masa + 0.23 * grano) * (1.0 - 0.55 * m.desgaste);
+    let barro = mix(vec3f(0.092, 0.039, 0.017), vec3f(0.265, 0.138, 0.063), terron);
+    let roca = vec3f(0.33, 0.285, 0.225) * (0.87 + 0.3 * veta + 0.14 * fino);
+    t.color = mix(barro * (1.0 + 0.41 * fino + 0.29 * grano + 0.2 * veta), roca, min(1.0, piedras)) * (1.0 - 0.58 * agua);
+    t.aspereza = 0.91 - 0.39 * agua - 0.17 * piedras + 0.046 * fino;
+    t.alto = 0.012 * fino + 0.05 * grano + 0.73 * terron + 0.21 * veta + 0.82 * piedras;
+    perdida += perdida_tabla(vt, 0.73 * 0.19);
+  } else {
+    var junta = 0.0;
+    if (m.otro.z > 0.0) {
+      let borde = min(orilla(ab.x + 19.0, 610.0), orilla(ab.y + 8.0, 305.0));
+      junta = m.otro.z * (1.0 - escalar(0.35, 1.65 + huella, borde)) / (1.0 + huella * 0.5);
+    }
+    let roto = clamp(canto, 0.0, 1.0) * (0.32 + 0.68 * m.desgaste) * escalar(0.03, 0.65, masa + 0.46 * grano);
+    let tono = 1.0 + 0.18 * fino + 0.14 * grano + 0.11 * masa + 0.12 * veta;
+    t.color = vec3f(0.38, 0.362, 0.33) * (tono * (1.0 - 0.49 * agua) * (1.0 - 0.56 * piedras) * (1.0 - 0.25 * junta - 0.32 * roto));
+    t.aspereza = 0.78 + 0.063 * fino + 0.1 * piedras - 0.22 * agua;
+    t.alto = 0.012 * fino + 0.05 * grano + 0.08 * masa - 0.28 * piedras - 0.42 * junta - 0.65 * roto;
+    perdida += perdida_tabla(vt, 0.08 * 0.19);
+  }
+  t.alto *= k;
+  t.aspereza = clamp(t.aspereza, 0.08, 1.0);
+  if (!lejano) {
+    let alfa = t.aspereza * t.aspereza;
+    t.aspereza = sqrt(sqrt(min(1.0, alfa * alfa + 2.0 * min(0.0225, perdida * m.relieve * m.relieve))));
+  }
+  return t;
+}
+
+fn pared_lados(m: Hecha, base: Toca, q: vec3f, mira: vec3f, solo: bool) -> Toca {
+  let s = m.semilla; let e = m.escala; let a32 = (m.n1 & 4u) != 0u;
+  let u = dot(q, m.u); let v = dot(q, m.v); let w = dot(q, m.w);
+  let pesos = pesos_lados(m, mira); let p = pesos / length(pesos);
+  var grano = 0.0; var onda = 0.0; var gasto = 0.0; var rastro = 0.0;
+  for (var i = 0u; i < 3u; i++) {
+    let peso = p[i];
+    if (peso == 0.0) { continue; }
+    let a = select(u, v, i == 0u); let b = select(w, v, i == 2u);
+    let pn = vec3f(a, b, 0.0);
+    grano += peso * nubes_mat(pn * 0.35, 4u, s, a32);
+    onda += peso * nubes_mat(pn * (1.6 / e), 4u, s + 5u, a32);
+    if (m.desgaste > 0.0) {
+      gasto += peso * nubes_mat(pn * (2.7 / e), 5u, s + 12u, a32);
+      if (!solo) { rastro += peso * nubes_mat(vec3f(a * 5.0 / e, b * 0.7 / e, 1.0), 4u, s + 13u, a32); }
+    }
+  }
+  let falta = escalar(0.16, 0.2, gasto - 0.24 * (1.0 - m.desgaste)) * escalar(0.0, 0.05, m.desgaste);
+  var t = base;
+  t.color = mix(t.color * (1.0 + 0.1 * grano + 0.16 * onda), m.otro, falta) * (1.0 - 0.35 * escalar(0.0, 0.45, rastro) * m.desgaste);
+  t.alto = 0.45 * grano + 0.8 * onda - 0.9 * falta;
+  t.aspereza = clamp(t.aspereza + 0.08 * grano, 0.3, 1.0);
+  return t;
+}
 @fin
 
 // Con `solo` basta la altura. Roca y paneles van solo en el programa completo. Los planetas se resuelven en planeta.inc.
@@ -215,7 +577,9 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
         t.aspereza = clamp(t.aspereza + 0.05 * raya + 0.16 * huella + 0.12 * rayon - 0.1 * filo, 0.06, 1.0);
       }
     }
-    case 4u, 5u: {
+    case 4u, 5u: {@si
+      if (m.clase == 4u && (m.n1 & 32u) != 0u) { t = pared_lados(m, base, q, mira, solo); } else {
+@fin
       let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
       let pn = vec3f(a, b, 0.0);
       let grano = nubes_mat(pn * 0.35, 4u, s, a32);
@@ -249,7 +613,9 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
         t.alto = 0.45 * grano + 0.8 * onda - 0.9 * falta;
       }
       if (!solo) { t.color *= 1.0 - 0.35 * escalar(0.0, 0.45, nubes_mat(vec3f(a * 5.0 / e, b * 0.7 / e, 1.0), 4u, s + 13u, a32)) * m.desgaste; }
-      t.aspereza = clamp(t.aspereza + 0.08 * grano, 0.3, 1.0);
+      t.aspereza = clamp(t.aspereza + 0.08 * grano, 0.3, 1.0);@si
+      }
+@fin
     }
     case 9u: {
       let doblez = nubes_mat(q * (5.0 / e), 4u, s, a32);

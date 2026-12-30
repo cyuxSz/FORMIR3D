@@ -122,7 +122,7 @@ fn crateres_grad(p: vec3f, s: u32, a32: bool) -> vec4f {
 @fin
 
 // Si este material se deriva. El papel no: su relieve son los escalones entre hojas, y en un escalón la derivada es 0.
-fn deriva(m: Hecha) -> bool { return (m.n1 & 2u) != 0u && m.clase != 11u && m.clase != 14u; }
+fn deriva(m: Hecha) -> bool { return (m.n1 & 2u) != 0u && !(m.clase == 4u && (m.n1 & 32u) != 0u) && !((m.clase == 1u || m.clase == 5u) && (m.n1 & 16u) != 0u) && m.clase != 11u && m.clase != 14u && m.clase != 18u && m.clase != 19u; }
 // Una sola evaluación del material con la derivada exacta de `t.alto` respecto a `q`.
 fn en_grad(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> TocaGrad {
   var t = base; var grad = vec3f(0.0);

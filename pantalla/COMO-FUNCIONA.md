@@ -70,13 +70,19 @@ Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en
   con su color de siempre, y un punto hace lo mismo a 100 mm: al doble de distancia llega la cuarta parte.
 - `claves` cambia la fuerza con el tiempo: `"claves": [{ "segundo": 0, "fuerza": 0 }, { "segundo": 2, "fuerza": 1 }]`.
 - Todas dan sombra, entre piezas y en el suelo, con el borde nítido. Una parte de la luz rebota, así que la sombra no queda negra. Lo
-  transparente da sombra como si fuera opaco, y una pieza con luz propia brilla pero no alumbra a las demás.
+  transparente da sombra como si fuera opaco, salvo en una toma con imagen final, y una pieza con luz propia brilla pero no alumbra a las demás.
 - `tamano` es lo que mide la lámpara: radio en milímetros para un punto, grados para un sol. `cono` son los grados que abre un punto
   que solo alumbra hacia `direccion`. El tamaño solo suaviza sombras en una toma con imagen final.
 
-**Cámara con peso.** `"viva": {"peso": 0.5, "vibracion": 0.1, "pieza": "Nave"}` en la toma. Las claves dicen a dónde quiere ir la cámara; con peso llega
-tarde y se asienta, como si alguien la cargara. `vibracion` son milímetros de pulso y `pieza` la monta en algo que se mueve. Cada segundo se
-puede pedir solo y siempre da lo mismo. `--sin peso` y `--sin vibracion` la apagan.
+**Cámara con peso, soportes, lente y pisadas.** `"viva": {"peso": 0.5, "vibracion": 0.1, "pieza": "Nave", "soporte": "mano", "fuerza": 1, "escala": 1, "lente": 35, "lleva": "Cuerpo", "pisada": 0.5}`
+en la toma. Todos los campos son opcionales; sin ellos, el archivo y las cámaras no cambian.
+
+- Las claves dicen a dónde quiere ir la cámara; con `peso` llega tarde y se asienta, `vibracion` son milímetros de pulso y `pieza` la monta en algo que se mueve.
+- `soporte` elige cómo se mueve: `mano` respira y deriva despacio (0.2 a 1.5 Hz) con más giro que desplazamiento; `riel` arranca y frena suave sin temblor vertical ni giro de lado; `grua` pesa más y se asienta con un balanceo que se apaga solo; `nave` va montada en `pieza` y solo vibra con ella.
+- `fuerza` (0 a 1) gradúa el soporte. `escala` (0.01 a 10) ajusta el tamaño del mundo y solo multiplica los desplazamientos, nunca los grados.
+- `lente` va en milímetros sobre un sensor de 36 mm de ancho (0 usa la `abertura` de las claves, que siempre se conserva).
+- `lleva` liga la cámara a un cuerpo de `andares` y `pisada` (0 a 1) agrega un golpe corto hacia abajo y un cabeceo en cada apoyo real (o por distancia recorrida en el piso a pie con `mano`; parada no hay pasos).
+- Cada segundo se puede pedir solo o en cualquier orden y siempre da lo mismo. `--sin peso`, `--sin vibracion`, `--sin soporte`, `--sin pisadas` y `--sin lente` los apagan al filmar.
 
 **Caminar.** `andares` hace que un cuerpo camine con sus patas. La persona solo mueve el cuerpo; de ahí salen los apoyos, las rodillas y las
 antenas, que llegan tarde. Cada pie queda fijo en su huella mientras sostiene el cuerpo.
@@ -146,7 +152,13 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   `"dibujo nuevo"` vuelve al de fábrica. `FORMIR_MATERIA_AZAR32=0` pide el de antes sin tocar el proyecto. Los planetas y los materiales
   con historia no cambian. Lo ya filmado de un corto se vuelve a filmar una vez.
 - `FORMIR_MATERIA_DERIVADA=1` saca el relieve con una cuenta en vez de tres. Viene apagado: no ganó tiempo.
-- El vidrio no dobla la luz: lo transparente se ve opaco. Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
+- Una pieza con `transparencia` es un vidrio delgado: se ve a través teñida de su color, refleja más de lado que de frente y su sombra deja
+  pasar luz. Con 1 es vidrio limpio; con menos, el resto queda como una capa opaca. No dobla la luz, así que sirve para ventanas y tapas, no
+  para una lupa. En ella no cuentan `metal`, los materiales ni los brillos. Cada placa va como una pieza cerrada y delgada. Sale igual con `--tarjeta`.
+  `reflejo` (de 0 a 6, normal 1) sube o quita lo que refleja, `capa` tiñe el reflejo de azul de frente y ámbar de lado, y `suciedad` pone
+  polvo, motas y marcas de limpieza que se notan donde pega la luz. Una ventana doble son dos placas separadas. Contra un cielo negro no hay
+  casi nada que reflejar: ahí el vidrio se nota por su suciedad y su canto.
+- Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
 
 **Partículas.** `particulas`, en la imagen de la toma, lleva hasta 16 grupos. `tipo` da los valores de partida: `chispas`, `brasas`, `polvo`,
 `viruta`, `nieve` o `lluvia`; lo que escribas en `datos` manda.
@@ -182,6 +194,27 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - Con eso encendido, `FORMIR_HUMO_RAZON=1` hace que sus sombras dejen pasar una parte de la luz en vez de todo o nada: quita algo de grano, tarda
   un poco más y no cambia la imagen media. Va apagado de fábrica.
 
+**Aspectos del humo.** Pon `"aspecto": "velo"` en un volumen para una niebla clara, `"tormenta"` para jirones oscuros o `"neon"` para que
+brille la parte densa. Las tres opciones conservan el dibujo y su movimiento. Con `--sin aspectos` se vuelve a los valores del volumen.
+
+Puedes guardar tus propios `aspectos` junto a `volumenes` en la imagen de la toma. Los nombres deben ser únicos en esa lista.
+Si usas un nombre de fábrica, gana el tuyo.
+
+```json
+"aspectos": [{ "nombre": "Ascua", "densidad": 1.5, "corte": 0.3, "suave": 0.4,
+  "color": "#c5b9ae", "color_denso": "#473534", "mezcla": 2, "dispersion": 0.7, "hacia": 0.2,
+  "brillo": 2, "color_brillo": "#c53010", "brillo_denso": "#ffbf50", "brilla_desde": 0.7, "brilla_hasta": 1 }],
+"volumenes": [{ "nombre": "Hilo", "tamano": [26, 22, 120], "densidad": 0.05, "aspecto": "Ascua" }]
+```
+
+- La `densidad` del aspecto (de 0 a 1000) multiplica la del volumen. En el ejemplo el tope es 0.075 por mm. Los colores, `dispersion`,
+  `hacia` y `brillo` se toman del aspecto.
+- El campo, `corte` y `suave` van de 0 a 1. Hasta `corte` el humo es invisible. La densidad sube gradualmente al tope en `corte + suave`.
+  Con `suave` en 0 sube de golpe.
+- En cada choque, el campo elevado a `mezcla` (de 0.01 a 100) decide cuánto se acerca el `color` a `color_denso`.
+- El brillo pasa de `color_brillo` a `brillo_denso` entre `brilla_desde` y `brilla_hasta`, dos valores crecientes del campo.
+  Fuera de ese intervalo se apaga.
+
 **Viento.** `"viento": { "va": [900, 0, 0], "rafagas": 0.4, "semilla": 2 }`, en la imagen de la toma, empuja con las mismas ráfagas las partículas
 y el dibujo del humo. `va` son mm/s y la ráfaga llega después a lo que está más lejos. `--sin viento` lo apaga.
 
@@ -211,8 +244,11 @@ detalle que cabe en la imagen: ni parpadea de lejos ni se queda corto de cerca. 
   `relleno`, `sombras`, `niebla` y `estrellas`.
 
 **Movimiento poco natural.** `--revisar` avisa, y nunca detiene nada, de lo que arranca o frena de golpe (`salta`), una luz que tiembla (`parpadea`),
-polvo que cambia de lugar al inclinar la pieza (`desliza`), una cámara que se mueve sin peso (`peso`) y pies que patinan (`andar`).
-`--toma abrir --proposito salta,peso` calla esas reglas en esa toma. Lo que solo se ve en la imagen lo busca `formir revisar carpeta`.
+polvo que cambia de lugar al inclinar la pieza (`desliza`), una cámara que se mueve sin peso (`peso`), pies que patinan (`andar`), una cámara
+que entra en una pieza o pasa a menos de 20 mm × `escala` (`atraviesa`), temblor rápido arriba de 3 Hz que mueve más de 1 % del ancho de la
+imagen (`tiembla`) y cambios imposibles de lugar, giro o lente entre muestras de 1/120 s (`camara_salta`, sin avisar en cortes con `quieta`).
+`--toma abrir --proposito salta,peso,atraviesa,tiembla,camara_salta` calla esas reglas en esa toma. Lo que solo se ve en la imagen lo busca
+`formir revisar carpeta`.
 
 **Piezas encimadas o en el aire.** `--revisar` compara solas todas las piezas en 13 momentos de la toma: primero sus cajas y luego sus caras.
 Dice cuáles se enciman, cuántos milímetros, en qué segundo y cuánto moverlas; y cuáles no tocan nada que llegue a lo más bajo de la escena.
@@ -271,6 +307,31 @@ El agujero negro dobla cada mirada con la gravedad de uno sin giro: el arco, el 
 ```
 
 El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
+
+**Ladrillo con piezas distintas.** Con `FORMIR_MATERIA_DIBUJO=1`, apagado de fábrica, cada ladrillo tiene su tamaño, tono, ladeo y esquinas,
+y el mortero queda a ras en unas partes y hundido en otras. `variedad` va de 0, todos iguales, a 1. Con `esquinas` las hiladas dan vuelta en un muro recto; en una pieza redonda se deja apagado. Para verlo solo usa `--vara Muro`.
+
+**Pintura que salta en los filos planos.** Con el mismo interruptor, `pintura_descascarada` reconoce las caras angostas entre dos aristas vivas:
+si las aristas salen, es un filo y se pela antes; si entran, es un rincón y junta polvo. Cuenta entero hasta 0.04 de `escala` de ancho y nada desde el doble.
+`etapas.usar` dice cuánto. Una arista viva sin bisel no se pela.
+
+**Concreto y tierra.** Ambos traen color y acabado propios. Con `escala` 50 se ven a tamaño natural. Los controles siguientes admiten de 0 a 1.
+
+| Control | Valor inicial | Efecto |
+| --- | --- | --- |
+| `humedad` | 0.35 | Oscurece las manchas y reduce su aspereza en ambos materiales. |
+| `poros` | 0.65 | Densidad de burbujas en el concreto. |
+| `cimbra` | 0 | Marca juntas de molde en el concreto. En 0 no hay juntas. |
+| `piedras` | 0.5 | Densidad de piedras en la tierra. |
+| `desgaste` | 0 | Desportilla los filos del concreto o aplana los terrones. |
+
+```json
+"materiales": { "Muro": { "tipo": "concreto", "cimbra": 0.6 }, "Suelo": { "tipo": "tierra", "humedad": 0.7 } }
+```
+
+Para medir cada superficie a 0.07 mm por punto usa `--vara Muro --lado 128 --mide 8.96` o `--vara Suelo --lado 128 --mide 8.96`.
+Con `FORMIR_MATERIA_LADOS=1` se suaviza el cambio de cara en pared, tierra y concreto sin juntas.
+Con `FORMIR_MATERIA_PUNTO=1` los materiales con historia promedian los detalles más finos que un punto. Ambos interruptores vienen apagados.
 
 **Materiales con historia.** `acero_torneado`, `aluminio_fresado`, `pintura_descascarada`, `hierro_fundido`, `madera_de_banco` y `goma` se
 calculan paso por paso: la pieza se fabrica, se pinta, se usa y envejece. La raya cruza la pintura, asoma el metal y solo ahí se oxida.

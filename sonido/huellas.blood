@@ -1,0 +1,80 @@
+/// De los pasos que mueven la cámara de una toma a huellas que suenan.
+namespace sonido
+
+/// Las que se ven en el plano, y si las da una máquina. Lo que cae fuera del corte no suena.
+priv fn huellas_en(t: escena.Toma, p: corto.Plano, cps: u64) -> (Vec<Huella>, bool) {
+    let out: Vec<Huella> = []
+    let (desde, hasta) = (corto.muestra_de(p.entra, cps), corto.muestra_de(p.sale, cps))
+    let n: u64 = 0
+    for x in t.pisadas() {
+        n += 1
+        let m = (x.segundo * HZ + 0.5).to_u64()
+        if m >= desde && m < hasta { out.push(Huella { paso: n, segundo: x.segundo, punto: [x.lugar.x, x.lugar.y, x.lugar.z], fuerza: x.fuerza }) }
+    }
+    // Sin la mano, a una persona se le van los pasos; a una máquina no.
+    let sola = t.clone()
+    sola.apagar("soporte")
+    (out, sola.pisadas().len() > 0)
+}
+
+/// Las letras no caminan ni sostienen a nadie: van como una caja y así no hace falta su tipografía.
+fn toma_entera(p: proyecto.Proyecto, a: corto.Capa, aspecto: f64) -> escena.Toma fails { escena.Falla } {
+    let .Some(i) = escena.cual(escena.fichas(p)?, a.toma_id, a.toma) else { fail escena.Falla { por: "no tiene la toma «${a.toma}»" } }
+    let q = p.clone()
+    for k in 0..q.piezas.len() {
+        for j in 0..q.piezas[k].pasos.len() {
+            if q.piezas[k].pasos[j].tipo != "texto" { continue }
+            q.piezas[k].pasos[j].tipo = "caja"
+            q.piezas[k].pasos[j].texto = ""
+            q.piezas[k].pasos[j].medidas = [proyecto.Medida { nombre: "ancho", valor: 1.0 }, proyecto.Medida { nombre: "fondo", valor: 1.0 }, proyecto.Medida { nombre: "alto", valor: 1.0 }]
+        }
+    }
+    escena.de(q, aspecto)?[i].clone()
+}
+
+/// Lee la toma con sus piezas: una máquina que anda las necesita. Si no se puede leer falla, para no quitar los pasos que ya había.
+fn huellas_de(c: corto.Corto, id: u64, base: str) -> (Vec<Huella>, bool) needs { std.sys.Fs } fails { Falla } {
+    for p in c.planos {
+        if p.id != id { continue }
+        for a in p.capas {
+            if a.tipo != "toma" { continue }
+            let ruta = "$base${a.archivo}"
+            let aspecto = c.ancho.to_f64() / c.alto.to_f64()
+            let datos = try { if std.sys.Fs.stat(ruta)?.len > 16777216 { fail Falla { por: "${a.archivo} es demasiado grande" } }; std.sys.Fs.read(ruta)? } catch { Falla { por } => fail Falla { por }, _ => fail Falla { por: "no se pudo leer ${a.archivo}" } }
+            let q = try { proyecto.historia.leer(datos)? } catch { f => fail Falla { por: "no se pudo abrir ${a.archivo} (${f.texto()})" } }
+            // Armar las piezas cuesta: sin una cámara viva no hay pasos que leer.
+            if !(q.modulo("escena") ?? "").contains("\"viva\"") { return ([], false) }
+            let t = try { toma_entera(q, a, aspecto)? } catch { f => fail Falla { por: "no se entiende la toma de ${a.archivo} (${f.por})" } }
+            return huellas_en(t, p, c.cuadros_por_segundo)
+        }
+    }
+    ([], false)
+}
+
+/// Las que ya había en el plano, para no perderlas al proponer otra cosa. Sale la que ahora trae el registro.
+fn ya_puestas(c: corto.Corto, id: u64, contactos: Vec<Contacto>) -> Vec<corto.Sonido> {
+    let out: Vec<corto.Sonido> = []
+    for s in c.sonidos {
+        if s.plano != id || s.fijo() || !(s.clave.starts_with("pisada/Suela ") || s.clave.starts_with("golpe/Pata de cámara ")) { continue }
+        let t = s.desde.to_f64() / c.cuadros_por_segundo.to_f64() + s.afina().to_f64() / HZ
+        let repetida = false
+        for x in contactos { if x.tipo == "golpe" && x.parte == "pata" && std.f64.max(x.desde, t) - std.f64.min(x.desde, t) < 0.06 { repetida = true } }
+        if !repetida { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Un aviso por plano cuya cámara da pasos que no suenan. Quien los quitó a mano ya decidió.
+fn mudas(c: corto.Corto, base: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0..c.planos.len() {
+        let p = c.planos[i]
+        let suena = p.espacio == "real"
+        for s in c.sonidos { if s.plano == p.id && (s.hecho.starts_with("pisada") || s.hecho.starts_with("paso") || s.hecho.contains("parte=pata")) { suena = true } }
+        for k in c.quitados { if k.starts_with("${p.id}/pisada/Suela ") || k.starts_with("${p.id}/golpe/Pata de cámara ") { suena = true } }
+        if suena { continue }
+        let (h, _) = try { huellas_de(c, p.id, base)? } catch { _ => continue }
+        if h.len() > 0 { out.push("pisadas: la cámara de «${p.nombre}» da ${h.len()} pasos que no se oyen; proponer … --pisadas si los agrega") }
+    }
+    out
+}

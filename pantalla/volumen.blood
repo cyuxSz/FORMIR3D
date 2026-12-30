@@ -8,8 +8,9 @@ pub struct Volumen {
     /// Centro y medidas completas en mm. Giro en grados por X, Y y Z, en ese orden.
     pub centro: Vec<f64> = [0.0, 0.0, 0.0], pub tamano: Vec<f64>
     pub giro: Vec<f64> = [0.0, 0.0, 0.0]
+    pub tipo: str = "humo", pub aspecto: str = ""
     /// La densidad máxima por mm incluye absorción y dispersión.
-    pub tipo: str = "humo", pub densidad: f64 = 0.02, pub color: str = "#ffffff"
+    pub densidad: f64 = 0.02, pub color: str = "#ffffff"
     pub dispersion: f64 = 0.8, pub hacia: f64 = 0.0
     pub brillo: f64 = 0.0, pub color_brillo: str = "#ffffff"
     /// Escala en mm, capas de ruido y fracción que se desvanece en la orilla.
@@ -31,7 +32,7 @@ pub struct Medio {
     marco: Marco, mitad: motor.V3, forma: Recinto, tipo: Fluido, tope: f64
     escala: f64, detalle: u64, borde: f64, mueve: motor.V3, remolino: f64, semilla: u64
     /// Lo que el viento ya corrió el dibujo, en los ejes del volumen.
-    sopla: motor.V3
+    sopla: motor.V3, rampa: Option<RampaHumo>
 }
 
 priv fn medidas_de_volumen(v: Vec<f64>, a: f64, b: f64, donde: str) -> motor.V3 fails { Falla } {
@@ -45,7 +46,20 @@ priv fn tono_de_volumen(s: str, donde: str) -> motor.V3 fails { Falla } {
     try { rgb(color(s)?) } catch { _ => fail Falla { por: "$donde se escribe como #ffcb2e" } }
 }
 
-pub fn Volumen.hacer(v: Volumen, donde: str) -> Medio fails { Falla } {
+/// Solo lo que decide el campo. El viento es de la toma entera.
+pub fn Volumen.huella_movimiento(v: Volumen) -> u64 {
+    let h = revolver(v.semilla)
+    for b in std.bytes.of_str(v.forma) { h = revolver(h ^ b.to_u64()) }
+    for b in std.bytes.of_str(v.tipo) { h = revolver(h ^ b.to_u64()) }
+    for x in v.centro { h = revolver(h ^ x.to_bits()) }
+    for x in v.tamano { h = revolver(h ^ x.to_bits()) }
+    for x in v.giro { h = revolver(h ^ x.to_bits()) }
+    for x in v.mueve { h = revolver(h ^ x.to_bits()) }
+    for x in [v.escala, v.borde, v.remolino] { h = revolver(h ^ x.to_bits()) }
+    revolver(h ^ v.detalle)
+}
+
+pub fn Volumen.hacer(v: Volumen, donde: str, aspectos: Vec<Aspecto> = []) -> Medio fails { Falla } {
     if v.nombre.len() == 0 || v.nombre.len() > 128 || v.nombre.contains("\n") || v.nombre.contains("\r") {
         fail Falla { por: "$donde.nombre necesita de 1 a 128 bytes en una línea" }
     }
@@ -79,8 +93,22 @@ pub fn Volumen.hacer(v: Volumen, donde: str) -> Medio fails { Falla } {
     let marco = Marco { x: u, y: w.cross(u), z: w, o: centro }
     let tono = tono_de_volumen(v.color, "$donde.color")?
     let luz = tono_de_volumen(v.color_brillo, "$donde.color_brillo")?.mul(v.brillo)
+    let tope = v.densidad
+    let dispersion = v.dispersion
+    let hacia = v.hacia
+    let rampa: Option<RampaHumo> = .None
+    if v.aspecto != "" {
+        let a = buscar_aspecto(v.aspecto, aspectos, donde)?
+        let (base, emision, r) = a.hacer("$donde.aspecto")?
+        tope *= a.densidad
+        tono = base
+        luz = emision
+        dispersion = a.dispersion
+        hacia = a.hacia
+        rampa = .Some(r)
+    }
     // nubes suma el índice de capa a la semilla.
-    Medio { marco, mitad, forma, tipo, tope: v.densidad, color: tono, dispersion: v.dispersion, luz, hacia: v.hacia,
+    Medio { marco, mitad, forma, tipo, tope, color: tono, dispersion, luz, hacia, rampa,
         escala: v.escala, detalle: v.detalle, borde: v.borde, mueve, remolino: v.remolino, semilla: revolver(v.semilla) >> 1u64, sopla: parejo(0.0) }
 }
 
@@ -125,9 +153,9 @@ priv fn Medio.dibujo(m: Medio, p: motor.V3, segundo: f64) -> f64 {
 }
 
 /// El ruido viaja dentro del borde. Dos tramos se funden antes de agotar la rejilla.
-pub fn Medio.densidad(m: Medio, p: motor.V3, segundo: f64) -> f64 {
+priv fn Medio.muestra_campo(m: Medio, p: motor.V3, segundo: f64, factor: f64) -> f64 {
     let local = m.marco.vuelve(p.sub(m.marco.o))
-    let tope = m.tope * m.cubierta(m.relativo(local))
+    let tope = factor * m.cubierta(m.relativo(local))
     if tope == 0.0 || m.detalle == 0 { return tope }
     let q = local.mul(1.0 / m.escala)
     let avance = m.mueve.mul(1.0 / m.escala)
@@ -142,6 +170,16 @@ pub fn Medio.densidad(m: Medio, p: motor.V3, segundo: f64) -> f64 {
     let a = m.dibujo(en, segundo)
     if tramo > 0.95 { a += (m.dibujo(en.add(salto), segundo) - a) * escalar(0.95, 1.0, tramo) }
     tope * std.f64.clamp(a, 0.0, 1.0)
+}
+
+pub fn Medio.campo(m: Medio, p: motor.V3, segundo: f64) -> f64 {
+    m.muestra_campo(p, segundo, 1.0)
+}
+
+pub fn Medio.densidad(m: Medio, p: motor.V3, segundo: f64) -> f64 {
+    if m.rampa is .Some(r) { return m.tope * r.curva(m.campo(p, segundo)) }
+    // Sin aspecto, multiplicar el tope antes del ruido conserva el redondeo.
+    m.muestra_campo(p, segundo, m.tope)
 }
 
 /// Parte del rayo entre la cámara y el primer sólido, en mm.
@@ -226,7 +264,10 @@ priv fn Medio.integrar(m: Medio, o: motor.V3, d: motor.V3, inicio: f64, fin: f64
 pub fn Medio.pasa(m: Medio, o: motor.V3, d: motor.V3, hasta: f64, segundo: f64) -> f64 {
     let va = d.unit()
     let .Some((inicio, fin)) = m.intervalo(o, va, hasta) else { return 1.0 }
-    if m.detalle == 0 && m.borde == 0.0 { return std.f64.exp((inicio - fin) * m.tope) }
+    if m.detalle == 0 && m.borde == 0.0 {
+        let valor = if m.rampa is .Some(r) { m.tope * r.curva(1.0) } else { m.tope }
+        return std.f64.exp((inicio - fin) * valor)
+    }
     let (suma, _) = m.integrar(o, va, inicio, fin, segundo, 750.0)
     std.f64.exp(0.0 - suma)
 }

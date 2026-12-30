@@ -91,8 +91,8 @@ static void g_limitar_lectura(uint64_t tope) {
         g_baja = NULL; g_baja_bytes = 0;
     }
 }
-static bool g_leer(Caja *c, void *out, uint64_t bytes) {
-    if (!c || !c->r || !out || !bytes || bytes > c->bytes || bytes % 4u) {
+static bool leer_trozo(Caja *c, uint64_t desde, void *out, uint64_t bytes) {
+    if (!c || !c->r || !out || !bytes || bytes % 4u || desde % 4u || desde > c->bytes || bytes > c->bytes - desde) {
         snprintf(motivo, sizeof motivo, "lectura fuera del búfer");
         return false;
     }
@@ -104,7 +104,7 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
         return false;
     }
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(G->disp, NULL);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)c->r, 0, g_baja, 0, bytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)c->r, desde, g_baja, 0, bytes);
     if (!g_envia(enc)) return false;
     int listo = 0;
     WGPUBufferMapCallbackInfo cm = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
@@ -120,6 +120,16 @@ static bool g_leer(Caja *c, void *out, uint64_t bytes) {
     wgpuBufferUnmap(g_baja);
     return true;
 }
+// Baja por trozos: así la memoria del controlador no crece con la imagen.
+static bool g_leer_desde(Caja *c, uint64_t desde, void *out, uint64_t bytes) {
+    if (!bytes) return leer_trozo(c, desde, out, bytes);
+    for (uint64_t va = 0, n; va < bytes; va += n) {
+        n = bytes - va < TROZO_BAJADA ? bytes - va : TROZO_BAJADA;
+        if (!leer_trozo(c, desde + va, out ? (uint8_t *)out + va : NULL, n)) return false;
+    }
+    return true;
+}
+static bool g_leer(Caja *c, void *out, uint64_t bytes) { return g_leer_desde(c, 0, out, bytes); }
 static void g_soltar_paso(Paso *p) { if (p->paso) wgpuComputePipelineRelease(p->paso); if (p->codigo) wgpuShaderModuleRelease(p->codigo); memset(p, 0, sizeof *p); }
 static bool g_azul(const void *datos, uint64_t bytes) {
     g_soltar(&g_azul_caja);

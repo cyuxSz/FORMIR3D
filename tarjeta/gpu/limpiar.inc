@@ -15,7 +15,7 @@ typedef struct {
     float muestras, borroso, fuerza;
     uint32_t salto, directo;
     float ruido;
-    uint32_t guardar, relleno[25];
+    uint32_t guardar, orilla, relleno[24];
 } AjustesVideo;
 _Static_assert(sizeof(AjustesVideo) == AJUSTES, "uniforme de video");
 static struct {
@@ -73,6 +73,12 @@ static uint32_t error_video(const char *razon) {
     ft_luz_cerrar();
     return 0;
 }
+// Cuánto se regresa a la imagen sin limpiar. 0, como antes: según las mitades de ese punto. 1: según el ruido de su
+// vecindad. 2: nunca. 3: nunca, y con muchas muestras pesa lo medido, como en el procesador.
+static uint32_t orilla_video(void) {
+    const char *v = getenv("FORMIR_ORILLA");
+    return v && v[0] >= '0' && v[0] <= '3' && !v[1] ? (uint32_t)(v[0] - '0') : 0u;
+}
 uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza, uint32_t directo) {
     if (!w || w > 1920 || !h || h > 1080 || piezas > 16384 || !(fuerza > 0))
         return error_video("dimensiones o piezas fuera de rango");
@@ -93,7 +99,7 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
         contar_programa(inicio);
         V.listo = true;
     }
-    AjustesVideo a = {.w=w, .h=h, .directo=directo, .fuerza=fuerza, .piezas=piezas, .pose=13+12*piezas};
+    AjustesVideo a = {.w=w, .h=h, .directo=directo, .fuerza=fuerza, .piezas=piezas, .pose=13+12*piezas, .orilla=orilla_video()};
 #if !defined(_WIN32) || defined(ESPACIAL_VIDEO)
     a.guardar = directo && L.vecinos && activo("FORMIR_ESPACIAL");
 #endif

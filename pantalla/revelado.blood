@@ -13,8 +13,10 @@ const GUIA: u64 = 10
 /// quita el grano de todo. Un punto en la orilla mezcla dos superficies: al final se rehace con las de sus lados. `borroso` es cuántos puntos mide la mancha de algo muy lejano. Devuelve tres números por punto.
 fn limpiar(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64) -> Vec<f32> needs { std.tasks.Tasks } {
     let b = Laboratorio {}
-    limpiar_en(suma, ancho, alto, n, fuerza, borroso, mut b, false)
-    std.mem.take<Vec<f32>>(mut b.luz)
+    limpiar_en(suma, ancho, alto, n, fuerza, borroso, mut b)
+    let luz = std.mem.take<Vec<f32>>(mut b.luz)
+    luz.truncate(ancho * alto * 3)
+    luz
 }
 
 // La guía y las dos pasadas se sobrescriben por completo, incluso en los bordes.
@@ -28,8 +30,14 @@ priv fn espacio(mut v: Vec<f32>, cantidad: u64) -> Vec<f32> {
     std.Vec.filled<f32>(cantidad, 0.0f32)
 }
 
-fn limpiar_en(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64, mut b: Laboratorio, reusar: bool) needs { std.tasks.Tasks } {
+fn limpiar_en(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borroso: f64, mut b: Laboratorio) needs { std.tasks.Tasks } {
     let total = ancho * alto
+    if fuerza <= 0.0 {
+        // Sin limpiar no hacen falta la guía ni las pasadas.
+        b.luz = espacio(mut b.luz, total * 3)
+        cruda_en(suma, 0, alto, ancho, n, borroso, mut b.luz)
+        return
+    }
     // Luz y cuánto se puede equivocar.
     let a = espacio(mut b.luz, total * 4)
     let guia = espacio(mut b.guia, total * GUIA)
@@ -67,31 +75,24 @@ fn limpiar_en(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borros
             out[9 * ancho + x] = (std.f64.max(1.0 - mira.dot(mira), 0.0) * nitido).to_f32()
         }
     })
-    if fuerza > 0.0 {
-        for vuelta in 0..5u64 {
-            let paso = 1u64 << vuelta
-            let escribe = espacio(mut b.escribe, total * 4)
-            std.tasks.par_for_chunks_mut<f32>(mut escribe.view_of_mut(), ancho * 4, |y: u64, mut out: [f32]| -> () {
-                renglon_de(a, guia, y, ancho, alto, paso, fuerza, mut out)
-            })
-            if reusar { std.mem.swap<Vec<f32>>(mut a, mut escribe); b.escribe = move escribe }
-            else { a = move escribe }
-        }
+    for vuelta in 0..5u64 {
+        let paso = 1u64 << vuelta
+        let escribe = espacio(mut b.escribe, total * 4)
+        std.tasks.par_for_chunks_mut<f32>(mut escribe.view_of_mut(), ancho * 4, |y: u64, mut out: [f32]| -> () {
+            renglon_de(a, guia, y, ancho, alto, paso, fuerza, mut out)
+        })
+        std.mem.swap<Vec<f32>>(mut a, mut escribe)
+        b.escribe = move escribe
     }
     // Las dos pasadas de cuatro canales ya tienen espacio para las dos copias RGB: entonces sobran renglones al final.
-    let out = if reusar { espacio(mut b.escribe, total * 4) } else { std.Vec.filled<f32>(total * 3, 0.0f32) }
+    let out = espacio(mut b.escribe, total * 4)
     std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), ancho * 3, |y: u64, mut fila: [f32]| -> () {
         if y >= alto { return }
         for x in 0..ancho {
             for c in 0..3u64 { fila[x * 3 + c] = a[(y * 4 + c) * ancho + x] * guia[(y * GUIA + c) * ancho + x] }
         }
     })
-    if fuerza <= 0.0 {
-        if reusar { b.guia = move guia; b.escribe = move a }
-        b.luz = move out
-        return
-    }
-    let lista = if reusar { std.mem.take<Vec<f32>>(mut a) } else { std.Vec.filled<f32>(total * 3, 0.0f32) }
+    let lista = std.mem.take<Vec<f32>>(mut a)
     std.tasks.par_for_chunks_mut<f32>(mut lista.view_of_mut(), ancho * 3, |y: u64, mut fila: [f32]| -> () {
         if y >= alto { return }
         for x in 0..ancho {
@@ -101,8 +102,25 @@ fn limpiar_en(suma: Vec<f32>, ancho: u64, alto: u64, n: f64, fuerza: f64, borros
             fila[x * 3 + 2] = c.z.to_f32()
         }
     })
-    if reusar { b.guia = move guia; b.escribe = move out }
+    b.guia = move guia
+    b.escribe = move out
     b.luz = move lista
+}
+
+/// La luz sin limpiar de los renglones de `desde` a `desde + filas`; `suma` lleva solo esos. Quita y pone el color de la pieza,
+/// redondeando igual que la limpieza.
+fn cruda_en(suma: Vec<f32>, desde: u64, filas: u64, ancho: u64, n: f64, borroso: f64, mut luz: Vec<f32>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut luz.view_of_mut(), ancho * 3, |y: u64, mut fila: [f32]| -> () {
+        if y < desde || y >= desde + filas { return }
+        for x in 0..ancho {
+            let k = ((y - desde) * ancho + x) * CAMPOS
+            let nitido = 1.0 - escalar(1.0, 4.0, borroso * suma[k + 12].to_f64() / n)
+            for c in 0..3u64 {
+                let color = tinte_en(suma, k + 3 + c, n, nitido)
+                fila[x * 3 + c] = (suma[k + c].to_f64() / n / color).to_f32() * color.to_f32()
+            }
+        }
+    })
 }
 
 /// El color de la pieza que se le quita a la luz de un punto. Lo desenfocado se queda con el suyo.

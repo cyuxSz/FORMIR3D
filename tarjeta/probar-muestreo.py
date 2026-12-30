@@ -224,6 +224,19 @@ def prueba_acotado(ga):
     assert abs(err_bug) > 1.0
 
 
+def prueba_potencia():
+    # Como en camino.inc, el cociente siempre cabe entre cero y uno.
+    for tipo in (np.float32, np.float64):
+        luz, rebote = np.meshgrid(np.logspace(-12, 12, 97, dtype=tipo), np.r_[tipo(0), np.logspace(-12, 12, 97, dtype=tipo)])
+        t = np.minimum(luz, rebote) / np.maximum(luz, rebote)
+        directo = np.where(rebote > luz, t * t, tipo(1)) / (1 + t * t)
+        cruce = t / (1 + t * t)
+        margen = 5 * np.finfo(tipo).eps
+        np.testing.assert_allclose(directo * luz + cruce * rebote, luz, rtol=margen)
+        np.testing.assert_allclose(directo, luz ** 2 / (luz ** 2 + rebote ** 2), rtol=margen, atol=margen)
+    print("  Potencia de las lámparas en f32 y f64: OK")
+
+
 def prueba_piso(ga):
     print("\n[2] Piso del reparto entre reflejo y mate (0.12 vs 0.02)")
     ks = np.arange(16384, dtype=np.uint32)
@@ -640,8 +653,8 @@ def prueba_estatica():
     # Traducción a_hlsl.py de los 4 programas de generar.sh
     with tempfile.TemporaryDirectory() as td:
         for args in [
-            ["luz.hlsl", "rayos.inc:RAYOS", "materia.inc", "camino.inc"],
-            ["unidad.hlsl", "--rayquery", "rayos.inc:RAYOS", "materia.inc", "camino.inc"],
+            ["luz.hlsl", "rayos.inc:RAYOS", "vuelta.inc", "materia.inc", "camino.inc"],
+            ["unidad.hlsl", "--rayquery", "rayos.inc:RAYOS", "vuelta.inc", "materia.inc", "camino.inc"],
             ["contraste.hlsl", "--contrastar", "rayos.inc:RAYOS"],
             ["materia.hlsl", "materia.inc", "../../materiales/gpu.c:PRUEBA"],
         ]:
@@ -667,6 +680,7 @@ def prueba_estatica():
 def main():
     ga = cargar_generador()
     prueba_acotado(ga)
+    prueba_potencia()
     prueba_piso(ga)
     prueba_g2(ga)
     prueba_paridad_f32()

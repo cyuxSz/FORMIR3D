@@ -20,8 +20,8 @@ static struct {
         double saldo, media;
         uint64_t ultimo;
     } calor;
-    bool abierta; Paso paso, completo, rapida, amplio, humo;
-    bool pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
+    bool abierta; Paso paso, dibujo, completo, rapida, amplio, humo;
+    bool pide_dibujo, pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
     int modo_anterior;
     // Los interruptores de los materiales (FORMIR_MATERIA_*) llevan su propio programa: así los demás no crecen.
     bool pide_rapida, pide_humo; Caja lista[LISTAS], suma; uint64_t por_envio;
@@ -64,8 +64,7 @@ static bool pide_piezas(void) {
 #endif
 }
 
-// Lo más que ocupa el vídeo, y lo que se deja libre para los demás programas.
-#define TOPE_VIDEO UINT64_C(6500000000)
+// Lo que se deja libre para los demás programas. El resto de lo que concede el sistema se puede usar.
 #define MARGEN_VIDEO UINT64_C(512000000)
 #define PISO_VIDEO UINT64_C(1000000000)
 // Sin poder preguntar cuánta queda.
@@ -74,7 +73,7 @@ static uint64_t tope_video(void) {
     uint64_t concedida = 0, libre = 0;
     if (!g_memoria(&concedida, &libre)) return TOPE_PRUDENTE;
     if (concedida < PISO_VIDEO + MARGEN_VIDEO) return PISO_VIDEO;
-    return concedida - MARGEN_VIDEO < TOPE_VIDEO ? concedida - MARGEN_VIDEO : TOPE_VIDEO;
+    return concedida - MARGEN_VIDEO;
 }
 // Incluye las siete listas y hasta otra escena en escrituras pendientes.
 // Direct3D reutiliza una sola subida. Los 2 MiB cubren el redondeo de
@@ -143,6 +142,7 @@ void ft_luz_cerrar(void) {
     for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) g_soltar_paso(&L.parejas[i][j]);
 #endif
     g_soltar_paso(&L.paso);
+    g_soltar_paso(&L.dibujo);
     g_soltar_paso(&L.completo);
     g_soltar_paso(&L.rapida);
     g_soltar_paso(&L.amplio);
@@ -164,7 +164,7 @@ static Codigo codigo_luz(unsigned escena, bool unidad) {
 #endif
 #else
     (void)unidad; (void)i;
-    return CODIGO(exponer, RAYOS, MATERIA, caminos[i]);
+    return CODIGO(exponer, RAYOS, VUELTA_GGX, MATERIA, caminos[i]);
 #endif
 }
 #ifdef _WIN32
@@ -262,8 +262,11 @@ uint32_t ft_luz_abrir(uint32_t medir) {
         return 0;
     }
 #endif
-    if (!g_azul(AZUL_TABLA, sizeof AZUL_TABLA)) { ft_luz_cerrar(); return 0; }
-    L.azul_bytes = sizeof AZUL_TABLA;
+    // Una sola lista para las dos tablas: `dato_vuelta` lee después de las 8192 palabras azules.
+    static uint32_t tablas[AZUL_PALABRAS + sizeof VUELTA_TABLA / 4];
+    memcpy(tablas, AZUL_TABLA, sizeof AZUL_TABLA); memcpy(tablas + AZUL_PALABRAS, VUELTA_TABLA, sizeof VUELTA_TABLA);
+    if (!g_azul(tablas, sizeof tablas)) { ft_luz_cerrar(); return 0; }
+    L.azul_bytes = sizeof tablas;
     const char *modo = getenv("FORMIR_RAYOS");
     L.pide_unidad = modo && !strcmp(modo, "tarjeta");
     bool a_mano = modo && !strcmp(modo, "mano"); (void)a_mano;
@@ -502,9 +505,9 @@ uint32_t ft_luz_triangulos(const void *d, size_t n) {
 #endif
 }
 uint32_t ft_luz_normales(const void *d, size_t n) { return llenar(2, d, n); }
-// Cada material dice si basta el programa sencillo: las clases 6, 15 y 16 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, y `n0` lleva a su brillo.
+// Cada material dice si basta el programa sencillo: las clases 6, 15 y 16 son planetas, la 7 es roca, la 8 paneles, la 14 lleva historia, 18 y 19 son concreto y tierra, la 20 es vidrio, y `n0` lleva a su brillo.
 uint32_t ft_luz_pintadas(const void *d, size_t n) {
-    L.pide_completo = L.semilla_larga = false;
+    L.pide_dibujo = L.pide_completo = L.semilla_larga = false;
     L.material = 3;
     for (size_t i = 0; i < n; i++) {
         uint32_t clase, brillo, baja;
@@ -514,7 +517,11 @@ uint32_t ft_luz_pintadas(const void *d, size_t n) {
         // También se reserva margen para los acarreos de las capas.
         memcpy(&baja, (const uint8_t *)d + i * MIDE[3] + 44, sizeof baja);
         if ((clase & 0x80000000u) || baja >= 0xffff0000u) L.semilla_larga = true;
-        if (clase == 6 || clase == 15 || clase == 16 || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
+        uint32_t modo;
+        memcpy(&modo, (const uint8_t *)d + i * MIDE[3] + 76, sizeof modo);
+        if ((clase == 1 || clase == 5) && (modo & 16u)) L.pide_dibujo = true;
+        if (clase == 4 && (modo & 32u)) L.pide_completo = true;
+        if (clase == 6 || (clase >= 15 && clase <= 20 && clase != 17) || clase == 7 || clase == 8 || clase == 14 || brillo) L.pide_completo = true;
         float relieve;
         memcpy(&relieve, (const uint8_t *)d + i * MIDE[3] + 60, sizeof relieve);
         if (clase && relieve > 0) L.material = 1;
@@ -539,7 +546,8 @@ uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
 static bool va_completo(void) { return L.pide_humo || L.pide_amplio || L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
 #if defined(FORMIR_PAREJA_GPU) && defined(FORMIR_PAREJA_DXR)
 static Paso *paso_pareja(bool unidad) {
-    unsigned tipo = L.pide_rapida ? 2 : va_completo() ? 1 : 0;
+    // El de dibujo no lleva parejas: con ellas esos materiales van en el completo.
+    unsigned tipo = L.pide_rapida ? 2 : va_completo() || L.pide_dibujo ? 1 : 0;
     Paso *p = &L.parejas[tipo][unidad];
     if (!p->paso) {
         const Codigo codigos[3][2] = {
@@ -558,7 +566,7 @@ static Paso *paso_a_mano(void) {
 #endif
     if (L.pide_humo) {
 #if !defined(_WIN32) || defined(HAY_exponer_humo)
-        if (!L.humo.paso && !paso_luz(&L.humo, "exponer", CODIGO(exponer_humo, RAYOS, AMPLIO, MATERIA, VOLUMEN, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[11]))) return NULL;
+        if (!L.humo.paso && !paso_luz(&L.humo, "exponer", CODIGO(exponer_humo, RAYOS, AMPLIO, VUELTA_GGX, MATERIA, VOLUMEN, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[11]))) return NULL;
         return &L.humo;
 #else
         snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
@@ -567,7 +575,7 @@ static Paso *paso_a_mano(void) {
     }
     if (L.pide_amplio) {
 #if !defined(_WIN32) || defined(HAY_exponer_amplio)
-        if (!L.amplio.paso && !paso_luz(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
+        if (!L.amplio.paso && !paso_luz(&L.amplio, "exponer", CODIGO(exponer_amplio, RAYOS, AMPLIO, VUELTA_GGX, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
         return &L.amplio;
 #else
         snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz");
@@ -575,14 +583,20 @@ static Paso *paso_a_mano(void) {
 #endif
     }
     if (L.pide_rapida) {
-        if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
+        if (!L.rapida.paso && !paso_luz(&L.rapida, "exponer", CODIGO(exponer_rapida, RAYOS, COMPLETO, VUELTA_GGX, MATERIA, MATERIA_RAPIDA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[10]))) return NULL;
         return &L.rapida;
     }
-    if (!va_completo()) {
-        if (!L.paso.paso && !paso_luz(&L.paso, "exponer", CODIGO(exponer, RAYOS, MATERIA, caminos[0]))) return NULL;
+#if !defined(_WIN32) || defined(GUIAS_25_exponer_dibujo)
+    if (!va_completo() && L.pide_dibujo) {
+        if (!L.dibujo.paso && !paso_luz(&L.dibujo, "exponer", CODIGO(exponer_dibujo, RAYOS, DIBUJO, VUELTA_GGX, MATERIA, caminos[0]))) return NULL;
+        return &L.dibujo;
+    }
+#endif
+    if (!va_completo() && !L.pide_dibujo) {
+        if (!L.paso.paso && !paso_luz(&L.paso, "exponer", CODIGO(exponer, RAYOS, VUELTA_GGX, MATERIA, caminos[0]))) return NULL;
         return &L.paso;
     }
-    if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, MATERIA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[0]))) return NULL;
+    if (!L.completo.paso && !paso_luz(&L.completo, "exponer", CODIGO(exponer_completo, RAYOS, COMPLETO, VUELTA_GGX, MATERIA, BRILLOS, PROCESOS, CINE, PLANETA, CIELO, caminos[0]))) return NULL;
     return &L.completo;
 }
 #ifdef _WIN32
@@ -610,7 +624,13 @@ static Paso *con_unidad(void) {
         if (!R.rapida.paso && !paso_luz(&R.rapida, "exponer_tarjeta", CODIGO(exponer_tarjeta_rapida))) return NULL;
         return &R.rapida;
     }
-    if (!va_completo()) {
+#ifdef GUIAS_25_exponer_tarjeta_dibujo
+    if (!va_completo() && L.pide_dibujo) {
+        if (!R.dibujo.paso && !paso_luz(&R.dibujo, "exponer_tarjeta", CODIGO(exponer_tarjeta_dibujo))) return NULL;
+        return &R.dibujo;
+    }
+#endif
+    if (!va_completo() && !L.pide_dibujo) {
         if (!R.paso.paso && !paso_luz(&R.paso, "exponer_tarjeta", CODIGO(exponer_tarjeta))) return NULL;
         return &R.paso;
     }
@@ -623,7 +643,7 @@ static Paso *con_unidad(void) {
 static bool falta_arbol(void) { return L.directa || (L.sin_arbol && !L.lista[0].r); }
 #endif
 // FORMIR_BREVE, SOMBRAS, CONTAR, ESCENA y SER salen del programa sencillo y suman 13 números por punto.
-// Con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales, 6 las parejas.
+// Con dibujo, con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo o dibujo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales, 6 las parejas.
 static Paso *variante(Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
     cajas[4] = &L.lista[4];
     L.escena = 0;
@@ -633,7 +653,7 @@ static Paso *variante(Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
     if (L.apartada == 6) L.apartada = 0;
 #endif
     if (!L.breve && !L.contar && !L.especializar && (!L.pide_ser || L.apartada == 4)) return NULL;
-    L.apartada = video ? 2 : L.pide_rapida ? 5 : va_completo() ? 1 : 0;
+    L.apartada = video ? 2 : L.pide_rapida ? 5 : va_completo() || L.pide_dibujo ? 1 : 0;
     if (L.apartada) return NULL;
     float densidad;
     memcpy(&densidad, a + 30, 4);
@@ -677,6 +697,12 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
 #if defined(_WIN32) && (!defined(FORMIR_PAREJA_GPU) || !defined(FORMIR_PAREJA_DXR))
     if (a[27] & (192u << 8)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
 #endif
+#if defined(_WIN32) && !defined(FORMIR_DIBUJO_GPU)
+    if (a[27] & (128u | 1u << 18)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
+#endif
+#if defined(_WIN32) && (!defined(FORMIR_PESO_GPU) || !defined(FORMIR_PESO_DXR))
+    if (a[27] & (1u << 17)) { snprintf(motivo, sizeof motivo, "falta regenerar con generar.sh luz"); return 0; }
+#endif
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
     if (!video && (ancho != L.ancho || alto != L.alto)) return 0;
     if (a[22] > L.lista[5].bytes / MIDE[5]) return 0;
@@ -684,7 +710,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 8-15 muestreo, 16 humo.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 7 dibujo nuevo, 8-15 muestreo, 16 humo, 17 potencia, 18 vidrio, 19 mate, 20 barniz.
     L.pide_rapida = (a[27] & 16u) != 0;
     L.pide_humo = (a[27] & 1u << 16) != 0;
     // El programa amplio y el de humo no llevan parejas: ahí se saca una sola prueba.
@@ -693,7 +719,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_pareja = (a[27] & (192u << 8)) != 0;
 #endif
     const uint32_t extras = L.pide_amplio || L.pide_humo ? (7u << 3) | 64u : 0u;
-    a[27] = (a[27] & (1u | 255u << 8 | extras)) | (video << 1);
+    a[27] = (a[27] & (1u | 128u | 255u << 8 | 1u << 17 | 1u << 18 | 3u << 19 | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32
@@ -734,7 +760,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         if (!paso) return 0;
     }
     // El otro programa tarda distinto: se vuelve a tantear desde envíos cortos.
-    int modo = L.pide_humo ? 3 : L.pide_amplio ? 2 : va_completo();
+    int modo = L.pide_humo ? 3 : L.pide_amplio ? 2 : va_completo() ? 1 : L.pide_dibujo ? 4 : 0;
     if (modo != L.modo_anterior) { L.modo_anterior = modo; L.por_envio = 1u << 16; }
     uint64_t t0 = ahora(), imagen = (uint64_t)ancho * alto;
     uint32_t k = L.muestra, fila = L.fila;
@@ -871,6 +897,26 @@ uint32_t ft_luz_trazar(const void *ajustes, size_t n) {
     olvidar_listas();
     return 0;
 }
+static bool terminar_bajada(void) {
+    cerrar_linea();
+#ifdef _WIN32
+    dejar_de_vigilar();
+#endif
+    return !detenido();
+}
+// Un pedazo de la suma, contado en números. `ultimo` cierra el cuadro como `ft_luz_bajar`.
+uint32_t ft_luz_bajar_desde(uint64_t desde, float *out, size_t n, uint32_t ultimo) {
+    uint64_t t0 = ahora();
+    if (!out || !n || L.contar || desde > L.suma.bytes / 4u || n > L.suma.bytes / 4u - desde) return 0;
+    if (en_vuelo && !seguir()) return 0;
+    bool bien = g_leer_desde(&L.suma, desde * 4, out, (uint64_t)n * 4);
+    uint64_t duracion = ahora() - t0;
+    L.bajar_us += duracion;
+    if (etapas.activa) etapas.bajar += duracion;
+    if (bien) L.bajada_bytes += (uint64_t)n * 4;
+    if ((!bien || ultimo) && !terminar_bajada()) return 0;
+    return bien && !detenido();
+}
 uint32_t ft_luz_bajar(float *out, size_t n) {
     uint64_t t0 = ahora();
     bool bien;
@@ -890,11 +936,7 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
     uint64_t duracion = ahora() - t0;
     L.bajar_us += duracion;
     if (etapas.activa) etapas.bajar += duracion;
-    cerrar_linea();
-#ifdef _WIN32
-    dejar_de_vigilar();
-#endif
-    if (detenido()) return 0;
+    if (!terminar_bajada()) return 0;
     if (bien) L.bajada_bytes += L.suma.bytes;
     return bien;
 }

@@ -22,7 +22,7 @@ ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z ap
 
 | Campo | Qué es |
 |---|---|
-| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
+| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura; `4` si hay una jaula. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
 | `piezas` | Lista de piezas. Obligatorio |
 | `siguiente` | Próximo id libre. Lo lleva la app; a mano se omite |
 | `modulos` | Datos de partes de la app que no todos usan, como la electrónica: `[{ "nombre": "electrónica", "datos": { … } }]`. Puede omitirse |
@@ -33,6 +33,11 @@ por letra, al guardar.
 El módulo `comodo` lo escribe la app. `manos` lista lo que la persona cambió en la ventana: `#7` es una pieza o un paso por su id,
 `imagen/noche/lente` un ajuste de una toma y `toma/noche` su cámara y sus luces. Ninguna orden cambia lo que está en esa lista.
 `apagados` conserva los valores de un efecto apagado para devolverlos al encenderlo.
+
+El módulo `notas` guarda las notas pegadas: `siguiente`, `cambio` y `notas`. Cada una lleva `id`, `texto`, `estado` (`pendiente`,
+`lista`, `otra vez` o `aprobada`), `tipo`, el id de su `pieza` y su `paso`, la `zona` si es una parte de una escultura, y su `punto` en
+mm de la pieza, sin giro ni escala. `bajo` y `alto` son la caja de lo señalado cuando se puso: con ella el punto sigue a la pieza. El texto
+de una nota es solo texto; no se ejecuta.
 
 ## Pieza
 
@@ -70,6 +75,7 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
 | `barra rectangular` | `ancho`, `alto` y `curva`. También lleva `puntos` |
 | `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
+| `jaula` | `detalle`, el lado de los cuadros de la superficie. Lleva el campo `jaula` con `puntos` y `caras` |
 | `escultura` | `detalle`, el lado de los triángulos antes de esculpir. Lleva el campo `escultura` con `partes` y `trazos` |
 
 Una `barra` pasa por sus `puntos` y dobla en cada uno. Unida es un asa o un gancho; con `quitar`, un conducto para un cable:
@@ -95,6 +101,32 @@ macizo y se cierra solo hasta el eje:
 Una `barra rectangular` lleva su `alto` hacia arriba y su `ancho` de lado; si empieza vertical, `ancho` va en X y `alto` en Y. Una canaleta son
 dos: una de fuera y otra más angosta que se quita, más arriba y más larga por las dos puntas. Está en `ejemplos/canaleta.formir`.
 Dobla a los lados o hacia arriba y abajo, pero no las dos cosas en la misma esquina: así su alto sigue derecho.
+
+Una `jaula` guarda pocas caras que gobiernan una superficie lisa, nunca sus triángulos, y eleva `formato` a `4`:
+
+```json
+{
+  "nombre": "forma",
+  "tipo": "jaula",
+  "medidas": { "detalle": 10 },
+  "jaula": {
+    "espejo": "x",
+    "puntos": [[0, 0, 40], [60, 0, 30], [60, 90, 30], [0, 90, 44]],
+    "caras": [[1, 2, 3, 4]],
+    "filos": [{ "puntos": [2, 3], "radio": 4 }],
+    "puntas": [2, 3],
+    "zonas": [{ "nombre": "Cofre", "caras": [1] }],
+    "grueso": 2
+  }
+}
+```
+
+- Los puntos y las caras se cuentan desde 1. Una cara lleva de 3 a 64 puntos; las de cuatro quedan más parejas.
+- Con `espejo`, `x` negativa se dibuja sola y lo que toca `x = 0` queda sin costura.
+- Un `filo` va por aristas seguidas; su `radio` es lo redondo que queda, y 0 es lo más vivo que permite el detalle. Una `punta` es una esquina.
+- Si la superficie queda abierta lleva `grueso`, hacia dentro; cerrada es maciza.
+- `paneles` son contornos vistos desde un lado (`desde`), con `esquina`, `ranura`, `bisel`, `grueso` y `fondo`. La superficie queda con
+  su hueco y la tapa es otra pieza, cuya jaula es una copia con `solo`, el nombre del panel, y `de`, el id de la pieza de la que sale.
 
 Una `escultura` guarda partes y trazos de pincel, nunca triángulos, y eleva `formato` a `3` para que una versión anterior no la abra sin conocerla. Si es el primer paso de la pieza, nace fundiendo sus `partes` (`bola`, `capsula` o `caja`, con `suavidad` y `quita` opcionales); si va después de otros pasos, esculpe la pieza que ya hay y no lleva `partes`.
 
@@ -126,7 +158,7 @@ Trabajan la pieza que ya hay en ese momento. No llevan `modo` ni posición.
 |---|---|---|
 | `redondeo` | `radio` | `aristas`, `caras` o las dos |
 | `bisel` | `largo`, desde la arista sobre cada cara | `aristas`, `caras` o las dos |
-| `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado |
+| `vaciado` | `pared` | `caras`: las que deja abiertas; sin ninguna, el hueco queda encerrado. `esquinas`: `rectas` si se omite, o `redondas` |
 
 Una cara se nombra con su paso y hacia dónde mira: `base.arriba`. Los lados son `arriba`, `abajo`, `izquierda` (−X), `derecha`,
 `frente` (−Y) y `atras`. Una arista son las dos caras que separa:
@@ -148,6 +180,7 @@ distinguen las dos patas de un asa:
 En una barra el tramo es la parte recta, no la curva de la esquina. `curva` sigue valiendo si no hay duda de cuál es.
 
 Con `caras`, un bisel o un redondeo trabaja todo el contorno de esa cara, con sus rectas, curvas y esquinas, pero no sus agujeros.
+Las paredes de ese contorno pueden tener distinta inclinación, como la tapa de una caja con un lado en rampa.
 Este bisel evita que la primera capa salga más ancha al imprimir:
 
 ```json
@@ -156,14 +189,18 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 
 - Si un corte partió una cara en varias, se dice cuál con un punto sobre ella, medido desde la pieza: `base.arriba@20,0,5`. Si después
   esa cara cambia de lugar, hay que corregir el punto.
+- Para no corregirlo cada vez, `base.arriba@todas` trabaja todas las partes y `base.arriba@cerca:20,0,5`, la más cercana a ese punto,
+  aunque el punto quede fuera. Si dos quedan igual de cerca, falla. En una arista basta escribirlo en una de sus dos caras.
 - Al guardar, la app cambia el nombre del paso por su id (`#2.arriba`), que no cambia aunque el paso se llame de otra forma.
 - Se trabajan aristas rectas entre caras planas y bordes curvos de una cara plana. Haz los bordes después de redondear las esquinas:
   el contorno las sigue.
 - Un arco se trabaja solo si termina en esquinas contra caras planas. Si sigue sin esquina en otra arista, como en una ranura, o
   termina en otra curva, elige todas las aristas de ese borde o, si es el de afuera, su cara en `caras`.
 - El filo que deja un bisel en la boca de un agujero se nombra con el paso del bisel: `["base.arriba", "bisel.curva"]`.
-- Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca elige otra.
-- Se vacía una pieza sin entrantes. Hazlo antes de agregar torres o agujeros.
+- Si una elección ya no existe o hay varias iguales, falla y lo dice; nunca elige otra por su cuenta.
+- Un vaciado sirve con torres, agujeros y entrantes. Donde no caben dos paredes la pieza queda maciza, y el hueco puede salir en
+  varias partes. Con `"esquinas": "redondas"` la pared mide lo mismo alrededor de un entrante; rectas, ahí es más gruesa.
+- Si una forma no se puede vaciar limpia, la pieza se exporta maciza y se avisa. Si las redondas no salen, quedan rectas y se avisa.
 
 ## Consejos
 
@@ -190,7 +227,7 @@ formir --editar asa.formir "mover asa 1,0,0" "poner redondeo radio=3 aristas=bas
 | `pieza Nombre` | Agrega una pieza vacía. Ponle el primer cuerpo en el mismo lote |
 | `quitar Pieza` o `quitar Pieza/paso` | Borra la pieza o el paso |
 | `poner Pieza tipo nombre=… medida=valor …` | Agrega un paso con todas las medidas de su tipo. El nombre es opcional |
-| `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas |
+| `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas. En un vaciado, también `esquinas=redondas` |
 | `mover Pieza[/paso] dx,dy,dz` | Suma el desplazamiento |
 | `llevar Pieza[/paso] x,y,z` | Fija la posición. La del paso se mide desde la pieza |
 | `girar Pieza grados [eje=z] [centro=x,y,z]` | Suma un giro. Un grupo gira junto. `girar Pieza a=0,0,45` deja ese giro |
@@ -211,7 +248,7 @@ Los tipos de dos palabras pueden ir juntos entre comillas simples o separados. U
 En `poner` se aceptan los campos de las tablas de arriba, incluidos `modo=quitar`, `x=`, `y=`, `z=`, `texto='Mi caja'`,
 `tornillo=M3`, `boca=simple` y `hacia=arriba`. Separa los puntos o las caras con punto y coma, como en
 `perfil=10,0;10,3;6,12` o `caras=base.arriba;base.frente`. En un perfil, `punto` acepta `radio,altura` o `radio,0,altura`.
-Los acabados no se mueven. El vaciado solo admite caras.
+Los acabados no se mueven. El vaciado solo admite `caras` y `esquinas`.
 
 `formir archivo.formir --aristas [--pieza nombre]` imprime una línea por arista identificable con su referencia
 para `aristas=` y su largo en mm, separados por tabuladores. Si hay varias piezas y no se pidió una, primero va el

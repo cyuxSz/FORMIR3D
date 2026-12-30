@@ -35,6 +35,8 @@ static void sumar_marcas(const uint64_t *p, double us) {
         fin = p[1];
     }
 }
+// Lo más que se baja de una vez. Es múltiplo de 16, como pide la cola de copia.
+#define TROZO_BAJADA (UINT64_C(8) << 20)
 static uint64_t ahora(void);
 #include "etapas.inc"
 static void al_enviar(void) {
@@ -52,6 +54,7 @@ static void al_enviar(void) {
 
 #define TEXTO(...) #__VA_ARGS__
 #include "rayos.inc"
+#include "vuelta.inc"
 #include "modo.inc"
 #include "materia.inc"
 #include "materia_rapida.inc"
@@ -174,10 +177,14 @@ static Tarjeta *abrir(void) {
 static size_t elegir_modo(char *s, size_t n) {
     bool completo = strstr(s, "const COMPLETO") != NULL, va = true;
     bool amplio = strstr(s, "const AMPLIO") != NULL, usar = true;
+    bool dibujo = strstr(s, "const DIBUJO") != NULL;
     size_t j = 0;
     for (size_t i = 0; i < n;) {
         if (!strncmp(s + i, "@si ", 4)) { va = completo; i += 4; }
         else if (!strncmp(s + i, "@no ", 4)) { va = !completo; i += 4; }
+        else if (!strncmp(s + i, "@dib ", 5)) { va = completo || dibujo; i += 5; }
+        else if (!strncmp(s + i, "@medio ", 7)) { va = dibujo; i += 7; }
+        else if (!strncmp(s + i, "@base ", 6)) { va = !completo && !dibujo; i += 6; }
         else if (!strncmp(s + i, "@amplio ", 8)) { usar = amplio; i += 8; }
         else if (!strncmp(s + i, "@normal ", 8)) { usar = !amplio; i += 8; }
         else if (!strncmp(s + i, "@finA", 5)) { usar = true; i += 5; }
@@ -324,6 +331,10 @@ static uint64_t bytes_revelado(void);
 #include "luz.inc"
 #elif defined(_WIN32)
 #include "azul.inc"
+#ifndef TEXTO
+#define TEXTO(...) #__VA_ARGS__
+#endif
+#include "vuelta.inc"
 #include "d3d12.inc"
 static bool cabe_video(uint64_t crecimiento, uint64_t extra);
 #include "dxr.inc"

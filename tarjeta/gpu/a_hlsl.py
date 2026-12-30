@@ -50,11 +50,15 @@ def texto(ruta):
 
 def campos(s): return [c.split(":") for c in re.split(r",", s) if c.strip()]
 
+def elegir_modo(s):
+    # Ver `modo.inc`. Cada marca decide hasta la siguiente.
+    completo, dibujo = "const COMPLETO" in s, "const DIBUJO" in s
+    incluir = {"si": completo, "no": not completo, "dib": dibujo or completo, "medio": dibujo, "base": not (dibujo or completo), "fin": True}
+    trozos = re.split(r"@(si|no|dib|medio|base|fin)\b", s)
+    return trozos[0] + "".join(t for marca, t in zip(trozos[1::2], trozos[2::2]) if incluir[marca])
+
 def traduce(s):
-    s = re.sub(r"//[^\n]*", "", s)
-    # Ver `modo.inc`: qué partes son del programa completo y cuáles del sencillo.
-    parte = 1 if "const COMPLETO" in s else 2
-    s = re.sub(r"@si\b(.*?)(?:@no\b(.*?))?@fin\b", lambda m: m[parte] or "", s, flags=re.S)
+    s = elegir_modo(re.sub(r"//[^\n]*", "", s))
     parte = 1 if "const AMPLIO" in s else 2
     s = re.sub(r"@amplio\b(.*?)(?:@normal\b(.*?))?@finA\b", lambda m: m[parte] or "", s, flags=re.S)
     estructuras = re.findall(r"struct (\w+) \{", s)

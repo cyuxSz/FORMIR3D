@@ -29,8 +29,8 @@ import numpy as np
 
 ESCENAS = ["tarjeta/medir.formir:medir", "ejemplos/caja-abre.formir:noche"]
 ACOTADO, PISO, AZUL = {"FORMIR_REFLEJO": "acotado"}, {"FORMIR_PISO": "0.02"}, {"FORMIR_AZUL": "1"}
-MODOS = {"base": {}, "acotado": ACOTADO, "piso002": PISO, "azul": AZUL, "juntos": {**ACOTADO, **PISO, **AZUL}}
-VARIABLES = ("FORMIR_REFLEJO", "FORMIR_PISO", "FORMIR_SOMBRA_CARAS", "FORMIR_AZUL", "FORMIR_REFERENCIA", "FORMIR_ZONAS", "FORMIR_CRUDO")
+MODOS = {"base": {}, "potencia": {"FORMIR_PESO": "potencia"}, "acotado": ACOTADO, "piso002": PISO, "azul": AZUL, "juntos": {**ACOTADO, **PISO, **AZUL}}
+VARIABLES = ("FORMIR_PESO", "FORMIR_REFLEJO", "FORMIR_PISO", "FORMIR_SOMBRA_CARAS", "FORMIR_AZUL", "FORMIR_REFERENCIA", "FORMIR_ZONAS", "FORMIR_CRUDO")
 
 
 def leer_luz(ruta):

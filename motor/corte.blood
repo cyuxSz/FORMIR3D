@@ -740,6 +740,99 @@ priv fn procesar_cara(m: Mesh, s: Superficie, f: u64, otro: Mesh, t: Superficie,
 }
 
 
+// Dos cuerpos que se tocan en una arista la comparten entre cuatro caras o más. Cada cara se queda con la vecina que tiene al otro
+// lado de su material, y los puntos de la arista se repiten para que cada cuerpo tenga los suyos. No mueve nada.
+priv fn separar_cuerpos(m: Mesh) -> Mesh fails { CutError } {
+    let total = m.idx.len()
+    let sig: Vec<u64> = std.Vec.with_capacity<u64>(total)
+    let cara: Vec<u64> = std.Vec.with_capacity<u64>(total)
+    let ultima: Map<u64, u64> = Map.new()
+    let previa = Vec.filled(total, 0u64)
+    for f in 0..m.ends.len() {
+        let i = inicio_cara(m, f)
+        let fin = m.ends[f].to_u64()
+        for j in i..fin {
+            let k = if j + 1 < fin { j + 1 } else { i }
+            if m.idx[j] == m.idx[k] { fail .NotClosed }
+            sig.push(k)
+            cara.push(f)
+            let llave = llave_arista(m.idx[j], m.idx[k])
+            previa[j] = ultima.get(llave) ?? 0u64
+            ultima.insert(llave, j + 1)
+        }
+    }
+    let usada = Vec.filled(total, false)
+    let pareja = Vec.filled(total, 0u64)
+    let padres: Vec<u64> = []
+    for j in 0..total { padres.push(j) }
+    for j in 0..total {
+        let a = m.idx[j]
+        let b = m.idx[sig[j]]
+        let k = ultima.get(llave_arista(b, a)) ?? 0u64
+        if k == 0 { fail .NotClosed }
+        let elegida = k - 1
+        if previa[elegida] != 0 {
+            let d = m.pts[b.to_u64()].sub(m.pts[a.to_u64()]).unit()
+            let n = vector_cara(m, cara[j]).unit()
+            let w = n.cross(d)
+            let menor = 7.0f64
+            while k != 0 {
+                let x = k - 1
+                let q = d.cross(vector_cara(m, cara[x]).unit())
+                let giro = std.f64.atan2(-q.dot(n), q.dot(w))
+                if giro <= 0.0 { giro += 6.283185307179586f64 }
+                if giro < menor {
+                    menor = giro
+                    elegida = x
+                }
+                k = previa[x]
+            }
+        }
+        if usada[elegida] { fail .NotClosed }
+        usada[elegida] = true
+        pareja[j] = elegida
+        for (u, v) in [(j, sig[elegida]), (sig[j], elegida)] {
+            let r = raiz_corte(mut padres, u)
+            let t = raiz_corte(mut padres, v)
+            padres[t] = r
+        }
+    }
+    let r = Mesh {}
+    let lugar = Vec.filled(total, 0u32)
+    let nuevo: Vec<u32> = std.Vec.with_capacity<u32>(total)
+    for j in 0..total {
+        let k = raiz_corte(mut padres, j)
+        if lugar[k] == 0 {
+            r.pts.push(m.pts[m.idx[j].to_u64()])
+            lugar[k] = r.pts.len().to_u32()
+        }
+        nuevo.push(lugar[k] - 1)
+    }
+    // Un hueco que roza la pared por dentro deja dos aristas entre los mismos dos puntos: cada una lleva el suyo a la mitad.
+    let veces: Map<u64, u64> = Map.new()
+    for j in 0..total {
+        let llave = llave_arista(nuevo[j], nuevo[sig[j]])
+        veces.insert(llave, (veces.get(llave) ?? 0u64) + 1)
+    }
+    let medio = Vec.filled(total, 0u32)
+    for f in 0..m.ends.len() {
+        for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+            r.idx.push(nuevo[j])
+            if (veces.get(llave_arista(nuevo[j], nuevo[sig[j]])) ?? 0u64) < 2 { continue }
+            let k = std.num.min(j, pareja[j])
+            if medio[k] == 0 {
+                r.pts.push(r.pts[nuevo[j].to_u64()].add(r.pts[nuevo[sig[j]].to_u64()]).mul(0.5f64))
+                medio[k] = r.pts.len().to_u32()
+            }
+            r.idx.push(medio[k] - 1)
+        }
+        r.ends.push(r.idx.len().to_u32())
+        r.tags.push(m.tags[f])
+    }
+    if !cerrada(r) { fail .NotClosed }
+    r
+}
+
 priv fn coser(sopa: Soup, paso: f64, e: f64) -> Mesh fails { CutError } {
     let s = Soldadura { paso, cabeza: Map.new() }
     let m = Mesh {}
@@ -797,8 +890,7 @@ priv fn coser(sopa: Soup, paso: f64, e: f64) -> Mesh fails { CutError } {
         }
         m.idx[i] = mapa[k] - 1
     }
-    if !cerrada(m) { fail .NotClosed }
-    m
+    if cerrada(m) { m } else { separar_cuerpos(m)? }
 }
 
 @derive(Copy, std.Eq, std.Hash)
@@ -1112,7 +1204,17 @@ priv fn validar_entrada(m: Mesh) fails { CutError } {
     }
 }
 
+// Primero con la tolerancia más fina. Si no cierra, dos veces más con una mayor, siempre muy por debajo de lo que se suelda al
+// coser: dos paredes casi iguales desvían su cruce más que el redondeo de los números. Cada intento se comprueba igual.
 priv fn operar(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+    for holgura in [1.0f64, 32.0, 1024.0] {
+        let r: Option<Mesh> = try { .Some(operar_con(a, b, op, holgura)?) } catch { x => { if x != .NotClosed { fail x }; .None } }
+        if r is .Some(m) { return m.clone_flat() }
+    }
+    fail .NotClosed
+}
+
+priv fn operar_con(a: Mesh, b: Mesh, op: Op, holgura: f64) -> Mesh fails { CutError } {
     if a.ends.is_empty() || b.ends.is_empty() {
         if op == .Common { return Mesh {} }
         if op == .Join && a.ends.is_empty() { return b.clone() }
@@ -1120,7 +1222,7 @@ priv fn operar(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
     }
     let ca = limites_malla(a)
     let cb = limites_malla(b)
-    let e = precision_corte(ca).max(precision_corte(cb))
+    let e = precision_corte(ca).max(precision_corte(cb)) * holgura
     let paso = escala_corte(ca).max(escala_corte(cb)) * 0.0000001f64
     if !coinciden(ca, cb, paso) {
         if op == .Common { return Mesh {} }
@@ -1152,13 +1254,34 @@ priv fn operar(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
     r
 }
 
-pub fn combine(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+/// `operar` y cuánto se movió `b` para que la pieza cerrara, en milímetros. Solo se mueve si en su sitio no cierra: una cienmilésima
+/// de su tamaño.
+priv fn operar_o_mover(a: Mesh, b: Mesh, op: Op) -> (Mesh, f64) fails { CutError } {
+    let r: Option<Mesh> = try { .Some(operar(a, b, op)?) } catch { e => { if e != .NotClosed { fail e }; .None } }
+    if r is .Some(m) { return (m.clone_flat(), 0.0) }
+    let c = limites_malla(b)
+    let k = 0.00001f64 * c.alto.sub(c.bajo).len()
+    let paso = v3(0.31 * k, 0.57 * k, 0.76 * k)
+    let otra = b.clone_flat()
+    otra.move_by(paso)
+    (operar(a, otra, op)?, paso.len())
+}
+
+/// Lo mismo que `combine`, y cuánto hubo que mover `b`; casi siempre 0.
+pub fn combine_moved(a: Mesh, b: Mesh, op: Op) -> (Mesh, f64) fails { CutError } {
+    if !cerrada(a) { return combine_moved(separar_cuerpos(a)?, b, op)? }
+    if !cerrada(b) { return combine_moved(a, separar_cuerpos(b)?, op)? }
     let tabla: Map<u32, u64> = Map.new()
     registrar_ops(a, 0, mut tabla)?
     registrar_ops(b, 1, mut tabla)?
     validar_entrada(a)?
     validar_entrada(b)?
-    operar(a, b, op)?
+    operar_o_mover(a, b, op)?
+}
+
+pub fn combine(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+    let (m, _) = combine_moved(a, b, op)?
+    m
 }
 
 priv fn cruza_lote(ar: IndiceEspacial, cajas: Vec<Limites>, tools: Vec<Mesh>, inicio: u64, i: u64) -> bool {
@@ -1200,7 +1323,8 @@ pub fn combine_all(a: Mesh, tools: Vec<Mesh>, op: Op) -> Mesh fails { CutError }
         }
         for m in tools {
             if actual.ends.is_empty() { break }
-            actual = operar(actual, m, op)?
+            let (r, _) = operar_o_mover(actual, m, op)?
+            actual = r
         }
         return actual
     }
@@ -1210,12 +1334,14 @@ pub fn combine_all(a: Mesh, tools: Vec<Mesh>, op: Op) -> Mesh fails { CutError }
     for i in 0..tools.len() {
         if tools[i].ends.is_empty() { continue }
         if cruza_lote(ar, cajas, tools, inicio, i) {
-            actual = operar(actual, lote, op)?
+            let (r, _) = operar_o_mover(actual, lote, op)?
+            actual = r
             lote = Mesh {}
             inicio = i
         }
         anexar_malla(mut lote, tools[i])
     }
-    if !lote.ends.is_empty() { actual = operar(actual, lote, op)? }
-    actual
+    if lote.ends.is_empty() { return actual }
+    let (r, _) = operar_o_mover(actual, lote, op)?
+    r
 }

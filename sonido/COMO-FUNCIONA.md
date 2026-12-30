@@ -14,9 +14,11 @@ formir pantalla mi.corto video                           # los cuadros y la orde
 - `taller.blood`: los efectos aprobados al escuchar y el choque de rocas.
 - `receta.blood`: el renglón que se guarda en el corto.
 - `contactos.blood`: del registro de la física a sonidos propuestos. Lo débil junto a un golpe fuerte se quita.
+- `huellas.blood`: de los pasos que mueven la cámara a sonidos propuestos.
 - `capas.blood`: sonidos armados con grabaciones y recetas, en un archivo `.capas` que se corrige a mano.
 - `oye.blood`: por dónde llega un sonido y qué se calla en el vacío.
 - `musica.blood`: música escrita como texto y tocada con instrumentos SFZ.
+- `limpia.blood`: copias de un instrumento grabado sin retumbo ni ruido de fondo.
 - `sinte.blood`: instrumentos por código y tratamientos para la música.
 - `lugar.blood`: de qué lado y qué tan lejos se oye cada sonido, según la cámara.
 - `revision.blood`: volumen final y avisos de la mezcla.
@@ -72,6 +74,8 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 
 **Batería.** `de=orquesta-percusion` toca la grabada del banco, y `de=sinte-bateria` la hace por código. Las dos se escriben por nombre: `notas=bombo:1,caja:0.5,bombo+choque:2`. Hay `bombo`, `aro`, `caja`, `redoble`, `tambor`, `gong`, `crece`, `choque`, `platillo`, `pandero`, `conga`, `tumba`, `yunque`, `claves`, `tronco` y `triangulo`. Ningún golpe se repite igual.
 
+**Gong.** En `voz metales de=sinte-bateria florece=si`, solo cambia `gong`. Su grave alimenta el brillo. Cuanto más suave el golpe, más tenue y tardío el brillo. Omitir el campo equivale a `florece=no`. En las demás voces se omite.
+
 **Coro y órgano.** `de=sinte-coro` son nueve personas por nota; `dice=o~a` en un renglón `toca` cambia la vocal a mitad de la frase (`a e i o u`). `de=sinte-organo` tiene tubos de 32 a 1 pie: es el fondo que las grabaciones no dan, y más fuerte abre más tubos.
 
 **Efectos que se tocan.** Van como cualquier voz, con nota, duración y fuerza:
@@ -95,6 +99,22 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 
 **Con qué pega.** `golpe acero 45x7x7 madera 900x500x20 choca=1 parte=cabeza` deja que mande la pieza ligera: la cabeza canta, la punta es más aguda y corta, y de lado tabletea. La mesa queda como un golpe grave y breve; `apoya`, de 0 a 1, dice cuánto se oye. `parte=diente` es el diente de un engrane que entra. `proponer` usa la `parte` que diga el contacto, y un metal chico sobre madera sin ese dato cae de lado.
 
+**Pisadas de cámara.** `proponer … --pisadas si` lee los pasos que mueven la cámara de la toma y les pone sonido donde cae cada uno: suela de goma si va en la mano, pata de acero si la lleva una máquina que anda. `persona` y `maquina` lo deciden a mano; `--suelo` es madera (de fábrica), piedra, metal o tierra. La suela también va suelta: `pisada suelo=madera fuerza=0.7 semilla=3` es el talón, la planta entre 60 y 110 ms después y un roce corto. Suenan en su instante exacto y se omiten si el registro ya trae un golpe de pata a menos de 60 ms. Sin la opción no se agregan ni se tocan los que ya estén; `--pisadas no` los quita. Al revisar, una cámara que da pasos sin sonido se avisa como `pisadas`.
+
+**Una máquina que camina.** Cada pata es su propio golpe con `parte=pata`: llega de punta y se acuesta. Suena en su instante exacto, sin esperar al cuadro, porque baja frenando. Mientras va en el aire, `articula dura=0.2 gira=22` es su junta: el tono sube y baja con su velocidad. En el registro de contactos es `tipo: "articula"`.
+
+**Industrial de cine.** `proponer … --estilo industrial` cambia toda la escena: a cada golpe con `parte` le suma una masa grave y la cola de una estructura de acero en una nave grande; a los engranes les pone `engrana`, su carga continua que sube hasta que entra cada diente; y al fondo, `fabrica`. `--cine 0..1` dice cuánto (0.6 de fábrica). También sirve suelto: `cine=0.6` en un golpe con `parte`, `articula` o `engrana`. Sin el estilo nada cambia.
+
+**Puertas.** `puerta de=madera|acero masa=25 choca=0.8` no es un golpe de lámina: da tres o cuatro golpes casi iguales en una décima de segundo (la lengua del pestillo, la hoja, su rebote en el marco y el pestillo que cae), la manija tiembla y todo se calla en un cuarto de segundo. Sus números salen de medir puertas grabadas. `abre=1.3` la deja oírse venir esos segundos, con `bisagra=0..1`; el golpe sigue siendo el instante del cuadro. Al proponer, lo que se llama puerta, compuerta, portón o escotilla y mide 40 cm o más la usa solo.
+
+**Golpes con peso.** Tres controles sueltos, apagados de fábrica. `filo=si` en un golpe baja solo su punta, hasta 10 dB, para que lo demás llegue a su volumen; sin él, una punta muy alta deja el golpe entero bajo. `soporte=si` suma el grave de la mesa, el marco o la caja que lo apoya, con sus múltiplos hechos del mismo tono, así también lo da una bocina de laptop. `corto lugar=taller` pone un solo cuarto para todos los golpes en vez de uno por golpe; hay `taller`, `cabina`, `tunel`, `exterior` y `no`, y con `--pistas` sale aparte como `lugar.wav`. `proponer … --estilo pesado` es el industrial con filo en todos los golpes y soporte solo en lo que empuja de verdad algo pesado; los engranes quedan igual; un tornillo ya trae su cuerpo. Los tres solo quitan o suman después del contacto: nada suena antes de su cuadro.
+
+**Una voz que entra poco a poco.** `sube=3` en un renglón `voz` es lo más que puede crecer, en decibeles por segundo. En 0, como siempre.
+
+**Cuerdas que siguen sonando.** `resuena=si` en una `voz` de guitarra, arpa o vibráfono deja sonar cada nota hasta que se vuelve a tocar su cuerda. Sin él la nota se apaga al acabar su tiempo y se oye el corte; al revisar se avisa como `cortada`.
+
+**Grabaciones limpias.** `limpiar guitarra.sfz limpia.sfz` escribe una copia del instrumento y no toca las originales. A cada nota le quita lo que suena debajo de ella (la sala), le baja el soplido que queda entre sus armónicos, la termina antes de un ruido ajeno y empareja su fuerza con las de su capa; la ganancia queda en `volume=`, para corregirla a mano. `--soplido 0..40` dice cuántos decibeles bajarlo (30 de fábrica; 0 lo deja). Es para lo que tiene nota: a un platillo o un tambor no se le quita soplido. En arcos y vientos usa poco, porque el aire y la cerda son parte del sonido. Una nota que truena al empezar, mucho más seca que sus vecinas, se cambia por la de al lado. Si una cuerda o lámina trae soplido, al revisar se avisa como `soplido`; si trae un salto seco al empezar, como `chasquido`.
+
 **Alma.** `alma=0.5` en el renglón `musica`, de 0 a 1, la toca como una persona: la frase se demora al empezar y al cerrar, los tiempos fuertes pesan más, los acordes de piano y arpa se abren, la nota de arriba canta y cada voz crece y baja. En 0 todo va parejo, y al revisar se avisa como `plana`.
 
 **Una piedra que cae.** `piedra cae tamano=4000` es una sola piedra que pega y queda entera: un golpe corto. Desde un metro se acomoda después con un rebote corto y más chico; `rebota=si` o `rebota=no` lo decide. `piedra rompe` y `choque` son para lo que se destruye. `proponer` escoge según si la física dice que se partió.
@@ -114,6 +134,12 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 
 | Aviso | Cuándo |
 |---|---|
+| `tapada` | una nota de menos de 10 s de `efectos-practicos`, `efectos-ambientes`, `sinte-viento`, `sinte-lluvia` o `sinte-fuego` no sube 4 dB en ninguna banda (40–250, 250–1000 y 1000–6000 Hz) durante su primer segundo. Se compara la música con y sin esa voz antes de la sala común. `--sin tapada` lo apaga. |
+| `flojo` | la punta de un golpe lo deja 6 dB o más bajo su volumen; `filo=si` lo corrige |
+| `salas` | 8 golpes o más traen cada uno su cuarto; `corto lugar=` los junta |
+| `puerta` | algo que se llama puerta, compuerta, portón o escotilla suena con `golpe`, como lámina |
+| `delgado` | un golpe con empuje de 1 N·s o más pega en algo de 20 kg o más sin `soporte=si` |
+| `brusca` | una voz con `trato=canta` crece 6 dB o más en medio segundo cuando ya venía sonando; `sube=` lo corrige |
 | `tapado` | un efecto queda 10 dB bajo los demás en todas sus bandas; dice cuál lo tapa |
 | `voz` | se pierde en más de 30 % de lo que dice |
 | `junto` | más de cinco efectos fuertes a la vez |
@@ -121,6 +147,8 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 | `descanso` | más de 20 s sin un segundo de calma |
 | `corrido` | los dos lados se cancelan y en una sola bocina se perdería |
 | `adelantado` | un golpe se oye antes del cuadro que lo enseña; `alinear` lo corrige |
+| `pisadas` | la cámara de un plano da pasos que no suenan; `proponer … --pisadas si` los agrega |
+| `gong` | un gong de `sinte-bateria` sin `florece=si` |
 | `plana` | una música de 8 segundos o más sin `alma` |
 | `clic`, `tarde` | un salto brusco en la onda; un sonido que empieza después del final |
 

@@ -1,0 +1,302 @@
+/// Triángulos limpios al terminar una pieza. Los cortes dejan puntos que ya no son esquina de nada y triángulos como astillas. Aquí
+/// se quitan esos puntos y se cambian las diagonales por las que dan triángulos más llenos. Ninguna esquina ni superficie se mueve.
+namespace motor
+
+/// Los triángulos de una malla con sus vecinos. El lado `h` va de `v[h]` al siguiente de su triángulo, y `par[h]` es el mismo lado
+/// del triángulo de junto; si no tiene uno solo, es él mismo.
+priv struct Trama {
+    pts: Vec<V3>
+    v: Vec<u32> = []
+    par: Vec<u32> = []
+    /// La cara de la que salió cada triángulo y la zona plana a la que pertenece.
+    cara: Vec<u32> = []
+    zona: Vec<u32> = []
+    /// Hacia dónde mira cada zona.
+    mira: Vec<V3> = []
+    /// Cuántos triángulos usan cada punto y uno de los lados que salen de él.
+    usos: Vec<u32> = []
+    sale: Vec<u32> = []
+    tol: f64
+}
+
+@inline priv fn sig(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+@inline priv fn prev_de(h: u64) -> u64 { if h % 3 == 0 { h + 2 } else { h - 1 } }
+
+/// Lo que tiene de lleno un triángulo visto desde `n`: 1 el de lados iguales, 0 una raya y negativo si está volteado.
+priv fn lleno(a: V3, b: V3, c: V3, n: V3) -> f64 {
+    let (x, y, z) = (b.sub(a), c.sub(b), a.sub(c))
+    let s = x.dot(x) + y.dot(y) + z.dot(z)
+    if s > 0.0 { 3.4641016151377544 * n.dot(x.cross(y)) / s } else { 0.0 }
+}
+
+/// El ángulo más cerrado de un triángulo, en grados.
+pub fn angulo_menor(a: V3, b: V3, c: V3) -> f64 {
+    let menor: f64 = 180.0
+    let p = [a, b, c]
+    for i in 0..3u64 {
+        let x = p[(i + 1) % 3].sub(p[i])
+        let y = p[(i + 2) % 3].sub(p[i])
+        menor = least(menor, std.f64.atan2(x.cross(y).len(), x.dot(y)) * 57.29577951308232)
+    }
+    menor
+}
+
+/// Cuántos triángulos tiene la malla y cuántos de sus caras planas son astillas, con un ángulo de menos de un grado. En una curva
+/// no se cuentan: sus tramos ya son angostos.
+pub fn Mesh.astillas(m: Mesh) -> (u64, u64) {
+    let v: Vec<u32> = []
+    m.triangles(mut v)
+    let malos: u64 = 0
+    let i: u64 = 0
+    for f in 0..m.faces() {
+        // Una cara de n puntos da n − 2 triángulos.
+        for _ in m.from(f) + 2..m.to(f) {
+            if m.tags[f].kind == .Flat && angulo_menor(m.pts[v[i].to_u64()], m.pts[v[i + 1].to_u64()], m.pts[v[i + 2].to_u64()]) < 1.0 { malos += 1 }
+            i += 3
+        }
+    }
+    (v.len() / 3, malos)
+}
+
+priv fn Trama.de(m: Mesh) -> Trama {
+    let (lo, hi) = m.bounds()
+    let t = Trama { pts: m.pts.clone(), tol: 0.00000001 * (1.0 + hi.sub(lo).len()) }
+    let area: Vec<f64> = []
+    for f in 0..m.faces() {
+        let una = Mesh { pts: [], idx: [], ends: [(m.to(f) - m.from(f)).to_u32()], tags: [] }
+        // Solo se copian sus puntos, para no volver a partir las demás.
+        for i in m.from(f)..m.to(f) { una.idx.push(una.pts.len().to_u32()); una.pts.push(m.at(i)) }
+        let v: Vec<u32> = []
+        una.triangles(mut v)
+        let suma: f64 = 0.0
+        for i in 0..v.len() / 3 {
+            suma += una.pts[v[i * 3 + 1].to_u64()].sub(una.pts[v[i * 3].to_u64()]).cross(una.pts[v[i * 3 + 2].to_u64()].sub(una.pts[v[i * 3].to_u64()])).len()
+            t.cara.push(f.to_u32())
+        }
+        for i in v { t.v.push(m.idx[m.from(f) + i.to_u64()]) }
+        area.push(suma)
+    }
+    t.par = loose(t.v.len())
+    t.usos = std.Vec.filled<u32>(m.pts.len(), 0u32)
+    t.sale = std.Vec.filled<u32>(m.pts.len(), 0u32)
+    let lados = std.Vec.with_capacity<Ranked>(t.v.len())
+    for h in 0..t.v.len() {
+        let (a, b) = (t.v[h], t.v[sig(h)])
+        t.usos[a.to_u64()] += 1u32
+        t.sale[a.to_u64()] = h.to_u32()
+        lados.push(Ranked { key: if a < b { edge(a, b) } else { edge(b, a) }, id: h.to_u32() })
+    }
+    lados.sort_unstable_by({ a, b => a.key.cmp(b.key) })
+    let i: u64 = 0
+    while i < lados.len() {
+        let j = i + 1
+        while j < lados.len() && lados[j].key == lados[i].key { j += 1 }
+        let (x, y) = (lados[i].id, lados[j - 1].id)
+        if j == i + 2 && t.v[x.to_u64()] != t.v[y.to_u64()] { t.par[x.to_u64()] = y; t.par[y.to_u64()] = x }
+        i = j
+    }
+    // Cada zona crece desde su cara más grande: la dirección de una astilla no es de fiar.
+    let orden = std.Vec.with_capacity<Ranked>(m.faces())
+    for f in 0..m.faces() { orden.push(Ranked { key: order_key(-area[f]), id: f.to_u32() }) }
+    orden.sort_unstable_by({ a, b => if a.key != b.key { a.key.cmp(b.key) } else { a.id.cmp(b.id) } })
+    let primero = std.Vec.filled<u32>(m.faces() + 1, 0u32)
+    for k in 0..t.cara.len() { primero[t.cara[k].to_u64() + 1] = (k + 1).to_u32() }
+    let de = std.Vec.filled<u32>(m.faces(), 4294967295u32)
+    for o in orden {
+        let f = o.id.to_u64()
+        if de[f] != 4294967295u32 { continue }
+        let z = t.mira.len().to_u32()
+        let n = m.normal(f)
+        let p = m.at(m.from(f))
+        t.mira.push(n)
+        de[f] = z
+        let cola: Vec<u32> = [o.id]
+        let c: u64 = 0
+        while c < cola.len() {
+            let g = cola[c].to_u64()
+            c += 1
+            for h in primero[g].to_u64() * 3..primero[g + 1].to_u64() * 3 {
+                let x = t.cara[t.par[h].to_u64() / 3].to_u64()
+                if de[x] != 4294967295u32 || m.tags[x] != m.tags[f] || m.tags[x].bend != m.tags[f].bend { continue }
+                let junto = m.normal(x).dot(n) > 0.0 || area[x] <= t.tol * t.tol
+                for i in m.from(x)..m.to(x) { if std.f64.abs(n.dot(m.at(i).sub(p))) > t.tol { junto = false; break } }
+                if junto { de[x] = z; cola.push(x.to_u32()) }
+            }
+        }
+    }
+    for f in t.cara { t.zona.push(de[f.to_u64()]) }
+    t
+}
+
+/// Los lados que salen de `p`, en orden; vacío si sus triángulos no dan una vuelta completa.
+priv fn Trama.abanico(t: Trama, p: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.usos[p.to_u64()] == 0u32 { return out }
+    let h = t.sale[p.to_u64()].to_u64()
+    loop {
+        out.push(h)
+        let atras = prev_de(h)
+        let j = t.par[atras].to_u64()
+        if j == atras { return [] }
+        h = j
+        if h == out[0] { break }
+        if out.len() > t.usos[p.to_u64()].to_u64() { return [] }
+    }
+    if out.len() != t.usos[p.to_u64()].to_u64() { return [] }
+    out
+}
+
+/// Quita el punto `p` si está a media zona o a media arista recta, llevándolo al vecino que deja mejores triángulos.
+priv fn Trama.quitar(mut t: Trama, p: u32, mut tocada: Vec<bool>) -> bool {
+    let abanico = t.abanico(p)
+    let n = abanico.len()
+    if n < 3 { return false }
+    let o = t.pts[p.to_u64()]
+    let orillas: Vec<u64> = []
+    for i in 0..n { if t.zona[abanico[i] / 3] != t.zona[abanico[(i + n - 1) % n] / 3] { orillas.push(i) } }
+    if orillas.len() != 0 && orillas.len() != 2 { return false }
+    if orillas.len() == 2 {
+        let a = t.pts[t.v[sig(abanico[orillas[0]])].to_u64()].sub(o)
+        let b = t.pts[t.v[sig(abanico[orillas[1]])].to_u64()].sub(o)
+        let d = b.sub(a)
+        if a.dot(b) >= 0.0 || a.cross(d).len() > t.tol * d.len() { return false }
+    }
+    let mejor: f64 = 0.0
+    let cual = n
+    for k in 0..n {
+        if orillas.len() == 2 && !orillas.contains(k) { continue }
+        let q = t.v[sig(abanico[k])]
+        let fin = t.pts[q.to_u64()]
+        let peor: f64 = 2.0
+        for i in 0..n {
+            // Los dos triángulos que comparten ese lado desaparecen.
+            if i == k || i == (k + n - 1) % n { continue }
+            let h = abanico[i]
+            peor = least(peor, lleno(fin, t.pts[t.v[sig(h)].to_u64()], t.pts[t.v[prev_de(h)].to_u64()], t.mira[t.zona[h / 3].to_u64()]))
+        }
+        if peor <= mejor || peor <= 0.000001 { continue }
+        // Los dos extremos solo pueden compartir los vecinos de esos dos triángulos.
+        let otros = t.abanico(q)
+        if otros.len() == 0 { continue }
+        let comunes: u64 = 0
+        for h in otros { for g in abanico { if t.v[sig(h)] == t.v[sig(g)] { comunes += 1 } } }
+        if comunes != 2 { continue }
+        mejor = peor
+        cual = k
+    }
+    if cual == n { return false }
+    let h = abanico[cual]
+    let g = t.par[h].to_u64()
+    let q = t.v[sig(h)]
+    for i in abanico { t.v[i] = q; tocada[t.zona[i / 3].to_u64()] = true }
+    let u = t.usos[p.to_u64()]
+    t.usos[p.to_u64()] = 0u32
+    t.usos[q.to_u64()] = t.usos[q.to_u64()] + u - 4u32
+    // En cada uno de los dos triángulos, sus otros dos lados quedan uno contra otro.
+    for x in [h, g] {
+        let (a, b) = (sig(x), prev_de(x))
+        let punta = t.v[b]
+        let (c, d) = (t.par[a], t.par[b])
+        t.usos[punta.to_u64()] -= 1u32
+        t.par[c.to_u64()] = d
+        t.par[d.to_u64()] = c
+        for y in [c.to_u64(), d.to_u64()] { t.sale[t.v[y].to_u64()] = y.to_u32() }
+        for y in x / 3 * 3..x / 3 * 3 + 3 { t.v[y] = 4294967295u32 }
+    }
+    true
+}
+
+/// Cambia la diagonal `h` si los ángulos de enfrente suman más de media vuelta. Es lo que evita las astillas.
+priv fn Trama.girar(mut t: Trama, h: u64) -> bool {
+    let g = t.par[h].to_u64()
+    if g == h || t.v[h] == 4294967295u32 || t.zona[h / 3] != t.zona[g / 3] { return false }
+    let n = t.mira[t.zona[h / 3].to_u64()]
+    let (ia, ib, ic, id) = (t.v[h], t.v[g], t.v[prev_de(h)], t.v[prev_de(g)])
+    let (a, b, c, d) = (t.pts[ia.to_u64()], t.pts[ib.to_u64()], t.pts[ic.to_u64()], t.pts[id.to_u64()])
+    let (x, y) = (a.sub(c), b.sub(c))
+    let (u, w) = (b.sub(d), a.sub(d))
+    let suma = std.f64.atan2(n.dot(x.cross(y)), x.dot(y)) + std.f64.atan2(n.dot(u.cross(w)), u.dot(w))
+    if suma <= 3.141592654589793 { return false }
+    // Los dos nuevos deben mirar igual, y no ser peores que el peor de antes.
+    let antes = least(lleno(a, b, c, n), lleno(b, a, d, n))
+    let nuevo = least(lleno(c, a, d, n), lleno(d, b, c, n))
+    // Si empatan, el redondeo no decide: se queda como está.
+    if nuevo <= 0.000000001 || nuevo <= antes + 0.000000001 { return false }
+    for k in t.abanico(ic) { if t.v[sig(k)] == id { return false } }
+    // h queda en (c, a, d) y g en (d, b, c).
+    let (hb, hc) = (sig(h), prev_de(h))
+    let (ga, gd) = (sig(g), prev_de(g))
+    let (pb, pc, pa, pd) = (t.par[hb], t.par[hc], t.par[ga], t.par[gd])
+    t.usos[ia.to_u64()] -= 1u32
+    t.usos[ib.to_u64()] -= 1u32
+    t.usos[ic.to_u64()] += 1u32
+    t.usos[id.to_u64()] += 1u32
+    // h: d→c, hb: c→a, hc: a→d; g: c→d, ga: d→b, gd: b→c.
+    t.v[h] = id; t.v[hb] = ic; t.v[hc] = ia
+    t.v[g] = ic; t.v[ga] = id; t.v[gd] = ib
+    for (k, p, era) in [(hb, pc, hc), (hc, pa, ga), (ga, pd, gd), (gd, pb, hb)] {
+        // Un lado sin pareja sigue sin ella.
+        if p.to_u64() == era { t.par[k] = k.to_u32() } else { t.par[k] = p; t.par[p.to_u64()] = k.to_u32() }
+    }
+    for k in [h, hb, hc, g, ga, gd] { t.sale[t.v[k].to_u64()] = k.to_u32() }
+    true
+}
+
+/// La misma pieza con triángulos limpios. Los tramos de una curva plana (`bend`) no se juntan. Si algo no sale igual,
+/// devuelve la malla como estaba.
+pub fn Mesh.limpiar(m: Mesh) -> Mesh {
+    if m.faces() == 0 || m.open_edges().len() > 0 { return m.clone_flat() }
+    let t = Trama.de(m)
+    let tocada = std.Vec.filled<bool>(t.mira.len(), false)
+    // Una cara de cuatro lados que está sola en su plano se queda entera: cambiar su diagonal no la mejora.
+    let sola = std.Vec.filled<bool>(t.mira.len(), true)
+    let primera = std.Vec.filled<u32>(t.mira.len(), 4294967295u32)
+    for k in 0..t.cara.len() {
+        let z = t.zona[k].to_u64()
+        let f = t.cara[k].to_u64()
+        if m.to(f) - m.from(f) > 4 { sola[z] = false }
+        if primera[z] == 4294967295u32 { primera[z] = t.cara[k] } else if primera[z] != t.cara[k] { sola[z] = false }
+    }
+    // Quitar un punto puede dejar que salga otro, y girar una diagonal también.
+    for _ in 0..4u64 {
+        let quitados: u64 = 0
+        for p in 0..t.pts.len() { if t.quitar(p.to_u32(), mut tocada) { quitados += 1 } }
+        for _ in 0..30u64 {
+            let giros: u64 = 0
+            for h in 0..t.v.len() { if t.girar(h) { giros += 1; if !sola[t.zona[h / 3].to_u64()] { tocada[t.zona[h / 3].to_u64()] = true } } }
+            if giros == 0 { break }
+        }
+        if quitados == 0 { break }
+    }
+    let out = Mesh {}
+    let hecha = std.Vec.filled<bool>(m.faces(), false)
+    for k in 0..t.cara.len() {
+        let f = t.cara[k].to_u64()
+        if !tocada[t.zona[k].to_u64()] {
+            if hecha[f] { continue }
+            hecha[f] = true
+            for i in m.from(f)..m.to(f) { out.idx.push(m.idx[i]) }
+        } else {
+            if t.v[k * 3] == 4294967295u32 { continue }
+            for h in k * 3..k * 3 + 3 { out.idx.push(t.v[h]) }
+        }
+        out.ends.push(out.idx.len().to_u32())
+        out.tags.push(m.tags[f])
+    }
+    recoger_puntos(mut out, m)
+    let antes = m.volume()
+    if out.open_edges().len() > 0 || !(std.f64.abs(out.volume() - antes) <= 0.00000001 * std.f64.abs(antes)) { return m.clone_flat() }
+    out
+}
+
+/// Copia a `out` solo los puntos de `m` que usa.
+priv fn recoger_puntos(mut out: Mesh, m: Mesh) {
+    let ids = std.Vec.filled<u32>(m.pts.len(), 0u32)
+    for v in out.idx { ids[v.to_u64()] = 1u32 }
+    for i in 0..ids.len() {
+        if ids[i] == 0u32 { continue }
+        ids[i] = out.pts.len().to_u32()
+        out.pts.push(m.pts[i])
+    }
+    for i in 0..out.idx.len() { out.idx[i] = ids[out.idx[i].to_u64()] }
+}

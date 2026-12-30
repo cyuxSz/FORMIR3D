@@ -20,7 +20,10 @@ La base construye, mide y guarda piezas. Lo demás se instala aparte: lo que no 
   La versión nueva se arma aparte y entra de una vez: si algo falla, queda la que había.
 - La huella dice que el paquete es el de la lista, no que la lista sea de confianza: un módulo es un programa y corre con tus permisos.
   Instala solo de una fuente que conozcas.
-- Por ahora los paquetes salen de una carpeta, `paquetes/` junto a `formir` o la de `--fuente`. Aún no se bajan de internet.
+- Los paquetes salen de `paquetes/` junto a `formir`, o de la carpeta de `--fuente`. Si la lista trae la dirección de uno y no está ahí, se
+  descarga por HTTPS con el `curl` del sistema. La huella viene en la lista que llega con la app: si lo descargado no coincide, se borra.
+- Para que la lista lleve direcciones se empaca con `FORMIR_DESCARGA=https://…`, la carpeta donde se publicarán. Viene apagado: solo se usan
+  si `lista.json` dice además `"internet": true`.
 
 ## Hacer un paquete
 

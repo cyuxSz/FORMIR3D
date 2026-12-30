@@ -27,9 +27,18 @@ priv struct Lampara {
 }
 
 /// Cómo se siente la cámara. `peso` va de 0 a 1, `vibracion` en milímetros. Con `pieza`, las claves van en el lugar de esa pieza y viajan con ella.
+/// Los campos opcionales (`soporte`, `fuerza`, `escala`, `lente`, `lleva`, `pisada`) no se escriben si no se usan.
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
-pub struct Viva { pub peso: f64 = 0.0, pub pieza: str = "", pub vibracion: f64 = 0.0 }
+pub struct Viva {
+    pub peso: f64 = 0.0, pub pieza: str = "", pub vibracion: f64 = 0.0
+    @std.Json(omit_empty: true) pub soporte: str = ""
+    @std.Json(omit_empty: true) pub fuerza: Option<f64> = .None
+    @std.Json(omit_empty: true) pub escala: Option<f64> = .None
+    @std.Json(omit_empty: true) pub lente: Option<f64> = .None
+    @std.Json(omit_empty: true) pub lleva: str = ""
+    @std.Json(omit_empty: true) pub pisada: Option<f64> = .None
+}
 
 /// En el archivo solo van los cambios respecto del andar de siempre.
 @derive(std.Json)
@@ -183,10 +192,29 @@ fn sitio_de(cajas: Vec<Caja>, nombre: str, donde: str) -> u64 fails { Falla } {
     fail Falla { por: "$donde: no existe la pieza «$nombre»" }
 }
 
+fn validar_viva(v: Viva, donde: str) fails { Falla } {
+    rango(v.peso, 0.0, 1.0, "$donde.peso")?
+    rango(v.vibracion, 0.0, 100.0, "$donde.vibracion")?
+    if v.soporte.len() > 0 && !SOPORTES.to_vec().contains(v.soporte) {
+        fail Falla { por: "$donde.soporte debe ser ${std.text.join(SOPORTES.to_vec(), ", ")}" }
+    }
+    if v.soporte == "nave" && v.pieza.len() == 0 {
+        fail Falla { por: "$donde: el soporte nave necesita pieza" }
+    }
+    if v.fuerza is .Some(x) { rango(x, 0.0, 1.0, "$donde.fuerza")? }
+    if v.escala is .Some(x) { rango(x, 0.01, 10.0, "$donde.escala")? }
+    if v.lente is .Some(x) {
+        if !std.f64.is_finite(x) || (x != 0.0 && (x < 1.0 || x > 2000.0)) {
+            fail Falla { por: "$donde.lente debe ser 0 o un número finito entre 1 y 2000" }
+        }
+    }
+    if v.pisada is .Some(x) { rango(x, 0.0, 1.0, "$donde.pisada")? }
+}
+
 priv fn toma(e: Escrita, cajas: Vec<Caja>, aspecto: f64, donde: str) -> Toma fails { Falla } {
     rango(e.segundos, 0.001, 600.0, "$donde.segundos")?
     if e.luces.len() > 32 { fail Falla { por: "$donde supera las 32 luces" } }
-    let t = Toma { id: e.id, nombre: e.nombre.clone(), segundos: e.segundos, cajas: cajas.clone() }
+    let t = Toma { id: e.id, nombre: e.nombre.clone(), segundos: e.segundos, aspecto, cajas: cajas.clone() }
     for c in cajas { t.movimientos.push(Movimiento {}) }
     for (nombre, pasos) in e.piezas.entries() {
         let i = sitio_de(cajas, nombre, "$donde.piezas")?
@@ -196,13 +224,23 @@ priv fn toma(e: Escrita, cajas: Vec<Caja>, aspecto: f64, donde: str) -> Toma fai
     for i in 0..e.camara.len() { camara(mut t, e.camara[i], "$donde.camara[$i]")? }
     if t.camaras.len() == 0 { t.encuadrar(aspecto) } else { t.nivelar(donde)? }
     if e.viva is .Some(v) {
-        rango(v.peso, 0.0, 1.0, "$donde.viva.peso")?
-        rango(v.vibracion, 0.0, 100.0, "$donde.viva.vibracion")?
-        t.brio = Brio { peso: v.peso, vibracion: v.vibracion }
+        validar_viva(v, "$donde.viva")?
+        let pisada = v.pisada ?? (if v.lleva.len() > 0 { 0.5 } else { 0.0 })
+        t.brio = Brio {
+            peso: v.peso, vibracion: v.vibracion
+            soporte: v.soporte.clone(), fuerza: v.fuerza ?? 1.0, escala: v.escala ?? 1.0
+            lente: v.lente ?? 0.0, lleva: v.lleva.clone(), pisada
+        }
         if v.pieza.len() > 0 {
             if e.camara.len() == 0 { fail Falla { por: "$donde.viva: una cámara montada necesita al menos una clave" } }
             t.brio.pieza = .Some(sitio_de(cajas, v.pieza, "$donde.viva")?)
         }
+        if v.lleva.len() > 0 {
+            let hay = false
+            for m in t.marchas { if m.nombre == v.lleva { hay = true } }
+            if !hay { fail Falla { por: "$donde.viva.lleva: no hay un andar para «${v.lleva}»" } }
+        }
+        t.preparar_pisadas()
         t.pesar()
     }
     for i in 0..e.luces.len() { t.focos.push(foco(e.luces[i], e.segundos, "$donde.luces[$i]")?) }
@@ -286,12 +324,13 @@ pub fn cual(fichas: Vec<Ficha>, id: u64, nombre: str) -> Option<u64> {
 pub fn Toma.grabar(mut t: Toma, s: fisica.Simulacion) {
     for i in 0..t.movimientos.len() { t.movimientos[i].grabada = .None }
     t.simulacion = .None
-    let .Some(g) = s.grabado else { t.pesar(); return }
-    if s.apagada { t.pesar(); return }
+    let .Some(g) = s.grabado else { t.preparar_pisadas(); t.pesar(); return }
+    if s.apagada { t.preparar_pisadas(); t.pesar(); return }
     let sitio = std.Map.new<str, u64>()
     for i in 0..t.cajas.len() { sitio.insert_str_view(t.cajas[i].nombre, i) }
     for p in g.pistas() { if sitio.lookup(p.nombre) is .Some(i) { t.movimientos[i].grabada = .Some(p.clone()) } }
     t.simulacion = .Some(fisica.Simulacion { grabado: .None, ..s.clone() })
+    t.preparar_pisadas()
     t.pesar()
 }
 

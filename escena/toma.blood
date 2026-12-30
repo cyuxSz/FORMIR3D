@@ -64,13 +64,20 @@ struct Movimiento {
 }
 
 /// Lo que se le agrega a las claves de la cámara. Los estados del brazo se guardan cada `CADA` pasos: ningún cuadro depende del anterior.
-struct Brio { peso: f64 = 0.0, pieza: Option<u64> = .None, vibracion: f64 = 0.0, estados: Vec<EstadoBrazo> = [] }
+struct Brio {
+    peso: f64 = 0.0, pieza: Option<u64> = .None, vibracion: f64 = 0.0
+    soporte: str = "", fuerza: f64 = 1.0, escala: f64 = 1.0, lente: f64 = 0.0
+    lleva: str = "", pisada: f64 = 0.0
+    estados: Vec<EstadoBrazo> = []
+    pisadas: Vec<Pisada> = []
+}
 const CADA: u64 = 8
 struct Foco { luz: Luz, tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], fuerzas: Vec<f64> = [] }
 
 pub struct Toma {
     /// 0 si el proyecto no le puso.
     pub id: u64 = 0, pub nombre: str, pub segundos: f64
+    aspecto: f64 = 1.0
     tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], camaras: Vec<Camara> = [], rectos: Vec<bool> = []
     cajas: Vec<Caja> = [], movimientos: Vec<Movimiento> = [], focos: Vec<Foco> = []
     /// Si las luces se escribieron en el proyecto o son las de siempre.
@@ -225,18 +232,86 @@ pub fn Toma.vista(t: Toma, s: f64) -> Camara {
     r
 }
 
-/// Lo mismo en el lugar de la escena donde está la pieza que la lleva.
+/// Lo mismo en el lugar de la escena donde está la pieza que la lleva, y con el lente puesto si lo hay.
 fn Toma.montada(t: Toma, s: f64) -> Camara {
     let c = t.vista(s)
+    if t.brio.lente > 0.0 { c.abertura = abertura_lente(t.brio.lente, t.aspecto) }
     let .Some(i) = t.brio.pieza else { return c }
     let l = t.pieza_en(i, s)
+    if t.brio.soporte == "nave" {
+        return Montura { punto: c.desde, direccion: c.hacia.sub(c.desde), derecha: c.derecha, abertura: c.abertura }.fija(l)
+    }
     Camara { desde: l.punto(c.desde), hacia: l.punto(c.hacia), derecha: l.girar(c.derecha), abertura: c.abertura }
+}
+
+priv fn Toma.actividad_pieza(t: Toma, pieza: u64, s: f64) -> f64 {
+    let h = 1.0 / 60.0
+    let s0 = motor.most(0.0, s - h * 0.5)
+    let s1 = motor.least(t.segundos, s + h * 0.5)
+    let dt = s1 - s0
+    if dt <= 1.0e-9 { return 0.15 }
+    let a = t.pieza_en(pieza, s0)
+    let b = t.pieza_en(pieza, s1)
+    let talla = motor.most(t.cajas[pieza].alto.sub(t.cajas[pieza].bajo).len(), 10.0)
+    let v = b.mueve.sub(a.mueve).len() / (dt * talla)
+    let g = std.f64.abs(b.gira - a.gira) / dt
+    std.f64.clamp(0.15 + v * 0.25 + g / 90.0, 0.0, 1.0)
+}
+
+fn Toma.preparar_pisadas(mut t: Toma) {
+    t.brio.pisadas = []
+    if t.brio.pisada <= 0.0 { return }
+    if t.brio.lleva.len() > 0 {
+        for m in t.marchas {
+            if m.nombre == t.brio.lleva {
+                t.brio.pisadas = m.pisadas_apoyo(t.segundos, t.brio.pisada)
+                return
+            }
+        }
+        return
+    }
+    if t.brio.soporte != "mano" { return }
+    let zancada = 60.0 * t.brio.escala
+    let n = std.f64.ceil(t.segundos * PASOS_BRAZO).to_u64()
+    let suelo = 0.0
+    if t.cajas.len() > 0 {
+        suelo = t.cajas[0].bajo.z
+        for i in 1..t.cajas.len() { suelo = motor.least(suelo, t.cajas[i].bajo.z) }
+    }
+    let prev = t.montada(0.0).desde
+    let dist = 0.0
+    let meta = zancada * 0.5
+    let out: Vec<Pisada> = []
+    let cortes = t.cortes()
+    for k in 1..n + 1 {
+        let s0 = (k - 1).to_f64() / PASOS_BRAZO
+        let s1 = motor.least(k.to_f64() / PASOS_BRAZO, t.segundos)
+        let p = t.montada(s1).desde
+        // En un corte la cámara aparece en otro lado: nadie caminó hasta ahí.
+        let salta = false
+        for c in cortes { if c >= s0 && c <= s1 { salta = true } }
+        if salta { prev = p; continue }
+        let dx = p.x - prev.x
+        let dy = p.y - prev.y
+        let paso = std.f64.sqrt(dx * dx + dy * dy)
+        let nueva = dist + paso
+        while nueva >= meta && paso > 1.0e-12 {
+            let u = (meta - dist) / paso
+            let s = s0 + (s1 - s0) * u
+            out.push(Pisada { segundo: s, lugar: motor.v3(prev.x + dx * u, prev.y + dy * u, suelo), fuerza: t.brio.pisada })
+            meta += zancada
+        }
+        dist = nueva
+        prev = p
+    }
+    t.brio.pisadas = out
 }
 
 fn Toma.pesar(mut t: Toma) {
     t.brio.estados = []
-    if t.brio.peso <= 0.0 { return }
-    let e = brazo(t.brio.peso).reposo(t.montada(0.0))
+    let b = brazo_soporte(t.brio.peso, t.brio.soporte, t.brio.fuerza)
+    if b.masa <= 0.0 { return }
+    let e = b.reposo(t.montada(0.0))
     let estados: Vec<EstadoBrazo> = [e]
     let n = std.f64.ceil(t.segundos * PASOS_BRAZO).to_u64() / CADA
     for k in 1..n + 1 {
@@ -247,7 +322,7 @@ fn Toma.pesar(mut t: Toma) {
     t.brio.estados = estados
 }
 
-/// La cámara que filma: la de las claves con su montura, su peso y su temblor.
+/// La cámara que filma: la de las claves con su montura, su peso, su temblor y su soporte.
 fn Toma.camara_en(t: Toma, s: f64) -> Camara {
     let c = t.montada(s)
     if t.brio.estados.len() > 0 {
@@ -259,6 +334,12 @@ fn Toma.camara_en(t: Toma, s: f64) -> Camara {
         c = v
     }
     if t.brio.vibracion > 0.0 { c = Vibracion { mm: t.brio.vibracion, grados: t.brio.vibracion * 0.3 }.en(c, s, |_: f64| -> f64 { 1.0 }) }
+    if t.brio.soporte.len() > 0 {
+        c = mover_soporte(c, s, t.brio.soporte, t.brio.fuerza, t.brio.escala, t.id, |u: f64| -> f64 {
+            if t.brio.pieza is .Some(i) { t.actividad_pieza(i, u) } else { 0.0 }
+        })
+    }
+    if t.brio.pisadas.len() > 0 { c = golpe_pisadas(c, s, t.brio.pisadas, t.brio.escala) }
     if t.empalme is .Some(e) { c = empalmar(e.fin, e.inicio, Muestra { segundo: s, camara: c }, e.dura).camara }
     c
 }
@@ -278,15 +359,38 @@ pub fn Toma.continuar(mut t: Toma, fin: Muestra, entra: f64, dura: f64) {
     t.empalme = .Some(Empalme { fin, inicio: t.muestra(entra, 1.0 / PASOS_BRAZO), dura })
 }
 
-/// Si la cámara lleva peso o tiembla: si alguien la sostiene.
-pub fn Toma.viva(t: Toma) -> bool { t.brio.peso > 0.0 || t.brio.vibracion > 0.0 }
+/// Si la cámara lleva peso, soporte, pisadas o tiembla: si alguien la sostiene.
+pub fn Toma.viva(t: Toma) -> bool {
+    t.brio.peso > 0.0 || t.brio.vibracion > 0.0 || (t.brio.soporte.len() > 0 && t.brio.fuerza > 0.0) || t.brio.pisada > 0.0
+}
 
-/// Apaga lo que se le agrega a una toma: `peso` y `vibracion` de la cámara, y `andar`.
+pub fn Toma.aspecto(t: Toma) -> f64 { t.aspecto }
+pub fn Toma.escala_viva(t: Toma) -> f64 { t.brio.escala }
+pub fn Toma.pieza_montada(t: Toma) -> Option<u64> { t.brio.pieza }
+pub fn Toma.vibracion_viva(t: Toma) -> f64 { t.brio.vibracion }
+
+/// Segundos en los que la cámara corta a otra pose mediante una clave `quieta`.
+pub fn Toma.cortes(t: Toma) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..t.curvas.len() { if t.curvas[i] == .Quieta && i + 1 < t.tiempos.len() { out.push(t.tiempos[i + 1]) } }
+    out
+}
+
+/// Pisadas que golpean la cámara (por `lleva` o a pie con `mano`), ordenadas por segundo.
+pub fn Toma.pisadas(t: Toma) -> Vec<Pisada> { t.brio.pisadas.clone() }
+
+/// Apaga lo que se le agrega a una toma: `peso`, `vibracion`, `soporte`, `pisadas`, `lente` y `andar`.
 pub fn Toma.apagar(mut t: Toma, que: str) {
     if que == "peso" { t.brio.peso = 0.0 }
     if que == "vibracion" { t.brio.vibracion = 0.0 }
+    if que == "soporte" { t.brio.soporte = ""; t.brio.fuerza = 1.0 }
+    if que == "pisadas" { t.brio.lleva = ""; t.brio.pisada = 0.0 }
+    if que == "lente" { t.brio.lente = 0.0 }
     if que == "andar" { for i in 0..t.marchas.len() { t.marchas[i].apagada = true } }
-    if que == "peso" || que == "andar" { t.pesar() }
+    if que == "peso" || que == "soporte" || que == "lente" || que == "andar" || que == "pisadas" {
+        t.preparar_pisadas()
+        t.pesar()
+    }
 }
 
 pub fn Toma.cual_pieza(t: Toma, nombre: str) -> Option<u64> {

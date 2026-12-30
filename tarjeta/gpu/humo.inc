@@ -3,7 +3,8 @@
 static const char *const VOLUMEN = TEXTO(
 struct Medio {
   x: vec3f, y: vec3f, z: vec3f, o: vec3f, mitad: vec3f, forma: u32, tipo: u32, detalle: u32, semilla: vec2u,
-  tope: f32, escala: f32, borde: f32, remolino: f32, funde: f32, segundo: f32, salto: vec3f, corre: vec3f, tono: vec3f, luz: vec3f, hacia: f32
+  tope: f32, escala: f32, borde: f32, remolino: f32, funde: f32, segundo: f32, salto: vec3f, corre: vec3f, tono: vec3f, luz: vec3f, hacia: f32,
+  denso: vec3f, luz_densa: vec3f, curva: vec3f, ventana: vec2f
 }
 // `a` y `b` en mm; vacío si `a` no es menor que `b`.
 struct Recorte { a: f32, b: f32 }
@@ -67,9 +68,9 @@ fn dibujo(m: Medio, p: vec3f) -> f32 {
   return escalar(-0.55, 0.55, a);
 }
 // Lo que ya corrió el dibujo llega restado desde el procesador, con todas sus cifras.
-fn espesura(m: Medio, p: vec3f) -> f32 {
+fn campo_de_humo(m: Medio, p: vec3f, factor: f32) -> f32 {
   let local = en_ejes(m, p - m.o);
-  let tope = m.tope * cubierta(m, local / m.mitad);
+  let tope = factor * cubierta(m, local / m.mitad);
   if (tope == 0.0 || m.detalle == 0u) { return tope; }
   let q = local / m.escala - m.corre;
   // Dos tramos se funden antes de agotar la rejilla.
@@ -79,6 +80,25 @@ fn espesura(m: Medio, p: vec3f) -> f32 {
     if (vuelta == 0u) { a = x; } else { a += (x - a) * m.funde; }
   }
   return tope * clamp(a, 0.0, 1.0);
+}
+
+// Corte, suavidad y exponente. Sin aspecto se conserva el orden de los productos.
+fn espesura(m: Medio, p: vec3f) -> f32 {
+  if (m.curva.z == 0.0) { return campo_de_humo(m, p, m.tope); }
+  let x = campo_de_humo(m, p, 1.0);
+  if (x <= m.curva.x) { return 0.0; }
+  if (m.curva.y == 0.0) { return m.tope; }
+  return m.tope * suave01(min(1.0, (x - m.curva.x) / m.curva.y));
+}
+
+struct TintaHumo { tono: vec3f, luz: vec3f }
+fn en_choque(m: Medio, p: vec3f) -> TintaHumo {
+  if (m.curva.z == 0.0) { return TintaHumo(m.tono, m.luz); }
+  let x = campo_de_humo(m, p, 1.0);
+  let tono = mix(m.tono, m.denso, pow(x, m.curva.z));
+  if (x < m.ventana.x || x > m.ventana.y) { return TintaHumo(tono, vec3f(0.0)); }
+  let u = (x - m.ventana.x) / (m.ventana.y - m.ventana.x);
+  return TintaHumo(tono, mix(m.luz, m.luz_densa, u));
 }
 
 // Parte del rayo dentro de la forma, antes de `hasta`. `d` mide 1.

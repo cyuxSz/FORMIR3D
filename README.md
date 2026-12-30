@@ -15,7 +15,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
 - **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
   suelto o de todo el contorno de una cara.
-- **Vaciado:** pared pareja en piezas sin entrantes, con las caras que quieras abiertas.
+- **Vaciado:** pared pareja, también con entrantes, torres y agujeros, con las caras que quieras abiertas y esquinas rectas o redondas.
 - **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
 - **Bloques para imprimir:** caja con tapa y broche, torre de tornillo, hueco de USB y rejilla. Se agregan como pasos normales.
 - **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
@@ -57,6 +57,7 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 | `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
 | `C` | Pone o quita el corte |
 | `T` `N` | Oculta o muestra Piezas y Propiedades |
+| `A` `H` | Abre las notas para la IA; las oculta o las muestra |
 | `Ctrl+N` | Crea un proyecto con una caja; pide dónde guardarlo |
 | `Ctrl+O` | Abre un proyecto |
 | `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
@@ -76,6 +77,7 @@ Al arrastrar, la marca y las medidas anticipan el cambio en milímetros. El salt
 Soltar aplica el cambio y se deshace de una vez. Perder el ratón cancela el cambio. Los acabados se quedan en su sitio.
 
 Un clic junto a una arista muestra las dos caras que separa. En **Acabado**, **Biselar** y **Redondear** trabajan esa arista.
+Con **Las iguales** trabajan todas las que separan esas dos caras, como `@todas` en una orden.
 Para cambiar la lista, elige el acabado, pulsa otra arista y usa **Agregar o quitar arista**. También puedes quitar una
 desde la lista del acabado. Lejos del borde se elige la cara. Dos clics en caras o esquinas permiten medir.
 
@@ -108,7 +110,7 @@ Con un proyecto abierto, el panel derecho tiene tres pestañas:
 |---|---|
 | Pieza | Medidas del paso elegido, girar, escalar, alinear, duplicar, agrupar, material, color, «Ver colores» y medir |
 | Imagen | La toma, su cámara y sus luces, su ambiente (espacio, interior o exterior), cada efecto con su interruptor y sus ajustes, y el render |
-| Módulos | Instalar, encender, apagar y quitar lo que va aparte. Descargar de internet está apagado |
+| Módulos | Instalar, encender, apagar y quitar lo que va aparte. La descarga de internet viene apagada; encendida, baja solo lo que pides y lo comprueba antes de instalar |
 
 Pulsa **Terreno** para editar el primer terreno activo o crear **Prado** si no hay ninguno. Elige el terreno a la
 izquierda y el pincel, la capa, el radio y la fuerza a la derecha. Arrastra con el botón izquierdo para **Subir**,
@@ -119,6 +121,12 @@ Pulsa **Esculpir** para trabajar la pieza elegida como si fuera barro. Se ve sol
 Elige pincel, radio, fuerza y simetría a la derecha y arrastra sobre ella; fuera de la pieza, arrastrar gira la vista.
 **Jalar** estira hacia donde lleves el ratón. En **Inflar**, **Surco** y **Ruido**, `Mayús` al empezar invierte. `Esc` cancela la pasada y
 `Ctrl+Z` la quita entera. Cada pasada queda en el proyecto como un trazo, igual que con la orden `esculpir`, así que tú y una IA pueden seguir la misma pieza.
+
+Pulsa **Notas** o `A`, haz clic en la pieza y escribe corto qué quieres ahí, como «mete cabello». Si arrastras desde el punto, la nota dice
+también hacia dónde y cuántos milímetros; `Mayús` deja la flecha sin enderezar. En un lugar vacío, arrastrar marca el tamaño de lo que falta.
+La nota guarda la pieza y la parte que señalaste y las sigue si cambian. Si no tenías otros cambios, se guarda sola y la IA la lee con
+`ver notas`; si los tenías, la lee cuando guardas. Al terminar, la IA la marca como lista: ahí la apruebas, contestas o la pides **Otra vez**.
+`H` las oculta y nunca salen en una imagen final ni en un archivo exportado.
 
 El menú ☰ crea, abre, guarda y exporta. La luna cambia a modo oscuro y el sol vuelve al claro; se recuerda para la próxima vez.
 En el ojo, **Daltonismo** cambia los colores de X, Y y Z por otros que se distinguen sin ver el rojo, el verde o el azul; también se recuerda.
@@ -134,7 +142,7 @@ falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`;
 
 `--panel imagen` o `--panel modulos` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
 `--tema claro` u `--tema oscuro` elige el modo y `--menu archivo`, `agregar`, `acabado` o `ver` abre ese menú.
-`--daltonismo` abre con esos colores. `--esculpir` abre la primera pieza lista para esculpir.
+`--daltonismo` abre con esos colores. `--esculpir` abre la primera pieza lista para esculpir. `--notas` abre en las notas.
 
 Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
 `--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.
@@ -207,6 +215,28 @@ escribe sobre una imagen que ya existe sin `--reemplazar`.
 La foto muestra frente y derecha arriba, atrás y esquina abajo. En cada casilla, las marcas indican cuartos.
 `en=foto:frente:0.5,0.5` señala el centro de la primera. Los trazos que nombran una zona la siguen al moverla.
 Para partir de una pieza existente usa `escultura desde Pieza detalle=1`. Por MCP pide a `buscar` «ayuda escultura» o «ayuda esculpir».
+
+Una `jaula` hace superficies lisas, como una carrocería, con pocos puntos. `vista=franjas` muestra reflejos para comprobar que corren sin quiebres:
+
+```sh
+./salida/formir hacer cofre.formir "jaula red Cofre filas=2 espejo=x grueso=2 puntos=0,0,40;60,0,30;0,90,44;60,90,30" "jaula ajustar Cofre detalle=2"
+./salida/formir ver cofre.formir Cofre angulos=esquina,arriba vista=franjas --imagen franjas.png
+```
+
+`jaula panel Cofre Tapa desde=arriba puntos=x,y;x,y;...` corta una puerta o un vidrio con su ranura y su bisel, y lo deja como pieza
+aparte que sigue a la jaula. Necesita una jaula cerrada.
+
+Una nota pegada dice qué cambiar y dónde, sin mandar una imagen. Sigue a su pieza cuando esta cambia:
+
+```sh
+./salida/formir hacer mesa.formir "nota poner Mesa/pata.abajo 'más larga' hacia=abajo mm=40"
+./salida/formir ver mesa.formir notas
+./salida/formir hacer mesa.formir "medir Mesa/pata alto=70" "nota 1 lista"
+./salida/formir hacer mesa.formir "nota 1 deshacer"
+```
+
+`nota 1 deshacer` regresa solo lo que se hizo por esa nota. Las notas no salen en imágenes ni en archivos exportados, y `--revisar`
+dice cuáles faltan.
 
 ## Cómo funciona
 
@@ -297,8 +327,8 @@ Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 
 ## Límites
 
-- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Todas las paredes de ese borde
-  deben tener la misma inclinación.
+- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Las paredes
+  de ese borde pueden tener distinta inclinación, pero no unas subir y otras bajar.
 - Las holguras de los bloques y el hueco de USB son supuestos: haz una prueba impresa antes.
 - Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
 - Falta probar las piezas en una impresión real.

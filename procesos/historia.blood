@@ -1,8 +1,10 @@
 namespace procesos
 
 pub struct Receta {
+    pub dibujo: Dibujo = Dibujo.Normal
     pub material: Acabado
     pub pasos: Vec<Paso>
+    pub medias: Vec<Media> = []
     pub semilla: u64 = 0
 }
 
@@ -45,7 +47,12 @@ fn desnudo(e: Estado) -> bool { e.capa == Capa.Base && e.base.metal > 0.5 }
 
 fn dosis(p: Punto, paso: Paso) -> f64 {
     if paso.tipo == Tipo.Pintura || paso.tipo == Tipo.Anodizado { return unidad(paso.fuerza) }
-    unidad(paso.fuerza) * filtro(paso.ancho, p.pixel)
+    let f = unidad(paso.fuerza) * filtro(paso.ancho, p.pixel)
+    // La fuerza ya incluye el uso. Aun si se cruzan dos rayas y un golpe, esperan al filo.
+    if p.dibujo == Dibujo.Pintura && (paso.tipo == Tipo.Raya || paso.tipo == Tipo.Golpe) {
+        f *= curva((f - 0.56) / 0.31)
+    }
+    f
 }
 
 /// Aporte de óxido desde la pendiente superior, de 0 a 1.
@@ -93,35 +100,77 @@ fn escurrir(receta: Receta, p: Punto, fin: u64, e: Estado) -> (f64, u64) {
     let cuesta = arriba.sub(n.mul(n.dot(arriba)))
     let paso = receta.pasos[fin]
     if cuesta.len() < 0.001 || !desnudo(e) || dosis(p, paso) == 0.0 { return (0.0, 0u64) }
-    let aporte: f64 = 0.0
-    let trabajo: u64 = 0
-    for k in 1..7u64 {
+    // Hasta el primer máximo hay que comprobar también los tramos de aporte cero.
+    let gotas: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ultimo: u64 = 0
+    let direccion = cuesta.unit()
+    for i in 0..6u64 {
+        let k = (i + 1).to_f64()
         let q = p
-        q.posicion = p.posicion.add(cuesta.unit().mul(paso.ancho * k.to_f64() * 0.5))
-        let origen = iniciar(receta.material)
-        for j in 0..fin {
-            origen = aplicar(origen, q, receta.pasos[j], receta.semilla)
-        }
-        trabajo += origen.trabajo
-        if !desnudo(origen) { break }
+        q.posicion = p.posicion.add(direccion.mul(paso.ancho * k * 0.5))
         let h = intensidad(q, paso, receta.semilla ^ paso.sal)
-        trabajo += 1
-        aporte = std.f64.max(aporte, curva((h - 0.42) * 2.0) * (1.0 - k.to_f64() / 7.0))
+        gotas[i] = curva((h - 0.42) * 2.0) * (1.0 - k / 7.0)
+        if gotas[i] > gotas[ultimo] { ultimo = i }
+    }
+    if gotas[ultimo] == 0.0 { return (0.0, 6u64) }
+    // El último recubrimiento sustituye al resto. Un depósito anterior
+    // puede cambiar el metal de la base y requiere la historia completa.
+    let inicio: u64 = 0
+    let espesor = 0.0
+    let completa = false
+    for j in 0..fin {
+        let t = receta.pasos[j]
+        if t.tipo == Tipo.Oxido || t.tipo == Tipo.Polvo { completa = true }
+        if t.tipo == Tipo.Pintura || t.tipo == Tipo.Anodizado {
+            let d = std.f64.max(0.0, t.profundidad) * dosis(p, t)
+            if d > 0.0 { inicio = j + 1; espesor = d }
+        }
+    }
+    let aporte: f64 = 0.0
+    let trabajo: u64 = 6
+    let hasta = ultimo + 1
+    for i in 0..hasta {
+        let q = p
+        q.posicion = p.posicion.add(direccion.mul(paso.ancho * (i + 1).to_f64() * 0.5))
+        if completa {
+            let origen = iniciar(receta.material)
+            for j in 0..fin { origen = aplicar(origen, q, receta.pasos[j], receta.semilla) }
+            trabajo += origen.trabajo
+            if !desnudo(origen) { break }
+        } else if espesor > 0.0 {
+            let fondo = espesor * 0.25
+            let cubierta = espesor - fondo
+            for j in inicio..fin {
+                let t = receta.pasos[j]
+                if t.tipo == Tipo.Grasa || t.tipo == Tipo.Huella || t.tipo == Tipo.Pintura || t.tipo == Tipo.Anodizado { continue }
+                let f = dosis(q, t)
+                if f == 0.0 || t.profundidad <= 0.0 { continue }
+                trabajo += 1
+                let d = f * intensidad(q, t, receta.semilla ^ t.sal) * t.profundidad
+                fondo = std.f64.max(0.0, fondo - std.f64.max(0.0, d - cubierta))
+                cubierta = std.f64.max(0.0, cubierta - d)
+                if cubierta == 0.0 && fondo == 0.0 { break }
+            }
+            if cubierta > 0.0 || fondo > 0.0 { break }
+        }
+        aporte = std.f64.max(aporte, gotas[i])
     }
     (aporte * cuesta.len(), trabajo)
+}
+
+fn siguiente(receta: Receta, p: Punto, i: u64, e: Estado) -> Estado {
+    let paso = receta.pasos[i]
+    if paso.tipo != Tipo.Oxido { return aplicar(e, p, paso, receta.semilla) }
+    let (aporte, trabajo) = escurrir(receta, p, i, e)
+    let r = aplicar(e, p, paso, receta.semilla, aporte)
+    r.trabajo += trabajo
+    r
 }
 
 pub fn evaluar(receta: Receta, p: Punto) -> Estado {
     let e = iniciar(receta.material)
     for i in 0..receta.pasos.len() {
-        let paso = receta.pasos[i]
-        if paso.tipo == Tipo.Oxido {
-            let (aporte, trabajo) = escurrir(receta, p, i, e)
-            e.trabajo += trabajo
-            e = aplicar(e, p, paso, receta.semilla, aporte)
-        } else {
-            e = aplicar(e, p, paso, receta.semilla)
-        }
+        e = siguiente(receta, p, i, e)
     }
     e
 }

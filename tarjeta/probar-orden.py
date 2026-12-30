@@ -22,8 +22,8 @@ def probar_programas():
     assert len(trozos) == texto.count("TEXTO(")
     assert all(t.count("(") == t.count(")") for t in trozos)
     for v in range(10):
-        # Las variantes salen del programa sencillo: lo que va entre @si y @fin es del completo.
-        s = re.sub(r"@si\b(.*?)(?:@no\b(.*?))?@fin\b", lambda m: m[2] or "", gpu.texto(f"camino.inc:{v}"), flags=re.S)
+        # Las variantes salen del programa sencillo.
+        s = gpu.elegir_modo(gpu.texto(f"camino.inc:{v}"))
         assert s.count("{") == s.count("}")
         assert ("conteo" in s) == (v >= 8)
         if v >= 8:

@@ -7,15 +7,20 @@ const VOLUMENES: u64 = 16
 const PASOS_DE_GUIA: u64 = 12
 
 fn Imagen.revisar_volumenes(m: Imagen, donde: str) fails { Falla } {
+    m.revisar_aspectos(donde)?
     if m.volumenes.len() > VOLUMENES { fail Falla { por: "$donde lleva hasta $VOLUMENES volúmenes" } }
     for i in 0..m.volumenes.len() {
-        let _ = m.volumenes[i].hacer("$donde.volumenes[$i]")?
+        let _ = m.volumenes[i].hacer("$donde.volumenes[$i]", m.aspectos)?
         for j in 0..i { if m.volumenes[j].nombre == m.volumenes[i].nombre { fail Falla { por: "$donde.volumenes «${m.volumenes[i].nombre}»: ese nombre se repite" } } }
     }
 }
 
 fn Plato.echar_humo(mut s: Plato, m: Imagen) fails { Falla } {
-    for v in m.volumenes { if v.activo && v.densidad > 0.0 { s.efectos.medios.push(v.hacer("volumen «${v.nombre}»")?) } }
+    for v in m.volumenes {
+        if !v.activo || v.densidad == 0.0 { continue }
+        let medio = v.hacer("volumen «${v.nombre}»", m.aspectos)?
+        if medio.tope > 0.0 { s.efectos.medios.push(medio) }
+    }
 }
 
 /// Un azar propio de este tramo: sale de dónde empieza y hacia dónde va, así que no gasta los números de los demás.
@@ -77,8 +82,8 @@ fn Plato.guiar(s: Plato, golpe: Option<(u64, f32)>, o: motor.V3, d: motor.V3, r0
 /// La luz que recibe un punto del aire y hacia dónde sigue el camino. Devuelve por cuánto se multiplica lo que falta.
 fn Plato.dispersa(s: Plato, a: EnAire, p: motor.V3, d: motor.V3, b: u64, r0: Reparto, paso: motor.V3, mut mesa: Mesa, mut out: Camino, mut partes: Vec<motor.V3>) -> (motor.V3, motor.V3) {
     let m = s.efectos.medios[a.cual]
-    if brillo(m.luz) > 0.0 { out.aportar(por_canal(paso, m.luz), b, EMISION, mut partes) }
-    let tono = m.color.mul(m.dispersion)
+    let (tono, emision) = m.en_choque(p, s.efectos.segundo)
+    if brillo(emision) > 0.0 { out.aportar(por_canal(paso, emision), b, EMISION, mut partes) }
     let toca = REBOTE + b * POR_REBOTE
     let (x, y) = r0.par(toca + OTRAS)
     let (elige, _) = r0.par(toca + CUAL)
@@ -97,7 +102,8 @@ fn Plato.dispersa(s: Plato, a: EnAire, p: motor.V3, d: motor.V3, b: u64, r0: Rep
         for i in 0..s.luces.len() { let peso = mesa.lamparas[i].peso; if peso > 0.0 { k = i; cae -= peso; if cae <= 0.0 { break } } }
         if k < s.luces.len() {
             let z = mesa.lamparas[k]
-            if s.libre(p, z.mira, z.hasta, k, mut mesa.paso) { out.aportar(z.tono.mul(suma / z.peso), b, NIEBLA, mut partes) }
+            let deja = s.llega(p, z.mira, z.hasta, k, mut mesa.paso)
+            if brillo(deja) > 0.0 { out.aportar(por_canal(z.tono.mul(suma / z.peso), deja), b, NIEBLA, mut partes) }
         }
     }
     let (u, v) = r0.par(toca + RUMBO)
@@ -109,9 +115,21 @@ fn Imagen.volumenes_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> fails { Falla }
     let out: Vec<Aviso> = []
     for v in m.volumenes {
         if !v.activo { continue }
-        let medio = v.hacer("volumen «${v.nombre}»")?
+        let medio = v.hacer("volumen «${v.nombre}»", m.aspectos)?
         let quien = "El volumen «${v.nombre}»"
-        let rayos: u64 = 0
+        if medio.tope == 0.0 {
+            out.push(Aviso { regla: "volumen", que: "$quien no tiene densidad", arreglo: "sube densidad" })
+            continue
+        }
+        let sin_corte = medio
+        let probar = false
+        if medio.rampa is .Some(r) {
+            let plana = r
+            probar = r.corte > 0.0
+            plana.corte = 0.0
+            sin_corte.rampa = .Some(plana)
+        }
+        let baja = false
         let tocan: u64 = 0
         let espeso: f64 = 0.0
         let intentos: f64 = 0.0
@@ -122,15 +140,19 @@ fn Imagen.volumenes_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> fails { Falla }
                 let px = ((i.to_f64() + 0.5) / 8.0 - 1.0) * c.pendiente() * 16.0 / 9.0
                 let py = (1.0 - (j.to_f64() + 0.5) / 4.5) * c.pendiente()
                 let d = c.frente().add(c.derecha.mul(px)).add(c.arriba().mul(py)).unit()
-                rayos += 1
                 let .Some((a, b)) = medio.intervalo(c.desde, d, 1.0e9) else { continue }
                 tocan += 1
-                intentos = std.f64.max(intentos, (b - a) * v.densidad)
+                intentos = std.f64.max(intentos, (b - a) * medio.tope)
                 espeso = std.f64.max(espeso, 1.0 - medio.pasa(c.desde, d, 1.0e9, segundo))
+                // Solo recomendar el corte si al bajarlo se vería.
+                if probar && !baja && espeso < 0.004 { baja = 1.0 - sin_corte.pasa(c.desde, d, 1.0e9, segundo) >= 0.004 }
             } }
         }
         if tocan == 0 { out.push(Aviso { regla: "volumen", que: "$quien queda fuera del cuadro toda la toma", arreglo: "mueve su centro o la cámara" }); continue }
-        if espeso < 0.004 { out.push(Aviso { regla: "volumen", que: "$quien tapa menos del 0.4 % de lo que hay detrás y casi no se ve", arreglo: "sube densidad" }) }
+        if espeso < 0.004 {
+            let arreglo = if baja { "baja corte" } else { "sube densidad" }
+            out.push(Aviso { regla: "volumen", que: "$quien tapa menos del 0.4 % de lo que hay detrás y casi no se ve", arreglo })
+        }
         if intentos > 60.0 { out.push(Aviso { regla: "volumen", que: "$quien es tan denso y grande que el cuadro tarda de más", arreglo: "con densidad ${proyecto.cifra(std.f64.round(v.densidad * 60000.0 / intentos) / 1000.0)} ya se ve sólido" }) }
     }
     out

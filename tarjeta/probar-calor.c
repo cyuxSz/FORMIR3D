@@ -21,7 +21,7 @@ static bool doble;
 static pthread_barrier_t pausa;
 
 // Temperatura lenta de la tarjeta y un salto de 3 grados al cargarla.
-// Un polo de 18 s, equilibrio en reposo de 50 °C y bajo carga de 80 o 110 °C.
+// Un polo de 18 s, equilibrio en reposo de 50 °C y bajo carga de 84 o 110 °C.
 static double base, lectura, maxima;
 static unsigned tic, llamadas, equilibrio;
 static void avanzar(uint64_t us, bool carga) {
@@ -34,23 +34,23 @@ static void avanzar(uint64_t us, bool carga) {
 static uint64_t ahora(void) { return tiempo; }
 static int grados(void) {
     if (caso == MODELO) return (int)(lectura + 0.5);
-    if (caso == FIJA) return 76;
+    if (caso == FIJA) return 80;
     if (caso == CRITICA_INICIAL) return 85;
     if (caso == SIN_SENSOR) return 0;
-    if (caso == ANTES) return reposo ? 75 : 79;
-    if (caso == ULTIMO) return envios == 6 && !reposo ? 79 : 75;
-    if (!envios || caso == FRIA) return 74;
-    if (caso == RAMPA) return reposo < 80000 ? 78 : 75;
-    if (!reposo) return 79;
+    if (caso == ANTES) return reposo ? 79 : 83;
+    if (caso == ULTIMO) return envios == 6 && !reposo ? 83 : 79;
+    if (!envios || caso == FRIA) return 78;
+    if (caso == RAMPA) return reposo < 80000 ? 82 : 79;
+    if (!reposo) return 83;
     if (caso == CRITICA_EN_PAUSA) return 85;
-    if (caso == NO_BAJA) return 76;
+    if (caso == NO_BAJA) return 80;
     if (caso == PIERDE_SENSOR) return 0;
     // El sensor se pierde un instante y vuelve. Ninguna de esas lecturas
-    // permite reanudar hasta llegar a 75.
+    // permite reanudar hasta llegar a 79.
     if (reposo < 200000) return 84;
     if (reposo < 300000) return 0;
-    if (reposo < 400000) return 76;
-    return 75;
+    if (reposo < 400000) return 80;
+    return 79;
 }
 
 static void dormir_us(uint64_t us) {
@@ -82,7 +82,9 @@ typedef struct { void *paso; bool azul; } Paso;
 typedef int Codigo;
 #define CODIGO(...) 0
 static char motivo[600];
-static const uint32_t AZUL_TABLA[2];
+#define AZUL_PALABRAS 2u
+static const uint32_t AZUL_TABLA[AZUL_PALABRAS];
+static const float VUELTA_TABLA[2];
 static bool g_azul(const void *p, uint64_t n) { (void)p; (void)n; return true; }
 static struct { bool medir; uint64_t fin, hueco, pausas, pausa, entre, puntos, llamadas; } envios_gpu;
 static struct { bool pedir; unsigned n; double activo, huecos; uint64_t medidos; } reloj;
@@ -116,6 +118,7 @@ static bool g_poner(Caja *c, uint64_t i, const void *p, size_t n) {
     (void)c; (void)i; (void)p; (void)n; return true;
 }
 static bool g_leer(Caja *c, void *p, size_t n) { (void)c; (void)p; (void)n; return true; }
+static bool g_leer_desde(Caja *c, uint64_t en, void *p, size_t n) { (void)en; return g_leer(c, p, n); }
 
 // Cada fila acumula los índices de muestra en orden, empezando por 5.
 static uint32_t suma[16];
@@ -175,10 +178,10 @@ static void probar(enum Caso prueba, unsigned plazas, unsigned causa, uint64_t e
     if (bien) {
         assert(envios == 6);
         for (int i = 0; i < 16; i++) assert(suma[i] == 567);
-        if (prueba == ANTES || prueba == ULTIMO) assert(ft_luz_medida(7) == 79);
+        if (prueba == ANTES || prueba == ULTIMO) assert(ft_luz_medida(7) == 83);
         if (prueba == SUBIDA) {
             assert(ft_luz_medida(7) == 84);
-            assert(ft_calor_paso(ft_luz_medida(7), 76, reposo, 0, 0) == 0);
+            assert(ft_calor_paso(ft_luz_medida(7), 80, reposo, 0, 0) == 0);
             assert(ft_luz_medida(57) == (doble ? 80000u : 0u));
         }
     } else assert(envios == (prueba == CRITICA_INICIAL || prueba == SIN_SENSOR ? 0u : 1u));
@@ -230,7 +233,7 @@ static void saldos(void) {
     tiempo = reposo = llamadas = 0;
     assert(ft_luz_abrir(0));
     empezar_cuentas();
-    // 76 grados deben un quinto. Dos etapas comparten el mismo saldo.
+    // 80 grados deben un quinto. Dos etapas comparten el mismo saldo.
     for (unsigned i = 0; i < 19; i++) {
         tiempo += 4000;
         assert(enfriar((Lote){7, 32, 4000}));
@@ -245,7 +248,7 @@ static void saldos(void) {
     assert(llamadas == 1 && L.calor.saldo == 750);
     tiempo += 800;
     assert(enfriar((Lote){.fase=-1}) && L.calor.saldo == 0);
-    assert(pausa_continua(76, 6000000) == 1000000);
+    assert(pausa_continua(80, 6000000) == 1000000);
     tiempo += 2000000;
     assert(enfriar((Lote){.fase=-1}) && L.calor.saldo == 0);
     ft_luz_cerrar();
@@ -282,7 +285,7 @@ static uint64_t simular(bool nuevo, bool video, unsigned paso, unsigned carga) {
     printf("%s %s carga=%u tic=%u total=%.3f s reposo=%.3f s máximo=%.2f °C llamadas=%u\n",
            nuevo ? "continuo" : "original", video ? "vídeo" : "trazar", carga, tic,
            tiempo / 1e6, reposo / 1e6, maxima, llamadas);
-    assert(maxima <= 80 && !detenido());
+    assert(maxima <= 84 && !detenido());
     if (carga == 110) assert(L.tope == CALIENTE);
     ft_luz_cerrar();
     return tiempo;
@@ -351,7 +354,7 @@ static void probar_programas(void) {
 
 int main(void) {
     control(false);
-    assert(!setenv("FORMIR_TIBIA", "76", 1));
+    assert(!setenv("FORMIR_TIBIA", "80", 1));
     assert(!pthread_barrier_init(&pausa, NULL, 2));
     probar_espera();
     probar_programas();
@@ -390,12 +393,12 @@ int main(void) {
     assert(!unsetenv("FORMIR_LINEA"));
     for (int video = 0; video <= 1; video++) {
         for (unsigned paso = 1000; paso <= 15625; paso += 14625) {
-            uint64_t original = simular(false, video, paso, 80);
-            uint64_t nuevo = simular(true, video, paso, 80);
+            uint64_t original = simular(false, video, paso, 84);
+            uint64_t nuevo = simular(true, video, paso, 84);
             assert(nuevo < original);
         }
     }
-    // Calentamiento sostenido suficiente para entrar en la pausa de 79 a 75.
+    // Calentamiento sostenido suficiente para entrar en la pausa de 83 a 79.
     uint64_t original = simular(false, true, 1000, 110);
     uint64_t nuevo = simular(true, true, 1000, 110);
     assert(nuevo <= original * 1.001);

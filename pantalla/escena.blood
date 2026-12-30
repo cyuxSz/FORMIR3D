@@ -9,7 +9,7 @@ pub struct Falla { pub por: str }
 pub const MODULO: str = "pantalla"
 pub const SALIDAS_3D: [motor.Destino; 3] = [motor.Destino.Glb, motor.Destino.Stl, motor.Destino.TresMF]
 
-/// De qué parece estar hecho algo. Todo va de 0 a 1.
+/// De qué parece estar hecho algo. Todo va de 0 a 1, menos `reflejo`.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Acabado {
@@ -19,6 +19,12 @@ pub struct Acabado {
     pub aspereza: f64 = 0.65
     /// 0 es sólido; un vidrio va por 0.7.
     pub transparencia: f64 = 0.0
+    /// Solo en lo transparente. Cuánto refleja: 1 es un vidrio normal y 0 no refleja de frente. Llega a 6.
+    pub reflejo: f64 = 1.0
+    /// Capa contra reflejos: los tiñe de azul de frente y de ámbar de lado.
+    pub capa: f64 = 0.0
+    /// Polvo fino, motas y marcas de limpieza. Se notan donde pega la luz.
+    pub suciedad: f64 = 0.0
     /// Cuánto brilla con su propio color aunque no haya luz, como un led.
     pub luz: f64 = 0.0
 }
@@ -52,6 +58,8 @@ pub struct Cosa {
     perfiles: Vec<TramoPerfil> = []
     /// Desde dónde se mide su material, ya en su lugar. Sin esto, desde en medio de la pieza.
     centro: Option<motor.V3> = .None
+    /// Lo que `--revisar` dice de cómo se armó.
+    avisos: str = ""
 }
 
 pub struct Escena {
@@ -110,8 +118,8 @@ fn datos_de(p: proyecto.Proyecto) -> Datos fails { Falla } {
     try { std.json.decode<Datos>(texto)? } catch { _ => fail Falla { por: "los datos de «$MODULO» no se entienden; llevan {\"colores\": {\"Placa\": \"#ffcb2e\"}, \"acabados\": {\"Placa\": {\"metal\": 1, \"aspereza\": 0.3}}}" } }
 }
 
-/// Construye las piezas del proyecto y les pone color y acabado. El proyecto no cambia.
-pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}) -> Escena fails { Falla } {
+/// Construye las piezas del proyecto y les pone color y acabado. El proyecto no cambia. `chocar` calcula con qué choca cada una: solo lo usa un .glb con --choque.
+pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}, chocar: bool = true) -> Escena fails { Falla } {
     let e = Escena { pisos: escena.suelos(p) }
     let pedidos: Vec<Pedido> = []
     let figuras: Vec<FiguraEscrita> = []
@@ -144,9 +152,11 @@ pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}) ->
         }
         for (k, v) in datos.colores.entries() { pedidos.push(Pedido { quien: k.clone(), que: "color", color: .Some(color(v)?) }) }
         for (k, v) in datos.acabados.entries() {
-            for (cual, n) in [("metal", v.metal), ("aspereza", v.aspereza), ("transparencia", v.transparencia), ("luz", v.luz)] {
+            for (cual, n) in [("metal", v.metal), ("aspereza", v.aspereza), ("transparencia", v.transparencia), ("luz", v.luz), ("capa", v.capa), ("suciedad", v.suciedad)] {
                 if !(n >= 0.0 && n <= 1.0) { fail Falla { por: "acabado de «$k»: $cual va de 0 a 1" } }
             }
+            if !(v.reflejo >= 0.0 && v.reflejo <= 6.0) { fail Falla { por: "acabado de «$k»: reflejo va de 0 a 6" } }
+            if v.transparencia == 0.0 && (v.reflejo != 1.0 || v.capa > 0.0 || v.suciedad > 0.0) { fail Falla { por: "acabado de «$k»: reflejo, capa y suciedad son de un vidrio; falta transparencia" } }
             pedidos.push(Pedido { quien: k.clone(), que: "acabado", acabado: .Some(v) })
         }
         for (k, v) in datos.texturas.entries() {
@@ -158,7 +168,7 @@ pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}) ->
     if p.piezas.len() + figuras.len() + tallas.len() + terrenos.len() == 0 { fail Falla { por: "el proyecto no tiene piezas" } }
     for n in 0..p.piezas.len() {
         let a = p.piezas[n]
-        let m = try { a.malla(letra)? } catch { f => fail Falla { por: f.texto() } }
+        let (m, avisos) = try { a.malla_y_avisos(letra)? } catch { f => fail Falla { por: f.texto() } }
         let base = Tinta { color: DE_SERIE[n % 6] }
         for i in 0..pedidos.len() { if pedidos[i].quien == a.nombre { base = base.con(pedidos[i]); pedidos[i].usado = true } }
         let _ = e.tinta(base)
@@ -177,10 +187,10 @@ pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}) ->
         let tintas: Vec<u32> = []
         for t in caras { tintas.push(e.tinta(t)) }
         let choques: Vec<Cuerpo> = []
-        if a.torcida() {
+        if chocar && a.torcida() {
             let recta = try { a.derecha().malla(letra)? } catch { f => fail Falla { por: f.texto() } }
             for c in cuerpos(a, recta) { choques.push(c.torcer(a)) }
-        } else { choques = cuerpos(a, m) }
+        } else if chocar { choques = cuerpos(a, m) }
         let veces = a.escala
         let rollos: Vec<Rollo> = []
         for s in a.pasos {
@@ -191,9 +201,9 @@ pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}) ->
             for q in s.puntos { eje.push(q.add(motor.v3(s.x, s.y, s.z)).mul(veces)) }
             rollos.push(if s.tipo == "barra" { Rollo.de(s.id, radio, s.medidas[1].valor * veces, eje) } else { Rollo.recto(s.id, s.medidas[0].valor * veces, s.medidas[1].valor * veces, s.medidas[2].valor * veces, eje) })
         }
-        e.cosas.push(Cosa { nombre: a.nombre.clone(), malla: m, lugar: motor.v3(a.x, a.y, a.z), tintas, choques, rollos, ejes: if a.torcida() { .Some(a.ejes()) } else { .None } })
+        e.cosas.push(Cosa { nombre: a.nombre.clone(), malla: m, lugar: motor.v3(a.x, a.y, a.z), tintas, choques, rollos, avisos, ejes: if a.torcida() { .Some(a.ejes()) } else { .None } })
     }
-    for f in figuras { e.poner(f, mut pedidos)? }
+    for f in figuras { e.poner(f, mut pedidos, chocar)? }
     for f in tallas { e.tallar(f, mut pedidos)? }
     for f in terrenos { e.sembrar(f, mut pedidos)? }
     for q in pedidos { if !q.usado { fail Falla { por: "«$MODULO» da ${q.que} a «${q.quien}», y no hay una pieza ni un paso que se llame así" } } }

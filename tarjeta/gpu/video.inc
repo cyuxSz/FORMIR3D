@@ -7,7 +7,7 @@ struct Video {
   desde: u32, hasta: u32, inicio: u32, alto: u32,
   otra: u32, fin: u32, base: u32, cantidad: u32,
   muestras: f32, borroso: f32, fuerza: f32, salto: u32,
-  directo: u32, ruido: f32, guardar: u32
+  directo: u32, ruido: f32, guardar: u32, orilla: u32
 }
 @group(0) @binding(0) var<storage, read> poses: array<f32>;
 @group(0) @binding(6) var<storage, read_write> resultado: array<f32>;
@@ -204,9 +204,11 @@ fn mezcla(i: u32) -> f32 {
   // La varianza local estabiliza la estimación de una sola pareja.
   // Sin diferencia entre las mitades de este punto manda el crudo.
   let fiabilidad = smoothstep(8.0, 16.0, abs(v[i+12u]));
-  let ruido = mix(v[i+24u], min(v[i+24u], 4.0 * v[i+10u]), fiabilidad);
+  // Una sola pareja se parece por casualidad muchas veces: con ella sola quedaban puntos sin limpiar.
+  let ruido = select(v[i+24u], mix(v[i+24u], min(v[i+24u], 4.0 * v[i+10u]), fiabilidad), aj.orilla == 0u);
   let relativa = ruido / (0.000001 + dot(tres(i), tres(i)));
-  return min(1.0, aj.fuerza) * smoothstep(0.000001, 0.0001, relativa * (1.0 + 3.0 * fiabilidad));
+  let medido = select(1.0, min(1.0, 128.0 / abs(v[i+12u])), aj.orilla == 3u);
+  return min(1.0, aj.fuerza) * medido * smoothstep(0.000001, 0.0001, relativa * (1.0 + 3.0 * fiabilidad));
 }
 
 // Cada pose lleva cámara y luego las bases y orígenes de las piezas.
@@ -286,11 +288,15 @@ fn terminar(i: u32, m: u32, k: u32) {
   let limpio = tres(m+3u) / v[m+6u];
   let cambio = limpio - crudo;
   // Si la corrección excede el error de muestreo, su exceso estima
-  // el sesgo del filtro. En una silueta no se presta ruido del fondo.
-  let mixta = v[i+12u] < 0.0;
-  let error2 = select(0.75 * v[i+24u] + 0.25 * v[i+10u], v[i+10u], mixta);
-  let margen2 = select(2.0, 0.5, mixta) * error2;
-  let confianza = min(1.0, margen2 / max(dot(cambio, cambio), 1.0e-16));
+  // el sesgo del filtro. El 24 ya solo promedia puntos compatibles: en una
+  // silueta no trae ruido del fondo.
+  var margen2 = 4.0 * v[i+24u];
+  if (aj.orilla == 0u) {
+    let mixta = v[i+12u] < 0.0;
+    let error2 = select(0.75 * v[i+24u] + 0.25 * v[i+10u], v[i+10u], mixta);
+    margen2 = select(2.0, 0.5, mixta) * error2;
+  }
+  let confianza = select(min(1.0, margen2 / max(dot(cambio, cambio), 1.0e-16)), 1.0, aj.orilla >= 2u);
   let fiabilidad = smoothstep(8.0, 16.0, abs(v[i+12u]));
   let c = crudo + cambio * (mezcla(i) * mix(1.0, confianza, fiabilidad));
   let tinte = tres(i+3u);

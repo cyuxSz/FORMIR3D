@@ -47,12 +47,12 @@ static bool enlazar_copia(void) {
 // entre ejecuciones. La lectura termina antes de Map, la subida al reusar
 // el staging o al consumirla desde COMPUTE.
 static bool transferir(ID3D12Resource *destino, uint64_t desde, ID3D12Resource *origen,
-                       uint64_t bytes, bool subir) {
+                       uint64_t en, uint64_t bytes, bool subir) {
     if (!recoger_copia()) return false;
-    if (copia.cola && !((desde | bytes) & 15)) {
+    if (copia.cola && !((desde | en | bytes) & 15)) {
         if (!copia.van || (SUCCEEDED(ID3D12CommandAllocator_Reset(copia.mem)) &&
             SUCCEEDED(ID3D12GraphicsCommandList_Reset(copia.lista, copia.mem, NULL)))) {
-            ID3D12GraphicsCommandList_CopyBufferRegion(copia.lista, destino, desde, origen, 0, bytes);
+            ID3D12GraphicsCommandList_CopyBufferRegion(copia.lista, destino, desde, origen, en, bytes);
             if (SUCCEEDED(ID3D12GraphicsCommandList_Close(copia.lista))) {
                 ID3D12CommandList *lista = (ID3D12CommandList *)copia.lista;
                 registrar_envio();
@@ -73,6 +73,6 @@ static bool transferir(ID3D12Resource *destino, uint64_t desde, ID3D12Resource *
         // Aún no se envió nada. Reintentar una vez por la cola original.
         soltar_copia();
     }
-    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, destino, desde, origen, 0, bytes);
+    ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, destino, desde, origen, en, bytes);
     return g_envia();
 }
