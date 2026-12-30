@@ -19,7 +19,6 @@ struct Ajustes {
 @group(0) @binding(6) var<storage, read> claros: array<Claro>;
 @group(0) @binding(7) var<storage, read_write> suma: array<f32>;
 @group(0) @binding(8) var<uniform> aj: Ajustes;
-@group(0) @binding(9) var<storage, read> azul: array<u32>;
 @si
 const VIDRIO: u32 = 20u; const VIDRIOS: u32 = 16u;
 @fin

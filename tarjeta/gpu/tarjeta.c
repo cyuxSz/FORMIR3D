@@ -360,3 +360,4 @@ void ft_etapas(uint32_t empezar) { (void)empezar; }
 #include "limpiar.inc"
 #include "revelar.inc"
 #include "interrupcion.inc"
+#include "ajeno.inc"

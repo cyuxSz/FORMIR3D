@@ -19,6 +19,12 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+## Open Image Denoise
+
+El módulo opcional `limpiador` lleva, sin cambios, bibliotecas de **Open Image Denoise 2.5.1** de Intel
+(https://github.com/RenderKit/oidn), con licencia Apache 2.0. `limpiador/traer.sh` las baja de su publicación oficial y comprueba su
+huella. Su licencia y las de sus dependencias van dentro del paquete. FORMIR no incluye su código ni sus pesos.
+
 ## Blood
 
 Los archivos de `parches/` modifican código de **Blood** (https://github.com/anomalyco/blood), con licencia MIT:

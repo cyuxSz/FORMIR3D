@@ -85,6 +85,11 @@ case "$1" in
       "$PY" modulos/empacar.py pantalla/modulo.json "$SISTEMA" salida/paquetes "salida/formir-pantalla$EXE=formir-pantalla$EXE" \
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
+    # Lo deja listo limpiador/traer.sh; sin él no hay paquete.
+    if [ -f "salida/limpiador-$SISTEMA/LICENSE.txt" ]; then
+      set --; for f in "salida/limpiador-$SISTEMA"/*; do set -- "$@" "$f=$(basename "$f")"; done
+      "$PY" modulos/empacar.py limpiador/modulo.json "$SISTEMA" salida/paquetes "$@"
+    fi
     if [ -f "salida/formir-sonido$EXE" ]; then
       "$PY" modulos/empacar.py sonido/modulo.json "$SISTEMA" salida/paquetes "salida/formir-sonido$EXE=formir-sonido$EXE" AVISOS.md=AVISOS.md
     fi
