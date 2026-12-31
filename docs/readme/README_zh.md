@@ -7,7 +7,7 @@
 **一个模型，用于零件、影片和游戏。**
 
 设计零件，切割、测试，然后保存用于打印。这些功能现在就能在终端中使用。<br />
-用同一个模型制作影片和游戏的功能正在开发中。
+基于同一个模型的影片、游戏和 AI 功能正在开发中。
 
 <img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
 <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
@@ -15,7 +15,7 @@
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · **简体中文** · [日本語](README_ja.md)</sub>
 
-<a href="#工作原理">工作原理</a> · <a href="#现有功能">现有功能</a> · <a href="#未来方向">未来方向</a> · <a href="#试用">试用</a> · <a href="#翻译">翻译</a>
+<a href="#工作原理">工作原理</a> · <a href="#现有功能">现有功能</a> · <a href="#未来方向">未来方向</a> · <a href="#架构">架构</a> · <a href="#试用">试用</a> · <a href="#翻译">翻译</a>
 
 </div>
 
@@ -46,11 +46,23 @@
 
 ## 未来方向
 
-<img src="../../imagenes/roadmap.svg" alt="FORMIR 的四个方向：零件现已可用，影片和游戏正在开发，AI 是下一步" width="100%" />
+<img src="../../imagenes/roadmap.svg" alt="FORMIR 的四个方向：零件现已可用，影片、游戏和 AI 正在开发" width="100%" />
 
-目前此分支中只有**零件**功能。窗口界面、用于游戏的 `.glb` 文件、带移动镜头的拍摄以及 Godot 桥接，正在[开放的 pull request](https://github.com/cyuxSz/FORMIR3D/pulls) 中开发。之后会加入能处理同一项目的 AI 工具。
+目前此分支中只有**零件**功能。窗口界面、用于游戏的 `.glb` 文件、带移动镜头的拍摄以及 Godot 桥接，正在[开放的 pull request](https://github.com/cyuxSz/FORMIR3D/pulls) 中开发。能处理同一项目的 AI 工具也在开发中。
 
 各模块单独安装，让应用保持小巧。
+
+## 架构
+
+<img src="../../imagenes/architecture.svg" alt="你和 AI 使用相同的命令，通过通用操作修改同一个项目，做好的内容保存在你的文件夹中" width="100%" />
+
+你和 AI 用**相同的命令**处理同一个项目。FORMIR 提供通用操作：建模、雕刻、上色、打光、动画和声音。它没有专门针对某个物体、材质或风格的模块。这些由你创作，保存在**你自己的文件夹**里，以便再次使用。
+
+<img src="../../imagenes/reuse.svg" alt="一句话变成命令，命令变成模型，经过检查和修正后保存到你的文件夹" width="100%" />
+
+AI 会用照片和实际尺寸检查自己的工作，然后修正并重复。满意后，你可以保存结果，并放进另一个项目。
+
+这部分仍在开发，尚未进入此分支。开发版本已能从终端保存简单零件；接下来要让 AI 也能保存，并支持保存纹理。
 
 ## 试用
 

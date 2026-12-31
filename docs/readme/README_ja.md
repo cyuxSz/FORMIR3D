@@ -7,7 +7,7 @@
 **ひとつのモデルを、パーツにも、映像にも、ゲームにも。**
 
 パーツを形にし、カットし、テストして、プリント用に保存できます。ここまでは今、ターミナルから使えます。<br />
-同じモデルで映像やゲームを作る機能は開発中です。
+同じモデルを使う映像、ゲーム、AI の機能は開発中です。
 
 <img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
 <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
@@ -15,7 +15,7 @@
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · **日本語**</sub>
 
-<a href="#仕組み">仕組み</a> · <a href="#現在できること">現在できること</a> · <a href="#これから">これから</a> · <a href="#試す">試す</a> · <a href="#翻訳">翻訳</a>
+<a href="#仕組み">仕組み</a> · <a href="#現在できること">現在できること</a> · <a href="#これから">これから</a> · <a href="#アーキテクチャ">アーキテクチャ</a> · <a href="#試す">試す</a> · <a href="#翻訳">翻訳</a>
 
 </div>
 
@@ -46,11 +46,23 @@
 
 ## これから
 
-<img src="../../imagenes/roadmap.svg" alt="FORMIR の 4 つの道：パーツは利用可能、映像とゲームは開発中、AI はその次" width="100%" />
+<img src="../../imagenes/roadmap.svg" alt="FORMIR の 4 つの道：パーツは利用可能、映像、ゲーム、AI は開発中" width="100%" />
 
-現在このブランチにあるのは**パーツ**だけです。ウィンドウ、ゲーム用の `.glb` ファイル、カメラが動く映像の撮影、Godot との連携は[公開中の pull request](https://github.com/cyuxSz/FORMIR3D/pulls) で開発しています。同じプロジェクトを扱える AI ツールはその次の予定です。
+現在このブランチにあるのは**パーツ**だけです。ウィンドウ、ゲーム用の `.glb` ファイル、カメラが動く映像の撮影、Godot との連携は[公開中の pull request](https://github.com/cyuxSz/FORMIR3D/pulls) で開発しています。同じプロジェクトを扱える AI ツールも開発中です。
 
 モジュールは別々にインストールするので、アプリは軽いままです。
+
+## アーキテクチャ
+
+<img src="../../imagenes/architecture.svg" alt="あなたと AI は同じコマンドを使い、汎用の操作で 1 つのプロジェクトを変更する。作ったものは自分のフォルダーに保存される" width="100%" />
+
+あなたと AI は**同じコマンド**で同じプロジェクトを編集します。FORMIR が用意するのは、モデリング、スカルプト、ペイント、ライティング、アニメーション、サウンドといった汎用の操作です。特定の物体、素材、スタイル専用のモジュールはありません。それらは自分で作り、**自分のフォルダー**に保存して再利用します。
+
+<img src="../../imagenes/reuse.svg" alt="フレーズがコマンドになり、モデルになり、確認と修正を経て自分のフォルダーに保存される" width="100%" />
+
+AI は写真と実際の寸法で結果を確認し、修正を繰り返します。気に入ったら保存して、別のプロジェクトに配置できます。
+
+この部分はまだ開発中で、このブランチには入っていません。開発版では、単純なパーツをすでにターミナルから保存できます。次は、AI による保存とテクスチャの保存に対応します。
 
 ## 試す
 

@@ -7,7 +7,7 @@
 **One model for parts, films and games.**
 
 Shape a part, cut it, test it and save it for printing. That works today, from the terminal.<br />
-Films and games made from the same model are in development.
+Films, games and AI on that same model are in development.
 
 <img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
 <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
@@ -15,7 +15,7 @@ Films and games made from the same model are in development.
 
 <sub>**English** · [Español](docs/readme/README_es.md) · [Português (Brasil)](docs/readme/README_pt-BR.md) · [简体中文](docs/readme/README_zh.md) · [日本語](docs/readme/README_ja.md)</sub>
 
-<a href="#how-it-works">How it works</a> · <a href="#what-it-does-today">Today</a> · <a href="#where-it-is-going">What comes next</a> · <a href="#try-it">Try it</a> · <a href="#translations">Translations</a>
+<a href="#how-it-works">How it works</a> · <a href="#what-it-does-today">Today</a> · <a href="#where-it-is-going">What comes next</a> · <a href="#architecture">Architecture</a> · <a href="#try-it">Try it</a> · <a href="#translations">Translations</a>
 
 </div>
 
@@ -46,11 +46,23 @@ Physics is optional: you can go from the cuts straight to the file.
 
 ## Where it is going
 
-<img src="imagenes/roadmap.svg" alt="FORMIR and its four paths: parts today, films and games in development, AI coming next" width="100%" />
+<img src="imagenes/roadmap.svg" alt="FORMIR and its four paths: parts today, films, games and AI in development" width="100%" />
 
-Only **Parts** is in this branch today. The window, `.glb` files for games, filmed shots with a moving camera and the Godot bridge are being built in the [open pull requests](https://github.com/cyuxSz/FORMIR3D/pulls). AI tools that work on the same project come after that.
+Only **Parts** is in this branch today. The window, `.glb` files for games, filmed shots with a moving camera and the Godot bridge are being built in the [open pull requests](https://github.com/cyuxSz/FORMIR3D/pulls). The AI tools that work on the same project are in development too.
 
 Modules install separately, so the app stays small.
+
+## Architecture
+
+<img src="imagenes/architecture.svg" alt="You and an AI use the same commands. They reach general operations that change one project, and what you make is saved in your folders" width="100%" />
+
+You and an AI work on the same project with the **same commands**. FORMIR brings general operations: model, sculpt, paint, light, animate and add sound. It has no module for one object, one material or one style. Those are things you make, and they live in **your own folders** so you can use them again.
+
+<img src="imagenes/reuse.svg" alt="A phrase becomes commands, the commands become a model, it is checked and fixed, then saved in your folder" width="100%" />
+
+The AI checks its work with a photo and real measurements, fixes it and repeats. When you like the result, you save it and place it in another project.
+
+This is still being built and is not in this branch yet. The development version can already save simple parts from the terminal. Letting the AI save them, and saving textures too, comes next.
 
 ## Try it
 

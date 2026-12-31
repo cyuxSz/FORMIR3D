@@ -7,7 +7,7 @@
 **Um só modelo para peças, filmes e jogos.**
 
 Modele uma peça, corte, teste e salve para imprimir. Isso já funciona, pelo terminal.<br />
-Filmes e jogos feitos com o mesmo modelo estão em desenvolvimento.
+Filmes, jogos e IA com esse mesmo modelo estão em desenvolvimento.
 
 <img src="https://img.shields.io/badge/status-em%20desenvolvimento-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: em desenvolvimento" />
 <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/escrito%20em-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="escrito em Blood 0.0.20" /></a>
@@ -15,7 +15,7 @@ Filmes e jogos feitos com o mesmo modelo estão em desenvolvimento.
 
 <sub>[English](../../README.md) · [Español](README_es.md) · **Português (Brasil)** · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
 
-<a href="#como-funciona">Como funciona</a> · <a href="#o-que-faz-hoje">Hoje</a> · <a href="#para-onde-vai">O que vem</a> · <a href="#experimente">Experimente</a> · <a href="#traduções">Traduções</a>
+<a href="#como-funciona">Como funciona</a> · <a href="#o-que-faz-hoje">Hoje</a> · <a href="#para-onde-vai">O que vem</a> · <a href="#arquitetura">Arquitetura</a> · <a href="#experimente">Experimente</a> · <a href="#traduções">Traduções</a>
 
 </div>
 
@@ -46,11 +46,23 @@ A física é opcional: você pode ir dos cortes direto para o arquivo.
 
 ## Para onde vai
 
-<img src="../../imagenes/roadmap.svg" alt="FORMIR e seus quatro caminhos: peças hoje, filmes e jogos em desenvolvimento, IA a caminho" width="100%" />
+<img src="../../imagenes/roadmap.svg" alt="FORMIR e seus quatro caminhos: peças hoje, filmes, jogos e IA em desenvolvimento" width="100%" />
 
-Hoje, só **Peças** está neste branch. A janela, os arquivos `.glb` para jogos, as tomadas com câmera em movimento e a ponte com o Godot estão sendo feitos nos [pull requests abertos](https://github.com/cyuxSz/FORMIR3D/pulls). Depois vêm as ferramentas de IA que trabalham no mesmo projeto.
+Hoje, só **Peças** está neste branch. A janela, os arquivos `.glb` para jogos, as tomadas com câmera em movimento e a ponte com o Godot estão sendo feitos nos [pull requests abertos](https://github.com/cyuxSz/FORMIR3D/pulls). As ferramentas de IA que trabalham no mesmo projeto também estão em desenvolvimento.
 
 Os módulos são instalados à parte, para o app continuar leve.
+
+## Arquitetura
+
+<img src="../../imagenes/architecture.svg" alt="Você e uma IA usam os mesmos comandos. Eles chegam a operações gerais que mudam um só projeto, e o que você faz fica salvo nas suas pastas" width="100%" />
+
+Você e uma IA trabalham no mesmo projeto com os **mesmos comandos**. O FORMIR traz operações gerais: modelar, esculpir, pintar, iluminar, animar e colocar som. Ele não tem um módulo para um objeto, um material ou um estilo. Isso é você quem cria, e fica nas **suas pastas** para usar de novo.
+
+<img src="../../imagenes/reuse.svg" alt="Uma frase vira comandos, os comandos viram um modelo, ele é revisado e corrigido, e fica salvo na sua pasta" width="100%" />
+
+A IA confere o trabalho com uma foto e medidas reais, corrige e repete. Quando você gosta do resultado, salva e coloca em outro projeto.
+
+Isto ainda está em construção e não está neste branch. A versão em desenvolvimento já salva peças simples pelo terminal. Falta a IA poder salvá-las e salvar também as texturas.
 
 ## Experimente
 

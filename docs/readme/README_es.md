@@ -7,7 +7,7 @@
 **Un solo modelo para piezas, cine y juegos.**
 
 Da forma a una pieza, córtala, pruébala y guárdala para imprimir. Eso ya funciona, desde la terminal.<br />
-El cine y los juegos con ese mismo modelo están en desarrollo.
+El cine, los juegos y la IA sobre ese mismo modelo están en desarrollo.
 
 <img src="https://img.shields.io/badge/estado-en%20desarrollo-e5402f?style=flat-square&labelColor=1b1b1d" alt="estado: en desarrollo" />
 <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/escrito%20en-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="escrito en Blood 0.0.20" /></a>
@@ -15,7 +15,7 @@ El cine y los juegos con ese mismo modelo están en desarrollo.
 
 <sub>[English](../../README.md) · **Español** · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
 
-<a href="#cómo-funciona">Cómo funciona</a> · <a href="#qué-hace-hoy">Hoy</a> · <a href="#hacia-dónde-va">Lo que viene</a> · <a href="#pruébalo">Pruébalo</a> · <a href="#traducciones">Traducciones</a>
+<a href="#cómo-funciona">Cómo funciona</a> · <a href="#qué-hace-hoy">Hoy</a> · <a href="#hacia-dónde-va">Lo que viene</a> · <a href="#arquitectura">Arquitectura</a> · <a href="#pruébalo">Pruébalo</a> · <a href="#traducciones">Traducciones</a>
 
 </div>
 
@@ -46,11 +46,23 @@ La física es opcional: puedes pasar de los cortes al archivo.
 
 ## Hacia dónde va
 
-<img src="../../imagenes/roadmap-es.svg" alt="FORMIR y sus cuatro caminos: piezas hoy, cine y juegos en desarrollo, IA en camino" width="100%" />
+<img src="../../imagenes/roadmap-es.svg" alt="FORMIR y sus cuatro caminos: piezas hoy, cine, juegos e IA en desarrollo" width="100%" />
 
-En esta rama hoy solo está **Piezas**. La ventana, los archivos `.glb` para juegos, las tomas con cámara en movimiento y el puente con Godot se construyen en los [pull requests abiertos](https://github.com/cyuxSz/FORMIR3D/pulls). Después vienen las herramientas de IA que trabajan sobre el mismo proyecto.
+En esta rama hoy solo está **Piezas**. La ventana, los archivos `.glb` para juegos, las tomas con cámara en movimiento y el puente con Godot se construyen en los [pull requests abiertos](https://github.com/cyuxSz/FORMIR3D/pulls). Las herramientas de IA que trabajan sobre el mismo proyecto también están en desarrollo.
 
 Los módulos se instalan aparte para que la app siga ligera.
+
+## Arquitectura
+
+<img src="../../imagenes/architecture-es.svg" alt="Tú y una IA usan las mismas órdenes. Llegan a operaciones generales que cambian un solo proyecto, y lo que haces se guarda en tus carpetas" width="100%" />
+
+Tú y una IA trabajan en el mismo proyecto con las **mismas órdenes**. FORMIR trae operaciones generales: modelar, esculpir, pintar, iluminar, animar y poner sonido. No tiene un módulo para un objeto, un material o un estilo. Eso lo creas tú y vive en **tus carpetas**, para usarlo otra vez.
+
+<img src="../../imagenes/reuse-es.svg" alt="Una frase se vuelve órdenes, las órdenes un modelo, se revisa y se corrige, y se guarda en tu carpeta" width="100%" />
+
+La IA revisa su trabajo con una foto y medidas reales, corrige y repite. Cuando te gusta el resultado, lo guardas y lo pones en otro proyecto.
+
+Todavía se está construyendo y aún no está en esta rama. La versión en desarrollo ya guarda piezas simples desde la terminal. Falta que la IA pueda guardarlas y que se guarden también las texturas.
 
 ## Pruébalo
 
