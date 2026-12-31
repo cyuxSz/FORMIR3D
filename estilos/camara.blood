@@ -1,0 +1,170 @@
+/// Propuestas de cámara guiadas por un estilo. Nunca mueven la cámara solas: aplicar una es una orden aparte que deja versión.
+namespace estilos
+
+priv const RAD: f64 = 0.017453292519943295
+
+@derive(Eq, Show)
+pub struct PropuestaCamara {
+    pub numero: u64
+    pub nombre: str
+    /// Proporción vertical del sujeto en el cuadro (0.05 a 0.95).
+    pub escala: f64
+    /// Abertura vertical de la lente en grados.
+    pub lente: f64
+    /// Separación de silueta respecto a la luz principal (0 a 1).
+    pub silueta: f64
+    /// Duración recomendada de la toma en segundos.
+    pub duracion: f64
+    pub desde: motor.V3
+    pub hacia: motor.V3
+    /// Frase que explica por qué conviene este encuadre.
+    pub por_que: str
+}
+
+priv fn caja_sujeto(cajas: Vec<escena.Caja>, lugares: Vec<escena.Lugar>, sujeto: Vec<str>) -> (motor.V3, motor.V3) fails { Falla } {
+    if cajas.len() == 0 { fail Falla { por: "la escena no tiene piezas para encuadrar" } }
+    for n in sujeto {
+        let hay = false
+        for c in cajas { if c.nombre == n { hay = true } }
+        if !hay { fail Falla { por: "no hay una pieza «$n»" } }
+    }
+    let lo = motor.v3(1.0e30, 1.0e30, 1.0e30)
+    let hi = motor.v3(-1.0e30, -1.0e30, -1.0e30)
+    let usa_todo = sujeto.len() == 0
+    for i in 0..cajas.len() {
+        if !usa_todo && !sujeto.contains(cajas[i].nombre) { continue }
+        let c = cajas[i]
+        let l = if i < lugares.len() { lugares[i] } else { escena.Lugar {} }
+        for x in [c.bajo.x, c.alto.x] {
+            for y in [c.bajo.y, c.alto.y] {
+                for z in [c.bajo.z, c.alto.z] {
+                    let q = l.punto(motor.v3(x, y, z))
+                    lo = lo.low(q)
+                    hi = hi.high(q)
+                }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn armar_propuesta(
+    numero: u64, nombre: str, escala: f64, lente: f64, altura: f64, pref_silueta: f64, duracion: f64,
+    centro: motor.V3, alto: f64, ancho: f64, radio: f64, base_xy: motor.V3, luz_dir: motor.V3, aspecto: f64, por_que: str
+) -> PropuestaCamara {
+    let esc = std.f64.clamp(escala, 0.05, 0.95)
+    let ab = std.f64.clamp(lente, 10.0, 120.0)
+    let alt = std.f64.clamp(altura, -1.0, 1.0)
+    let sil_pref = std.f64.clamp(pref_silueta, 0.0, 1.0)
+    let luz_xy = motor.v3(luz_dir.x, luz_dir.y, 0.0)
+    let contra_xy = if luz_xy.len() > 0.001 { luz_xy.unit().mul(-1.0) } else { motor.v3(0.0 - base_xy.y, base_xy.x, 0.0).unit() }
+    let mez = base_xy.mul(1.0 - sil_pref * 0.75).add(contra_xy.mul(sil_pref * 0.75))
+    let xy = if mez.len() > 0.001 { mez.unit() } else { motor.v3(0.0 - base_xy.y, base_xy.x, 0.0).unit() }
+    let elev = alt * 0.65
+    let dir = xy.mul(std.f64.cos(elev)).add(motor.v3(0.0, 0.0, std.f64.sin(elev))).unit()
+    let k = std.f64.tan(ab * RAD * 0.5)
+    let dv = (alto * 0.5) / (esc * k)
+    let dh = (ancho * 0.5) / (esc * k * std.f64.max(aspecto, 0.5))
+    let dist = std.f64.max(std.f64.max(dv, dh * 0.85), radio * 1.45)
+    let desde = centro.add(dir.mul(dist))
+    // Cuando la cámara mira hacia la luz, el sujeto recorta mejor su silueta.
+    let silueta = std.f64.clamp(0.5 - dir.dot(luz_dir) * 0.5, 0.0, 1.0)
+    PropuestaCamara { numero, nombre: nombre.clone(), escala: esc, lente: ab, silueta, duracion, desde, hacia: centro, por_que: por_que.clone() }
+}
+
+/// Propone tres encuadres distintos para la toma según la geometría real y el estilo. Nunca modifica el proyecto.
+pub fn proponer_camara(e: pantalla.Escena, t: escena.Toma, estilo: Estilo, sujeto: Vec<str> = [], aspecto: f64 = 1.7777777777777777) -> Vec<PropuestaCamara> fails { Falla } {
+    estilo.revisar()?
+    let inst = t.en(0.0)
+    let (lo, hi) = caja_sujeto(e.cajas(), inst.piezas, sujeto)?
+    let centro = lo.add(hi).mul(0.5)
+    let alto = std.f64.max(hi.z - lo.z, 1.0)
+    let ancho = std.f64.max(std.f64.hypot(hi.x - lo.x, hi.y - lo.y), 1.0)
+    let radio = std.f64.max(hi.sub(lo).len() * 0.5, 1.0)
+    let luz_dir = if inst.luces.len() > 0 {
+        let l = inst.luces[0]
+        if l.tipo == .Sol { l.direccion.unit() } else { l.lugar.sub(centro).unit() }
+    } else { motor.v3(-0.36, -0.52, 0.775).unit() }
+    let v0 = inst.camara.desde.sub(inst.camara.hacia)
+    let h0 = motor.v3(v0.x, v0.y, 0.0)
+    let base_xy = if h0.len() > 0.001 { h0.unit() } else { motor.v3(0.0, -1.0, 0.0) }
+    let quien = if sujeto.len() > 0 { std.text.join(sujeto, ", ") } else { "la escena" }
+    let c = estilo.camara
+    let esc1 = if c.escala > 0.0 { c.escala } else { 0.42 }
+    let len1 = if c.lente > 0.0 { c.lente } else { 36.0 }
+    let dur1 = if c.duracion > 0.0 { std.f64.clamp(c.duracion, 0.5, 60.0) } else { t.segundos }
+    let sil1 = if c.silueta > 0.0 { c.silueta } else { 0.5 }
+
+    let p1 = armar_propuesta(
+        1, "Encuadre del estilo", esc1, len1, c.altura, sil1, dur1,
+        centro, alto, ancho, radio, base_xy, luz_dir, aspecto,
+        "Sigue el pulso de «${estilo.nombre}» sobre $quien con escala ${std.text.fmt_f64_fixed(esc1, 2)}, lente de ${std.text.fmt_f64_fixed(len1, 0)}° y ${std.text.fmt_f64_fixed(dur1, 1)} s."
+    )
+    let esc2 = std.f64.max(0.14, esc1 * 0.55)
+    let len2 = std.f64.clamp(len1 - 4.0, 18.0, 60.0)
+    let dur2 = std.f64.max(dur1, std.f64.min(60.0, dur1 + 1.5))
+    let p2 = armar_propuesta(
+        2, "Silueta y aire", esc2, len2, std.f64.clamp(c.altura - 0.1, -0.7, 0.7), std.f64.max(sil1, 0.85), dur2,
+        centro, alto, ancho, radio, base_xy, luz_dir, aspecto,
+        "Abre espacio alrededor de $quien y busca contraluz para leer la silueta con calma durante ${std.text.fmt_f64_fixed(dur2, 1)} s."
+    )
+    let esc3 = std.f64.max(esc1, std.f64.min(0.72, std.f64.max(esc1 * 1.45, 0.52)))
+    let len3 = std.f64.clamp(len1 + 8.0, 22.0, 68.0)
+    let dur3 = std.f64.min(dur1, std.f64.max(1.0, dur1 * 0.65))
+    let p3 = armar_propuesta(
+        3, "Cercano con tensión", esc3, len3, std.f64.clamp(c.altura - 0.3, -0.8, 0.6), std.f64.min(sil1, 0.35), dur3,
+        centro, alto, ancho, radio, base_xy, luz_dir, aspecto,
+        "Acerca la lente a $quien desde más abajo para dar peso y acortar el plano a ${std.text.fmt_f64_fixed(dur3, 1)} s."
+    )
+    [p1, p2, p3]
+}
+
+priv fn fmt1(v: f64) -> str { std.text.fmt_f64_fixed(v, 1) }
+
+pub fn texto_propuestas(toma: str, estilo_nombre: str, lista: Vec<PropuestaCamara>) -> str {
+    let out = "Propuestas de cámara para «$toma» con «$estilo_nombre» (no se cambió el archivo):\n"
+    for p in lista {
+        out.push("  ${p.numero}. ${p.nombre}: escala ${std.text.fmt_f64_fixed(p.escala, 2)}, lente ${fmt1(p.lente)}°, silueta ${std.text.fmt_f64_fixed(p.silueta, 2)}, duración ${fmt1(p.duracion)} s\n")
+        out.push("     desde [${fmt1(p.desde.x)}, ${fmt1(p.desde.y)}, ${fmt1(p.desde.z)}] hacia [${fmt1(p.hacia.x)}, ${fmt1(p.hacia.y)}, ${fmt1(p.hacia.z)}]\n")
+        out.push("     Por qué: ${p.por_que}\n")
+    }
+    out
+}
+
+/// Aplica una de las propuestas (1, 2 o 3) al proyecto como orden aparte. Respeta lo hecho a mano y deja versión para volver.
+pub fn aplicar_camara(ruta: str, toma_nombre: str, estilo: Estilo, opcion: u64, sujeto: Vec<str>, aspecto: f64, ahora: i64, letras: str = "") -> (PropuestaCamara, u64) needs { std.sys.Fs } fails { Falla } {
+    if opcion < 1 || opcion > 3 { fail Falla { por: "elige una propuesta entre 1 y 3" } }
+    let leido = try { std.sys.Fs.read(ruta)? } catch { _ => fail Falla { por: "$ruta: no se pudo leer" } }
+    let p = try { proyecto.historia.leer(leido)? } catch { f => fail Falla { por: "$ruta: ${f.texto()}" } }
+    let letra = motor.Letter {}
+    if p.lleva_texto() && letras.len() > 0 { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+    let esc = try { pantalla.Escena.de(p, letra)? } catch { f => fail Falla { por: f.por } }
+    let tomas = try { escena.leer(p, esc.cajas(), aspecto)? } catch { f => fail Falla { por: f.por } }
+    let encontrada: Option<escena.Toma> = .None
+    for t in tomas { if t.nombre == toma_nombre { encontrada = .Some(t.clone()) } }
+    let .Some(toma) = encontrada else { fail Falla { por: "no hay una toma «$toma_nombre» en $ruta" } }
+    let propuestas = proponer_camara(esc, toma, estilo, sujeto, aspecto)?
+    let elegida = propuestas[opcion - 1].clone()
+    let g = try { escena.Guion.de(p)? } catch { f => fail Falla { por: f.por } }
+    let id: u64 = 0
+    for f in g.fichas() { if f.nombre == toma_nombre { id = f.id } }
+    if id == 0 { fail Falla { por: "no hay una toma «$toma_nombre» en $ruta" } }
+    let frente = elegida.hacia.sub(elegida.desde).unit()
+    let d = frente.cross(motor.v3(0.0, 0.0, 1.0))
+    let derecha = if d.len() > 0.0001 { d.unit() } else { motor.v3(1.0, 0.0, 0.0) }
+    try {
+        let _ = g.poner_camara(id, 0.0, escena.Camara { desde: elegida.desde, hacia: elegida.hacia, abertura: elegida.lente, derecha })?
+        // Solo cambia la duración si todas las claves existentes siguen cabiendo.
+        let _ = try g.durar(id, elegida.duracion)
+        g.en(mut p)?
+    } catch { f => fail Falla { por: f.por } }
+    let bien = try { proyecto.historia.editar(ruta, p, .Some(leido), ahora)? } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+        proyecto.Falla.NoSale { por } => fail Falla { por: por },
+        _ => fail Falla { por: "$ruta: no se pudo guardar el proyecto con su historial" },
+    }
+    if !bien { fail Falla { por: "$ruta: el archivo cambió mientras tanto; repite la orden" } }
+    let hist = try { proyecto.historia.listar(ruta)? } catch { _ => versiones.Lista {} }
+    let vid = if hist.versiones.len() > 0 { hist.versiones[0].id } else { 0u64 }
+    (elegida, vid)
+}

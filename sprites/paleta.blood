@@ -1,0 +1,236 @@
+/// Paleta compartida (fija o extraída por corte de mediana) y tramado Bayer 4x4 estable entre cuadros.
+namespace sprites
+
+const BAYER4: [u64; 16] = [
+    0, 8, 2, 10,
+    12, 4, 14, 6,
+    3, 11, 1, 9,
+    15, 7, 13, 5,
+]
+
+@derive(Copy)
+priv struct EntradaColor { rgb: u32, cuenta: u64 }
+
+@derive(Copy)
+priv struct CajaColor { desde: u64, hasta: u64 }
+
+/// Distancia perceptual al cuadrado en RGB (entera y determinista).
+pub fn distancia_color(r1: i64, g1: i64, b1: i64, r2: i64, g2: i64, b2: i64) -> i64 {
+    let dr = r1 - r2
+    let dg = g1 - g2
+    let db = b1 - b2
+    2 * dr * dr + 4 * dg * dg + 3 * db * db
+}
+
+pub fn mas_cercano(paleta: Vec<u32>, r: i64, g: i64, b: i64) -> u32 {
+    let mejor = paleta[0]
+    let mejor_d: i64 = 1000000000000
+    for c in paleta {
+        let cr = ((c >> 16u32) & 255u32).to_u64().to_i64()
+        let cg = ((c >> 8u32) & 255u32).to_u64().to_i64()
+        let cb = (c & 255u32).to_u64().to_i64()
+        let d = distancia_color(r, g, b, cr, cg, cb)
+        if d < mejor_d {
+            mejor_d = d
+            mejor = c
+        }
+    }
+    mejor
+}
+
+priv fn canal_de(rgb: u32, canal: u64) -> u64 {
+    if canal == 0 { ((rgb >> 16u32) & 255u32).to_u64() } else if canal == 1 { ((rgb >> 8u32) & 255u32).to_u64() } else { (rgb & 255u32).to_u64() }
+}
+
+priv fn ordenar_caja(mut entradas: Vec<EntradaColor>, desde: u64, hasta: u64, canal: u64) {
+    let tmp: Vec<EntradaColor> = std.Vec.with_capacity<EntradaColor>(hasta - desde)
+    for i in desde..hasta { tmp.push(entradas[i]) }
+    tmp.sort_by(|a: EntradaColor, b: EntradaColor| -> Ordering {
+        let ca = canal_de(a.rgb, canal)
+        let cb = canal_de(b.rgb, canal)
+        if ca != cb { ca.cmp(cb) } else { a.rgb.cmp(b.rgb) }
+    })
+    for i in 0..tmp.len() { entradas[desde + i] = tmp[i] }
+}
+
+priv fn medir_caja(entradas: Vec<EntradaColor>, c: CajaColor) -> (u64, u64, u64) {
+    let min_r: u64 = 255
+    let max_r: u64 = 0
+    let min_g: u64 = 255
+    let max_g: u64 = 0
+    let min_b: u64 = 255
+    let max_b: u64 = 0
+    let peso: u64 = 0
+    for i in c.desde..c.hasta {
+        let e = entradas[i]
+        let r = canal_de(e.rgb, 0)
+        let g = canal_de(e.rgb, 1)
+        let b = canal_de(e.rgb, 2)
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        if g < min_g { min_g = g }
+        if g > max_g { max_g = g }
+        if b < min_b { min_b = b }
+        if b > max_b { max_b = b }
+        peso += e.cuenta
+    }
+    let rr = (max_r - min_r) * 2
+    let rg = (max_g - min_g) * 4
+    let rb = (max_b - min_b) * 3
+    let canal: u64 = if rg >= rr && rg >= rb { 1 } else if rb >= rr { 2 } else { 0 }
+    let rango = std.num.max(rr, std.num.max(rg, rb))
+    (rango, canal, peso)
+}
+
+/// Extrae una paleta determinista de a lo sumo `maximo` colores usando corte de mediana sobre todos los cuadros.
+pub fn extraer_paleta(cuadros: Vec<CuadroBruto>, maximo: u64) -> Vec<u32> {
+    if maximo == 0 { return [] }
+    let todos: Vec<u32> = []
+    for c in cuadros {
+        let n = c.w * c.h
+        for i in 0..n {
+            if c.alfa[i] == 0u8 { continue }
+            todos.push(rgb_de_bytes(c.rgb[i * 3], c.rgb[i * 3 + 1], c.rgb[i * 3 + 2]))
+        }
+    }
+    if todos.len() == 0 { return [] }
+    todos.sort_by(|a: u32, b: u32| -> Ordering { a.cmp(b) })
+
+    let entradas: Vec<EntradaColor> = []
+    let i: u64 = 0
+    while i < todos.len() {
+        let col = todos[i]
+        let j = i + 1
+        while j < todos.len() && todos[j] == col { j += 1 }
+        entradas.push(EntradaColor { rgb: col, cuenta: j - i })
+        i = j
+    }
+    if entradas.len() <= maximo {
+        let out: Vec<u32> = []
+        for e in entradas { out.push(e.rgb) }
+        return out
+    }
+
+    let cajas: Vec<CajaColor> = [CajaColor { desde: 0, hasta: entradas.len() }]
+    while cajas.len() < maximo {
+        let mejor_idx: Option<u64> = .None
+        let mejor_puntaje: u64 = 0
+        let mejor_canal: u64 = 0
+        let mejor_peso: u64 = 0
+        for k in 0..cajas.len() {
+            let cj = cajas[k]
+            if cj.hasta - cj.desde <= 1 { continue }
+            let (rango, canal, peso) = medir_caja(entradas, cj)
+            let puntaje = rango * (peso + 1)
+            if mejor_idx.is_none() || puntaje > mejor_puntaje {
+                mejor_idx = .Some(k)
+                mejor_puntaje = puntaje
+                mejor_canal = canal
+                mejor_peso = peso
+            }
+        }
+        let .Some(idx) = mejor_idx else { break }
+        let cj = cajas[idx]
+        ordenar_caja(mut entradas, cj.desde, cj.hasta, mejor_canal)
+        let mitad = mejor_peso / 2
+        let acum: u64 = 0
+        let corte = cj.desde + 1
+        for p in cj.desde..cj.hasta - 1 {
+            acum += entradas[p].cuenta
+            corte = p + 1
+            if acum >= mitad { break }
+        }
+        cajas[idx] = CajaColor { desde: cj.desde, hasta: corte }
+        cajas.push(CajaColor { desde: corte, hasta: cj.hasta })
+    }
+
+    let crudos: Vec<u32> = []
+    for cj in cajas {
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let peso: u64 = 0
+        for p in cj.desde..cj.hasta {
+            let e = entradas[p]
+            sr += canal_de(e.rgb, 0) * e.cuenta
+            sg += canal_de(e.rgb, 1) * e.cuenta
+            sb += canal_de(e.rgb, 2) * e.cuenta
+            peso += e.cuenta
+        }
+        if peso > 0 {
+            let r = ((sr + peso / 2) / peso).to_u8()
+            let g = ((sg + peso / 2) / peso).to_u8()
+            let b = ((sb + peso / 2) / peso).to_u8()
+            crudos.push(rgb_de_bytes(r, g, b))
+        }
+    }
+    deduplicar_ordenado(mut crudos)
+}
+
+priv fn deduplicar_ordenado(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort_by(|a: u32, b: u32| -> Ordering { a.cmp(b) })
+    let out: Vec<u32> = []
+    for c in v {
+        if out.len() == 0 || out[out.len() - 1] != c { out.push(c) }
+    }
+    out
+}
+
+/// Construye la paleta única compartida por todos los cuadros de la hoja según `a.paleta`.
+pub fn construir_paleta(a: Ajustes, cuadros: Vec<CuadroBruto>) -> Vec<u32> fails { Falla } {
+    if a.paleta.modo == "ninguna" { return [] }
+    if a.paleta.modo == "fija" {
+        let out: Vec<u32> = []
+        for s in a.paleta.colores {
+            let c = leer_color(s)?
+            if !out.contains(c) { out.push(c) }
+        }
+        return out
+    }
+    // En modo automático, si hay contorno de color fijo se reserva 1 espacio para que el contorno quede dentro de la paleta.
+    let tiene_fijo = a.contorno.modo != "ninguno" && a.contorno.color != "oscuro" && a.paleta.maximo >= 2
+    let cupo = if tiene_fijo { a.paleta.maximo - 1 } else { a.paleta.maximo }
+    let pal = extraer_paleta(cuadros, cupo)
+    if tiene_fijo {
+        let cf = leer_color(a.contorno.color)?
+        if !pal.contains(cf) {
+            pal.push(cf)
+            pal = deduplicar_ordenado(mut pal)
+        }
+    }
+    pal
+}
+
+/// Aplica la paleta única a todos los cuadros. Con `tramado > 0` usa matriz Bayer 4x4 anclada en `(apoyo_x, apoyo_y)` para no bailar entre cuadros.
+pub fn aplicar_paleta(mut cuadros: Vec<CuadroBruto>, paleta: Vec<u32>, tramado: f64, apoyo_x: u64, apoyo_y: u64) {
+    if paleta.len() == 0 { return }
+    let amplitud = std.f64.clamp(tramado, 0.0, 1.0) * 32.0
+    let ax = apoyo_x.to_i64()
+    let ay = apoyo_y.to_i64()
+    for ci in 0..cuadros.len() {
+        let w = cuadros[ci].w
+        let h = cuadros[ci].h
+        for y in 0..h {
+            let by = (((y.to_i64() - ay) % 4i64 + 4i64) % 4i64).to_u64()
+            for x in 0..w {
+                let idx = y * w + x
+                if cuadros[ci].alfa[idx] == 0u8 { continue }
+                let r = cuadros[ci].rgb[idx * 3].to_i64()
+                let g = cuadros[ci].rgb[idx * 3 + 1].to_i64()
+                let b = cuadros[ci].rgb[idx * 3 + 2].to_i64()
+                if amplitud > 0.0 {
+                    let bx = (((x.to_i64() - ax) % 4i64 + 4i64) % 4i64).to_u64()
+                    let t = (BAYER4[by * 4 + bx].to_f64() + 0.5) / 16.0 - 0.5
+                    let delta = std.f64.round(t * amplitud).to_i64()
+                    r = std.num.max(0i64, std.num.min(255i64, r + delta))
+                    g = std.num.max(0i64, std.num.min(255i64, g + delta))
+                    b = std.num.max(0i64, std.num.min(255i64, b + delta))
+                }
+                let q = mas_cercano(paleta, r, g, b)
+                cuadros[ci].rgb[idx * 3] = ((q >> 16u32) & 255u32).to_u8()
+                cuadros[ci].rgb[idx * 3 + 1] = ((q >> 8u32) & 255u32).to_u8()
+                cuadros[ci].rgb[idx * 3 + 2] = (q & 255u32).to_u8()
+            }
+        }
+    }
+}

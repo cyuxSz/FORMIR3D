@@ -1,13 +1,15 @@
 # La biblioteca
 
-Piezas y materiales listos para poner en un proyecto. Cada entrada es una carpeta:
+Piezas, materiales y series listos para poner en un proyecto. Cada entrada es una carpeta:
 
 ```
 entradas/piezas/perilla/        ficha.json · datos.formir · vista.png
 entradas/materiales/vidrio/     ficha.json · datos.json · vista.png
 ```
 
-`vista.png` la crea el programa. `./construir.sh orden` copia las entradas a `salida/biblioteca`, junto a `formir`.
+Una serie lleva `ordenes.txt` en vez de `datos.formir`. `vista.png` la crea el programa. `./construir.sh orden` copia las entradas a `salida/biblioteca`, junto a `formir`.
+
+Hay tres sitios: la del proyecto (`biblioteca/` junto al `.formir`), otra si se pide, y la de fábrica junto al programa. Se busca primero en la del proyecto, luego en la otra y al final en la de fábrica. Lo que se guarda desde `hacer` queda junto al proyecto. Nunca se pisa una entrada.
 
 ```sh
 ./salida/formir biblioteca buscar cable
@@ -17,14 +19,21 @@ entradas/materiales/vidrio/     ficha.json · datos.json · vista.png
 ./salida/formir biblioteca guardar mi.formir --nombre "Mi caja" --para "Guardar llaves"
 ./salida/formir biblioteca probar
 ./salida/formir biblioteca vistas
+./salida/formir hacer mi.formir "biblioteca poner perilla en=0,0,0 diametro=30"
+./salida/formir hacer mi.formir "biblioteca guardar Perilla nombre=mia para='girar un eje' medidas=cuerpo.diametro"
+./salida/formir hacer mi.formir "biblioteca material vidrio en=Tapa"
+./salida/formir buscar mi.formir biblioteca: perilla
 ```
 
 - **Buscar** no distingue acentos ni mayúsculas. Vale más el nombre, luego `palabras` y al final `sirve_para`.
-- **Poner** agrega las piezas con ids nuevos y nombres que no se repiten, y trae su color. Queda como una sola versión en el historial.
-- **Guardar** crea una entrada con lo que la pieza mide hoy como comprobación. Nunca pisa otra. Para que tenga medidas que se puedan
-  cambiar, se agregan a su `ficha.json`. Las texturas y las figuras aún no se guardan.
-- **Probar** construye cada pieza como viene y con cada medida en su mínimo y en su máximo. Falla si la malla no cierra, si la pieza se
-  parte o si una medida no cambia nada. No prueba todas las combinaciones, pero `poner` siempre construye antes de guardar.
+- **Poner** agrega las piezas con ids nuevos y nombres que no se repiten, y trae su aspecto. Queda como una sola versión en el historial. Una serie ejecuta sus órdenes como un grupo.
+- **Guardar** crea una entrada con lo que la pieza mide hoy como comprobación. Nunca pisa otra. `medidas=` anota las que se podrán cambiar; el mínimo y el máximo se comprueban construyendo. También guarda colores, acabados, materiales, brillos y texturas. Las imágenes se copian dentro de la carpeta con su licencia y autor. Si se guarda una sola pieza, lo de las demás y lo de las tomas se deja fuera y se avisa.
+- **Material** de una pieza se guarda como entrada nueva. Al ponerlo se aplica a la pieza o al paso.
+- **Probar** construye cada pieza como viene y con cada medida en su mínimo y en su máximo. Falla si la malla no cierra, si la pieza se parte o si una medida no cambia nada. No prueba todas las combinaciones, pero `poner` siempre construye antes de guardar.
+
+Una serie solo admite órdenes de `hacer`, sin rutas fuera de su carpeta, sin llamarse a sí misma y hasta 32 órdenes. Es dato: se lee y se ejecuta, no se interpreta como programa. Los huecos van como `{ancho}` y salen de las medidas de la ficha.
+
+Un nombre de carpeta no puede salir de su sitio ni seguir un enlace.
 
 ## La ficha
 
@@ -36,6 +45,6 @@ entradas/materiales/vidrio/     ficha.json · datos.json · vista.png
 ```
 
 `cambia` dice qué mueve esa medida: `hueco.ancho` queda en el valor × 1 − 4. `de` es como viene y debe coincidir con `datos.formir`.
-`espera` usa lo mismo que `--espera`. Un campo mal escrito se rechaza.
+`espera` usa lo mismo que `--espera`. Un campo mal escrito se rechaza. Las fichas de antes siguen abriendo.
 
 Un material lleva su color y su acabado: `{ "color": "#c9ccd1", "acabado": { "metal": 1, "aspereza": 0.2 } }`.

@@ -3,13 +3,14 @@
 # FORMIR3D
 
 Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
-[Blood](https://github.com/anomalyco/blood) 0.0.24 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
+[Blood](https://github.com/anomalyco/blood) 0.0.28 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
 ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos en la ventana o con `formir --editar`.
 
 ## Qué hace hoy
 
 - **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
 - **Barras:** redondas o rectangulares, por los puntos que digas y con esquinas en curva: asas, ganchos, conductos y canaletas.
+- [Bocetos con reglas](proyecto/FORMATO.md#bocetos) por archivo y órdenes, para estirar o girar un contorno.
 - **Torneados:** perillas, tapones y rodillos desde un perfil de radios y alturas.
 - **Cortes:** unir, restar e intersectar piezas.
 - **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
@@ -322,8 +323,8 @@ Los materiales por fórmula (madera, ladrillo, metal...) llegan a un juego como 
 `"hornear": { "cerca": 1, "tope": 2048, "sin": ["Muro"] }`. `cerca` es a cuántos metros debe verse nítida la pieza, `tope` el lado más
 grande de sus imágenes y `sin` las que se quedan con su color. En la ventana se enciende en **Módulos**, junto a **Llevar o actualizar**. Cada versión de `--lejos` lleva imágenes más chicas.
 
-La primera vez, `preparar.sh` descarga Blood 0.0.24 a `blood/`, comprueba que sea exactamente la versión esperada y le
-aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.24 ya preparado, indica su carpeta en `BLOOD_DIR`.
+La primera vez, `preparar.sh` descarga Blood 0.0.28 a `blood/`, comprueba que sea exactamente la versión esperada y le
+aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.28 ya preparado, indica su carpeta en `BLOOD_DIR`.
 
 Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
 [descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa

@@ -1,0 +1,234 @@
+/// Movimiento estilizado determinista: dibujos sostenidos por pieza o grupo, estirón por velocidad, cuadro de impacto y sacudida.
+/// Todo sale de la semilla y del número de cuadro: repetir cualquier cuadro suelto da siempre lo mismo.
+namespace estilos
+
+pub struct EstadoMovimiento {
+    pub cuadro: u64 = 0
+    pub cps: u64 = 24
+    pub segundo: f64 = 0.0
+    pub instante: escena.Instante
+    /// En qué cuadro se evaluó cada pieza del proyecto (igual dentro de su duración sostenida).
+    pub cuadro_pieza: Vec<u64> = []
+    /// Velocidad 3D en mm/s de cada pieza en su pose actual.
+    pub velocidades: Vec<motor.V3> = []
+    /// Intensidad del cuadro de impacto en este cuadro (0 a 1).
+    pub impacto: f64 = 0.0
+    /// Desplazamiento determinista de la sacudida, en puntos de imagen.
+    pub sacudida_x: f64 = 0.0
+    pub sacudida_y: f64 = 0.0
+}
+
+/// Qué cuadro muestra una pieza que sostiene cada dibujo `cada` cuadros con `desfase` inicial.
+pub fn cuadro_sostenido(cuadro: u64, cada: u64, desfase: u64) -> u64 {
+    if cada <= 1 { return cuadro }
+    if cuadro < desfase { return 0 }
+    desfase + ((cuadro - desfase) / cada) * cada
+}
+
+/// Ritmo `(cada, desfase)` que le toca a una pieza o a sus trozos. Los grupos nombrados mandan sobre `cada`; el resto sigue a ritmo 1.
+pub fn ritmo_pieza(nombre: str, actor: bool, m: Movimiento) -> (u64, u64) {
+    for g in m.grupos {
+        for n in g.piezas { if es_de(nombre, n) { return (g.cada, g.desfase) } }
+    }
+    if actor { return (m.cada, 0u64) }
+    (1u64, 0u64)
+}
+
+/// Intensidad del golpe de impacto en `cuadro` (0 si no hay impacto ahí).
+pub fn intensidad_impacto(cuadro: u64, imp: Impacto) -> f64 {
+    if imp.fuerza <= 0.0 || imp.cuadros.len() == 0 { return 0.0 }
+    let dura = std.num.max(imp.dura, 1u64)
+    let mejor: f64 = 0.0
+    for c in imp.cuadros {
+        if cuadro >= c && cuadro < c + dura {
+            let v = imp.fuerza * (1.0 - (cuadro - c).to_f64() / dura.to_f64())
+            if v > mejor { mejor = v }
+        }
+    }
+    mejor
+}
+
+/// Desplazamiento determinista de sacudida en puntos de imagen; solo depende de `cuadro`, `semilla` y los ajustes.
+pub fn desplazamiento_sacudida(cuadro: u64, m: Movimiento, semilla: u64) -> (f64, f64) {
+    if m.sacudida.fuerza <= 0.0 { return (0.0, 0.0) }
+    let env: f64 = 0.0
+    if m.sacudida.tras_impacto == 0 {
+        env = 1.0
+    } else {
+        for c in m.impacto.cuadros {
+            if cuadro >= c && cuadro < c + m.sacudida.tras_impacto {
+                let v = 1.0 - (cuadro - c).to_f64() / m.sacudida.tras_impacto.to_f64()
+                if v > env { env = v }
+            }
+        }
+    }
+    if env <= 0.0 { return (0.0, 0.0) }
+    // Ruido continuo: `ritmo` dice cuántos cambios hay por cuadro.
+    let t = cuadro.to_f64() * m.sacudida.ritmo
+    let x = bulto(motor.v3(t, 0.0, 0.0), semilla.wrapping_add(901)) * 2.0 - 1.0
+    let y = bulto(motor.v3(t, 0.0, 0.0), semilla.wrapping_add(902)) * 2.0 - 1.0
+    let mag = m.sacudida.fuerza * env / std.f64.max(std.f64.hypot(x, y), 1.0)
+    (x * mag, y * mag)
+}
+
+/// Evalúa un cuadro con ritmo sostenido por pieza/grupo, cámara continua con sacudida determinista y velocidades reales.
+pub fn evaluar_movimiento(toma: escena.Toma, cajas: Vec<escena.Caja>, actores: Vec<bool>, m: Movimiento, cuadro: u64, cps: u64, semilla: u64, alto: u64) -> EstadoMovimiento {
+    let paso_t = 1.0 / std.num.max(cps, 1u64).to_f64()
+    let segundo = cuadro.to_f64() * paso_t
+    let base = toma.en(segundo)
+    let (sx, sy) = desplazamiento_sacudida(cuadro, m, semilla)
+    let cam = base.camara
+    if sx != 0.0 || sy != 0.0 {
+        let dist = std.f64.max(cam.hacia.sub(cam.desde).len(), 1.0)
+        let mm_px = dist * 2.0 * cam.pendiente() / std.num.max(alto, 1u64).to_f64()
+        let corr = cam.derecha.mul(sx * mm_px).add(cam.arriba().mul(0.0 - sy * mm_px))
+        cam.desde = cam.desde.add(corr)
+        cam.hacia = cam.hacia.add(corr)
+    }
+    let piezas = base.piezas.clone()
+    let cuadro_pieza: Vec<u64> = []
+    let velocidades = std.Vec.filled<motor.V3>(cajas.len(), motor.v3(0.0, 0.0, 0.0))
+    let distintos: Vec<u64> = []
+    let h = paso_t * 0.5
+    for i in 0..cajas.len() {
+        let es_actor = i < actores.len() && actores[i]
+        let (cada, desfase) = ritmo_pieza(cajas[i].nombre, es_actor, m)
+        let kp = cuadro_sostenido(cuadro, cada, desfase)
+        cuadro_pieza.push(kp)
+        if !distintos.contains(kp) { distintos.push(kp) }
+    }
+    // Cada ritmo comparte la pose y las dos muestras para la velocidad.
+    for kp in distintos {
+        let sp = kp.to_f64() * paso_t
+        if kp != cuadro {
+            let pose = toma.en(sp)
+            for i in 0..cajas.len() { if cuadro_pieza[i] == kp { piezas[i] = pose.piezas[i] } }
+        }
+        let s0 = std.f64.max(sp - h, 0.0)
+        let s1 = std.f64.min(sp + h, toma.segundos)
+        let dt = s1 - s0
+        if dt <= 1.0e-6 { continue }
+        let antes = toma.en(s0)
+        let despues = toma.en(s1)
+        for i in 0..cajas.len() {
+            if cuadro_pieza[i] != kp { continue }
+            let centro = cajas[i].bajo.add(cajas[i].alto).mul(0.5)
+            let p0 = antes.piezas[i].punto(centro)
+            let p1 = despues.piezas[i].punto(centro)
+            velocidades[i] = p1.sub(p0).mul(1.0 / dt)
+        }
+    }
+    EstadoMovimiento {
+        cuadro, cps, segundo
+        instante: escena.Instante { camara: cam, piezas, luces: base.luces.clone() }
+        cuadro_pieza, velocidades
+        impacto: intensidad_impacto(cuadro, m.impacto)
+        sacudida_x: sx, sacudida_y: sy
+    }
+}
+
+/// Estirón sobre el lienzo en dirección contraria al movimiento de cada pieza que supera `umbral`.
+fn Lienzo.estirar(mut l: Lienzo, p: pantalla.Campo, estado: EstadoMovimiento, e: Estilo) {
+    let est = e.movimiento.estiron
+    if est.fuerza <= 0.0 || estado.velocidades.len() == 0 { return }
+    let n = estado.velocidades.len()
+    let min_x = std.Vec.filled<u64>(n, l.ancho)
+    let max_x = std.Vec.filled<u64>(n, 0)
+    let min_y = std.Vec.filled<u64>(n, l.alto)
+    let max_y = std.Vec.filled<u64>(n, 0)
+    let cuenta = std.Vec.filled<u64>(n, 0)
+    let sum_lugar = std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0))
+    for y in 0..l.alto { for x in 0..l.ancho {
+        let i = y * l.ancho + x
+        let k = p.pieza(i)
+        if k == 0 || k > n { continue }
+        let idx = k - 1
+        if x < min_x[idx] { min_x[idx] = x }
+        if x + 1 > max_x[idx] { max_x[idx] = x + 1 }
+        if y < min_y[idx] { min_y[idx] = y }
+        if y + 1 > max_y[idx] { max_y[idx] = y + 1 }
+        cuenta[idx] += 1
+        sum_lugar[idx] = sum_lugar[idx].add(p.lugar(i))
+    } }
+    let orig = Lienzo { ancho: l.ancho, alto: l.alto, v: l.v.clone() }
+    let dt = 1.0 / std.num.max(estado.cps, 1u64).to_f64()
+    for idx in 0..n {
+        if cuenta[idx] == 0 { continue }
+        let vel = estado.velocidades[idx]
+        let rapidez = vel.len()
+        if rapidez <= est.umbral { continue }
+        let centro = sum_lugar[idx].mul(1.0 / cuenta[idx].to_f64())
+        let (x0, y0, z0) = p.cae(centro)
+        let (x1, y1, _) = p.cae(centro.add(vel.mul(dt)))
+        if z0 <= 0.001 { continue }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let px_vel = std.f64.hypot(dx, dy)
+        if px_vel < 0.5 { continue }
+        let ux = dx / px_vel
+        let uy = dy / px_vel
+        let exceso = (rapidez - est.umbral) / rapidez
+        let largo = std.f64.min(px_vel * exceso * est.fuerza, est.tope * FINO.to_f64())
+        if largo < 1.0 { continue }
+        let k = idx + 1
+        let bx0 = std.f64.clamp(min_x[idx].to_f64() - std.f64.max(0.0, ux * largo) - 2.0, 0.0, l.ancho.to_f64()).to_u64()
+        let bx1 = std.f64.clamp(max_x[idx].to_f64() + std.f64.max(0.0, 0.0 - ux * largo) + 2.0, 0.0, l.ancho.to_f64()).to_u64()
+        let by0 = std.f64.clamp(min_y[idx].to_f64() - std.f64.max(0.0, uy * largo) - 2.0, 0.0, l.alto.to_f64()).to_u64()
+        let by1 = std.f64.clamp(max_y[idx].to_f64() + std.f64.max(0.0, 0.0 - uy * largo) + 2.0, 0.0, l.alto.to_f64()).to_u64()
+        let pasos: u64 = 10
+        for y in by0..by1 { for x in bx0..bx1 {
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            let peso: f64 = 0.0
+            let mejor_w: f64 = 0.0
+            for s in 1..pasos + 1 {
+                let t = s.to_f64() / pasos.to_f64()
+                let sx = x.to_f64() + 0.5 + ux * t * largo
+                let sy = y.to_f64() + 0.5 + uy * t * largo
+                if sx < 0.0 || sy < 0.0 || sx >= l.ancho.to_f64() || sy >= l.alto.to_f64() { continue }
+                let j = sy.to_u64() * l.ancho + sx.to_u64()
+                if p.pieza(j) != k { continue }
+                let w = 1.0 - t * 0.85
+                suma = suma.add(orig.en(j).mul(w))
+                peso += w
+                if w > mejor_w { mejor_w = w }
+            }
+            if peso <= 0.0 { continue }
+            let i = y * l.ancho + x
+            let est_c = suma.mul(1.0 / peso)
+            let t_mezcla = if p.pieza(i) == k { acotar(mejor_w * 0.45) } else { acotar(mejor_w * 0.78) }
+            l.pon(i, mezcla(l.en(i), est_c, t_mezcla))
+        } }
+    }
+}
+
+/// Cuadro de impacto: alto contraste con blancos plenos y líneas radiales deterministas.
+fn Lienzo.impactar(mut l: Lienzo, p: pantalla.Campo, m: Mesa, estado: EstadoMovimiento, e: Estilo) {
+    if estado.impacto <= 0.0 { return }
+    let imp = e.movimiento.impacto
+    let fuerza = estado.impacto
+    let (cx, cy, _) = p.cae(m.centro)
+    let radio_max = std.f64.max(std.f64.hypot(l.ancho.to_f64(), l.alto.to_f64()) * 0.5, 1.0)
+    let semilla_imp = e.semilla ^ revuelto(estado.cuadro.wrapping_add(7001))
+    let oscuro = m.papel_sombra.mul(0.15)
+    let claro = mezcla(m.papel_luz, motor.v3(1.0, 1.0, 1.0), imp.blanco)
+    for y in 0..l.alto { for x in 0..l.ancho {
+        let i = y * l.ancho + x
+        let c = l.en(i)
+        let alto = paso(0.32, 0.58, claridad(c))
+        c = mezcla(c, mezcla(oscuro, claro, alto), fuerza * 0.85)
+        if imp.lineas > 0.0 {
+            let dx = x.to_f64() + 0.5 - cx
+            let dy = y.to_f64() + 0.5 - cy
+            let r = std.f64.hypot(dx, dy) / radio_max
+            let ang = std.f64.atan2(dy, dx)
+            let sec = ((ang + 3.141592653589793) * 48.0 / 6.283185307179586).to_u64()
+            let umbral_r = 0.22 + suerte(sec, semilla_imp.wrapping_add(3)) * 0.45
+            if r > umbral_r && suerte(sec, semilla_imp.wrapping_add(4)) > 0.45 {
+                let trazo = paso(umbral_r, umbral_r + 0.15, r) * fuerza * imp.lineas
+                let raya = if suerte(sec, semilla_imp.wrapping_add(5)) > 0.45 { motor.v3(1.0, 1.0, 1.0) } else { m.papel_sombra.mul(0.1) }
+                c = mezcla(c, raya, acotar(trazo))
+            }
+        }
+        l.pon(i, c)
+    } }
+}

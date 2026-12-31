@@ -2,6 +2,7 @@
 namespace pantalla
 
 const PESO_HDR: u64 = 67108864
+const MAPAS_ABIERTOS: u64 = 268435456
 
 fn MapaEntorno.revisar(m: MapaEntorno, donde: str) fails { Falla } {
     if !adentro(m.archivo) || !std.text.ascii_lower_str(m.archivo).ends_with(".hdr") {
@@ -14,15 +15,19 @@ fn MapaEntorno.revisar(m: MapaEntorno, donde: str) fails { Falla } {
 /// Se guarda RGBE incluso después de descomprimir. A tamaño máximo ocupa 32 MiB.
 struct Radiancia { ancho: u64, alto: u64, rgbe: Vec<u8> = [] }
 
-fn Escena.cargar_mapa(mut e: Escena, carpeta: str, m: MapaEntorno) needs { std.sys.Fs } fails { Falla } {
+fn Escena.cargar_mapa(mut e: Escena, carpeta: str, m: MapaEntorno, tope: u64 = MAPAS_ABIERTOS) needs { std.sys.Fs } fails { Falla } {
     m.revisar("entorno.mapa")?
     let ruta = m.archivo.clone()
-    for (nombre, _) in e.mapas { if nombre == ruta { return } }
+    let usados: u64 = 0
+    for (nombre, abierto) in e.mapas {
+        if nombre == ruta { return }
+        usados += abierto.rgbe.len()
+    }
     propio(carpeta, ruta, PESO_HDR)?
     let bytes = try { std.sys.Fs.read_regular_bounded("$carpeta$ruta", PESO_HDR)? } catch {
         std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" }
     }
-    let mapa = try { Radiancia.leer(bytes.view_of())? } catch { Falla { por } => fail Falla { por: "$ruta: $por" } }
+    let mapa = try { Radiancia.leer(bytes.view_of(), usados, tope)? } catch { Falla { por } => fail Falla { por: "$ruta: $por" } }
     e.mapas.push((ruta, mapa))
 }
 
@@ -107,12 +112,16 @@ priv fn LectorHDR.filas(mut r: LectorHDR, datos: [u8], mut m: Radiancia, escribi
     if r.i != datos.len { fail Falla { por: "sobran datos tras la última fila RLE" } }
 }
 
-fn Radiancia.leer(datos: [u8]) -> Radiancia fails { Falla } {
+fn Radiancia.leer(datos: [u8], usados: u64 = 0, tope: u64 = MAPAS_ABIERTOS) -> Radiancia fails { Falla } {
     if datos.len > PESO_HDR { fail Falla { por: "el .hdr supera 64 MiB" } }
     let r = LectorHDR {}
     let m = r.cabecera(datos)?
     let inicio = r.i
     let n = 4 * m.ancho * m.alto
+    if usados + n > tope {
+        let libres = tope - std.num.min(usados, tope)
+        fail Falla { por: "los mapas HDR abiertos piden ${usados + n} bytes y el tope es $tope bytes. Este mapa pide $n bytes y quedan $libres libres" }
+    }
     if m.ancho >= 8 && datos.len - inicio >= 4 && datos[inicio] == 2u8 && datos[inicio + 1] == 2u8 && datos[inicio + 2] < 128u8 {
         r.filas(datos, mut m, false)?
         r.i = inicio
@@ -139,9 +148,14 @@ priv fn fila_hdr(d: motor.V3, alto: u64) -> u64 {
 fn Radiancia.color_de(m: Radiancia, d: motor.V3, giro: f64, fuerza: f64) -> motor.V3 {
     let x = (longitud_hdr(d, giro) * m.ancho.to_f64()).to_u64() % m.ancho
     let i = 4 * (fila_hdr(d, m.alto) * m.ancho + x)
-    let e = m.rgbe[i + 3].to_u64()
+    m.punto(i, fuerza)
+}
+
+@inline
+priv fn Radiancia.punto(m: Radiancia, i: u64, fuerza: f64) -> motor.V3 {
+    let e = std.num.min(m.rgbe[i + 3].to_u64(), 178u64)
     if e == 0 { return parejo(0.0) }
-    // 2 elevado a (e - 128 - 8). El exponente de f64 queda siempre entre 888 y 1142.
+    // 2^(e - 128 - 8). Cada canal queda por debajo de 2^50 antes de la fuerza.
     let escala = std.f64.from_bits((e + 887) << 52u64) * fuerza
     motor.v3(m.rgbe[i].to_f64(), m.rgbe[i + 1].to_f64(), m.rgbe[i + 2].to_f64()).mul(escala)
 }
@@ -166,30 +180,148 @@ fn rumbo_cielo(x: f64, z: f64) -> motor.V3 {
     motor.v3(r * std.f64.cos(a), r * std.f64.sin(a), z)
 }
 
-fn TablaCielo.de(c: Cielo) -> TablaCielo {
-    let k: u64 = 1
-    if c.mapa is .Some(m) { k = std.num.min(8u64, (m.ancho + ANCHO_CIELO - 1) / ANCHO_CIELO) }
-    if c.claros.len() > 0 && k < 2 { k = 2 }
-    let paso = 1.0 / k.to_f64()
-    let t = TablaCielo { filas: std.Vec.filled<f64>(ALTO_CIELO + 1, 0.0), columnas: std.Vec.filled<f64>((ANCHO_CIELO + 1) * ALTO_CIELO, 0.0) }
-    for y in 0..ALTO_CIELO {
-        let norte = borde_cielo(y)
-        let dz = (borde_cielo(y + 1) - norte) * paso
-        let area = area_cielo(y)
-        let base = y * (ANCHO_CIELO + 1)
-        for x in 0..ANCHO_CIELO {
-            // En longitud y Z cada cuadrito cubre el mismo ángulo sólido.
-            let luz: f64 = 0.0
-            for j in 0..k {
-                let z = norte + (j.to_f64() + 0.5) * dz
-                for i in 0..k {
-                    let u = x.to_f64() + (i.to_f64() + 0.5) * paso
-                    luz += brillo(c.luz_de(rumbo_cielo(u, z), false))
+/// Las columnas se cruzan una sola vez. En cada banda basta multiplicar la longitud
+/// común (en radianes) por la altura común en Z para obtener el ángulo sólido.
+@derive(Copy)
+priv struct CruceHDR { origen: u64, destino: u64, arco: f64 }
+
+priv fn TablaCielo.repartir_mapa(mut t: TablaCielo, m: Radiancia, giro: f64, fuerza: f64) {
+    let cruces = std.Vec.with_capacity<CruceHDR>(m.ancho + ANCHO_CIELO)
+    let paso = ANCHO_CIELO.to_f64() / m.ancho.to_f64()
+    let vuelta = giro * ANCHO_CIELO.to_f64()
+    let rad = 2.0 * PI / ANCHO_CIELO.to_f64()
+    for i in 0..m.ancho {
+        let a = vuelta + i.to_f64() * paso
+        let b = vuelta + (i + 1).to_f64() * paso
+        for x in a.to_u64()..std.f64.ceil(b).to_u64() {
+            let ancho = std.f64.min(b, (x + 1).to_f64()) - std.f64.max(a, x.to_f64())
+            cruces.push(CruceHDR { origen: 4 * i, destino: x % ANCHO_CIELO + 1, arco: ancho * rad })
+        }
+    }
+    for j in 0..m.alto {
+        let fila = 4 * j * m.ancho
+        let norte = std.f64.cos(PI * j.to_f64() / m.alto.to_f64())
+        let sur = std.f64.cos(PI * (j + 1).to_f64() / m.alto.to_f64())
+        let desde = j * ALTO_CIELO / m.alto
+        let hasta = ((j + 1) * ALTO_CIELO + m.alto - 1) / m.alto
+        for y in desde..hasta {
+            let dz = std.f64.min(norte, borde_cielo(y)) - std.f64.max(sur, borde_cielo(y + 1))
+            let base = y * (ANCHO_CIELO + 1)
+            for k in cruces {
+                t.columnas[base + k.destino] += brillo(m.punto(fila + k.origen, fuerza)) * k.arco * dz
+            }
+        }
+    }
+}
+
+/// Cuadratura de Gauss en [0, 1] para el borde suave de las ventanas.
+priv const NODOS_CIELO: [f64; 4] = [0.069431844202974, 0.330009478207572, 0.669990521792428, 0.930568155797026]
+priv const PESOS_CIELO: [f64; 4] = [0.173927422568727, 0.326072577431273, 0.326072577431273, 0.173927422568727]
+
+/// Desde el meridiano de la ventana hacia cada lado, 0 <= a < b <= pi.
+/// El producto escalar es máximo en a. Su arco visible fija las alturas
+/// que hay que integrar, incluso si apenas se roza una esquina de celda.
+priv fn Claro.integrar_arco(v: Claro, a: f64, b: f64, x: u64, mut luz: Vec<f64>) -> f64 {
+    let h = std.f64.abs(v.hacia.z)
+    let r = std.f64.sqrt(v.hacia.x * v.hacia.x + v.hacia.y * v.hacia.y)
+    let q = r * std.f64.cos(a)
+    let radio = std.f64.sqrt(h * h + q * q)
+    if radio <= v.lejos { return 0.0 }
+    // En el meridiano a, h cos(theta) + q sen(theta) = radio cos(theta - centro).
+    let centro = std.f64.atan2(q, h)
+    let arco = std.f64.acos(v.lejos / radio)
+    let norte = std.f64.cos(std.f64.max(0.0, centro - arco))
+    if centro + arco <= 0.0 { return 0.0 }
+    let sur = std.f64.cos(centro + arco)
+    let fin = r * std.f64.cos(b)
+    let suma: f64 = 0.0
+    let desde = (std.f64.max(0.0, centro - arco) * ALTO_CIELO.to_f64() / PI).to_u64()
+    let hasta = std.num.min(ALTO_CIELO, std.f64.ceil((centro + arco) * ALTO_CIELO.to_f64() / PI).to_u64())
+    for y in desde..hasta {
+        let z0 = std.f64.max(sur, borde_cielo(y + 1))
+        let z1 = std.f64.min(norte, borde_cielo(y))
+        if z1 <= z0 { continue }
+        let peso: f64 = 0.0
+        for i in 0..4u64 {
+            let z = z0 + (z1 - z0) * NODOS_CIELO[i]
+            let plano = std.f64.sqrt(1.0 - z * z)
+            let fondo = h * z + fin * plano
+            let ancho = b - a
+            let valor: f64 = 1.0
+            if fondo < v.cerca {
+                // Recortar también la longitud antes de colocar los nodos.
+                if fondo < v.lejos {
+                    if r * plano == 0.0 { continue }
+                    let borde = std.f64.acos(std.f64.clamp((v.lejos - h * z) / (r * plano), -1.0, 1.0))
+                    ancho = std.f64.clamp(borde - a, 0.0, ancho)
+                }
+                valor = 0.0
+                for j in 0..4u64 {
+                    let d = h * z + r * plano * std.f64.cos(a + ancho * NODOS_CIELO[j])
+                    valor += PESOS_CIELO[j] * escalar(v.lejos, v.cerca, d)
                 }
             }
-            luz = luz / (k * k).to_f64()
-            t.columnas[base + x + 1] = luz
-            t.media += luz * area
+            peso += PESOS_CIELO[i] * ancho * valor
+        }
+        peso *= z1 - z0
+        let fila = if v.hacia.z < 0.0 { ALTO_CIELO - 1 - y } else { y }
+        luz[fila * (ANCHO_CIELO + 1) + x + 1] += peso
+        suma += peso
+    }
+    suma
+}
+
+priv fn TablaCielo.ventanas(mut t: TablaCielo, claros: Vec<Claro>) {
+    if claros.len() == 0 { return }
+    let luz = std.Vec.filled<f64>(t.columnas.len(), 0.0)
+    let paso = 2.0 * PI / ANCHO_CIELO.to_f64()
+    for v in claros {
+        if brillo(v.tono) == 0.0 { continue }
+        let centro = if v.hacia.x == 0.0 && v.hacia.y == 0.0 { 0.0f64 } else { longitud_hdr(v.hacia, 0.0) * ANCHO_CIELO.to_f64() }
+        let suma: f64 = 0.0
+        for x in 0..ANCHO_CIELO {
+            let d = std.f64.abs(x.to_f64() + 0.5 - centro)
+            let medio = std.f64.min(d, ANCHO_CIELO.to_f64() - d)
+            let a = (medio - 0.5) * paso
+            let b = (medio + 0.5) * paso
+            suma += v.integrar_arco(std.f64.max(a, 0.0), std.f64.min(b, PI), x, mut luz)
+            if a < 0.0 { suma += v.integrar_arco(0.0, -a, x, mut luz) }
+            if b > PI { suma += v.integrar_arco(2.0 * PI - b, PI, x, mut luz) }
+        }
+        if suma <= 0.0 { continue }
+        // La transición de escalar integra exactamente la mitad de su banda.
+        let total = 2.0 * PI * ((1.0 - v.cerca) + 0.5 * (v.cerca - v.lejos))
+        let escala = brillo(v.tono) * total / suma
+        for i in 0..luz.len() {
+            t.columnas[i] += luz[i] * escala
+            luz[i] = 0.0
+        }
+    }
+}
+
+fn TablaCielo.de(c: Cielo) -> TablaCielo {
+    let t = TablaCielo { filas: std.Vec.filled<f64>(ALTO_CIELO + 1, 0.0), columnas: std.Vec.filled<f64>((ANCHO_CIELO + 1) * ALTO_CIELO, 0.0) }
+    if c.mapa is .Some(m) {
+        if c.alumbra_mapa { t.repartir_mapa(m, c.giro, c.fuerza_mapa) }
+    } else {
+        // Media de raíz de |Z| en la banda del degradado.
+        for y in 0..ALTO_CIELO {
+            let a = std.f64.abs(borde_cielo(y))
+            let b = std.f64.abs(borde_cielo(y + 1))
+            let k = (2.0 / 3.0) * (a * std.f64.sqrt(a) - b * std.f64.sqrt(b)) / (a - b)
+            let polo = if y < ALTO_CIELO / 2 { c.arriba } else { c.abajo }
+            let luz = brillo(c.horizonte.add(polo.sub(c.horizonte).mul(k))) * area_cielo(y)
+            for x in 1..ANCHO_CIELO + 1 { t.columnas[y * (ANCHO_CIELO + 1) + x] = luz }
+        }
+    }
+    t.ventanas(c.claros)
+    for y in 0..ALTO_CIELO {
+        let area = area_cielo(y)
+        let base = y * (ANCHO_CIELO + 1)
+        for x in 1..ANCHO_CIELO + 1 {
+            t.media += t.columnas[base + x]
+            let luz = t.columnas[base + x] / area
+            t.columnas[base + x] = luz
             t.maximo = std.f64.max(t.maximo, luz)
         }
     }
@@ -222,11 +354,23 @@ priv fn intervalo_cielo(v: Vec<f64>, base: u64, n: u64, u: f64) -> (u64, f64) {
 }
 
 /// Dentro de la celda se reparte la altura Z, no el ángulo. Así cada estereorradián pesa igual.
-fn TablaCielo.sortear(t: TablaCielo, u: f64, v: f64) -> motor.V3 {
+/// Devuelve también la densidad de esa celda: en el borde, buscarla por la dirección puede leer la vecina.
+fn TablaCielo.sortear(t: TablaCielo, u: f64, v: f64) -> (motor.V3, f64) {
     let (y, dy) = intervalo_cielo(t.filas, 0, ALTO_CIELO, u)
     let (x, dx) = intervalo_cielo(t.columnas, y * (ANCHO_CIELO + 1), ANCHO_CIELO, v)
     let z = borde_cielo(y) + dy * (borde_cielo(y + 1) - borde_cielo(y))
-    rumbo_cielo(x.to_f64() + dx, z)
+    let mira: motor.V3 = rumbo_cielo(x.to_f64() + dx, z)
+    // En el polo la dirección no guarda la columna. Si el redondeo sale de la celda, se mira al centro.
+    if mira.x != 0.0 || mira.y != 0.0 {
+        let xx = (longitud_hdr(mira, 0.0) * ANCHO_CIELO.to_f64()).to_u64() % ANCHO_CIELO
+        if xx != x || fila_hdr(mira, ALTO_CIELO) != y {
+            mira = rumbo_cielo(x.to_f64() + 0.5, borde_cielo(y) + 0.5 * (borde_cielo(y + 1) - borde_cielo(y)))
+        }
+    } else if fila_hdr(mira, ALTO_CIELO) != y {
+        mira = rumbo_cielo(x.to_f64() + 0.5, borde_cielo(y) + 0.5 * (borde_cielo(y + 1) - borde_cielo(y)))
+    }
+    let i = y * (ANCHO_CIELO + 1) + x
+    (mira, (t.columnas[i + 1] - t.columnas[i]) / t.filas[ALTO_CIELO])
 }
 
 /// El área de la celda entra en la probabilidad de la fila y se cancela al pasar a densidad.
@@ -244,14 +388,19 @@ fn peso_cielo(propia: f64, otra: f64) -> f64 {
 /// A partir de 32 veces la media es fácil que unos pocos rayos se lleven casi toda la luz.
 fn Escena.aviso_entorno(mut e: Escena, m: Imagen, carpeta: str) -> str needs { std.sys.Fs } fails { Falla } {
     e.mapas.clear()
-    if m.entorno.mapa is .Some(mapa) { e.cargar_mapa(carpeta, mapa)? }
+    if m.entorno.mapa is .Some(mapa) {
+        e.cargar_mapa(carpeta, mapa)?
+        if !m.permite_relleno() {
+            let fondo = if mapa.se_ve { "se ve de fondo" } else { "está oculto a la cámara" }
+            return "  Nota. En espacio el mapa HDR $fondo y no alumbra el lado oscuro. Para que alumbre, permite la licencia «relleno».\n"
+        }
+    }
     if e.muestreo.entorno { return "" }
     let efectiva = m.clone()
     efectiva.cumplir()
-    let c = Cielo.de(e, efectiva.entorno)?
+    let c = Cielo.de(e, efectiva.entorno, efectiva.permite_relleno())?
     let t = TablaCielo.de(c)
-    let pico = t.maximo
-    // Una ventana más chica que una celda puede caer entre dos centros.
+    let pico: f64 = t.maximo
     for v in c.claros { pico = std.f64.max(pico, brillo(c.luz_de(v.hacia, false))) }
     if pico > 0.0 && pico >= 32.0 * t.media {
         return "  Nota. El entorno tiene luces fuertes. Prueba FORMIR_ENTORNO=1 para reducir el grano.\n"

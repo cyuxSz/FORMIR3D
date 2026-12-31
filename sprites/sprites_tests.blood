@@ -1,0 +1,205 @@
+/// Pruebas base del módulo `sprites`: alfa 0/255, apoyo fijo, pieza quieta, JSON=PNG, determinismo, piezas importantes y ajustes guardados.
+namespace sprites
+
+priv fn proyecto_base() -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Torre\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":24,\"fondo\":24,\"alto\":36}}]},{\"nombre\":\"Faro\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":2,\"fondo\":2,\"alto\":2},\"y\":-12,\"z\":28}]}]}")?
+    p.poner("pantalla", "{\"colores\":{\"Torre\":\"#3868b8\",\"Faro\":\"#ff4433\"}}")?
+    p.poner("escena", "{\"tomas\":[{\"nombre\":\"quieto\",\"segundos\":1},{\"nombre\":\"sube\",\"segundos\":1,\"piezas\":{\"Faro\":[{\"segundo\":0,\"mueve\":[0,0,0]},{\"segundo\":1,\"mueve\":[0,0,6]}]}}]}")?
+    p
+}
+
+test "alfa solo 0 o 255 y fondo transparente real" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        let a = Ajustes { ancho: 32, alto: 32, direcciones: 4, sobre: 2, muestras: 2, separacion: 2 }
+        let res = generar_hoja(p, a, "hoja.png")?
+        let img = image.png_decode(res.png, image.Caps { max_pixels: 1000000 }, .Libpng)?
+        let opacos: u64 = 0
+        let transparentes: u64 = 0
+        for i in 0..(img.w.to_u64() * img.h.to_u64()) {
+            let al = img.pixels[i * 4 + 3]
+            assert al == 0u8 || al == 255u8
+            if al == 255u8 { opacos += 1 } else {
+                transparentes += 1
+                assert img.pixels[i * 4] == 0u8 && img.pixels[i * 4 + 1] == 0u8 && img.pixels[i * 4 + 2] == 0u8
+            }
+        }
+        assert opacos > 0 && transparentes > 0
+    }
+}
+
+test "el apoyo no se mueve entre cuadros ni direcciones" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        let a = Ajustes { toma: "sube", desde: 0.0, hasta: 0.5, cps: 4, direcciones: 4, ancho: 32, alto: 32, sobre: 2, muestras: 2 }
+        let res = generar_hoja(p, a, "hoja.png")?
+        assert res.meta.cuadros.len() == 8
+        let ax = res.meta.cuadros[0].apoyo[0]
+        let ay = res.meta.cuadros[0].apoyo[1]
+        for c in res.meta.cuadros {
+            assert c.apoyo.len() == 2 && c.apoyo[0] == ax && c.apoyo[1] == ay
+        }
+        // El centro de Torre en los puntos de las 4 direcciones cae junto al apoyo fijo.
+        let hoja = generar_hoja(p, Ajustes { piezas: ["Torre"], direcciones: 4, ancho: 32, alto: 32, apoyo: [0.0, 0.0, 18.0], apoyo_cuadro: [16, 16], elevacion: 0.0, sobre: 2, muestras: 1, separacion: 0 }, "torre.png")?
+        let img_t = image.png_decode(hoja.png, image.Caps { max_pixels: 1000000 }, .Libpng)?
+        let w_t = img_t.w.to_u64()
+        for c in hoja.meta.cuadros {
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            let n: u64 = 0
+            for y in 0..c.alto {
+                for x in 0..c.ancho {
+                    if img_t.pixels[((c.y + y) * w_t + (c.x + x)) * 4 + 3] == 255u8 {
+                        sx += x.to_f64()
+                        sy += y.to_f64()
+                        n += 1
+                    }
+                }
+            }
+            assert n > 0
+            assert std.f64.abs(sx / n.to_f64() - c.apoyo[0].to_f64()) < 1.5
+            assert std.f64.abs(sy / n.to_f64() - c.apoyo[1].to_f64()) < 1.5
+        }
+    }
+}
+
+test "una pieza quieta da cuadros idénticos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        let a = Ajustes { piezas: ["Torre"], toma: "quieto", desde: 0.0, hasta: 0.5, cps: 6, direcciones: 1, ancho: 24, alto: 24, separacion: 0, sobre: 2, muestras: 4 }
+        let res = generar_hoja(p, a, "quieta.png")?
+        let img = image.png_decode(res.png, image.Caps { max_pixels: 1000000 }, .Libpng)?
+        assert res.meta.cuadros.len() == 3
+        let w = img.w.to_u64()
+        let c0 = res.meta.cuadros[0]
+        for k in 1..res.meta.cuadros.len() {
+            let ck = res.meta.cuadros[k]
+            for y in 0..24u64 {
+                for x in 0..24u64 {
+                    let i0 = ((c0.y + y) * w + (c0.x + x)) * 4
+                    let ik = ((ck.y + y) * w + (ck.x + x)) * 4
+                    for ch in 0..4u64 { assert img.pixels[i0 + ch] == img.pixels[ik + ch] }
+                }
+            }
+        }
+    }
+}
+
+test "el JSON coincide con el PNG y dos corridas dan los mismos bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        std.sys.Fs.write("b.formir", std.bytes.of_str(p.a_texto()))?
+        let r1 = correr(["b.formir", "s1.png", "--toma", "sube", "--tramo", "0-0.5", "--cps", "4", "--direcciones", "4", "--tamano", "24x24", "--separacion", "2", "--sobre", "2", "--muestras", "2", "--relieve"], "letras")
+        assert r1.codigo == 0u8
+        let r2 = correr(["b.formir", "s2.png", "--toma", "sube", "--tramo", "0-0.5", "--cps", "4", "--direcciones", "4", "--tamano", "24x24", "--separacion", "2", "--sobre", "2", "--muestras", "2", "--relieve"], "letras")
+        assert r2.codigo == 0u8
+        let png1 = std.sys.Fs.read("s1.png")?
+        let png2 = std.sys.Fs.read("s2.png")?
+        assert png1 == png2
+        assert std.sys.Fs.read("s1-relieve.png")? == std.sys.Fs.read("s2-relieve.png")?
+
+        let meta = std.json.decode<HojaMeta>(std.text.from_utf8_lossy(std.sys.Fs.read("s1.json")?.view_of()))?
+        let img = image.png_decode(png1, image.Caps { max_pixels: 1000000 }, .Libpng)?
+        let rel = image.png_decode(std.sys.Fs.read("s1-relieve.png")?, image.Caps { max_pixels: 1000000 }, .Libpng)?
+        assert meta.ancho == img.w.to_u64() && meta.alto == img.h.to_u64()
+        assert rel.w == img.w && rel.h == img.h
+        for i in 0..(img.w.to_u64() * img.h.to_u64()) { assert img.pixels[i * 4 + 3] == rel.pixels[i * 4 + 3] }
+        assert meta.cuadros.len() == 8
+        for c in meta.cuadros {
+            assert c.x + c.ancho <= meta.ancho && c.y + c.alto <= meta.alto
+            assert c.duracion_ms == 250
+        }
+    }
+}
+
+test "una pieza chica importante no se pierde al reducir" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        let a = Ajustes { importantes: ["Faro"], ancho: 16, alto: 16, elevacion: 0.0, sobre: 4, muestras: 2 }
+        let e = EscenaSprites.de(p, a)?
+        let (cuadros, _, _, _, _) = renderizar_cuadros(mut e, a, false)?
+        let vistos_faro: u64 = 0
+        for pid in cuadros[0].pieza { if pid == 1u32 { vistos_faro += 1 } }
+        assert vistos_faro > 0
+    }
+}
+
+test "los ajustes se guardan y se leen del proyecto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        std.sys.Fs.write("g.formir", std.bytes.of_str(p.a_texto()))?
+        let g = correr(["g.formir", "--guardar", "patrulla", "--direcciones", "4", "--tamano", "32x32", "--cps", "8", "--importantes", "Faro"], "letras", 100)
+        assert g.codigo == 0u8
+        let l = correr(["g.formir", "--hojas"], "letras")
+        assert l.codigo == 0u8 && l.texto.contains("patrulla")
+        let s = correr(["g.formir", "--hoja", "patrulla", "out.png", "--sobre", "2", "--muestras", "2"], "letras")
+        assert s.codigo == 0u8
+        let meta = std.json.decode<HojaMeta>(std.text.from_utf8_lossy(std.sys.Fs.read("out.json")?.view_of()))?
+        assert meta.direcciones == 4 && meta.cuadro_ancho == 32 && meta.cps == 8
+    }
+}
+
+test "una salida existente detiene la exportación antes de escribir el PNG o guardar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        let original = std.bytes.of_str(p.a_texto())
+        std.sys.Fs.write("base.formir", original.clone())?
+        std.sys.Fs.write("datos.json", std.bytes.of_str("ajeno"))?
+        let r = correr(["base.formir", "datos.png", "--guardar", "nueva"], "letras")
+        assert r.codigo == 1u8 && r.texto.contains("datos.json")
+        assert std.sys.Fs.read("datos.json")? == std.bytes.of_str("ajeno")
+        assert std.sys.Fs.read("base.formir")? == original
+        let creado = std.sys.Fs.exists("datos.png")?
+        assert !creado
+        std.sys.Fs.write("otro-relieve.png", std.bytes.of_str("ajeno"))?
+        let r2 = correr(["base.formir", "otro.png", "--relieve"], "letras")
+        assert r2.codigo == 1u8 && r2.texto.contains("otro-relieve.png")
+    }
+}
+
+test "un proyecto sin piezas, una hoja vacía y los límites de tamaño se rechazan" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let vacio = proyecto.Proyecto.nuevo()
+        let sin_piezas = try { let _ = EscenaSprites.de(vacio, Ajustes {})?; false } catch { f => f.por.contains("piezas") }
+        assert sin_piezas
+        let datos = leer_modulo(vacio)?
+        assert datos.hojas.len() == 0
+        assert buscar_hoja(datos, "nada").is_none()
+
+        let p = proyecto_base()?
+        std.sys.Fs.write("lim.formir", std.bytes.of_str(p.a_texto()))?
+        let hojas = correr(["lim.formir", "--hojas"], "letras")
+        assert hojas.codigo == 0u8 && hojas.texto.contains("no tiene hojas")
+
+        let chico = try { Ajustes { ancho: 7, alto: 8 }.revisar()?; false } catch { f => f.por.contains("ancho") }
+        let grande = try { Ajustes { ancho: 513, alto: 8 }.revisar()?; false } catch { f => f.por.contains("ancho") }
+        let dirs = try { Ajustes { direcciones: 2 }.revisar()?; false } catch { f => f.por.contains("direcciones") }
+        let cps0 = try { Ajustes { cps: 0 }.revisar()?; false } catch { f => f.por.contains("cps") }
+        let pal = try { Ajustes { paleta: PaletaAjuste { modo: "fija", colores: [] } }.revisar()?; false } catch { f => f.por.contains("paleta") }
+        assert chico && grande && dirs && cps0 && pal
+        Ajustes { ancho: 8, alto: 8, direcciones: 1, cps: 1, sobre: 1, muestras: 1, rebotes: 0 }.revisar()?
+        Ajustes { ancho: 512, alto: 512, direcciones: 16, cps: 60, sobre: 8, muestras: 256, rebotes: 16 }.revisar()?
+
+        let r8 = correr(["lim.formir", "min.png", "--piezas", "Torre", "--tamano", "8x8", "--sobre", "1", "--muestras", "1", "--separacion", "0"], "letras")
+        assert r8.codigo == 0u8
+        let meta = std.json.decode<HojaMeta>(std.text.from_utf8_lossy(std.sys.Fs.read("min.json")?.view_of()))?
+        assert meta.cuadro_ancho == 8 && meta.cuadro_alto == 8 && meta.cuadros.len() == 1
+        let img = image.png_decode(std.sys.Fs.read("min.png")?, image.Caps { max_pixels: 1000000 }, .Libpng)?
+        assert img.w == 8u32 && img.h == 8u32
+        let mal = correr(["lim.formir", "mal.png", "--tamano", "7x8"], "letras")
+        assert mal.codigo == 2u8
+    }
+}
+
+test "una lista vacía no selecciona todas las piezas y MCP distingue errores de avisos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_base()?
+        std.sys.Fs.write("base.formir", std.bytes.of_str(p.a_texto()))?
+        let r = correr(["base.formir", "--revisar", "--piezas", ","], "letras")
+        assert r.codigo == 2u8
+        let (_, ok) = pedir("base.formir", ["--revisar", "--hoja", "ausente"], "letras")
+        assert !ok
+        let (aviso, ok_rev) = pedir("base.formir", ["--revisar", "--escala", "0.2"], "letras")
+        assert ok_rev && aviso.contains("aviso")
+    }
+}

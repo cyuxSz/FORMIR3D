@@ -1,0 +1,196 @@
+/// El hilo que traza lo que se ve en vivo. La ventana nunca lo espera: le deja el pedido más nuevo y enseña el último cuadro que llegó.
+namespace visor.trazador
+
+/// Hasta cuántas muestras se sigue viendo el último cuadro en movimiento, y desde cuántas ya no se ve nada de él.
+pub const POCAS: u64 = 16
+pub const BASTAN: u64 = 48
+
+pub struct Falla { pub por: str }
+
+/// Un cuadro del tamaño del pedido, con rojo, verde, azul y opacidad por punto.
+pub struct Cuadro { pub rgba: Vec<u8>, pub muestras: u64 = 1, pub lista: bool = false }
+
+/// Quien traza. Vive en un solo hilo y no reparte trabajo entre otros. Por ahora solo hay uno de prueba; el de la tarjeta
+/// entra aquí, con estas mismas cuatro funciones, sin tocar la ventana.
+pub struct Trazador { pub falso: Falso = Falso {} }
+
+/// Abre la escena, o cambia la que tenía. Las piezas quedan donde dice el proyecto.
+fn Trazador.abrir(mut z: Trazador, a: visor.vista.Abre) fails { Falla } { z.falso.abrir(a)? }
+/// Un cuadro rápido con todo donde dice el pedido. Con `reinicia` no usa nada de los cuadros anteriores.
+fn Trazador.mover(mut z: Trazador, p: visor.vista.PedidoVivo) -> Cuadro fails { Falla } { z.falso.mover(p)? }
+/// Suma otro lote corto de muestras con todo quieto. `primera` empieza la cuenta en cero. Al llegar al final dice `lista`.
+fn Trazador.sumar(mut z: Trazador, p: visor.vista.PedidoVivo, primera: bool) -> Cuadro fails { Falla } { z.falso.sumar(p, primera)? }
+/// Suelta la escena y su memoria. Puede venir otra después.
+fn Trazador.cerrar(mut z: Trazador) { z.falso.cerrar() }
+
+pub struct FotoVivo {
+    pub n: u64
+    pub revision: u64
+    pub muestras: u64 = 0
+    /// Llegó a la cuenta final: no viene otra de este pedido.
+    pub lista: bool = false
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub rgba: Vec<u8> = []
+    pub error: str = ""
+}
+
+pub struct Trabajo {
+    pub pedidos: std.sync.Channel<visor.vista.PedidoVivo>
+    pub fotos: std.sync.Sink<FotoVivo>
+}
+
+pub fn liberar(move t: Trabajo) {
+    let Trabajo { pedidos, fotos } = move t
+    std.sync.Channel.release(move pedidos)
+    std.sync.Sink.release(move fotos)
+}
+
+/// Deja el pedido en la cola. Si está llena lo guarda, junto con lo que ya esperaba, y se intenta en el siguiente pulso.
+pub fn mandar(mut s: visor.vista.App, enviar: std.sync.Sink<visor.vista.PedidoVivo>, nuevo: Option<visor.vista.PedidoVivo>) {
+    let guardado = s.viva.espera.clone()
+    s.viva.espera = .None
+    let toca: Option<visor.vista.PedidoVivo> = if guardado is .Some(a) { if nuevo is .Some(b) { .Some(visor.proyeccion.juntar(a, b)) } else { .Some(a) } } else { nuevo.clone() }
+    let .Some(p) = toca else { return }
+    match enviar.try_send(p.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { if e is .Full { .. } { s.viva.espera = .Some(p) } else if s.viva.activa { s.apagar_vivo(); s.note = "No se ve en vivo: el trazador se detuvo" } }
+    }
+}
+
+/// Va del último cuadro en movimiento a la suma, sin brinco.
+pub fn mezclar(antes: Vec<u8>, mut suma: Vec<u8>, muestras: u64) {
+    if muestras >= BASTAN || antes.len() != suma.len() { return }
+    let k = if muestras <= POCAS { 0 } else { (muestras - POCAS) * 256 / (BASTAN - POCAS) }
+    for i in 0..suma.len() { suma[i] = ((antes[i].to_u64() * (256 - k) + suma[i].to_u64() * k + 128) / 256).to_u8() }
+}
+
+/// Atiende pedidos hasta que la ventana cierra la cola. Un pedido nuevo corta lo que se estaba asentando.
+pub fn vivir(t: Trabajo, mut z: Trazador) {
+    let abierta = false
+    // El último cuadro en movimiento y de qué pedido salió.
+    let antes: Vec<u8> = []
+    let movido: u64 = 0
+    let sigue = visor.proyeccion.mas_nuevo(t.pedidos)
+    while sigue is .Some(p) {
+        sigue = .None
+        // Ya nadie va a ver el resultado: no se abre ni se traza.
+        if t.pedidos.is_closed() { break }
+        if p.suelta {
+            z.cerrar()
+            abierta = false
+            antes = []
+            sigue = visor.proyeccion.mas_nuevo(t.pedidos)
+            continue
+        }
+        try {
+            if p.abre is .Some(a) { abierta = false; z.abrir(a)?; abierta = true }
+            if !abierta { fail Falla { por: "no hay una escena abierta" } }
+            // Si se tiró el pedido que movía, el cuadro anterior no es de donde quedó todo.
+            if p.fase == .Mover || movido + 1 != p.n {
+                let c = z.mover(p)?
+                movido = p.n
+                antes = c.rgba.clone()
+                if t.fotos.send(FotoVivo { n: p.n, revision: p.revision, muestras: c.muestras, w: p.w, h: p.h, rgba: c.rgba }) is .Err(_) { break }
+            }
+            let primera = true
+            while p.fase == .Asentar {
+                if t.pedidos.is_closed() { break }
+                if t.pedidos.try_recv() is .Ok(q) { sigue = .Some(visor.proyeccion.escurrir(t.pedidos, q)); break }
+                let c = z.sumar(p, primera)?
+                primera = false
+                if c.muestras <= POCAS && !c.lista { continue }
+                if !c.lista { mezclar(antes, mut c.rgba, c.muestras) }
+                if t.fotos.send(FotoVivo { n: p.n, revision: p.revision, muestras: c.muestras, lista: c.lista, w: p.w, h: p.h, rgba: c.rgba }) is .Err(_) { break }
+                if c.lista { break }
+            }
+        } catch {
+            f => { if t.fotos.send(FotoVivo { n: p.n, revision: p.revision, error: f.por.clone() }) is .Err(_) { break } }
+        }
+        if sigue.is_none() { sigue = visor.proyeccion.mas_nuevo(t.pedidos) }
+    }
+    z.cerrar()
+}
+
+/// Un trazador de mentira para probar la ventana sin tarjeta: fondo liso y un cuadro de color donde va la primera figura de cada pieza.
+pub struct Falso {
+    pub p: Option<proyecto.Proyecto> = .None
+    pub muestras: u64 = 0
+}
+
+/// Lo que suma el de prueba en cada lote y al final, y el gris de su fondo en movimiento y quieto.
+const LOTE: u64 = 8
+pub const TODAS: u64 = 64
+pub const GRIS_MOVER: u8 = 60u8
+pub const GRIS_QUIETO: u8 = 90u8
+const COLORES: [[u8; 3]; 4] = [[242u8, 169u8, 0u8], [90u8, 170u8, 230u8], [120u8, 200u8, 120u8], [220u8, 110u8, 110u8]]
+const LADO: i64 = 9
+
+/// Dónde cae un punto del proyecto en la imagen; nada si queda detrás de la cámara.
+pub fn en_imagen(c: escena.Camara, q: motor.V3, w: u64, h: u64) -> Option<(f64, f64)> {
+    let d = q.sub(c.desde)
+    let hondo = d.dot(c.frente())
+    if hondo <= 0.0 { return .None }
+    let k = h.to_f64() / (2.0 * c.pendiente() * hondo)
+    .Some((w.to_f64() * 0.5 + d.dot(c.derecha) * k, h.to_f64() * 0.5 - d.dot(c.arriba()) * k))
+}
+
+priv fn Falso.pintar(z: Falso, p: visor.vista.PedidoVivo, gris: u8) -> Vec<u8> {
+    let out = std.Vec.filled<u8>(p.w * p.h * 4, gris)
+    for i in 0..p.w * p.h { out[i * 4 + 3] = 255u8 }
+    let .Some(doc) = z.p else { return out }
+    for i in 0..doc.piezas.len() {
+        let a = doc.piezas[i]
+        let va = visor.vista.pose(a)
+        for m in p.mueve { if m.id == a.id { va = m.clone() } }
+        let q = va.o
+        // La figura va por los ejes y el tamaño de su pieza.
+        if a.pasos.len() > 0 { let s = a.pasos[0]; q = q.add(va.x.mul(s.x).add(va.y.mul(s.y)).add(va.z.mul(s.z)).mul(va.escala)) }
+        let .Some((x, y)) = en_imagen(p.camara, q, p.w, p.h) else { continue }
+        if x < 0.0 || y < 0.0 || x >= p.w.to_f64() || y >= p.h.to_f64() { continue }
+        let color = COLORES[i % COLORES.len]
+        for v in std.num.max(y.to_i64() - LADO, 0)..std.num.min(y.to_i64() + LADO + 1, p.h.to_i64()) {
+            for u in std.num.max(x.to_i64() - LADO, 0)..std.num.min(x.to_i64() + LADO + 1, p.w.to_i64()) {
+                let en = (v.to_u64() * p.w + u.to_u64()) * 4
+                for k in 0..3u64 { out[en + k] = color[k] }
+            }
+        }
+    }
+    out
+}
+
+fn Falso.abrir(mut z: Falso, a: visor.vista.Abre) fails { Falla } {
+    if a.p.piezas.len() == 0 { fail Falla { por: "el proyecto no tiene piezas" } }
+    z.p = .Some(a.p.clone())
+    z.muestras = 0
+}
+fn Falso.mover(mut z: Falso, p: visor.vista.PedidoVivo) -> Cuadro fails { Falla } {
+    if z.p.is_none() { fail Falla { por: "no hay una escena abierta" } }
+    z.muestras = 0
+    Cuadro { rgba: z.pintar(p, GRIS_MOVER) }
+}
+fn Falso.sumar(mut z: Falso, p: visor.vista.PedidoVivo, primera: bool) -> Cuadro fails { Falla } {
+    if z.p.is_none() { fail Falla { por: "no hay una escena abierta" } }
+    z.muestras = if primera { LOTE } else { z.muestras + LOTE }
+    Cuadro { rgba: z.pintar(p, GRIS_QUIETO), muestras: z.muestras, lista: z.muestras >= TODAS }
+}
+fn Falso.cerrar(mut z: Falso) { z.p = .None; z.muestras = 0 }
+
+/// El hilo con el trazador de prueba.
+pub fn probar(move t: Trabajo) {
+    vivir(t, mut Trazador {})
+    liberar(move t)
+}
+
+/// Pone a trabajar el hilo, si `si`. Nada si no se pidió o no se pudo.
+pub fn lanzar(si: bool, move t: Trabajo) -> Option<std.sys.Thread<()>> needs { std.sys.Threads } {
+    if !si { liberar(move t); return .None }
+    match std.sys.Thread.spawn(move t, std.sys.Thread.Options {}, probar) {
+        .Ok(h) => .Some(move h),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            liberar(move arg)
+            .None
+        }
+    }
+}

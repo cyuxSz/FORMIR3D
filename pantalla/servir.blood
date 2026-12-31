@@ -1,26 +1,425 @@
-/// Las mismas órdenes de la terminal por MCP, para un solo proyecto. Solo pasan las que revisan o editan: filmar se queda en la terminal.
+/// Las mismas órdenes de la terminal por MCP, para un solo proyecto. Pasan las que revisan o editan y la que pide una imagen de una toma.
 namespace pantalla
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct Encargo { orden: Vec<str> }
 
-const POR_MCP: [str; 13] = ["--revisar", "--arreglar", "--toma", "--ambiente", "--licencia", "--luz", "--sujeto", "--apoyo", "--callar", "--atender", "--asentar", "--revision", "--tomas"]
+const POR_MCP: [str; 14] = ["--revisar", "--arreglar", "--toma", "--ambiente", "--licencia", "--luz", "--sujeto", "--apoyo", "--callar", "--atender", "--asentar", "--revision", "--tomas", "--costo"]
+priv const COSTO_MCP: [str; 10] = ["--calidad", "--cuadro", "--cps", "--tamano", "--muestras", "--tarjeta", "--json", "--sin", "--solo", "--capas"]
+priv const VALOR_COSTO_MCP: [str; 9] = ["--calidad", "--toma", "--cuadro", "--cps", "--tamano", "--muestras", "--sin", "--solo", "--capas"]
 priv const ESQUEMA_MCP: str = "{\"type\":\"object\",\"properties\":{\"orden\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"orden\"],\"additionalProperties\":false}"
-priv const AYUDA_MCP: str = "Revisa o edita las tomas de este proyecto. orden es una lista: [\"--tomas\"], [\"--revisar\"], [\"--toma\",\"abrir\",\"--apoyo\",\"Nave=flota\"] (también automatico o unida:Otra), --asentar Pieza, --callar A,B, --atender A,B, --revision apagada|revisar|vivo, --luz taller|estudio|noche|espacio con --sujeto Pieza, --ambiente, --licencia y --arreglar."
+priv const AYUDA_MCP: str = "Revisa o edita las tomas de este proyecto. orden es una lista: [\"--tomas\"], [\"--revisar\"], [\"--toma\",\"abrir\",\"--apoyo\",\"Nave=flota\"] (también automatico o unida:Otra), --asentar Pieza, --callar A,B, --atender A,B, --revision apagada|revisar|vivo, --luz taller|estudio|noche|espacio con --sujeto Pieza, --ambiente, --licencia y --arreglar. Mide sin carpeta con [\"--toma\",\"abrir\",\"--costo\",\"--cuadro\",\"0\",\"--json\"]. Una imagen de una toma: [\"--toma\",\"abrir\",\"foto.png\",\"--cuadro\",\"0\"], con --cps N, --tamano 1280x720, --muestras N, --tarjeta, --sin limpiar,grano, --solo particulas, --limpiador propio|oidn y --reemplazar. La imagen va dentro de la carpeta del proyecto."
+
+priv const POR_IMAGEN: [str; 9] = ["--cuadro", "--cps", "--tamano", "--muestras", "--tarjeta", "--sin", "--solo", "--limpiador", "--reemplazar"]
+priv const USO_IMAGEN: str = "Uso: --toma nombre foto.png [--cuadro N] [--cps 30] [--tamano 1280x720] [--muestras N] [--tarjeta] [--sin limpiar,grano] [--solo particulas] [--limpiador propio|oidn] [--reemplazar]"
+/// Nombres que Windows reserva para aparatos, también con extensión.
+priv const APARATOS: [str; 6] = ["con", "prn", "aux", "nul", "conin$$", "conout$$"]
+/// Dos minutos sin pedidos y la tarjeta se suelta.
+const REPOSO: u64 = 120000000000
 
 /// Cumple un pedido sobre `entrada`. El segundo dato dice si salió bien.
-fn pedir(entrada: str, orden: Vec<str>, letras: str, ahora: i64, modo: ModoMateria = ModoMateria {}) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+fn pedir(entrada: str, orden: Vec<str>, letras: str, ahora: i64, modo: ModoMateria = ModoMateria {}, muestreo: OpcionesMuestreo = OpcionesMuestreo {}, modos: Modos = Modos {}) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
     if orden.len() == 0 || !POR_MCP.to_vec().contains(orden[0]) { return ("La orden empieza con una de estas: ${std.text.join(POR_MCP.to_vec(), ", ")}.", false) }
-    for a in orden { if a.starts_with("--") && !POR_MCP.to_vec().contains(a) { return ("«$a» no se puede por aquí.", false) } }
+    if orden.contains("--costo") {
+        let i: u64 = 0
+        while i < orden.len() {
+            let a = orden[i].clone()
+            if a != "--toma" && a != "--costo" && !COSTO_MCP.to_vec().contains(a) {
+                return ("--costo solo mide en memoria. Quita $a.", false)
+            }
+            i += 1
+            if VALOR_COSTO_MCP.to_vec().contains(a) {
+                if i >= orden.len() || orden[i].starts_with("--") { return ("Falta el valor de $a.", false) }
+                i += 1
+            }
+        }
+    } else {
+        for a in orden { if a.starts_with("--") && !POR_MCP.to_vec().contains(a) { return ("«$a» no se puede por aquí.", false) } }
+        if !(orden.len() == 1 && orden[0] == "--tomas") {
+            let edita = false
+            for a in orden { if a == "--revisar" || a == "--arreglar" || a == "--ambiente" || a == "--licencia" || a == "--luz" || a == "--apoyo" || a == "--callar" || a == "--atender" || a == "--asentar" || a == "--revision" { edita = true } }
+            if !edita { return ("Por aquí solo se revisa, se edita o se pide --tomas.", false) }
+        }
+    }
     let args: Vec<str> = [entrada.clone()]
     for a in orden { args.push(a.clone()) }
-    let r = correr(args, letras, ahora, modo)
+    let r = correr(args, letras, ahora, modo, muestreo, false, false, modos)
     // Que haya avisos es una respuesta, no una falla.
     (r.texto.clone(), r.codigo == 0u8 || (r.codigo == 1u8 && orden.contains("--revisar")))
 }
 
-fn servir(entrada: str, letras: str, modo: ModoMateria) -> u8 needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz, std.sys.Stdio, std.sys.Clock } {
+/// Dónde va una imagen pedida sola. Con `ruta` vacía se filma como siempre.
+struct Suelta { base: str = "", ruta: str = "", reemplazar: bool = false }
+
+fn ya_existe(ruta: str) -> str { "$ruta ya existe; usa otro nombre o agrega --reemplazar" }
+
+/// Una ruta relativa que no sale de la carpeta ni nombra un aparato.
+fn salida_sirve(ruta: str) -> bool {
+    if !corto.ruta_sirve(ruta) || !std.text.ascii_lower_str(ruta).ends_with(".png") { return false }
+    for i in 0..ruta.len() {
+        let b = ruta.byte(i)
+        // < > | ? * y borrar.
+        if b == 60u8 || b == 62u8 || b == 124u8 || b == 63u8 || b == 42u8 || b == 127u8 { return false }
+    }
+    let partes = std.text.split(ruta, "/")
+    for p in partes {
+        // Windows quita el punto y el espacio del final.
+        if p.ends_with(".") || p.ends_with(" ") { return false }
+        let n: u64 = 0
+        while n < p.len() && p.byte(n) != 46u8 { n += 1 }
+        while n > 0 && p.byte(n - 1) == 32u8 { n -= 1 }
+        let nombre = std.text.ascii_lower_str(p[0..n].clone())
+        if APARATOS.to_vec().contains(nombre) { return false }
+        if (nombre.starts_with("com") || nombre.starts_with("lpt")) && (n == 4 || (n == 5 && nombre.byte(3) == 194u8)) { return false }
+    }
+    partes[partes.len() - 1].len() > 4
+}
+
+/// Se mira antes de trazar y otra vez antes de escribir: una carpeta enlazada llevaría fuera del proyecto.
+fn Suelta.revisar(s: Suelta) needs { std.sys.Fs } fails { Falla } {
+    let ruta = s.ruta.clone()
+    if !salida_sirve(ruta) { fail Falla { por: "«$ruta» debe ser una imagen .png dentro de la carpeta del proyecto, escrita como fotos/una.png" } }
+    try {
+        for i in 0..ruta.len() {
+            if ruta.byte(i) != 47u8 { continue }
+            let dir = ruta[0..i].clone()
+            if !(std.sys.Fs.stat("${s.base}$dir")?.kind is .Dir) { fail Falla { por: "$ruta: «$dir» debe ser una carpeta del proyecto, no un enlace" } }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${if kind is .NotFound { "esa carpeta no existe" } else { proyecto.reason(kind) }}" },
+        f => fail f,
+    }
+    let hay = false
+    let archivo = false
+    try {
+        let d = std.sys.Fs.stat("${s.base}$ruta")?
+        hay = true
+        archivo = d.kind is .File
+    } catch {
+        std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { fail Falla { por: "$ruta: ${proyecto.reason(kind)}" } } },
+    }
+    if hay && !archivo { fail Falla { por: "$ruta: no es un archivo" } }
+    if hay && !s.reemplazar { fail Falla { por: ya_existe(ruta) } }
+}
+
+/// Crear solo si falta cierra el hueco entre mirar y escribir.
+priv fn crear_suelta(ruta: str, datos: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(ruta, .CreateNew)?
+    let error: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, datos.view_of())?; .None } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if error is .Some(e) { let _ = try std.sys.Fs.remove(ruta); fail e }
+}
+
+fn Suelta.escribir(s: Suelta, png: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    try { s.revisar()? } catch { f => return .Some(f.por.clone()) }
+    let archivo = "${s.base}${s.ruta}"
+    if s.reemplazar {
+        try { std.sys.Fs.write_atomic(archivo, png.view_of())? } catch { f => return .Some("${s.ruta}: ${proyecto.reason(f.kind)}") }
+        return .None
+    }
+    try { crear_suelta(archivo, png)? } catch {
+        std.sys.IoError { kind, .. } => return .Some(if kind is .Exists { ya_existe(s.ruta) } else { "${s.ruta}: ${proyecto.reason(kind)}" }),
+    }
+    .None
+}
+
+fn Suelta.guardar(s: Suelta, g: Giro, move pixels: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    let png = try { image.png_encode(image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels })? } catch { _ => return .Some("${s.ruta}: no se pudo crear la imagen") }
+    s.escribir(png)
+}
+
+/// Lo que se pide para una imagen, con los mismos límites que en la terminal.
+struct Pedida {
+    toma: str = ""
+    salida: str = ""
+    g: Giro = Giro {}
+    cuadro: u64 = 0
+    muestras: u64 = 0
+    sin: Vec<str> = []
+    solo: str = ""
+    en_tarjeta: bool = false
+    limpiador: str = ""
+    reemplazar: bool = false
+}
+
+fn pide_imagen(orden: Vec<str>) -> bool {
+    if orden.contains("--costo") { return false }
+    if orden.len() == 0 || !POR_MCP.to_vec().contains(orden[0]) { return false }
+    for a in orden { if POR_IMAGEN.to_vec().contains(a) { return true } }
+    orden.len() == 3 && orden[0] == "--toma" && !orden[1].starts_with("--") && !orden[2].starts_with("--")
+}
+
+priv fn no_se_entiende(texto: str) -> Falla { Falla { por: "$texto\n$USO_IMAGEN" } }
+
+fn leer_pedido(orden: Vec<str>) -> Pedida fails { Falla } {
+    let q = Pedida {}
+    let i: u64 = 0
+    while i < orden.len() {
+        let a = orden[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            if q.salida.len() > 0 { fail no_se_entiende("Sobra $a.") }
+            if a.len() == 0 { fail no_se_entiende("Falta la imagen de salida.") }
+            q.salida = a
+            continue
+        }
+        if a == "--tarjeta" { q.en_tarjeta = true; continue }
+        if a == "--reemplazar" { q.reemplazar = true; continue }
+        if a != "--toma" && !POR_IMAGEN.to_vec().contains(a) { fail no_se_entiende("«$a» no va con una imagen.") }
+        if i >= orden.len() { fail no_se_entiende("Falta el valor de $a.") }
+        let v = orden[i].clone()
+        i += 1
+        if a == "--toma" { q.toma = v } else if a == "--cps" {
+            let .Some(n) = entero(v, 1, 120) else { fail no_se_entiende("--cps lleva cuántos cuadros por segundo, de 1 a 120.") }
+            q.g.por_segundo = n
+        } else if a == "--cuadro" {
+            let .Some(n) = entero(v, 0, 1000000) else { fail no_se_entiende("--cuadro lleva un solo cuadro, desde 0.") }
+            q.cuadro = n
+        } else if a == "--muestras" {
+            let .Some(n) = entero(v, 1, 65536) else { fail no_se_entiende("--muestras lleva un número de 1 a 65536.") }
+            q.muestras = n
+        } else if a == "--sin" {
+            for x in std.text.split(v, ",") {
+                if !EFECTOS.to_vec().contains(x) { fail no_se_entiende("--sin lleva efectos separados por comas: ${std.text.join(EFECTOS.to_vec(), ", ")}.") }
+                q.sin.push(x.clone())
+            }
+        } else if a == "--solo" {
+            if !EFECTOS_SOLOS.to_vec().contains(v) { fail no_se_entiende("--solo lleva un efecto: ${std.text.join(EFECTOS_SOLOS.to_vec(), ", ")}.") }
+            q.solo = v
+        } else if a == "--limpiador" {
+            if v != "propio" && v != "oidn" { fail no_se_entiende("--limpiador lleva propio u oidn.") }
+            q.limpiador = v
+        } else {
+            let lados = std.text.split(v, "x")
+            let como = "--tamano va como 1280x720, con lados pares entre 16 y 3840."
+            if lados.len() != 2 { fail no_se_entiende(como) }
+            let .Some(w) = entero(lados[0], 16, 3840) else { fail no_se_entiende(como) }
+            let .Some(h) = entero(lados[1], 16, 3840) else { fail no_se_entiende(como) }
+            if w % 2 != 0 || h % 2 != 0 { fail no_se_entiende(como) }
+            q.g.ancho = w
+            q.g.alto = h
+        }
+    }
+    if q.toma.len() == 0 { fail no_se_entiende("Falta --toma nombre.") }
+    if q.salida.len() == 0 { fail no_se_entiende("Falta la imagen de salida.") }
+    q
+}
+
+/// Lo que sigue vivo entre un pedido y otro: a lo más un rodaje, con su plato, y lo que ese plato subió a la tarjeta.
+struct Abierto {
+    entrada: str = ""
+    letras: str = ""
+    modo: ModoMateria = ModoMateria {}
+    muestreo: OpcionesMuestreo = OpcionesMuestreo {}
+    modos: Modos = Modos {}
+    /// La carpeta del módulo limpiador, hasta cuántas muestras lo usa el entorno y hasta cuántas está puesto.
+    ajeno: str = ""
+    ajeno_hasta: u64 = 18446744073709551615
+    puesto: u64 = 0
+    rodajes: Vec<Rodaje> = []
+    /// De qué salió el rodaje y los archivos que leyó además del proyecto.
+    clave: str = ""
+    leidos: Vec<str> = []
+    con_letra: bool = false
+    aparte: str = ""
+    /// Cuántos rodajes se armaron.
+    armados: u64 = 0
+}
+
+/// Cierra la tarjeta y olvida por qué se detuvo: si no, el siguiente pedido también se detendría.
+fn soltar_luz() needs { tarjeta.Luz } {
+    tarjeta.cerrar_luz()
+    if tarjeta.parada() != 0u32 && tarjeta.iniciar_serie(0) == 0u32 { tarjeta.fin_serie() }
+}
+
+fn Abierto.soltar(mut a: Abierto) needs { tarjeta.Luz } {
+    a.rodajes = []
+    a.clave = ""
+    a.leidos = []
+    a.aparte = ""
+    a.con_letra = false
+    soltar_luz()
+    if a.ajeno.len() > 0 { tarjeta.ajeno_usar("", 0) }
+    a.puesto = 0
+}
+
+/// Cada pedido encuentra el limpiador como en un arranque nuevo.
+priv fn Abierto.limpiar_con(mut a: Abierto, hasta: u64) needs { tarjeta.Luz } {
+    if a.ajeno.len() == 0 { return }
+    if hasta == 0 { if a.puesto > 0 || tarjeta.ajeno_listo(0) { tarjeta.ajeno_usar("", 0) } }
+    else if hasta != a.puesto || !tarjeta.ajeno_listo(0) { tarjeta.ajeno_usar(a.ajeno, hasta) }
+    a.puesto = hasta
+}
+
+fn huella_de(bytes: Vec<u8>) -> str { std.enc.hex_32(std.hash.blake3(bytes.view_of())) }
+
+priv fn huella_archivo(base: str, ruta: str) -> str needs { std.sys.Fs } {
+    try {
+        propio(base, ruta, PESO_HDR)?
+        return std.enc.hex_32(std.hash.blake3(std.sys.Fs.read_regular_bounded("$base$ruta", PESO_HDR)?.view_of()))
+    } catch { _ => {} }
+    "falta"
+}
+
+priv fn huella_letra(letras: str) -> str needs { std.sys.Fs } {
+    try { return huella_de(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?) } catch { _ => {} }
+    "falta"
+}
+
+/// La huella del contenido de lo que se lee junto al proyecto. Lo que falta o no sirve también cuenta.
+fn Abierto.huella_aparte(a: Abierto) -> str needs { std.sys.Fs } {
+    let base = carpeta_de(a.entrada)
+    let texto = ""
+    for r in a.leidos { texto.push("${huella_archivo(base, r)} ") }
+    if a.con_letra { texto.push(huella_letra(a.letras)) }
+    texto
+}
+
+priv fn Abierto.armar(mut a: Abierto, datos: Vec<u8>, q: Pedida) -> Rodaje needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+    let entrada = a.entrada.clone()
+    let base = carpeta_de(entrada)
+    let p = try { proyecto.historia.leer(datos)? } catch { f => fail Falla { por: "$entrada: ${f.texto()}" } }
+    // Las huellas se toman antes de leer: si algo cambia en medio, el siguiente pedido lo nota.
+    a.leidos = []
+    a.con_letra = p.lleva_texto()
+    let letra = if a.con_letra { huella_letra(a.letras) } else { "" }
+    let e = try { Escena.de(p, letra_de(p, a.letras), false)? } catch { f => fail Falla { por: "$entrada: ${f.por}" } }
+    e.muestreo = a.muestreo
+    for f in e.fotos { a.leidos.push(f.ruta.clone()) }
+    for (n, m) in e.imagenes {
+        if n != q.toma { continue }
+        if m.entorno.mapa is .Some(x) { if adentro(x.archivo) && !a.leidos.contains(x.archivo) { a.leidos.push(x.archivo.clone()) } }
+    }
+    a.aparte = ""
+    for r in a.leidos { a.aparte.push("${huella_archivo(base, r)} ") }
+    a.aparte.push(letra)
+    e.cargar(base, q.toma)?
+    try { e.partir(p, q.toma)? } catch { f => fail Falla { por: "$entrada: ${f.por}" } }
+    let tomas = try { escena.leer(p, e.cajas(), q.g.ancho.to_f64() / q.g.alto.to_f64())? } catch { f => fail Falla { por: "$entrada: ${f.por}" } }
+    let nombres = ""
+    for t in tomas { nombres.push("${t.nombre}: ${proyecto.cifra(t.segundos)} s\n") }
+    if tomas.len() == 0 { nombres = "El proyecto no tiene tomas\n" }
+    for t in tomas {
+        if t.nombre != q.toma { continue }
+        let r = Rodaje.final(e, t.clone(), q.sin, q.muestras, q.solo, false, a.modo)?
+        r.en_tarjeta = q.en_tarjeta
+        r.revelar_tarjeta = a.modos.revelar_tarjeta
+        r.guardar_hilo = a.modos.revelar_tarjeta && a.modos.guardar_hilo
+        a.armados += 1
+        return r
+    }
+    fail Falla { por: "$entrada: no hay una toma «${q.toma}»\n$nombres" }
+}
+
+fn Abierto.imagen(mut a: Abierto, orden: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let q = leer_pedido(orden)?
+    let entrada = a.entrada.clone()
+    let s = Suelta { base: carpeta_de(entrada), ruta: q.salida.clone(), reemplazar: q.reemplazar }
+    s.revisar()?
+    if std.text.ascii_lower_str("${s.base}${s.ruta}") == std.text.ascii_lower_str(entrada) { fail Falla { por: "${s.ruta}: ese es el proyecto" } }
+    let datos: Vec<u8> = []
+    try {
+        if std.sys.Fs.stat(entrada)?.len > TOPE { fail Falla { por: "$entrada: es demasiado grande para ser un proyecto" } }
+        datos = std.sys.Fs.read(entrada)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$entrada: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
+        Falla { por } => fail Falla { por: por.clone() },
+    }
+    let hasta = if q.limpiador.len() > 0 { ajeno_hasta(q.limpiador) } else { a.ajeno_hasta }
+    let forma = (q.g.ancho.to_f64() / q.g.alto.to_f64()).to_bits()
+    let clave = "${huella_de(datos)} ${q.toma.len()}:${q.toma} $forma ${q.muestras} ${std.text.join(q.sin, ",")} ${q.solo} ${if q.en_tarjeta { "tarjeta" } else { "procesador" }} $hasta"
+    let puntos = q.g.ancho * q.g.alto
+    if tarjeta.parada() != 0u32 || tarjeta.vuelo(puntos, 0u32) == 3u32 { a.soltar() }
+    if a.rodajes.len() == 0 || a.clave != clave || a.aparte != a.huella_aparte() {
+        a.rodajes = []
+        tarjeta.cerrar_luz()
+        let nuevo = a.armar(datos, q)?
+        a.rodajes.push(move nuevo)
+        a.clave = clave
+    }
+    let pide = std.text.ascii_lower_str(s.ruta)
+    for r in a.leidos { if std.text.ascii_lower_str(r) == pide { fail Falla { por: "${s.ruta}: ese archivo lo lee el proyecto" } } }
+    let v = q.g
+    v.cuadros = a.rodajes[0].toma.cuadros(v.por_segundo)
+    if q.cuadro >= v.cuadros { fail Falla { por: "la toma tiene ${v.cuadros} cuadros, del 0 al ${v.cuadros - 1}" } }
+    if a.rodajes[0].plato.len() > 0 && (a.muestreo.crudo || a.muestreo.limpia) {
+        a.rodajes[0].plato[0].muestreo.crudo = false
+        a.rodajes[0].plato[0].muestreo.limpia = false
+    }
+    a.limpiar_con(hasta)
+    a.rodajes[0].suelta = s.clone()
+    a.rodajes[0].notas = []
+    a.rodajes[0].publicados = 0
+    if a.muestreo.crudo || a.muestreo.limpia { a.rodajes[0].notas.push("muestreo: FORMIR_CRUDO guarda la luz de una toma; por aquí no se usa") }
+    if q.limpiador == "oidn" && a.ajeno.len() == 0 { a.rodajes[0].notas.push("limpiador: no está el módulo oidn") }
+    let va = proyecto.avance.Avance { total: 1 }
+    if a.rodajes[0].serie(mut va, "", q.cuadro, q.cuadro + 1, false, std.perf.now_ns(), v, []) is .Some(por) { fail Falla { por: por.clone() } }
+    let texto = "Guardado ${s.base}${s.ruta}\n${std.text.join(a.rodajes[0].notas, "\n")}"
+    a.rodajes[0].notas = []
+    // Si la unidad de rayos se rindió a medio camino, el siguiente pedido la busca otra vez.
+    let mano = tarjeta.medida(13u32)
+    if mano >= 3 && mano <= 5 { tarjeta.cerrar_luz() }
+    if tarjeta.medida(90u32) != 0 { tarjeta.cerrar_luz() }
+    if tarjeta.parada() != 0u32 || tarjeta.vuelo(puntos, 0u32) == 3u32 { a.soltar() }
+    if q.en_tarjeta { a.rodajes = [] }
+    texto
+}
+
+/// Cumple un pedido. Si una imagen falla, no queda nada guardado ni abierto.
+fn Abierto.atender(mut a: Abierto, orden: Vec<str>, ahora: i64) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    if orden.contains("--costo") {
+        // Las marcas pueden reabrir el dispositivo e invalidar el rodaje anterior.
+        if orden.contains("--tarjeta") { a.soltar() }
+        a.limpiar_con(a.ajeno_hasta)
+        let resultado = pedir(a.entrada, orden, a.letras, ahora, a.modo, a.muestreo, a.modos)
+        if orden.contains("--tarjeta") { a.soltar() }
+        return resultado
+    }
+    if !pide_imagen(orden) { return pedir(a.entrada, orden, a.letras, ahora, a.modo) }
+    let texto = ""
+    let bien = true
+    try { texto = a.imagen(orden)? } catch { f => { texto = f.por.clone(); bien = false } }
+    if !bien { a.soltar() }
+    (texto, bien)
+}
+
+/// Lo que sabe quien vigila la espera. `desde` es cuándo terminó el último pedido.
+@derive(Copy)
+struct Espera { abierta: bool = false, desde: u64 = 0, ajeno: bool = false, fin: bool = false }
+
+/// Suelta la tarjeta si ya pasó el plazo. Dice si la soltó.
+fn Espera.mirar(mut e: Espera, ahora: u64, plazo: u64) -> bool needs { tarjeta.Luz } {
+    if e.fin || !e.abierta || ahora < e.desde || ahora - e.desde < plazo { return false }
+    e.abierta = false
+    soltar_luz()
+    if e.ajeno { tarjeta.ajeno_usar("", 0) }
+    true
+}
+
+priv fn soltar_espera(move caja: std.sync.Mutex<Espera>) {
+    let _ = std.sync.Mutex.into_inner<Espera>(move caja)
+}
+
+/// Mientras se atiende un pedido nadie más toca la tarjeta.
+priv fn marcar_espera(caja: std.sync.Mutex<Espera>, abierta: bool, fin: bool) {
+    let ahora = std.perf.now_ns()
+    let _ = caja.with(|mut e: Espera| -> bool { e.abierta = abierta; e.desde = ahora; e.fin = fin; fin })
+}
+
+priv fn vigilar(caja: std.sync.Mutex<Espera>) -> u64 needs { std.tasks.Tasks, tarjeta.Luz } {
+    let veces: u64 = 0
+    loop {
+        let durmio = try { std.tasks.sleep(std.time.millis(250))?; true } catch { _ => false }
+        if !durmio { break }
+        let estado = caja.with(|mut e: Espera| -> u64 { if e.fin { 2u64 } else if e.mirar(std.perf.now_ns(), REPOSO) { 1u64 } else { 0u64 } })
+        if estado == 2 { break }
+        veces += estado
+    }
+    veces
+}
+
+priv fn atender_mcp(mut a: Abierto, caja: std.sync.Mutex<Espera>) -> u8 needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz, std.sys.Stdio, std.sys.Clock } {
     try {
         let catalogo = mcp.Catalog.new(tools: [mcp.Tool.new("toma", AYUDA_MCP.clone(), mcp.Schema.parse(ESQUEMA_MCP)?)])?
         let sesion = mcp.Session.new(mcp.Session.Config.new("formir-pantalla", "0.1.0"), move catalogo)?
@@ -29,7 +428,12 @@ fn servir(entrada: str, letras: str, modo: ModoMateria) -> u8 needs { std.sys.Fs
             match move evento {
                 .CallTool(llamada) => {
                     let sale = match try llamada.decode<Encargo>() {
-                        .Ok(x) => { let (texto, bien) = pedir(entrada, x.orden, letras, std.sys.Clock.wall().ns, modo); if bien { mcp.Tool.Result.text(texto.clone()) } else { mcp.Tool.Result.error(texto.clone()) } }
+                        .Ok(x) => {
+                            marcar_espera(caja, false, false)
+                            let (texto, bien) = a.atender(x.orden, std.sys.Clock.wall().ns)
+                            marcar_espera(caja, a.rodajes.len() > 0 || a.clave.len() > 0, false)
+                            if bien { mcp.Tool.Result.text(texto.clone()) } else { mcp.Tool.Result.error(texto.clone()) }
+                        }
                         .Err(e) => mcp.Tool.Result.error(e.format()),
                     }
                     let _ = sesion.reply_tool(llamada.id, move sale)
@@ -42,4 +446,23 @@ fn servir(entrada: str, letras: str, modo: ModoMateria) -> u8 needs { std.sys.Fs
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
         mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
     }
+}
+
+fn servir(entrada: str, letras: str, modo: ModoMateria, muestreo: OpcionesMuestreo, modos: Modos, ajeno: str, hasta: u64) -> u8 needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz, std.sys.Stdio, std.sys.Clock } {
+    let a = Abierto { entrada: entrada.clone(), letras: letras.clone(), modo, muestreo, modos, ajeno: ajeno.clone(), ajeno_hasta: hasta }
+    let caja = std.sync.Mutex.new<Espera>(Espera { ajeno: ajeno.len() > 0 })
+    defer soltar_espera(move caja)
+    let codigo: u8 = 0
+    // La lectura espera sin plazo: otra tarea mira el reloj.
+    if std.tasks.Tasks.width() > 1 {
+        codigo = scope {
+            let vigia = fork { vigilar(caja) }
+            let c = atender_mcp(mut a, caja)
+            marcar_espera(caja, false, true)
+            let _ = vigia.join_ok()
+            c
+        }
+    } else { codigo = atender_mcp(mut a, caja) }
+    a.soltar()
+    codigo
 }

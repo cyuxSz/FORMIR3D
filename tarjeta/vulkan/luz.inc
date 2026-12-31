@@ -69,6 +69,7 @@ static bool vk_guardar(Caja *ram, bool con_suma) {
 
 static bool vk_respaldo(bool con_suma) {
     if (K.perdido) return vk_descartar();
+    vk_cayo = true;
     fprintf(stderr, "Vulkan: %s. Se intenta " RESPALDO ".\n", motivo);
 #ifdef _WIN32
     size_t triangulos = K.triangulos;
@@ -99,6 +100,7 @@ static bool vk_respaldo(bool con_suma) {
 
 static bool vk_suma(size_t bytes) {
     VkCaja *s = &K.cajas[LISTAS];
+    K.al_dia = false;
     if (bytes == s->bytes) return vk_borrar(s);
     L.suma = (Caja){0};
     vk_soltar(s);

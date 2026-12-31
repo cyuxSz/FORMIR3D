@@ -1,0 +1,334 @@
+/// Carga las piezas seleccionadas de un proyecto, sus colores/acabados, su pose en cada instante y el encuadre sin temblor.
+namespace sprites
+
+/// Colores de serie cuando el proyecto no trae datos de color en `pantalla`.
+const DE_SERIE: [u32; 6] = [0x2b6fd6u32, 0xffcb2eu32, 0xe5402fu32, 0x2f9150u32, 0xd8d2c5u32, 0x625d53u32]
+
+@derive(Copy, Eq, Show)
+pub struct Acabado {
+    pub metal: f64 = 0.0
+    pub aspereza: f64 = 0.65
+    pub luz: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tinta {
+    pub color: u32
+    pub acabado: Acabado = Acabado {}
+}
+
+@derive(Copy)
+pub struct Marco { pub x: motor.V3, pub y: motor.V3, pub z: motor.V3, pub o: motor.V3 }
+
+pub fn Marco.de(l: escena.Lugar) -> Marco {
+    Marco {
+        x: l.girar(motor.v3(1.0, 0.0, 0.0)),
+        y: l.girar(motor.v3(0.0, 1.0, 0.0)),
+        z: l.girar(motor.v3(0.0, 0.0, 1.0)),
+        o: l.punto(motor.v3(0.0, 0.0, 0.0)),
+    }
+}
+
+priv struct PedidoColor { quien: str, color: Option<u32> = .None, acabado: Option<Acabado> = .None }
+
+/// Escena de piezas seleccionadas lista para posar y trazar rayos.
+pub struct EscenaSprites {
+    pub nombres: Vec<str> = []
+    pub importantes: Vec<bool> = []
+    /// Índice de cada pieza seleccionada dentro de `proyecto.piezas`, para leer su pose en `escena.Toma`.
+    pub indices_proyecto: Vec<u64> = []
+    pub tintas: Vec<Tinta> = []
+    pub solido: trazo.dibujo.Solid = trazo.dibujo.Solid {}
+    pub puntos_base: Vec<trazo.dibujo.F3> = []
+    pub normales_base: Vec<trazo.dibujo.F3> = []
+    pub hasta_punto: Vec<u64> = []
+    pub hasta_normal: Vec<u64> = []
+    pub hasta_cara: Vec<u64> = []
+    /// Por cada triángulo: índice en `nombres` e índice en `tintas`.
+    pub pieza: Vec<u32> = []
+    pub tinta: Vec<u32> = []
+    pub centros: Vec<motor.V3> = []
+    pub marcos: Vec<Marco> = []
+    pub puestas: Vec<escena.Lugar> = []
+    pub bosque: trazo.arbol.Bosque = trazo.arbol.Bosque {}
+    pub toma: Option<escena.Toma> = .None
+}
+
+priv fn leer_pedidos_pantalla(p: proyecto.Proyecto) -> Vec<PedidoColor> {
+    let out: Vec<PedidoColor> = []
+    let .Some(raw) = p.modulo("pantalla") else { return out }
+    let datos = proyecto.nodo.leer(raw)
+    if proyecto.nodo.en(datos, ["colores"]) is .Some(cols) {
+        for (k, v) in proyecto.nodo.miembros(cols) {
+            let s = proyecto.nodo.letras(v)
+            let c: Option<u32> = try { Option.Some(leer_color(s)?) } catch { _ => Option.None }
+            if c.is_some() { out.push(PedidoColor { quien: k.clone(), color: c }) }
+        }
+    }
+    if proyecto.nodo.en(datos, ["acabados"]) is .Some(acabs) {
+        for (k, v) in proyecto.nodo.miembros(acabs) {
+            let a = Acabado {
+                metal: std.f64.clamp(proyecto.nodo.numero(v, ["metal"]) ?? 0.0, 0.0, 1.0),
+                aspereza: std.f64.clamp(proyecto.nodo.numero(v, ["aspereza"]) ?? 0.65, 0.0, 1.0),
+                luz: std.f64.clamp(proyecto.nodo.numero(v, ["luz"]) ?? 0.0, 0.0, 1.0),
+            }
+            out.push(PedidoColor { quien: k.clone(), acabado: .Some(a) })
+        }
+    }
+    out
+}
+
+priv fn EscenaSprites.registrar_tinta(mut e: EscenaSprites, t: Tinta) -> u32 {
+    for i in 0..e.tintas.len() { if e.tintas[i] == t { return i.to_u32() } }
+    e.tintas.push(t)
+    (e.tintas.len() - 1).to_u32()
+}
+
+priv fn aplicar_pedido(t: Tinta, p: PedidoColor) -> Tinta {
+    Tinta { color: p.color ?? t.color, acabado: p.acabado ?? t.acabado }
+}
+
+/// Triangula una pieza con normales por cara (suaves en caras curvas que comparten vértice, planas en el resto).
+priv fn agregar_malla(mut e: EscenaSprites, m: motor.Mesh, lugar: motor.V3, caras_tinta: Vec<u32>, id_pieza: u32) {
+    let esquinas: Vec<u32> = []
+    m.triangles(mut esquinas)
+    let p_base = e.puntos_base.len().to_u32()
+    for q in m.pts { e.puntos_base.push(trazo.dibujo.narrow(q.add(lugar))) }
+
+    // Normales promedio por vértice para las caras curvas de la pieza.
+    let suma_v = std.Vec.filled<motor.V3>(m.pts.len(), motor.v3(0.0, 0.0, 0.0))
+    let tiene_curva = std.Vec.filled<bool>(m.pts.len(), false)
+    for f in 0..m.faces() {
+        let nf = m.normal(f)
+        let curva = f < m.tags.len() && m.tags[f].kind == .Round
+        if curva {
+            for k in m.from(f)..m.to(f) {
+                let vi = m.idx[k].to_u64()
+                suma_v[vi] = suma_v[vi].add(nf)
+                tiene_curva[vi] = true
+            }
+        }
+    }
+    let n_base_curva = e.normales_base.len().to_u32()
+    for i in 0..m.pts.len() {
+        let nv = if tiene_curva[i] && suma_v[i].len() > 1.0e-9 { suma_v[i].unit() } else { motor.v3(0.0, 0.0, 1.0) }
+        e.normales_base.push(trazo.dibujo.narrow(nv))
+    }
+
+    let tri_idx: u64 = 0
+    for f in 0..m.faces() {
+        let nf = m.normal(f)
+        let curva = f < m.tags.len() && m.tags[f].kind == .Round
+        let n_plana = e.normales_base.len().to_u32()
+        if !curva { e.normales_base.push(trazo.dibujo.narrow(nf)) }
+        let n_tris = m.to(f) - m.from(f) - 2
+        let tinta_f = caras_tinta[f]
+        for _ in 0..n_tris {
+            for k in 0..3u64 {
+                let vi = esquinas[tri_idx * 3 + k]
+                let ni = if curva { n_base_curva + vi } else { n_plana }
+                e.solido.corners.push(trazo.dibujo.Corner { p: p_base + vi, n: ni })
+            }
+            e.pieza.push(id_pieza)
+            e.tinta.push(tinta_f)
+            tri_idx += 1
+        }
+    }
+    e.hasta_punto.push(e.puntos_base.len())
+    e.hasta_normal.push(e.normales_base.len())
+    e.hasta_cara.push(e.pieza.len())
+    let (lo, hi) = m.bounds()
+    e.centros.push(lo.add(hi).mul(0.5).add(lugar))
+    e.marcos.push(Marco.de(escena.Lugar {}))
+}
+
+/// Construye la escena con las piezas elegidas en `a` (o todas si `a.piezas` está vacío) y carga la toma si se pidió.
+pub fn EscenaSprites.de(p: proyecto.Proyecto, a: Ajustes, letra: motor.Letter = motor.Letter {}) -> EscenaSprites needs { std.tasks.Tasks } fails { Falla } {
+    a.revisar()?
+    if p.piezas.len() == 0 { fail Falla { por: "el proyecto no tiene piezas" } }
+    // Validar piezas pedidas e importantes.
+    for nombre in a.piezas {
+        let existe = false
+        for x in p.piezas { if x.nombre == nombre { existe = true; break } }
+        if !existe { fail Falla { por: "no hay una pieza «$nombre» en el proyecto" } }
+    }
+    let elegidas: Vec<u64> = []
+    for i in 0..p.piezas.len() {
+        if a.piezas.len() == 0 || a.piezas.contains(p.piezas[i].nombre) { elegidas.push(i) }
+    }
+    if elegidas.len() == 0 { fail Falla { por: "no quedó ninguna pieza elegida" } }
+    for imp in a.importantes {
+        let ok = false
+        for i in elegidas { if p.piezas[i].nombre == imp { ok = true; break } }
+        if !ok { fail Falla { por: "la pieza importante «$imp» no está entre las piezas elegidas" } }
+    }
+
+    let pedidos = leer_pedidos_pantalla(p)
+    let e = EscenaSprites {}
+    for k in 0..elegidas.len() {
+        let idx = elegidas[k]
+        let pz = p.piezas[idx]
+        let m = try { pz.malla(letra)? } catch { f => fail Falla { por: f.texto() } }
+        let base = Tinta { color: DE_SERIE[idx % 6] }
+        for ped in pedidos { if ped.quien == pz.nombre { base = aplicar_pedido(base, ped) } }
+        let _ = e.registrar_tinta(base)
+        let caras = std.Vec.filled<Tinta>(m.faces(), base)
+        for s in pz.pasos {
+            for ped in pedidos {
+                if ped.quien != "${pz.nombre}/#${s.id}" && !(s.nombre.len() > 0 && ped.quien == "${pz.nombre}/${s.nombre}") { continue }
+                for f in 0..m.faces() {
+                    if f < m.tags.len() && m.tags[f].op.to_u64() == s.id { caras[f] = aplicar_pedido(caras[f], ped) }
+                }
+            }
+        }
+        let caras_id: Vec<u32> = []
+        for t in caras { caras_id.push(e.registrar_tinta(t)) }
+        e.nombres.push(pz.nombre.clone())
+        e.importantes.push(a.importantes.contains(pz.nombre))
+        e.indices_proyecto.push(idx)
+        agregar_malla(mut e, m, motor.v3(pz.x, pz.y, pz.z), caras_id, k.to_u32())
+    }
+
+    e.solido.pts = e.puntos_base.clone()
+    e.solido.normals = e.normales_base.clone()
+    e.puestas = std.Vec.filled<escena.Lugar>(e.nombres.len(), escena.Lugar {})
+    e.bosque = trazo.arbol.Bosque.rapido(e.solido, e.hasta_cara.clone())
+
+    if a.toma.len() > 0 {
+        let tomas = try { escena.de(p, a.ancho.to_f64() / a.alto.to_f64(), letra)? } catch { f => fail Falla { por: f.por } }
+        let hallada: Option<escena.Toma> = .None
+        for t in tomas { if t.nombre == a.toma { hallada = .Some(t.clone()); break } }
+        let .Some(t) = hallada else { fail Falla { por: "no hay una toma «${a.toma}» en el proyecto" } }
+        e.toma = .Some(t)
+    }
+    e
+}
+
+priv fn mover_f3(l: escena.Lugar, p: trazo.dibujo.F3) -> trazo.dibujo.F3 {
+    trazo.dibujo.narrow(l.punto(motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())))
+}
+
+priv fn girar_f3(l: escena.Lugar, p: trazo.dibujo.F3) -> trazo.dibujo.F3 {
+    trazo.dibujo.narrow(l.girar(motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())))
+}
+
+/// Posa las piezas elegidas en el segundo indicado y devuelve las luces de ese instante (vacías si no hay toma o no define luces).
+pub fn EscenaSprites.posar(mut e: EscenaSprites, segundo: f64) -> Vec<escena.Luz> needs { std.tasks.Tasks } {
+    let lugares: Vec<escena.Lugar> = []
+    let luces: Vec<escena.Luz> = []
+    if e.toma is .Some(t) {
+        let inst = t.en(segundo)
+        for idx in e.indices_proyecto { lugares.push(inst.piezas[idx]) }
+        if t.con_luces() { luces = inst.luces }
+    } else {
+        for _ in 0..e.nombres.len() { lugares.push(escena.Lugar {}) }
+    }
+    if e.puestas == lugares { return luces }
+    let p0: u64 = 0
+    let n0: u64 = 0
+    let movidas: Vec<u64> = []
+    for i in 0..lugares.len() {
+        let l = lugares[i]
+        if e.puestas[i] != l {
+            movidas.push(i)
+            e.marcos[i] = Marco.de(l)
+            for k in p0..e.hasta_punto[i] { e.solido.pts[k] = mover_f3(l, e.puntos_base[k]) }
+            for k in n0..e.hasta_normal[i] { e.solido.normals[k] = girar_f3(l, e.normales_base[k]) }
+        }
+        p0 = e.hasta_punto[i]
+        n0 = e.hasta_normal[i]
+    }
+    e.puestas = lugares
+    if !e.bosque.es_de(e.solido) {
+        e.bosque = trazo.arbol.Bosque.rapido(e.solido, e.hasta_cara.clone())
+    } else if movidas.len() > 0 {
+        e.bosque.mover(e.solido, movidas)
+    }
+    luces
+}
+
+/// Calcula el encuadre ortográfico único para toda la hoja: escala fija y apoyo en un punto entero fijo.
+pub fn EscenaSprites.encuadrar(mut e: EscenaSprites, a: Ajustes, instantes: Vec<f64>, dirs: Vec<VistaDir>) -> Encuadre needs { std.tasks.Tasks } {
+    // Punto de apoyo por defecto: centro en X/Y y base en Z de las piezas elegidas en el primer instante.
+    let _ = e.posar(instantes[0])
+    let b_lo = motor.v3(1.0e30, 1.0e30, 1.0e30)
+    let b_hi = motor.v3(-1.0e30, -1.0e30, -1.0e30)
+    for q in e.solido.pts {
+        let v = motor.v3(q.x.to_f64(), q.y.to_f64(), q.z.to_f64())
+        b_lo = motor.v3(std.f64.min(b_lo.x, v.x), std.f64.min(b_lo.y, v.y), std.f64.min(b_lo.z, v.z))
+        b_hi = motor.v3(std.f64.max(b_hi.x, v.x), std.f64.max(b_hi.y, v.y), std.f64.max(b_hi.z, v.z))
+    }
+    let apoyo = if a.apoyo.len() == 3 {
+        motor.v3(a.apoyo[0], a.apoyo[1], a.apoyo[2])
+    } else {
+        motor.v3((b_lo.x + b_hi.x) * 0.5, (b_lo.y + b_hi.y) * 0.5, b_lo.z)
+    }
+
+    // Extremos proyectados alrededor de `apoyo` a lo largo de todos los cuadros y todas las direcciones.
+    let min_u: f64 = 1.0e30
+    let max_u: f64 = -1.0e30
+    let min_v: f64 = 1.0e30
+    let max_v: f64 = -1.0e30
+    let radio: f64 = 1.0
+    for s in instantes {
+        let _ = e.posar(s)
+        for q in e.solido.pts {
+            let rel = motor.v3(q.x.to_f64(), q.y.to_f64(), q.z.to_f64()).sub(apoyo)
+            radio = std.f64.max(radio, rel.len())
+            for d in dirs {
+                let u = rel.dot(d.derecha)
+                let v = rel.dot(d.arriba)
+                min_u = std.f64.min(min_u, u)
+                max_u = std.f64.max(max_u, u)
+                min_v = std.f64.min(min_v, v)
+                max_v = std.f64.max(max_v, v)
+            }
+        }
+    }
+    if !(max_u >= min_u) { min_u = -1.0; max_u = 1.0; min_v = -1.0; max_v = 1.0 }
+
+    let borde_extra: f64 = if a.contorno.modo == "fuera" || a.contorno.modo == "ambos" { 1.0 } else { 0.0 }
+    let pad_x = std.f64.max(borde_extra, std.f64.floor(a.ancho.to_f64() * a.margen))
+    let pad_y = std.f64.max(borde_extra, std.f64.floor(a.alto.to_f64() * a.margen))
+    let util_w = std.f64.max(1.0, a.ancho.to_f64() - 2.0 * pad_x)
+    let util_h = std.f64.max(1.0, a.alto.to_f64() - 2.0 * pad_y)
+    let span_u = std.f64.max(max_u - min_u, 1.0e-4)
+    let span_v = std.f64.max(max_v - min_v, 1.0e-4)
+
+    let ax: u64 = 0
+    let ay: u64 = 0
+    let escala = a.escala
+
+    if a.apoyo_cuadro.len() == 2 {
+        ax = a.apoyo_cuadro[0]
+        ay = a.apoyo_cuadro[1]
+        if escala == 0.0 {
+            let izq = std.f64.max(0.5, ax.to_f64() + 0.5 - pad_x)
+            let der = std.f64.max(0.5, a.ancho.to_f64() - pad_x - (ax.to_f64() + 0.5))
+            let arr = std.f64.max(0.5, ay.to_f64() + 0.5 - pad_y)
+            let abj = std.f64.max(0.5, a.alto.to_f64() - pad_y - (ay.to_f64() + 0.5))
+            let ex = std.f64.max(std.f64.max(0.0, 0.0 - min_u) / izq, std.f64.max(0.0, max_u) / der)
+            let ey = std.f64.max(std.f64.max(0.0, max_v) / arr, std.f64.max(0.0, 0.0 - min_v) / abj)
+            escala = std.f64.max(std.f64.max(ex, ey), 1.0e-4)
+        }
+    } else {
+        if escala == 0.0 {
+            escala = std.f64.max(span_u / util_w, span_v / util_h)
+        }
+        let fx = a.ancho.to_f64() * 0.5 - 0.5 - (min_u + max_u) * 0.5 / escala
+        let fy = a.alto.to_f64() * 0.5 - 0.5 + (min_v + max_v) * 0.5 / escala
+        ax = std.f64.clamp(std.f64.round(fx), 0.0, (a.ancho - 1).to_f64()).to_u64()
+        ay = std.f64.clamp(std.f64.round(fy), 0.0, (a.alto - 1).to_f64()).to_u64()
+        // Si el redondeo al punto entero empuja algún extremo fuera del margen, se abre un poco la escala.
+        if a.escala == 0.0 {
+            let izq = std.f64.max(0.5, ax.to_f64() + 0.5 - pad_x)
+            let der = std.f64.max(0.5, a.ancho.to_f64() - pad_x - (ax.to_f64() + 0.5))
+            let arr = std.f64.max(0.5, ay.to_f64() + 0.5 - pad_y)
+            let abj = std.f64.max(0.5, a.alto.to_f64() - pad_y - (ay.to_f64() + 0.5))
+            let ex = std.f64.max(std.f64.max(0.0, 0.0 - min_u) / izq, std.f64.max(0.0, max_u) / der)
+            let ey = std.f64.max(std.f64.max(0.0, max_v) / arr, std.f64.max(0.0, 0.0 - min_v) / abj)
+            escala = std.f64.max(escala, std.f64.max(ex, ey))
+        }
+    }
+    Encuadre { escala, apoyo, apoyo_x: ax, apoyo_y: ay, radio }
+}

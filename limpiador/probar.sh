@@ -14,10 +14,9 @@ foto con "" 16; usa con || { cat limpia-con.txt; di "instalado y no se usó"; }
 ! igual sin con || di "la imagen no cambió"
 foto otra "" 16; igual con otra || di "dos corridas iguales dieron imágenes distintas"
 foto propio propio 16; ! usa propio && igual sin propio || di "FORMIR_LIMPIADOR=propio no dejó el nuestro"
-foto muchas "" 256; ! usa muchas || di "se usó con más muestras de las que gana"
-foto pedido oidn 256; usa pedido || di "FORMIR_LIMPIADOR=oidn no lo usó"
+foto muchas "" 512; usa muchas || di "no se usó con 512 muestras"
 ./formir modulos apagar limpiador
 foto apagado "" 16; igual sin apagado || di "apagado cambió la imagen"
 ./formir modulos encender limpiador
-grep -h "limpiador:" limpia-con.txt limpia-pedido.txt
+grep -h "limpiador:" limpia-con.txt limpia-muchas.txt
 echo "limpiador: todo bien"
