@@ -10,7 +10,7 @@
 基于同一个模型的影片、游戏和 AI 功能正在开发中。
 
 <img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
-<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
+<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.28-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.28" /></a>
 <img src="https://img.shields.io/badge/STL%20%2B%203MF-2b6fd6?style=flat-square" alt="STL + 3MF" />
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · **简体中文** · [日本語](README_ja.md)</sub>
@@ -66,11 +66,11 @@ AI 会用照片和实际尺寸检查自己的工作，然后修正并重复。�
 
 ## 试用
 
-目前还没有安装程序，需要自行编译。在 Windows 上请使用 Git Bash。你需要 [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) 及其源代码，还需要 LLVM。
+目前还没有安装程序，需要自行编译。在 Windows 上请使用 Git Bash。你需要 LLVM；`preparar.sh` 会下载并校验 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)。
 
 ```sh
 git clone https://github.com/cyuxSz/FORMIR3D && cd FORMIR3D
-export BLOOD_DIR=/path/to/blood
+./preparar.sh                 # 将 Blood 下载到 ./blood
 ./construir.sh revisar        # 检查代码
 ./construir.sh probar         # 运行引擎测试
 ./construir.sh compilar       # 生成 ./salida/motor

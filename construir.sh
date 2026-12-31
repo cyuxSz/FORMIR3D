@@ -1,9 +1,10 @@
 #!/bin/sh
 # Copia el código al árbol de Blood y lo revisa, prueba o compila.
-# Uso: BLOOD_DIR=/ruta/a/blood ./construir.sh [revisar|probar|compilar|fisica]
+# Uso: ./construir.sh [revisar|probar|compilar|fisica]. Usa Blood de ./blood o el que diga BLOOD_DIR.
 set -e
-: "${BLOOD_DIR:?Indica dónde está Blood 0.0.20 con BLOOD_DIR}"
 AQUI="$(cd "$(dirname "$0")" && pwd)"
+BLOOD_DIR="${BLOOD_DIR:-$AQUI/blood}"
+[ -d "$BLOOD_DIR/apps" ] || { echo "Falta Blood: corre primero ./preparar.sh" >&2; exit 1; }
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi

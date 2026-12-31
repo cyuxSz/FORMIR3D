@@ -10,7 +10,7 @@ Shape a part, cut it, test it and save it for printing. That works today, from t
 Films, games and AI on that same model are in development.
 
 <img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
-<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
+<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.28-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.28" /></a>
 <img src="https://img.shields.io/badge/STL%20%2B%203MF-2b6fd6?style=flat-square" alt="STL + 3MF" />
 
 <sub>**English** · [Español](docs/readme/README_es.md) · [Português (Brasil)](docs/readme/README_pt-BR.md) · [简体中文](docs/readme/README_zh.md) · [日本語](docs/readme/README_ja.md)</sub>
@@ -66,11 +66,11 @@ This is still being built and is not in this branch yet. The development version
 
 ## Try it
 
-There is no installer yet; you build it yourself. On Windows, use Git Bash. You need [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) next to its source code, and LLVM.
+There is no installer yet; you build it yourself. On Windows, use Git Bash. You need LLVM; `preparar.sh` downloads [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and checks it.
 
 ```sh
 git clone https://github.com/cyuxSz/FORMIR3D && cd FORMIR3D
-export BLOOD_DIR=/path/to/blood
+./preparar.sh                 # download Blood into ./blood
 ./construir.sh revisar        # check the code
 ./construir.sh probar         # run the engine tests
 ./construir.sh compilar       # create ./salida/motor
