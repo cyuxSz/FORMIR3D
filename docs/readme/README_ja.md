@@ -10,7 +10,7 @@
 同じモデルを使う映像、ゲーム、AI の機能は開発中です。
 
 <img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
-<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
+<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.28-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.28" /></a>
 <img src="https://img.shields.io/badge/STL%20%2B%203MF-2b6fd6?style=flat-square" alt="STL + 3MF" />
 
 <sub>[English](../../README.md) · [Español](README_es.md) · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · **日本語**</sub>
@@ -66,11 +66,11 @@ AI は写真と実際の寸法で結果を確認し、修正を繰り返しま�
 
 ## 試す
 
-インストーラーはまだないため、自分でビルドします。Windows では Git Bash を使ってください。[Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) とそのソースコード、LLVM が必要です。
+インストーラーはまだないため、自分でビルドします。Windows では Git Bash を使ってください。LLVM が必要です。[Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) は `preparar.sh` がダウンロードして検証します。
 
 ```sh
 git clone https://github.com/cyuxSz/FORMIR3D && cd FORMIR3D
-export BLOOD_DIR=/path/to/blood
+./preparar.sh                 # Blood を ./blood にダウンロード
 ./construir.sh revisar        # コードを確認
 ./construir.sh probar         # エンジンのテストを実行
 ./construir.sh compilar       # ./salida/motor を作成

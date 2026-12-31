@@ -10,7 +10,7 @@ Da forma a una pieza, córtala, pruébala y guárdala para imprimir. Eso ya func
 El cine, los juegos y la IA sobre ese mismo modelo están en desarrollo.
 
 <img src="https://img.shields.io/badge/estado-en%20desarrollo-e5402f?style=flat-square&labelColor=1b1b1d" alt="estado: en desarrollo" />
-<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/escrito%20en-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="escrito en Blood 0.0.20" /></a>
+<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/escrito%20en-Blood%200.0.28-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="escrito en Blood 0.0.28" /></a>
 <img src="https://img.shields.io/badge/STL%20%2B%203MF-2b6fd6?style=flat-square" alt="STL + 3MF" />
 
 <sub>[English](../../README.md) · **Español** · [Português (Brasil)](README_pt-BR.md) · [简体中文](README_zh.md) · [日本語](README_ja.md)</sub>
@@ -66,11 +66,11 @@ Todavía se está construyendo y aún no está en esta rama. La versión en desa
 
 ## Pruébalo
 
-Todavía no hay instalador: se compila. En Windows usa Git Bash. Necesitas [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) junto a su código fuente, y LLVM.
+Todavía no hay instalador: se compila. En Windows usa Git Bash. Necesitas LLVM; `preparar.sh` descarga [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) y lo comprueba.
 
 ```sh
 git clone https://github.com/cyuxSz/FORMIR3D && cd FORMIR3D
-export BLOOD_DIR=/ruta/a/blood
+./preparar.sh                 # descarga Blood en ./blood
 ./construir.sh revisar        # revisa el código
 ./construir.sh probar         # pruebas del motor
 ./construir.sh compilar       # crea ./salida/motor
