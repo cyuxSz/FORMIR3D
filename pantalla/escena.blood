@@ -25,6 +25,8 @@ pub struct Acabado {
     pub capa: f64 = 0.0
     /// Polvo fino, motas y marcas de limpieza. Se notan donde pega la luz.
     pub suciedad: f64 = 0.0
+    /// En una placa transparente conserva también el dibujo del material.
+    pub dibujo: bool = false
     /// Cuánto brilla con su propio color aunque no haya luz, como un led.
     pub luz: f64 = 0.0
 }
@@ -55,6 +57,8 @@ pub struct Cosa {
     ejes: Option<[motor.V3; 3]> = .None
     /// Una figura ya viene en triángulos, con su luz.
     lista: Option<Ligera> = .None
+    /// Coordenadas anteriores a la simulación, por triángulo de la malla flexible.
+    reposo: Vec<Coordenadas> = []
     perfiles: Vec<TramoPerfil> = []
     /// Desde dónde se mide su material, ya en su lugar. Sin esto, desde en medio de la pieza.
     centro: Option<motor.V3> = .None
@@ -70,6 +74,11 @@ pub struct Escena {
     pub texturas: Vec<Textura> = []
     pub fotos: Vec<Foto> = []
     mapas: Vec<(str, Radiancia)> = []
+    /// Los niveles chicos que la revisión reutiliza entre tomas.
+    mapas_textura: Vec<Mapa> = []
+    canales_mapa: Vec<Canales> = []
+    relieve_mapas: bool = false
+    lado_mapas: u64 = 0
     pub materias: Vec<Materia> = []
     pub brillos: Vec<Brillo> = []
     /// Cómo se termina cada toma, por su nombre.
@@ -82,8 +91,21 @@ pub struct Escena {
     /// El proyecto conserva el dibujo de antes en sus vetas y manchas.
     dibujo_antes: bool = false
     telas: Vec<TelaEn> = []
+    /// Piezas que se doblan con un esqueleto. Su forma ya va en el mundo.
+    pieles: Vec<PielViva> = []
     /// Si el .glb lleva los materiales por fórmula en imágenes.
     pub hornear: Option<Hornear> = .None
+}
+
+/// Tras armar el rodaje, mallas, mapas y materiales ya están en el plato.
+fn Escena.soltar_trazado(mut e: Escena) {
+    e.cosas = []
+    e.mapas = []
+    e.materias = []
+    e.brillos = []
+    e.texturas = []
+    e.fotos = []
+    e.telas = []
 }
 
 fn Escena.tinta(mut e: Escena, pedida: Tinta) -> u32 {
@@ -161,7 +183,7 @@ pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}, ch
                 if !(n >= 0.0 && n <= 1.0) { fail Falla { por: "acabado de «$k»: $cual va de 0 a 1" } }
             }
             if !(v.reflejo >= 0.0 && v.reflejo <= 6.0) { fail Falla { por: "acabado de «$k»: reflejo va de 0 a 6" } }
-            if v.transparencia == 0.0 && (v.reflejo != 1.0 || v.capa > 0.0 || v.suciedad > 0.0) { fail Falla { por: "acabado de «$k»: reflejo, capa y suciedad son de un vidrio; falta transparencia" } }
+            if v.transparencia == 0.0 && (v.reflejo != 1.0 || v.capa > 0.0 || v.suciedad > 0.0 || v.dibujo) { fail Falla { por: "acabado de «$k»: reflejo, capa, suciedad y dibujo son de un vidrio; falta transparencia" } }
             pedidos.push(Pedido { quien: k.clone(), que: "acabado", acabado: .Some(v) })
         }
         for (k, v) in datos.texturas.entries() {
@@ -187,6 +209,14 @@ pub fn Escena.de(p: proyecto.Proyecto, letra: motor.Letter = motor.Letter {}, ch
                 if quien != "${a.nombre}/#${s.id}" && !(s.nombre.len() > 0 && quien == "${a.nombre}/${s.nombre}") { continue }
                 pedidos[i].usado = true
                 for f in 0..m.faces() { if m.tags[f].op.to_u64() == s.id { caras[f] = caras[f].con(pedidos[i]) } }
+            }
+        }
+        // Una zona es más fina que su paso: va encima.
+        for (nombre, z) in a.zonas() {
+            for i in 0..pedidos.len() {
+                if pedidos[i].quien != "${a.nombre}/$nombre" { continue }
+                pedidos[i].usado = true
+                for f in 0..m.faces() { if z.toca(m.tags[f]) { caras[f] = caras[f].con(pedidos[i]) } }
             }
         }
         let tintas: Vec<u32> = []
@@ -245,5 +275,35 @@ pub fn Escena.ligera(e: Escena, meta: Option<u64> = .None) -> Ligera fails { Fal
         } else { out.sumar(Ligera.de(r.m, c.tintas, i.to_u32())) }
     }
     if meta is .Some(n) { out.aligerar(n, 1.0e30) } else { out.aligerar(0, IGUAL) }
+    out
+}
+
+/// La malla con todo el detalle, sin aligerar: de aquí sale la ligera y el horneado.
+pub fn Escena.alta(e: Escena) -> Ligera fails { Falla } {
+    let out = Ligera {}
+    for i in 0..e.cosas.len() {
+        let c = e.cosas[i]
+        let r = try { c.malla.preparar(.Glb, c.nombre)? } catch { f => fail Falla { por: "${c.nombre}: ${f.por}" } }
+        while r.m.tags.len() < r.m.faces() { r.m.tags.push(motor.Tag {}) }
+        if r.caras.len() > 0 {
+            let tintas: Vec<u32> = []
+            for f in r.caras { tintas.push(c.tintas[f.to_u64()]) }
+            let l = Ligera.de(r.m, tintas, i.to_u32())
+            for t in 0..l.triangulos() { l.caras[t] = r.caras[l.caras[t].to_u64()] }
+            if c.lista is .Some(antes) {
+                if l.triangulos() == r.m.faces() {
+                    l.normales = antes.normales.clone()
+                    for t in 0..l.triangulos() {
+                        for k in 0..3u64 { l.luces[t * 3 + k] = antes.luces[l.caras[t].to_u64() * 3 + k] }
+                    }
+                }
+            }
+            out.sumar(l)
+        } else if c.lista is .Some(l) {
+            let desde = out.triangulos()
+            out.sumar(l)
+            for t in desde..out.triangulos() { out.piezas[t] = i.to_u32() }
+        } else { out.sumar(Ligera.de(r.m, c.tintas, i.to_u32())) }
+    }
     out
 }

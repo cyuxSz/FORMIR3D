@@ -1,0 +1,210 @@
+namespace pantalla
+
+priv fn u32_exr(b: Vec<u8>, i: u64) -> u32 { std.bytes.load_u32_le(b.view_of(), i) }
+
+priv fn u64_exr(b: Vec<u8>, i: u64) -> u64 {
+    u32_exr(b, i).to_u64() | (u32_exr(b, i + 4).to_u64() << 32u64)
+}
+
+priv fn f32_exr(b: Vec<u8>, i: u64) -> f32 { std.f32.from_bits(u32_exr(b, i)) }
+
+priv fn texto_exr(b: Vec<u8>, desde: u64) -> (str, u64) {
+    let i = desde
+    while i < b.len() && b[i] != 0u8 { i += 1 }
+    (std.text.from_utf8_lossy(b[desde..i]), i + 1)
+}
+
+priv fn deshacer_predictor(mut datos: Vec<u8>) {
+    for i in 1..datos.len() {
+        datos[i] = ((datos[i].to_u64() + datos[i - 1].to_u64() + 128) % 256).to_u8()
+    }
+}
+
+priv fn desordenar(datos: Vec<u8>) -> Vec<u8> {
+    let n = datos.len()
+    let out = std.Vec.filled<u8>(n, 0u8)
+    let t1: u64 = 0
+    let t2 = (n + 1) / 2
+    let i: u64 = 0
+    while i < n {
+        out[i] = datos[t1]
+        t1 += 1
+        i += 1
+        if i < n {
+            out[i] = datos[t2]
+            t2 += 1
+            i += 1
+        }
+    }
+    out
+}
+
+/// Lee cabecera, tabla y el primer bloque. Devuelve canales y los float de ese bloque.
+priv fn leer_exr(b: Vec<u8>) -> (u64, u64, Vec<str>, Vec<u64>, Vec<f32>) fails { Falla } {
+    if b.len() < 8 || u32_exr(b, 0) != EXR_MAGIA || u32_exr(b, 4) != 2u32 { fail Falla { por: "cabecera" } }
+    let i: u64 = 8
+    let nombres: Vec<str> = []
+    let ancho: u64 = 0
+    let alto: u64 = 0
+    let zip = false
+    while i < b.len() && b[i] != 0u8 {
+        let (nombre, a) = texto_exr(b, i)
+        let (tipo, c) = texto_exr(b, a)
+        if c + 4 > b.len() { fail Falla { por: "atributo" } }
+        let tam = u32_exr(b, c).to_u64()
+        let desde = c + 4
+        if desde + tam > b.len() { fail Falla { por: "atributo" } }
+        if nombre == "channels" && tipo == "chlist" {
+            let k = desde
+            while k < desde + tam && b[k] != 0u8 {
+                let (canal, d) = texto_exr(b, k)
+                if d + 16 > desde + tam || u32_exr(b, d) != 2u32 { fail Falla { por: "canal" } }
+                nombres.push(canal)
+                k = d + 16
+            }
+        } else if nombre == "compression" {
+            if tam != 1 || b[desde] != EXR_ZIP { fail Falla { por: "compresión" } }
+            zip = true
+        } else if nombre == "dataWindow" && tipo == "box2i" && tam == 16 {
+            if u32_exr(b, desde) != 0u32 || u32_exr(b, desde + 4) != 0u32 { fail Falla { por: "ventana" } }
+            ancho = u32_exr(b, desde + 8).to_u64() + 1
+            alto = u32_exr(b, desde + 12).to_u64() + 1
+        }
+        i = desde + tam
+    }
+    if !zip || nombres.len() == 0 || ancho == 0 || alto == 0 { fail Falla { por: "faltan datos" } }
+    i += 1
+    let bloques = (alto + 15) / 16
+    if i + bloques * 8 > b.len() { fail Falla { por: "tabla" } }
+    let tabla: Vec<u64> = []
+    for n in 0..bloques {
+        let off = u64_exr(b, i + n * 8)
+        if off + 8 > b.len() { fail Falla { por: "tabla" } }
+        tabla.push(off)
+    }
+    let off = tabla[0]
+    let y = u32_exr(b, off).to_u64()
+    let tam = u32_exr(b, off + 4).to_u64()
+    if y != 0 || off + 8 + tam > b.len() { fail Falla { por: "bloque" } }
+    let lineas = std.num.min(16u64, alto)
+    let crudo_n = lineas * ancho * nombres.len() * 4
+    let trozo = b.view_of()[off + 8..off + 8 + tam].to_vec()
+    let plano = if tam < crudo_n {
+        let z = try { std.compress.deflate.inflate_zlib(trozo.view_of(), std.compress.deflate.Options { max_out: crudo_n, size_hint: crudo_n })? } catch { _ => fail Falla { por: "zip" } }
+        if z.len() != crudo_n { fail Falla { por: "zip" } }
+        deshacer_predictor(mut z)
+        desordenar(z)
+    } else {
+        if tam != crudo_n { fail Falla { por: "bloque" } }
+        trozo
+    }
+    let valores: Vec<f32> = []
+    for k in 0..crudo_n / 4 { valores.push(f32_exr(plano, k * 4)) }
+    (ancho, alto, nombres, tabla, valores)
+}
+
+priv fn luz_prueba(ancho: u64, alto: u64) -> Vec<f32> {
+    let luz = std.Vec.with_capacity<f32>(ancho * alto * 3)
+    for i in 0..ancho * alto {
+        luz.push(if i == 0 { 2.5f32 } else { 0.25f32 })
+        luz.push(if i == 1 { -0.5f32 } else { 0.5f32 })
+        luz.push(0.125f32)
+    }
+    luz
+}
+
+test "un EXR de 1x1 guarda el bloque sin comprimir y los valores exactos" {
+    let luz = luz_prueba(1, 1)
+    let archivo = armar_exr(1, 1, luz.clone(), Capas {})?
+    let (ancho, alto, nombres, tabla, valores) = leer_exr(archivo.clone())?
+    assert ancho == 1 && alto == 1
+    assert nombres == ["B", "G", "R"]
+    assert tabla.len() == 1
+    let off = tabla[0]
+    let tam = u32_exr(archivo, off + 4).to_u64()
+    assert tam == 12
+    assert valores.len() == 3
+    assert valores[0] == 0.125f32 && valores[1] == 0.5f32 && valores[2] == 2.5f32
+}
+
+test "el alto que no es múltiplo de 16 deja dos bloques y conserva negativos y luces altas" {
+    let ancho: u64 = 8
+    let alto: u64 = 17
+    let luz = luz_prueba(ancho, alto)
+    let archivo = armar_exr(ancho, alto, luz.clone(), Capas {})?
+    let (w, h, nombres, tabla, valores) = leer_exr(archivo.clone())?
+    assert w == ancho && h == alto && nombres.len() == 3
+    assert tabla.len() == 2
+    assert tabla[1] > tabla[0]
+    let lineas: u64 = 16
+    assert valores.len() == lineas * ancho * 3
+    // En cada línea va todo B, luego todo G y luego todo R.
+    for y in 0..lineas {
+        for x in 0..ancho {
+            let i = y * ancho + x
+            let base = y * ancho * 3 + x
+            assert valores[base] == luz[i * 3 + 2]
+            assert valores[base + ancho] == luz[i * 3 + 1]
+            assert valores[base + 2 * ancho] == luz[i * 3]
+        }
+    }
+    assert luz[0] == 2.5f32 && luz[4] == -0.5f32
+    let off = tabla[0]
+    assert u32_exr(archivo, off + 4) < (lineas * ancho * 12).to_u32()
+}
+
+test "los canales de capa van por nombre y con la luz lineal" {
+    let capas = Capas { pedidas: [REBOTES, LAMPARAS], muestras: 2.0 }
+    let paso = capas.paso()
+    capas.datos = std.Vec.filled<f32>(2 * paso, 0.0f32)
+    for i in 0..2u64 {
+        capas.datos[i * paso] = 1.0f32
+        capas.datos[i * paso + 1] = 1.0f32
+        capas.datos[i * paso + 2] = 1.0f32
+        capas.datos[i * paso + CAMPOS] = 4.0f32
+        capas.datos[i * paso + CAMPOS + 3] = -2.0f32
+    }
+    let luz: Vec<f32> = [1.5f32, -0.25f32, 0.0f32, 1.5f32, -0.25f32, 0.0f32]
+    let archivo = armar_exr(2, 1, luz, capas)?
+    let (_, _, nombres, _, valores) = leer_exr(archivo)?
+    assert nombres == ["B", "G", "R", "directa.B", "directa.G", "directa.R", "rebotes.B", "rebotes.G", "rebotes.R"]
+    assert valores[0] == 0.0f32 && valores[2] == -0.25f32 && valores[4] == 1.5f32
+    assert valores[10] == -1.0f32 && valores[16] == 2.0f32
+}
+
+test "el EXR rechaza vacíos, desbordes y medidas que no cuadran" {
+    let vacia: Vec<f32> = []
+    let mal = try { let _ = armar_exr(0, 1, vacia.clone(), Capas {})?; false } catch { f => f.por.contains("cero") }
+    assert mal
+    let mal_alto = try { let _ = armar_exr(1, 0, vacia.clone(), Capas {})?; false } catch { f => f.por.contains("cero") }
+    assert mal_alto
+    let luz = luz_prueba(1, 1)
+    let corta = try { let _ = armar_exr(2, 1, luz.clone(), Capas {})?; false } catch { f => f.por.contains("luz") }
+    assert corta
+    let enorme = try { let _ = armar_exr(4294967295, 4294967295, vacia, Capas {})?; false } catch { f => f.por.contains("desborda") || f.por.contains("32 bits") }
+    assert enorme
+    let capas = Capas { pedidas: [LAMPARAS], datos: [], muestras: 1.0 }
+    let sin_capa = try { let _ = armar_exr(1, 1, luz, capas)?; false } catch { f => f.por.contains("capas") }
+    assert sin_capa
+}
+
+test "sin --exr el PNG no cambia y con --exr sale la luz lineal" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":68,\"fondo\":54,\"alto\":2}}]},{\"nombre\":\"Foco\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":14,\"fondo\":14,\"alto\":24},\"z\":2}]}]}")?
+        p.poner("pantalla", "{\"imagen\":{\"mesa\":{\"muestras\":2,\"limpiar\":0}},\"colores\":{\"Foco\":\"#ff7040\",\"Base\":\"#aa9988\"}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"mesa\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[58,-95,72],\"hacia\":[0,0,8],\"abertura\":40}],\"luces\":[{\"tipo\":\"sol\",\"direccion\":[-1,0,1]}]}]}")?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert correr(["a.formir", "--toma", "mesa", "solo", "--cuadro", "12", "--tamano", "48x32"], "letras").codigo == 0u8
+        assert correr(["a.formir", "--toma", "mesa", "exr", "--cuadro", "12", "--tamano", "48x32", "--exr", "--capas", "directa"], "letras").codigo == 0u8
+        assert std.sys.Fs.read("solo/cuadro-0012.png")? == std.sys.Fs.read("exr/cuadro-0012.png")?
+        assert !std.sys.Fs.exists("solo/cuadro-0012.exr")?
+        let archivo = std.sys.Fs.read("exr/cuadro-0012.exr")?
+        let (ancho, alto, nombres, tabla, _) = leer_exr(archivo)?
+        assert ancho == 48 && alto == 32
+        assert nombres[0] == "B" && nombres[1] == "G" && nombres[2] == "R"
+        assert nombres.contains("directa.B") && nombres.contains("directa.G") && nombres.contains("directa.R")
+        assert tabla.len() == 2
+        assert correr(["a.formir", "--giro", "mal", "--exr"], "letras").codigo == 2u8
+        assert correr(["a.formir", "--exr"], "letras").codigo == 2u8
+    }
+}

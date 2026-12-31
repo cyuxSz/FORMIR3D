@@ -42,8 +42,10 @@ pub struct Rollo {
 }
 
 /// Un proyecto puede venir de otra persona: estos topes evitan que uno mal hecho llene la memoria o el archivo.
+// Las láminas de corto conservan su límite.
 const PESO: u64 = 16777216
-const PESO_TODAS: u64 = 67108864
+const PESO_TEXTURA: u64 = 67108864
+const PESO_TODAS: u64 = 268435456
 const LADO: u32 = 4096u32
 
 /// Solo un archivo dentro de la carpeta del proyecto, escrito igual en Windows y en Linux.
@@ -75,8 +77,10 @@ fn Escena.anotar(mut e: Escena, t: Textura, quien: str) -> u32 fails { Falla } {
 
 /// Lee las imágenes que pide la escena. `carpeta` es la del proyecto, vacía o terminada en diagonal.
 /// Cada una se abre completa: un archivo cortado se dice aquí y no aparece roto dentro del juego.
-pub fn Escena.cargar(mut e: Escena, carpeta: str, toma: str = "") needs { std.sys.Fs } fails { Falla } {
+pub fn Escena.cargar(mut e: Escena, carpeta: str, toma: str = "", sin_texturas: bool = false, relieve: bool = true) needs { std.sys.Fs } fails { Falla } {
     e.mapas.clear()
+    e.mapas_textura = []
+    e.canales_mapa = []
     for i in 0..e.imagenes.len() {
         if toma.len() > 0 && e.imagenes[i].0 != toma { continue }
         if e.imagenes[i].1.entorno.mapa is .Some(m) {
@@ -84,6 +88,84 @@ pub fn Escena.cargar(mut e: Escena, carpeta: str, toma: str = "") needs { std.sy
             e.cargar_mapa(carpeta, mapa)?
         }
     }
+    if sin_texturas || e.fotos.len() == 0 { return }
+    e.leer_fotos(carpeta)?
+    // Sin toma no hay imagen final: el .glb y el juego no abren los niveles, y el corto los comprueba al trazar.
+    if toma.len() > 0 {
+        let limite: u64 = 512
+        for (nombre, m) in e.imagenes { if nombre == toma { limite = m.memoria_texturas } }
+        e.comprobar_memoria(limite, relieve)?
+    }
+    for f in e.fotos {
+        try { let _ = image.decode(f.bytes.view_of(), image.Caps { max_pixels: f.ancho.to_u64() * f.alto.to_u64() })? } catch { _ => fail Falla { por: "${f.ruta}: no es una imagen PNG o JPEG, o está dañada" } }
+    }
+}
+
+/// Las tintas que lleva alguna pieza. Sin piezas armadas cuentan todas.
+fn Escena.tintas_usadas(e: Escena) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(e.tintas.len(), e.cosas.len() == 0)
+    for c in e.cosas { for t in c.tintas { out[t.to_u64()] = true } }
+    out
+}
+
+/// Una textura anotada puede no estar en ninguna cara: tapada por otra, o de una rotura que esta toma no tiene.
+fn Escena.texturas_usadas(e: Escena) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(e.texturas.len(), e.cosas.len() == 0)
+    let tintas = e.tintas_usadas()
+    for i in 0..e.tintas.len() { if tintas[i] { if e.tintas[i].textura is .Some(k) { out[k.to_u64()] = true } } }
+    out
+}
+
+/// Una copia por uso distinto. Los canales son RGBA8, también para la normal y su longitud.
+/// `lado` mayor que 0 deja fuera los niveles más finos que esa vista.
+fn Escena.comprobar_memoria(e: Escena, limite: u64, relieve: bool = true, lado: u64 = 0) fails { Falla } {
+    if limite < 16 || limite > 4096 { fail Falla { por: "imagen.memoria_texturas va de 16 a 4096 MB" } }
+    let suma: u64 = 0
+    let usadas = e.texturas_usadas()
+    for f in e.fotos {
+        let color = false
+        let usa_relieve = false
+        for k in 0..e.texturas.len() {
+            if !usadas[k] { continue }
+            let t = e.texturas[k]
+            if t.imagen == f.ruta { color = true }
+            if relieve && t.relieve == f.ruta { usa_relieve = true }
+        }
+        let (ancho, alto) = lado_mapa(f.ancho.to_u64(), f.alto.to_u64(), lado)
+        let peso = bytes_niveles(ancho, alto)
+        if color { suma += peso }
+        if usa_relieve { suma += peso }
+    }
+    if suma > limite * 1048576 {
+        fail Falla { por: "Las texturas abiertas con sus niveles piden ${(suma + 1048575) / 1048576} MB y hay $limite MB. Ajusta imagen.memoria_texturas para esta toma." }
+    }
+}
+
+/// El tamaño del nivel más fino que se guarda. Con `lado` 0 se conserva el original.
+fn lado_mapa(ancho: u64, alto: u64, lado: u64) -> (u64, u64) {
+    let a: u64 = ancho
+    let b: u64 = alto
+    while lado > 0 && (a > lado || b > lado) {
+        a = std.num.max<u64>(1, a / 2)
+        b = std.num.max<u64>(1, b / 2)
+    }
+    (a, b)
+}
+
+fn bytes_niveles(ancho: u64, alto: u64) -> u64 {
+    let a = ancho
+    let b = alto
+    let total = a * b * 4
+    while a > 1 || b > 1 {
+        a = std.num.max<u64>(1, a / 2)
+        b = std.num.max<u64>(1, b / 2)
+        total += a * b * 4
+    }
+    total
+}
+
+/// Lee solo los archivos comprimidos y sus cabeceras. La revisión tampoco necesita abrir los píxeles.
+fn Escena.leer_fotos(mut e: Escena, carpeta: str) needs { std.sys.Fs } fails { Falla } {
     let suma: u64 = 0
     for k in 0..e.fotos.len() {
         let ruta = e.fotos[k].ruta.clone()
@@ -97,9 +179,9 @@ pub fn Escena.cargar(mut e: Escena, carpeta: str, toma: str = "") needs { std.sy
             }
             let s = std.sys.Fs.stat("$carpeta$ruta")?
             if !(s.kind is .File) { fail Falla { por: "$ruta: no es un archivo" } }
+            if s.len > PESO_TEXTURA { fail Falla { por: "$ruta: pesa más de 64 MB" } }
             suma += s.len
-            if s.len > PESO { fail Falla { por: "$ruta: pesa más de 16 MB" } }
-            if suma > PESO_TODAS { fail Falla { por: "las imágenes juntas pesan más de 64 MB" } }
+            if suma > PESO_TODAS { fail Falla { por: "las imágenes juntas pesan más de 256 MB" } }
             bytes = std.sys.Fs.read("$carpeta$ruta")?
         } catch {
             std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
@@ -113,7 +195,6 @@ pub fn Escena.cargar(mut e: Escena, carpeta: str, toma: str = "") needs { std.sy
         // glTF 2.0 solo acepta estos dos tipos.
         if h.format != .Png && h.format != .Jpeg { fail Falla { por: "$ruta: guárdala como PNG o JPEG" } }
         if h.w > LADO || h.h > LADO { fail Falla { por: "$ruta: cada lado puede tener hasta $LADO puntos" } }
-        try { let _ = image.decode(bytes.view_of(), caps)? } catch { _ => fail Falla { por: "$ruta: no es una imagen PNG o JPEG, o está dañada" } }
         e.fotos[k] = Foto { ruta, bytes, tipo: h.format.mime(), ancho: h.w, alto: h.h }
     }
     for t in e.texturas {
@@ -315,21 +396,110 @@ fn Cosa.apoyo(a: Cosa, f: u64, puesto: [motor.V3; 3]) -> [(f64, f64); 3] {
     out
 }
 
-/// El trazador final todavía no lee estas imágenes: solo salen en la vista giratoria y en el .glb. No cuenta como falla.
-fn texturas_mal(e: Escena) -> Vec<Aviso> {
+/// La revisión no recibe el tamaño de salida. Usa los mismos 1080 renglones
+/// y trece instantes por toma que la subdivisión, con la pieza en su lugar.
+fn Escena.revisar_superficies(e: Escena, tomas: Vec<escena.Toma>) -> Vec<Aviso> {
     let out: Vec<Aviso> = []
-    for c in e.cosas {
-        let color = false
-        let relieve = false
-        for k in c.tintas {
-            let .Some(x) = e.tintas[k.to_u64()].textura else { continue }
-            let t = e.texturas[x.to_u64()]
-            if t.imagen.len() > 0 { color = true }
-            if t.relieve.len() > 0 { relieve = true }
+    // Los trece instantes se calculan una vez por toma, no por cada pieza.
+    let momentos: Vec<Vec<escena.Instante>> = []
+    for t in tomas {
+        if e.fotos.len() == 0 { break }
+        let fila: Vec<escena.Instante> = []
+        for j in 0..13u64 { fila.push(t.en(t.segundos * j.to_f64() / 12.0)) }
+        momentos.push(fila)
+    }
+    for i in 0..e.cosas.len() {
+        let c = e.cosas[i]
+        let usadas: Vec<u32> = []
+        let oculta = false
+        for id in c.tintas {
+            let t = e.tintas[id.to_u64()]
+            if t.acabado.transparencia > 0.0 && !t.acabado.dibujo && t.materia.is_some() { oculta = true }
+            if t.textura is .Some(k) { if !usadas.contains(k) { usadas.push(k) } }
         }
-        if !color && !relieve { continue }
-        let sale = if color { "queda solo su color de base, blanco si no pusiste otro" } else { "queda sin ese relieve" }
-        out.push(Aviso { regla: "texturas", que: "El render final todavía no dibuja la textura de «${c.nombre}»: $sale", arreglo: "usa `materiales` en esa pieza; la textura sí se ve en `--giro` y en el .glb" })
+        if oculta {
+            out.push(Aviso { regla: "vidrio", que: "En «${c.nombre}» el vidrio oculta el dibujo del material", arreglo: "pon \"dibujo\": true en su entrada de `acabados`" })
+        }
+        if usadas.len() == 0 || tomas.len() == 0 { continue }
+        let (lo, hi) = c.malla.bounds()
+        let cerca: f64 = 1.0e30
+        let nombre = ""
+        for k in 0..tomas.len() {
+            let t = tomas[k]
+            for j in 0..13u64 {
+                let instante = momentos[k][j]
+                let l = Marco.de(instante.piezas[i])
+                let ojo = l.vuelve(instante.camara.desde.sub(l.o)).sub(c.lugar)
+                let caja = falta_a(ojo, lo, hi)
+                // Dentro de la caja, la distancia es a la malla: si no, siempre faltan puntos.
+                let distancia = if caja > 0.0 { caja } else { lejos_malla(ojo, c.malla) }
+                let paso = 2.0 * instante.camara.pendiente() * std.f64.max(distancia, 0.001) / RENGLONES
+                if paso < cerca { cerca = paso; nombre = t.nombre.clone() }
+            }
+        }
+        for k in usadas {
+            let x = e.texturas[k.to_u64()]
+            let (ancho, alto) = e.paso_de(k)
+            let grande = hi.sub(lo).len() * 4.0 < std.f64.min(ancho, alto)
+            if std.f64.max(ancho, alto) < 2.0 * cerca || grande {
+                let por = if grande { "es tan grande que la pieza cubre menos de un cuarto de la imagen" } else { "es tan chica que ocupa menos de dos puntos incluso en «$nombre»" }
+                out.push(Aviso { regla: "texturas", que: "La textura de «${c.nombre}» $por", arreglo: "ajusta mide en milímetros" })
+            }
+            for f in e.fotos {
+                if f.ancho == 0u32 || (f.ruta != x.imagen && f.ruta != x.relieve) { continue }
+                if ancho > cerca * f.ancho.to_f64() {
+                    out.push(Aviso { regla: "texturas", que: "A «${f.ruta}» en «${c.nombre}» le faltan puntos para la toma «$nombre» a 1080 líneas", arreglo: "usa una imagen de más resolución o reduce mide" })
+                }
+            }
+        }
     }
     out
+}
+
+/// Distancia de un punto a la malla. Dentro de una caja envolvente, la caja da cero y esto no.
+fn lejos_malla(p: motor.V3, m: motor.Mesh) -> f64 {
+    let mejor: f64 = 1.0e30
+    for f in 0..m.faces() {
+        let a = m.at(m.from(f))
+        for k in m.from(f) + 1..m.to(f) - 1 {
+            let d = lejos_triangulo(p, a, m.at(k), m.at(k + 1))
+            if d < mejor { mejor = d }
+        }
+    }
+    mejor
+}
+
+fn lejos_triangulo(p: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> f64 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return ap.len() }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return bp.len() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = if d1 - d3 != 0.0 { d1 / (d1 - d3) } else { 0.0 }
+        return p.sub(a.add(ab.mul(v))).len()
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return cp.len() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = if d2 - d6 != 0.0 { d2 / (d2 - d6) } else { 0.0 }
+        return p.sub(a.add(ac.mul(w))).len()
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = if (d4 - d3) + (d5 - d6) != 0.0 { (d4 - d3) / ((d4 - d3) + (d5 - d6)) } else { 0.0 }
+        return p.sub(b.add(c.sub(b).mul(w))).len()
+    }
+    let den = va + vb + vc
+    if den == 0.0 { return ap.len() }
+    p.sub(a.add(ab.mul(vb / den)).add(ac.mul(vc / den))).len()
 }

@@ -22,7 +22,12 @@ static bool vk_reservar_arbol(VkArbol *arbol, VkAccelerationStructureTypeKHR tip
                  VK_LOCAL)) return false;
     VkAccelerationStructureCreateInfoKHR crear = {.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
         .buffer=arbol->caja.buffer, .size=tamanos.accelerationStructureSize, .type=tipo};
-    if (!VK_BIEN(K.f.CreateAccelerationStructureKHR(K.d, &crear, NULL, &arbol->arbol))) return false;
+    // Tras un fallo el asa queda indefinida.
+    arbol->arbol = VK_NULL_HANDLE;
+    if (!VK_BIEN(K.f.CreateAccelerationStructureKHR(K.d, &crear, NULL, &arbol->arbol))) {
+        arbol->arbol = VK_NULL_HANDLE;
+        return false;
+    }
     info->dstAccelerationStructure = arbol->arbol;
     if (*temporal < tamanos.buildScratchSize) *temporal = tamanos.buildScratchSize;
     return true;
@@ -107,6 +112,10 @@ static bool vk_armar(void) {
         K.cambio = false;
         K.armados++;
         K.armar_us += ahora() - t;
+    } else {
+        // No dejar árboles a medias antes de pasar al respaldo.
+        vk_soltar_arbol(&K.mundo);
+        vk_soltar_arbol(&K.malla);
     }
     return bien;
 }

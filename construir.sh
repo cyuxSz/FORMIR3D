@@ -1,12 +1,12 @@
 #!/bin/sh
 # Copia el código al árbol de Blood y lo revisa, prueba o compila. La primera vez prepara Blood.
-# Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|sonido|estudio|paquetes|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.24)
+# Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|sprites|estilos|puente|sonido|estudio|paquetes|ventana|fisica]   (BLOOD_DIR es opcional: usa otro Blood 0.0.28)
 set -e
 AQUI="$(cd "$(dirname "$0")" && pwd)"
-case "$1" in revisar | probar | compilar | orden | pantalla | puente | sonido | estudio | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|puente|sonido|estudio|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
+case "$1" in revisar | probar | compilar | orden | pantalla | sprites | estilos | puente | sonido | estudio | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|sprites|estilos|puente|sonido|estudio|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
 if [ "$1" = revisar ]; then
   # Estos paquetes se usan sin ventana. Conserva las cadenas al quitar los comentarios.
-  (cd "$AQUI" && find agua fisica sonido espacio biblioteca brillos corto filtro modulos orden escena esqueleto escultura jaula particulas terreno pantalla procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
+  (cd "$AQUI" && find agua fisica sonido espacio biblioteca brillos corto estilos filtro modulos orden escena esqueleto escultura jaula particulas terreno pantalla sprites procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
     /\/\// {
       pos = 1
       while (match(substr($0, pos), /"([^"\\]|\\.)*"|\/\//)) {
@@ -22,7 +22,7 @@ if [ "$1" = revisar ]; then
     END { if (fallo) exit 1 }
   ' {} +) >&2
 fi
-PAQUETES_BASE="motor esqueleto escultura jaula agua trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla puente sonido espacio estudio"
+PAQUETES_BASE="motor esqueleto escultura jaula agua trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla sprites estilos puente sonido espacio estudio"
 if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in $PAQUETES_BASE simulacion; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
 BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
@@ -31,9 +31,18 @@ BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
 for p in $PAQUETES_BASE; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+# El `main` de estos va en un paquete aparte: Blood no acepta que un paquete del que otros dependen reparta servicios.
+PROGRAMAS="motor esqueleto estilos orden pantalla sonido tarjeta"
+# Van junto a los demás y no dentro: Blood solo reconoce los paquetes que están directo en `apps`.
+for p in $PROGRAMAS; do mkdir -p "$BLOOD_DIR/apps/$p-programa"; cp "$AQUI/$p/programa"/*.blood "$BLOOD_DIR/apps/$p-programa/"; done
+rm -rf "$BLOOD_DIR/apps/estilos/ejemplos"
+cp -r "$AQUI/ejemplos/estilos" "$BLOOD_DIR/apps/estilos/ejemplos"
 cp -r "$AQUI/estudio/oye" "$BLOOD_DIR/apps/estudio/"
 cp -r "$AQUI/visor/gpu" "$AQUI/visor/recursos/letras" "$BLOOD_DIR/apps/visor/"
 cp -r "$AQUI/tarjeta/gpu" "$BLOOD_DIR/apps/tarjeta/"
+# Una prueba de pantalla dibuja este ejemplo con sus imágenes.
+mkdir -p "$BLOOD_DIR/apps/pantalla/ejemplos"
+cp -r "$AQUI/ejemplos/materiales.formir" "$AQUI/ejemplos/texturas" "$BLOOD_DIR/apps/pantalla/ejemplos/"
 mkdir -p "$BLOOD_DIR/apps/tarjeta/vulkan"
 cp "$AQUI"/tarjeta/vulkan/*.inc "$BLOOD_DIR/apps/tarjeta/vulkan/"
 # Windows trae un python3 falso que abre la tienda: se prueba antes de usarlo.
@@ -79,6 +88,7 @@ case "$1" in
       set -- check --all-errors
     fi
     for p in $seleccion; do
+      case " $PROGRAMAS " in *" $p "*) set -- "$@" "apps/$p-programa/" ;; esac
       case "$p" in
         tarjeta) if [ "$1" = test ]; then
           "$PY" -B "$AQUI/tarjeta/test_vulkan.py"
@@ -89,10 +99,12 @@ case "$1" in
       set -- "$@" "apps/$p/"
     done
     "$BLOOD" "$@" ;;
-  compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
-  orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
-  pantalla) letras; "$BLOOD" build --release pantalla.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
-  sonido) mkdir -p "$AQUI/salida"; "$BLOOD" build --release sonido.main -o "$(ruta "$AQUI")/salida/formir-sonido$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.programa.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.programa.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  pantalla) letras; "$BLOOD" build --release pantalla.programa.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  sprites) letras; "$BLOOD" build --release sprites.main -o "$(ruta "$AQUI")/salida/formir-sprites$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  estilos) letras; "$BLOOD" build --release estilos.programa.main -o "$(ruta "$AQUI")/salida/formir-estilos$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
+  sonido) mkdir -p "$AQUI/salida"; "$BLOOD" build --release sonido.programa.main -o "$(ruta "$AQUI")/salida/formir-sonido$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   estudio)
     letras; SALIDA="$(ruta "$AQUI")/salida/formir-estudio$(case "$BLOOD" in *.exe) echo .exe ;; esac)"; "$BLOOD" build --release estudio.main -o "$SALIDA"
     case "$BLOOD" in *.exe) python "$(ruta "$AQUI")/visor/sin_consola.py" "$SALIDA" "$(ruta "$AQUI")/visor/recursos/formir3d.ico" ;; esac ;;
@@ -105,10 +117,18 @@ case "$1" in
       "$PY" modulos/empacar.py pantalla/modulo.json "$SISTEMA" salida/paquetes "salida/formir-pantalla$EXE=formir-pantalla$EXE" \
         visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
+    if [ -f "salida/formir-sprites$EXE" ]; then
+      "$PY" modulos/empacar.py sprites/modulo.json "$SISTEMA" salida/paquetes "salida/formir-sprites$EXE=formir-sprites$EXE" \
+        visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
+    fi
     # Lo deja listo limpiador/traer.sh; sin él no hay paquete.
     if [ -f "salida/limpiador-$SISTEMA/LICENSE.txt" ]; then
       set --; for f in "salida/limpiador-$SISTEMA"/*; do set -- "$@" "$f=$(basename "$f")"; done
       "$PY" modulos/empacar.py limpiador/modulo.json "$SISTEMA" salida/paquetes "$@"
+    fi
+    if [ -f "salida/formir-estilos$EXE" ]; then
+      "$PY" modulos/empacar.py estilos/modulo.json "$SISTEMA" salida/paquetes "salida/formir-estilos$EXE=formir-estilos$EXE" \
+        visor/recursos/letras/Barlow-SemiBold.ttf=letras/Barlow-SemiBold.ttf visor/recursos/letras/Barlow-OFL.txt=letras/Barlow-OFL.txt AVISOS.md=AVISOS.md
     fi
     if [ -f "salida/formir-sonido$EXE" ]; then
       "$PY" modulos/empacar.py sonido/modulo.json "$SISTEMA" salida/paquetes "salida/formir-sonido$EXE=formir-sonido$EXE" AVISOS.md=AVISOS.md

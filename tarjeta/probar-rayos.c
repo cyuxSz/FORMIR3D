@@ -150,8 +150,13 @@ static void probar_piezas(void) {
     EXIGE(ft_luz_cambia_triangulos(1, &lejos, 1));
     comparar(otros, 3, tres);
     EXIGE(tres[0].tarjeta == 0 && tres[1].tarjeta == 1 && tres[2].tarjeta == UINT32_MAX);
-    // Un pedazo de pieza, otra pieza o fuera de la lista no se aceptan.
+    // Otra pieza o fuera de la lista no se aceptan.
     EXIGE(!ft_luz_cambia_locales(0, v + 1, 1) && !ft_luz_cambia_locales(2, v + 1, 1) && !ft_luz_cambia_locales(1, v, 2));
+    // Tampoco empezar a media pieza ni dejarla a medias, aunque las caras digan ser de la que sigue.
+    Local w[] = {v[0], v[0], v[1], v[1]};
+    EXIGE(ft_luz_locales(w, 4) && ft_luz_marcos(m, 2) && dxr_preparar());
+    EXIGE(!ft_luz_cambia_locales(1, w + 2, 2) && !ft_luz_cambia_locales(0, w, 1) && !ft_luz_cambia_locales(0, w, 3));
+    EXIGE(ft_luz_cambia_locales(0, w, 2) && ft_luz_cambia_locales(2, w + 2, 2) && ft_luz_cambia_locales(0, w, 4));
     ft_luz_cerrar();
 }
 

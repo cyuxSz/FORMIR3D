@@ -71,10 +71,10 @@ priv fn iguales(a: motor.Mesh, b: motor.Mesh) -> bool {
 }
 
 /// Todo lo que está mal en una pieza: con sus medidas de fábrica y con cada una en su mínimo y en su máximo. Un material ya se
-/// comprobó al abrirlo.
+/// comprobó al abrirlo. Una serie se prueba al ponerla.
 pub fn Entrada.probar(e: Entrada, letra: motor.Letter) -> Vec<str> {
     let mal: Vec<str> = []
-    if e.tipo == .Material { return mal }
+    if e.tipo == .Material || e.ordenes.len() > 0 { return mal }
     let esperas: Vec<proyecto.espera.Espera> = []
     for x in e.ficha.espera {
         if proyecto.espera.leer(x) is .Some(q) { esperas.push(q) } else { mal.push("espera «$x» no se entiende") }
@@ -131,7 +131,7 @@ pub fn Entrada.vista(e: Entrada, letra: motor.Letter) -> Vec<u8> needs { std.tas
             let _ = p.tornear(bola, .Unir, arco, motor.v3(0.0, 0.0, 0.0))?
             m = p.malla()?
         } catch { f => fail Falla { por: f.texto() } }
-    } else { let (todo, _) = construir(e.datos, letra)?; m = todo }
+    } else if e.ordenes.len() > 0 { fail Falla { por: "una serie no tiene imagen hasta ponerla" } } else { let (todo, _) = construir(e.datos, letra)?; m = todo }
     let s = trazo.dibujo.Solid.of(m)
     let o = trazo.dibujo.Picture {}
     o.draw(s, trazo.dibujo.Orbit {}.fit(s, LADO.to_f32(), LADO.to_f32()), LADO, LADO, look, 1.0)
@@ -142,22 +142,164 @@ pub fn Entrada.vista(e: Entrada, letra: motor.Letter) -> Vec<u8> needs { std.tas
 /// Dónde queda la imagen de una entrada.
 pub fn Entrada.ruta_vista(e: Entrada, carpeta: str) -> str { "$carpeta/${e.tipo.carpeta()}/${e.clave}/vista.png" }
 
+const PESO: u64 = 16777216
+const PESO_TODAS: u64 = 67108864
+
+priv fn hoja_imagen(base: str) -> str {
+    let corte = try { std.text.rfind(base, "/")? } catch { _ => 0u64 }
+    if corte == 0 && !std.text.contains(base, "/") { base.clone() } else { base[corte + 1..base.len].clone() }
+}
+
+priv fn ruta_puesta(e: Entrada, archivo: str) -> str { "texturas/${e.clave}-${hoja_imagen(archivo)}" }
+
+priv fn json_letras(s: str) -> std.json.Value { proyecto.nodo.leer(std.json.encode<str>(s)) }
+
+/// Cambia `imagen` y `relieve` solo si coinciden enteros.
+priv fn mudar_rutas(datos: std.json.Value, de: str, a: str) -> std.json.Value {
+    let v = datos.clone()
+    let .Some(tex) = proyecto.nodo.en(datos, ["texturas"]) else { return v }
+    for (quien, t) in proyecto.nodo.miembros(tex) {
+        for campo in ["imagen", "relieve"] {
+            if proyecto.nodo.letras(proyecto.nodo.en(t, [campo.clone()]) ?? proyecto.nodo.leer("\"\"")) == de {
+                v = proyecto.nodo.con(v, ["texturas", quien.clone(), campo.clone()], .Some(json_letras(a)))
+            }
+        }
+    }
+    v
+}
+
+priv fn imagen_buena(bytes: Vec<u8>, corto: str) fails { Falla } {
+    let caps = image.Caps { max_pixels: 4096u64 * 4096u64 }
+    let h = try { image.inspect(bytes.view_of(), caps)? } catch {
+        image.Error.PixelLimit { .. } => fail Falla { por: "$corto: cada lado puede tener hasta 4096 puntos" },
+        _ => fail Falla { por: "$corto: no es una imagen PNG o JPEG, o está dañada" },
+    }
+    if h.format != .Png && h.format != .Jpeg { fail Falla { por: "$corto: guárdala como PNG o JPEG" } }
+}
+
+priv fn carpetas_firmes(raiz: str, ruta: str) needs { std.sys.Fs } fails { Falla } {
+    try {
+        for i in 0..ruta.len {
+            if ruta.byte(i) != 47u8 { continue }
+            if !(std.sys.Fs.stat(en_lado(raiz, ruta[0..i].clone()))?.kind is .Dir) { fail Falla { por: "«$ruta»: una carpeta es un enlace" } }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${que_paso(kind)}" },
+        f => fail f,
+    }
+}
+
+/// Reescribe las rutas de la entrada a `texturas/clave-hoja`.
+pub fn Entrada.con_imagenes(e: Entrada) -> Entrada fails { Falla } {
+    let out = e.clone()
+    if e.ficha.imagenes.len() == 0 { return out }
+    if e.tipo == .Pieza {
+        let .Some(texto) = out.datos.modulo("pantalla") else { return out }
+        let datos = proyecto.nodo.leer(texto)
+        for im in e.ficha.imagenes { datos = mudar_rutas(datos, im.archivo, ruta_puesta(e, im.archivo)) }
+        try { out.datos.poner("pantalla", proyecto.nodo.texto(datos))? } catch { f => fail Falla { por: f.texto() } }
+        return out
+    }
+    let .Some(m) = out.material.clone() else { return out }
+    if m.texturas is .Some(x) {
+        let env = proyecto.nodo.con(proyecto.nodo.leer("{}"), ["texturas", "m"], .Some(x.clone()))
+        for im in e.ficha.imagenes { env = mudar_rutas(env, im.archivo, ruta_puesta(e, im.archivo)) }
+        m.texturas = proyecto.nodo.en(env, ["texturas", "m"])
+        out.material = .Some(m)
+    }
+    out
+}
+
+/// Copia las imágenes de la entrada a la carpeta del proyecto. Devuelve las que acaba de crear.
+pub fn traer_imagenes(e: Entrada, hacia: str) -> Vec<str> needs { std.sys.Fs } fails { Falla } {
+    let creadas: Vec<str> = []
+    if e.ficha.imagenes.len() == 0 || hacia.len == 0 { return creadas }
+    let dest = en_lado(hacia, "texturas")
+    try { std.sys.Fs.make_dir_all(dest)? } catch { x => fail Falla { por: "texturas: ${proyecto.reason(x.kind)}" } }
+    carpeta_firme(dest, "texturas")?
+    let suma: u64 = 0
+    for im in e.ficha.imagenes {
+        let raiz = "${e.carpeta}/${e.tipo.carpeta()}/${e.clave}"
+        carpetas_firmes(raiz, im.archivo)?
+        let de = dentro(raiz, im.archivo)?
+        let a = ruta_puesta(e, im.archivo)
+        try {
+            let s = std.sys.Fs.stat(de)?
+            if !(s.kind is .File) { fail Falla { por: "${im.archivo}: no es un archivo, no un enlace" } }
+            if s.len > PESO { fail Falla { por: "${im.archivo}: pesa más de 16 MB" } }
+            suma += s.len
+            if suma > PESO_TODAS { fail Falla { por: "las imágenes juntas pesan más de 64 MB" } }
+            let bytes = std.sys.Fs.read(de)?
+            imagen_buena(bytes, im.archivo)?
+            let hasta = en_lado(hacia, a)
+            if std.sys.Fs.exists(hasta)? {
+                if !(std.sys.Fs.stat(hasta)?.kind is .File) { fail Falla { por: "$a: no es un archivo, no un enlace" } }
+                if std.sys.Fs.read(hasta)?.view_of() != bytes.view_of() { fail Falla { por: "$a ya existe y no es la misma imagen" } }
+            } else {
+                std.sys.Fs.write_atomic(hasta, bytes.view_of())?
+                creadas.push(hasta)
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => fail Falla { por: "${im.archivo}: ${proyecto.reason(kind)}" },
+            f => fail f,
+        }
+    }
+    creadas
+}
+
+pub fn quitar_imagenes(rutas: Vec<str>) needs { std.sys.Fs } {
+    for r in rutas { let _ = try std.sys.Fs.remove(r) }
+}
+
 /// Pone una pieza en `p` y devuelve cómo se llamó cada una. `p` no cambia si algo falla.
 pub fn Entrada.poner(e: Entrada, mut p: proyecto.Proyecto, at: motor.V3, pares: Vec<(str, f64)>, letra: motor.Letter) -> Vec<str> fails { Falla } {
     if e.tipo != .Pieza { fail Falla { por: "«${e.clave}» es un material; di a qué ponérselo con --pieza Placa o --paso Placa/agujero" } }
-    let q = e.con(pares)?
+    if e.ordenes.len() > 0 { fail Falla { por: "«${e.clave}» es una serie; se pone desde hacer" } }
+    let lista = e.con_imagenes()?
+    let q = lista.con(pares)?
     cerrada(q, letra)?
     try { p.sumar(q, at)? } catch { f => fail Falla { por: f.texto() } }
 }
 
+/// Las órdenes de una serie con sus huecos llenos.
+pub fn Entrada.rellenar(e: Entrada, pares: Vec<(str, f64)>) -> Vec<str> fails { Falla } {
+    if e.ordenes.len() == 0 { fail Falla { por: "«${e.clave}» no es una serie" } }
+    let vals: Vec<(str, f64)> = []
+    for (n, m) in e.ficha.medidas.entries() { vals.push((n.clone(), m.de)) }
+    for (n, v) in pares {
+        let .Some(m) = e.ficha.medidas.lookup(n) else {
+            let hay = std.text.join(e.ficha.medidas.keys(), ", ")
+            fail Falla { por: if hay.len == 0 { "«${e.clave}» no tiene medidas que cambiar" } else { "«${e.clave}» no tiene la medida «$n»; tiene $hay" } }
+        }
+        if !(v >= m.min && v <= m.max) { fail Falla { por: "$n va de ${proyecto.cifra(m.min)} a ${proyecto.cifra(m.max)} ${m.unidad}" } }
+        for i in 0..vals.len() { if vals[i].0 == n { vals[i] = (n.clone(), v) } }
+    }
+    let out: Vec<str> = []
+    for o in e.ordenes {
+        let s = o.clone()
+        for (n, v) in vals { s = std.text.replace(s, "{$n}", proyecto.cifra(v)) }
+        if std.text.contains(s, "{") { fail Falla { por: "queda un hueco sin medida en «$s»" } }
+        out.push(s)
+    }
+    out
+}
+
 /// Le pone un material a una pieza, `Placa`, o a un paso, `Placa/agujero`.
 pub fn Entrada.pintar(e: Entrada, mut p: proyecto.Proyecto, quien: str) fails { Falla } {
-    let .Some(m) = e.material else { fail Falla { por: "«${e.clave}» es una pieza, no un material" } }
+    let lista = e.con_imagenes()?
+    let .Some(m) = lista.material else { fail Falla { por: "«${e.clave}» es una pieza, no un material" } }
     try { p.pintar(quien, m.color, std.json.encode<Acabado>(m.acabado))? } catch { f => fail Falla { por: f.texto() } }
+    try {
+        let v = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+        v = proyecto.nodo.con(v, ["materiales", quien.clone()], m.materiales.clone())
+        v = proyecto.nodo.con(v, ["brillos", quien.clone()], m.brillos.clone())
+        v = proyecto.nodo.con(v, ["texturas", quien.clone()], m.texturas.clone())
+        p.poner("pantalla", proyecto.nodo.texto(v))?
+    } catch { f => fail Falla { por: f.texto() } }
 }
 
 /// `Caja con tapa` se guarda en `caja-con-tapa`.
-priv fn clave_de(nombre: str) -> str {
+pub fn clave_de(nombre: str) -> str {
     let out = ""
     let s = llano(nombre)
     for i in 0..s.len {
@@ -167,16 +309,179 @@ priv fn clave_de(nombre: str) -> str {
     if std.text.ends_with(out, "-") { out[0..out.len - 1].clone() } else { out }
 }
 
-/// Guarda como entrada nueva todo el proyecto o una sola pieza, con lo que mide hoy como comprobación. Devuelve su clave.
+priv fn hoja_de(ruta: str) -> str {
+    let k = try { std.text.rfind(ruta, "/")? } catch { _ => return ruta.clone() }
+    ruta[k + 1..ruta.len].clone()
+}
+
+priv fn valor_paso(p: proyecto.Proyecto, que: str) -> f64 fails { Falla } {
+    let punto = try { std.text.rfind(que, ".")? } catch { _ => fail Falla { por: "«$que» no es paso.medida" } }
+    let paso = que[0..punto].clone()
+    let medida = que[punto + 1..que.len].clone()
+    let pieza = ""
+    try { let k = std.text.find(paso, "/")?; pieza = paso[0..k].clone(); paso = paso[k + 1..paso.len].clone() } catch { _ => {} }
+    for a in p.piezas {
+        if pieza.len > 0 && a.nombre != pieza { continue }
+        for s in a.pasos {
+            if s.nombre != paso && "${s.id}" != paso { continue }
+            for m in s.medidas { if m.nombre == medida { return m.valor } }
+        }
+    }
+    fail Falla { por: "no hay «$que»" }
+}
+
+priv fn cuerpos_de(p: proyecto.Proyecto, letra: motor.Letter) -> Vec<f64> fails { Falla } {
+    let out: Vec<f64> = []
+    let (_, medidos) = construir(p, letra)?
+    for x in medidos { out.push(x.valores[proyecto.espera.CUERPOS]) }
+    out
+}
+
+priv fn cabe_medida(base: proyecto.Proyecto, que: str, v: f64, letra: motor.Letter, cuerpos: Vec<f64>) -> bool {
+    let q = base.clone()
+    try {
+        q.ajustar("$que=${proyecto.cifra(v)}")?
+        let ahora = cuerpos_de(q, letra)?
+        if ahora.len() != cuerpos.len() { return false }
+        for i in 0..ahora.len() { if ahora[i] != cuerpos[i] { return false } }
+        true
+    } catch { _ => false }
+}
+
+priv fn borde(base: proyecto.Proyecto, que: str, de: f64, abajo: bool, letra: motor.Letter, cuerpos: Vec<f64>) -> f64 {
+    let bueno = de
+    let v = de
+    for _ in 0..24u64 {
+        let n = if abajo { v * 0.5 } else { v * 2.0 }
+        if abajo && n < 0.01 { break }
+        if !abajo && n > 1000000.0 { break }
+        if !cabe_medida(base, que, n, letra, cuerpos.clone()) { break }
+        bueno = n
+        v = n
+    }
+    let malo = if abajo { if bueno == de { de * 0.5 } else { bueno * 0.5 } } else { if bueno == de { de * 2.0 } else { bueno * 2.0 } }
+    let a = bueno
+    let b = malo
+    for _ in 0..16u64 {
+        let m = (a + b) * 0.5
+        if cabe_medida(base, que, m, letra, cuerpos.clone()) { a = m } else { b = m }
+    }
+    a
+}
+
+priv fn medidas_de(q: proyecto.Proyecto, pedidas: str, letra: motor.Letter) -> std.Map<str, Medida> fails { Falla } {
+    let out: std.Map<str, Medida> = std.Map.new()
+    if pedidas.len == 0 { return out }
+    for que in std.text.split(pedidas, ",") {
+        let n = std.text.trim(que)
+        if n.len == 0 { continue }
+        let de = valor_paso(q, n)?
+        let cuerpos = cuerpos_de(q, letra)?
+        let min = borde(q, n, de, true, letra, cuerpos.clone())
+        let max = borde(q, n, de, false, letra, cuerpos)
+        if !(min < max) { fail Falla { por: "«$n» no cambia la pieza" } }
+        let cambia: std.Map<str, Vec<f64>> = std.Map.new()
+        let k: Vec<f64> = [1.0, 0.0]
+        cambia.insert(n.clone(), k)
+        let punto = try { std.text.rfind(n, ".")? } catch { _ => 0u64 }
+        let clave = if punto == 0 { n.clone() } else { n[punto + 1..n.len].clone() }
+        let nombre = if out.lookup(clave).is_none() { clave.clone() } else { n.clone() }
+        out.insert(nombre, Medida { de, min, max, cambia })
+    }
+    out
+}
+
+priv fn copiar_imagenes(mut q: proyecto.Proyecto, desde: str, raiz: str, licencia: str, autor: str) -> Vec<Imagen> needs { std.sys.Fs } fails { Falla } {
+    let imagenes: Vec<Imagen> = []
+    let .Some(texto) = q.modulo("pantalla") else { return imagenes }
+    let datos0 = proyecto.nodo.leer(texto)
+    let datos = datos0
+    let .Some(tex) = proyecto.nodo.en(datos, ["texturas"]) else { return imagenes }
+    try { std.sys.Fs.make_dir_all("$raiz/imagenes")? } catch { x => fail Falla { por: "$raiz/imagenes: ${proyecto.reason(x.kind)}" } }
+    let visto: Vec<str> = []
+    let suma: u64 = 0
+    for (_, v) in proyecto.nodo.miembros(tex) {
+        for campo in ["imagen", "relieve"] {
+            let ruta = proyecto.nodo.letras(proyecto.nodo.en(v, [campo.clone()]) ?? proyecto.nodo.leer("\"\""))
+            if ruta.len == 0 { continue }
+            let ya = false
+            for x in visto { if x == ruta { ya = true } }
+            if ya { continue }
+            visto.push(ruta.clone())
+            if std.text.contains(ruta, "..") || std.text.contains(ruta, "\\") || std.text.contains(ruta, ":") || std.text.starts_with(ruta, "/") { fail Falla { por: "«$ruta» sale de la carpeta del proyecto" } }
+            let de = en_lado(if desde.len == 0 { "." } else { desde.clone() }, ruta)
+            try {
+                for i in 0..ruta.len {
+                    if ruta.byte(i) != 47u8 { continue }
+                    if !(std.sys.Fs.stat(en_lado(if desde.len == 0 { "." } else { desde.clone() }, ruta[0..i].clone()))?.kind is .Dir) { fail Falla { por: "«$ruta»: una carpeta es un enlace" } }
+                }
+                let s = std.sys.Fs.stat(de)?
+                if !(s.kind is .File) { fail Falla { por: "«$ruta» no es un archivo, no un enlace" } }
+                if s.len > PESO { fail Falla { por: "«$ruta»: pesa más de 16 MB" } }
+                suma += s.len
+                if suma > PESO_TODAS { fail Falla { por: "las imágenes juntas pesan más de 64 MB" } }
+                let bytes = std.sys.Fs.read(de)?
+                imagen_buena(bytes, ruta)?
+                let hoja = hoja_de(ruta)
+                let dest = "imagenes/$hoja"
+                for x in imagenes { if x.archivo == dest { fail Falla { por: "dos imágenes se llaman «$hoja»; cambia el nombre de una" } } }
+                carpeta_firme("$raiz/imagenes", "imagenes")?
+                std.sys.Fs.write_atomic("$raiz/$dest", bytes.view_of())?
+                datos = mudar_rutas(datos, ruta, dest)
+                imagenes.push(Imagen { archivo: dest, licencia: licencia.clone(), autor: autor.clone() })
+            } catch {
+                std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+                f => fail f,
+            }
+        }
+    }
+    try { q.poner("pantalla", proyecto.nodo.texto(datos))? } catch { f => fail Falla { por: f.texto() } }
+    imagenes
+}
+
+priv fn nacer(carpeta: str, tipo: str, clave: str) -> str needs { std.sys.Fs } fails { Falla } {
+    let raiz = "$carpeta/$tipo/$clave"
+    try {
+        if std.sys.Fs.exists(carpeta)? { if !(std.sys.Fs.stat(carpeta)?.kind is .Dir) { fail Falla { por: "«$carpeta» no es una carpeta, no un enlace" } } }
+        std.sys.Fs.make_dir_all("$carpeta/$tipo")?
+        if std.sys.Fs.exists("$carpeta/$tipo")? { if !(std.sys.Fs.stat("$carpeta/$tipo")?.kind is .Dir) { fail Falla { por: "$tipo debe ser una carpeta, no un enlace" } } }
+        std.sys.Fs.create_dir(raiz)?
+    } catch {
+        Falla { por } => fail Falla { por },
+        x => fail Falla { por: if x.kind is .Exists { "ya hay una entrada «$clave»" } else { "$raiz: ${proyecto.reason(x.kind)}" } },
+    }
+    raiz
+}
+
+/// Quita una entrada que se acaba de crear. No sigue enlaces.
+pub fn quitar_nueva(carpeta: str, tipo: str, clave: str) needs { std.sys.Fs } fails { Falla } {
+    if !clave_buena(clave) { fail Falla { por: "«$clave» no sirve de nombre" } }
+    let raiz = "$carpeta/$tipo/$clave"
+    try {
+        if !(std.sys.Fs.stat(raiz)?.kind is .Dir) { fail Falla { por: "$clave debe ser una carpeta, no un enlace" } }
+        std.sys.Fs.remove_tree(raiz)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$raiz: ${proyecto.reason(kind)}" },
+        f => fail f,
+    }
+}
+
+/// Guarda como entrada nueva todo el proyecto o una sola pieza, con lo que mide hoy como comprobación. Devuelve su clave y los avisos.
 /// La ficha se escribe al final: si algo se corta antes, no queda una entrada a medias.
-pub fn guardar(carpeta: str, p: proyecto.Proyecto, sola: str, nombre: str, para: str, licencia: str, letra: motor.Letter) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+pub fn guardar(carpeta: str, p: proyecto.Proyecto, sola: str, nombre: str, para: str, licencia: str, letra: motor.Letter, pedidas: str = "", desde: str = "") -> (str, str) needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
     let clave = clave_de(nombre)
     if !clave_buena(clave) { fail Falla { por: "«$nombre» no sirve de nombre; usa letras y números, hasta 64" } }
     let q = p.clone()
+    let avisos = ""
     if sola.len > 0 {
         let hits: u64 = 0
         for a in p.piezas { if a.nombre == sola { hits += 1 } }
         if hits != 1 { fail Falla { por: if hits == 0 { "no hay una pieza «$sola»" } else { "hay $hits piezas «$sola»" } } }
+        let visto = p.clone()
+        let queda: Vec<proyecto.Pieza> = []
+        for a in visto.piezas { if a.nombre == sola { queda.push(a.clone()) } }
+        visto.piezas = queda
+        avisos = recortar(mut visto)
         for k in 0..p.piezas.len() {
             let i = p.piezas.len() - 1 - k
             if p.piezas[i].nombre != sola { q = try { q.quitar(i, .None)? } catch { f => fail Falla { por: f.texto() } } }
@@ -184,32 +489,130 @@ pub fn guardar(carpeta: str, p: proyecto.Proyecto, sola: str, nombre: str, para:
         q.piezas[0].x = 0.0
         q.piezas[0].y = 0.0
         q.piezas[0].z = 0.0
-    }
-    solo_pintura(q)?
+        let _ = recortar(mut q)
+    } else { avisos = recortar(mut q) }
     let (_, medidos) = construir(q, letra)?
     let espera: Vec<str> = ["piezas=${q.piezas.len()}"]
     for i in 0..q.piezas.len() {
         let v = medidos[i].valores
         for (que, k) in [("ancho", 0u64), ("fondo", 1u64), ("alto", 2u64), ("cuerpos", proyecto.espera.CUERPOS)] { espera.push("${medidos[i].nombre}.$que=${v[k]}") }
     }
-    let ficha = Ficha { ficha: VERSION, tipo: "pieza", nombre: nombre.clone(), sirve_para: para.clone(), licencia: licencia.clone(), medidas: std.Map.new<str, Medida>(), espera }
+    let medidas = medidas_de(q, pedidas, letra)?
+    let ficha0 = Ficha { ficha: VERSION, tipo: "pieza", nombre: nombre.clone(), sirve_para: para.clone(), licencia: licencia.clone(), medidas, espera }
+    let ficha = ficha0
     revisar_ficha(ficha, .Pieza)?
-    let e = Entrada { clave: clave.clone(), tipo: .Pieza, ficha, datos: q }
-    let mal = e.probar(letra)
-    if mal.len() > 0 { fail Falla { por: std.text.join(mal, "\n") } }
-    let png = e.vista(letra)?
-    let raiz = "$carpeta/piezas/$clave"
+    let raiz = nacer(carpeta, "piezas", clave)?
     try {
-        std.sys.Fs.make_dir_all("$carpeta/piezas")?
-        // Crear la carpeta falla si ya existe: así nunca se pisa otra entrada.
-        std.sys.Fs.create_dir(raiz)?
-    } catch { x => fail Falla { por: if x.kind is .Exists { "ya hay una entrada «$clave»" } else { "$raiz: ${proyecto.reason(x.kind)}" } } }
-    try {
+        let autor = ""
+        let fuente = ""
+        let lic = licencia.clone()
+        let mira = if sola.len > 0 { sola.clone() } else if p.piezas.len() > 0 { p.piezas[0].nombre.clone() } else { "" }
+        if sola.len == 0 {
+            for a in p.piezas {
+                try {
+                    let o = proyecto.origen.de(p, a.id)?
+                    if o.autor.len + o.licencia.len + o.fuente.len > 0 { mira = a.nombre.clone(); break }
+                } catch { _ => {} }
+            }
+        }
+        for a in p.piezas {
+            if a.nombre != mira { continue }
+            try {
+                let o = proyecto.origen.de(p, a.id)?
+                autor = o.autor.clone()
+                fuente = o.fuente.clone()
+                if o.licencia.len > 0 { lic = o.licencia.clone() }
+            } catch { _ => {} }
+        }
+        ficha.autor = autor.clone()
+        ficha.origen = fuente
+        ficha.imagenes = copiar_imagenes(mut q, desde, raiz, lic, autor)?
+        ficha.licencia = lic
+        let e = Entrada { clave: clave.clone(), tipo: .Pieza, ficha, datos: q }
+        let mal = e.probar(letra)
+        if mal.len() > 0 { fail Falla { por: std.text.join(mal, "\n") } }
+        let png = e.vista(letra)?
         std.sys.Fs.write_atomic("$raiz/datos.formir", std.bytes.of_str(e.datos.a_texto()).view_of())?
         std.sys.Fs.write_atomic("$raiz/vista.png", png.view_of())?
         std.sys.Fs.write_atomic("$raiz/ficha.json", std.bytes.of_str(std.json.encode_pretty<Ficha>(e.ficha)).view_of())?
+    } catch {
+        Falla { por } => { let _ = try std.sys.Fs.remove_tree(raiz); fail Falla { por } },
+        x => {
+            let _ = try std.sys.Fs.remove_tree(raiz)
+            fail Falla { por: "$raiz: ${proyecto.reason(x.kind)}" }
+        },
+    }
+    (clave, avisos)
+}
+
+/// Guarda el material de una pieza como entrada nueva.
+pub fn guardar_material(carpeta: str, p: proyecto.Proyecto, quien: str, nombre: str, para: str, licencia: str, desde: str = "") -> (str, str) needs { std.sys.Fs } fails { Falla } {
+    let clave = clave_de(nombre)
+    if !clave_buena(clave) { fail Falla { por: "«$nombre» no sirve de nombre; usa letras y números, hasta 64" } }
+    if !p.nombrada(quien) { fail Falla { por: "no hay una pieza ni un paso «$quien»" } }
+    let (tono, v) = p.aspecto(quien)
+    let datos = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+    let color = tono
+    if color.len == 0 {
+        let img = proyecto.nodo.letras(proyecto.nodo.en(datos, ["texturas", quien.clone(), "imagen"]) ?? proyecto.nodo.leer("\"\""))
+        if img.len == 0 { fail Falla { por: "«$quien» no tiene un color propio" } }
+        color = "#ffffff"
+    }
+    let acabado = Acabado { metal: v[0], aspereza: v[1], transparencia: v[2], reflejo: proyecto.nodo.numero(datos, ["acabados", quien.clone(), "reflejo"]) ?? 1.0, capa: proyecto.nodo.numero(datos, ["acabados", quien.clone(), "capa"]) ?? 0.0, suciedad: proyecto.nodo.numero(datos, ["acabados", quien.clone(), "suciedad"]) ?? 0.0, luz: v[3] }
+    let m0 = Material { color, acabado, materiales: proyecto.nodo.en(datos, ["materiales", quien.clone()]), brillos: proyecto.nodo.en(datos, ["brillos", quien.clone()]), texturas: proyecto.nodo.en(datos, ["texturas", quien.clone()]) }
+    let m = m0
+    revisar_material(m)?
+    let avisos = ""
+    if m.materiales.is_some() { avisos = "el material calculado sigue el dibujo nuevo\n" }
+    let ficha0 = Ficha { ficha: VERSION, tipo: "material", nombre: nombre.clone(), sirve_para: para.clone(), licencia: licencia.clone(), medidas: std.Map.new<str, Medida>() }
+    let ficha = ficha0
+    let pieza = quien.clone()
+    try { let k = std.text.find(quien, "/")?; pieza = quien[0..k].clone() } catch { _ => {} }
+    let lic = licencia.clone()
+    for a in p.piezas {
+        if a.nombre != pieza { continue }
+        try {
+            let o = proyecto.origen.de(p, a.id)?
+            ficha.autor = o.autor.clone()
+            ficha.origen = o.fuente.clone()
+            if o.licencia.len > 0 { lic = o.licencia.clone() }
+        } catch { _ => {} }
+    }
+    ficha.licencia = lic.clone()
+    revisar_ficha(ficha, .Material)?
+    let raiz = nacer(carpeta, "materiales", clave)?
+    try {
+        if m.texturas is .Some(x) {
+            let q = proyecto.Proyecto.nuevo()
+            let env = proyecto.nodo.con(proyecto.nodo.leer("{}"), ["texturas", "m"], .Some(x.clone()))
+            try { q.poner("pantalla", proyecto.nodo.texto(env))? } catch { f => fail Falla { por: f.texto() } }
+            ficha.imagenes = copiar_imagenes(mut q, desde, raiz, lic, ficha.autor.clone())?
+            m.texturas = proyecto.nodo.en(proyecto.nodo.leer(q.modulo("pantalla") ?? "{}"), ["texturas", "m"])
+        }
+        std.sys.Fs.write_atomic("$raiz/datos.json", std.bytes.of_str(std.json.encode<Material>(m)).view_of())?
+        std.sys.Fs.write_atomic("$raiz/ficha.json", std.bytes.of_str(std.json.encode_pretty<Ficha>(ficha)).view_of())?
+    } catch {
+        Falla { por } => { let _ = try std.sys.Fs.remove_tree(raiz); fail Falla { por } },
+        x => {
+            let _ = try std.sys.Fs.remove_tree(raiz)
+            fail Falla { por: "$raiz: ${proyecto.reason(x.kind)}" }
+        },
+    }
+    (clave, avisos)
+}
+
+/// Guarda una serie de órdenes. Las medidas ya vienen con mínimo y máximo.
+pub fn guardar_serie(carpeta: str, ordenes: str, nombre: str, para: str, licencia: str, medidas: std.Map<str, Medida>) -> str needs { std.sys.Fs } fails { Falla } {
+    let clave = clave_de(nombre)
+    if !clave_buena(clave) { fail Falla { por: "«$nombre» no sirve de nombre; usa letras y números, hasta 64" } }
+    let _ = leer_ordenes(ordenes, clave, nombre)?
+    let ficha = Ficha { ficha: VERSION, tipo: "pieza", nombre: nombre.clone(), sirve_para: para.clone(), licencia: licencia.clone(), medidas: medidas.clone() }
+    revisar_ficha(ficha, .Pieza)?
+    let raiz = nacer(carpeta, "piezas", clave)?
+    try {
+        std.sys.Fs.write_atomic("$raiz/ordenes.txt", std.bytes.of_str(ordenes).view_of())?
+        std.sys.Fs.write_atomic("$raiz/ficha.json", std.bytes.of_str(std.json.encode_pretty<Ficha>(ficha)).view_of())?
     } catch { x => {
-        // La carpeta es nueva y solo tiene lo de aquí.
         let _ = try std.sys.Fs.remove_tree(raiz)
         fail Falla { por: "$raiz: ${proyecto.reason(x.kind)}" }
     } }

@@ -1,0 +1,262 @@
+/// Cables que chocan consigo mismos y entre sí. Aquí los puntos se ponen a mano: así un cable puede empezar enrollado o con un nudo.
+namespace simulacion
+
+priv fn dilo(t: str) needs { std.os.Libc } { let _ = try std.os.print("$t\n") }
+
+/// Un cable de ese grueso por esos lugares, en mm, partido en tramos parejos.
+priv fn por_aqui(curva: Vec<motor.V3>, grueso: f64, lado: f64, agarra: bool = false) -> fisica.Rejilla {
+    let puntos: Vec<motor.V3> = [curva[0]]
+    let falta = lado
+    for i in 0..curva.len() - 1 {
+        let (a, b) = (curva[i], curva[i + 1])
+        let l = b.sub(a).len()
+        let va: f64 = 0.0
+        while l - va >= falta { va += falta; puntos.push(a.add(b.sub(a).mul(va / l))); falta = lado }
+        falta -= l - va
+    }
+    let n = puntos.len()
+    let r = fisica.Rejilla { ancho: n, alto: 1, grueso, lado, kg: lado * (n - 1).to_f64() * 0.0001 }
+    for i in 0..n {
+        r.puntos.push(puntos[i])
+        r.sujetos.push(if agarra && i == 0 { 1u8 } else { 0u8 })
+        if i + 1 < n { r.orillas.push(i.to_u32()); r.orillas.push((i + 1).to_u32()) }
+        if i + 2 < n { r.dobleces.push(i.to_u32()); r.dobleces.push((i + 2).to_u32()) }
+    }
+    r
+}
+
+/// Lo menos que se acercan dos tramos que no son vecinos, contra el grueso. Uno cruzado da casi cero.
+priv fn junto_mas(a: Vec<motor.V3>, b: Vec<motor.V3>, mismo: bool, grueso: f64, lado: f64) -> f64 {
+    let salta = std.f64.ceil(1.5707963267948966 * 1.2 * grueso / lado).to_u64()
+    let menor: f64 = 1.0e300
+    for i in 0..a.len() - 1 {
+        for j in (if mismo { i + salta + 1 } else { 0u64 })..b.len() - 1 {
+            if a[i].sub(b[j]).len() > lado * 2.5 + grueso { continue }
+            let (x, y, z) = (a[i + 1].sub(a[i]), b[j + 1].sub(b[j]), a[i].sub(b[j]))
+            let (xx, yy, xy, xz, yz) = (x.dot(x), y.dot(y), x.dot(y), x.dot(z), y.dot(z))
+            let den = xx * yy - xy * xy
+            let s = if den > xx * yy * 0.000001 { std.f64.clamp((xy * yz - xz * yy) / den, 0.0, 1.0) } else { 0.5 }
+            let w = std.f64.clamp((yz + s * xy) / yy, 0.0, 1.0)
+            s = std.f64.clamp((w * xy - xz) / xx, 0.0, 1.0)
+            w = std.f64.clamp((yz + s * xy) / yy, 0.0, 1.0)
+            menor = std.f64.min(menor, z.add(x.mul(s)).sub(y.mul(w)).len() / grueso)
+        }
+    }
+    menor
+}
+
+priv fn piso_ancho(m: Mundo) -> bool needs { Puente } {
+    let p: Vec<f64> = []
+    for k in 0..8u64 { p.push(if k % 2 == 0 { -5.0 } else { 5.0 }); p.push(if k / 2 % 2 == 0 { -5.0 } else { 5.0 }); p.push(if k / 4 == 0 { -0.5 } else { 0.0 }) }
+    let cuantos: Vec<u32> = [8u32]
+    Puente.j_cuerpo(m.jolt, cuantos.view_of(), p.view_of(), trece(fisica.Estado {}), 0.0, [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 0.6, 0.0) >= 0i32
+}
+
+priv fn cable(nombre: str, choca: bool, tiesa: f64 = 0.0, freno: f64 = 0.4) -> fisica.Tela { fisica.Tela { pieza: nombre.clone(), forma: "cuerda", gramos: 100.0, tiesa, freno, choca: if choca { .Some(true) } else { .None } } }
+
+/// Un nudo simple, abierto, colgado de una punta: su peso lo aprieta.
+priv fn nudo_abierto() -> Vec<motor.V3> {
+    let v: Vec<motor.V3> = [motor.v3(0.0, 0.0, 600.0)]
+    for k in 0..241u64 {
+        let t = -2.1 + 4.2 * k.to_f64() / 240.0
+        v.push(motor.v3(30.0 * (t * t * t - 3.0 * t), 30.0 * (t * t * t * t - 4.0 * t * t), 0.0 - 24.0 * (t * t * t * t * t / 5.0 - 2.0 * t)))
+    }
+    v.push(motor.v3(v[241].x, v[241].y, v[241].z - 500.0))
+    v
+}
+
+/// Vueltas de un rollo, una junto a otra y en pisos.
+priv fn rollo(radio: f64, vueltas: f64, sube: f64, desde: f64) -> Vec<motor.V3> {
+    let v: Vec<motor.V3> = []
+    let n = (vueltas * 48.0).to_u64()
+    for k in 0..n + 1 { let a = 6.283185307179586 * k.to_f64() / 48.0; v.push(motor.v3(radio * std.f64.cos(a), radio * std.f64.sin(a), desde + sube * k.to_f64() / 48.0)) }
+    v
+}
+
+/// Un cable recogido: un piso de vueltas de adentro hacia afuera y otro encima, de regreso.
+priv fn recogido() -> Vec<motor.V3> {
+    let v: Vec<motor.V3> = []
+    for k in 0..385u64 {
+        let u = k.to_f64() / 48.0
+        let a = 6.283185307179586 * u
+        let r = if u <= 4.0 { 60.0 + 11.5 * u } else if u <= 4.5 { 106.0 } else { 106.0 - 11.5 * (u - 4.5) }
+        v.push(motor.v3(r * std.f64.cos(a), r * std.f64.sin(a), 12.0 + 12.0 * std.f64.clamp((u - 4.0) * 2.0, 0.0, 1.0)))
+    }
+    v
+}
+
+test "un nudo se aprieta con su peso y no se deshace; sin la opción el cable se atraviesa" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        for choca in [true, false] {
+            let r = por_aqui(nudo_abierto(), 8.0, 10.0, true)
+            let m = Mundo.abrir([], motor.v3(0.0, 0.0, -9.81), 0.0005, "jolt")?
+            let id = m.tela(cable("Cable", choca, 0.0, 1.0), r)?
+            assert m.nudos(id).len() == 0
+            let menor: f64 = 1.0e300
+            let mayor: f64 = 0.0
+            for k in 0..6000u64 {
+                m.paso()?
+                if k % 50 == 49 {
+                    let p = m.puntos(id, r.ancho)
+                    menor = std.f64.min(menor, junto_mas(p, p, true, 8.0, 10.0))
+                    for i in 0..p.len() - 1 { mayor = std.f64.max(mayor, p[i + 1].sub(p[i]).len() / 10.0) }
+                }
+            }
+            let p = m.puntos(id, r.ancho)
+            // Apretado, el nudo se toca; deshecho, ya no habría dos tramos cerca.
+            let fin = junto_mas(p, p, true, 8.0, 10.0)
+            dilo("nudo, choca $choca: se acerca a $menor de su grueso, al final está a $fin, estira $mayor, pasa ${m.cruces(id)}")
+            if choca { assert menor > 0.9 && fin < 1.05 && m.cruces(id) == 0i32 && mayor < 1.05 } else { assert menor < 0.3 }
+            m.cerrar()
+        }
+    }
+}
+
+test "un rollo cae, se queda quieto sin temblar, no gana energía y sale igual cada vez" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let fines: Vec<Vec<motor.V3>> = []
+        for _ in 0..2u64 {
+            let r = por_aqui(recogido(), 10.0, 12.0)
+            let m = Mundo.abrir([], motor.v3(0.0, 0.0, -9.81), 0.0005, "jolt")?
+            assert piso_ancho(m)
+            let id = m.tela(cable("Rollo", true, 0.2, 1.0), r)?
+            let cuadros: Vec<Vec<motor.V3>> = [m.puntos(id, r.ancho)]
+            let (tenia, sube, menor): (f64, f64, f64) = (1.0e300, 0.0, 1.0e300)
+            let antes = cuadros[0].clone()
+            for k in 0..8000u64 {
+                m.paso()?
+                if k % 20 != 19 { continue }
+                let p = m.puntos(id, r.ancho)
+                // Por kilo, en m²/s²: lo alto más lo rápido.
+                let e: f64 = 0.0
+                for i in 0..p.len() { let v = p[i].sub(antes[i]).len() * 0.1; e += (9.81 * p[i].z * 0.001 + v * v * 0.5) / p.len().to_f64() }
+                sube = std.f64.max(sube, e - tenia)
+                tenia = std.f64.min(tenia, e)
+                antes = p.clone()
+                if k % 40 == 39 { cuadros.push(p.clone()); menor = std.f64.min(menor, junto_mas(p, p, true, 10.0, 12.0)) }
+            }
+            let n = cuadros.len()
+            let anda: f64 = 0.0
+            let alto: f64 = 0.0
+            for i in 0..r.ancho { anda = std.f64.max(anda, cuadros[n - 1][i].sub(cuadros[n - 26][i]).len()); alto = std.f64.max(alto, cuadros[n - 1][i].z) }
+            let va = fisica.tela_tiembla(cuadros, 50.0)
+            dilo("rollo: en el último medio segundo anda $anda mm, tiembla $va, alto $alto, se acerca a $menor, la energía sube $sube, pasa ${m.cruces(id)}")
+            assert m.cruces(id) == 0i32 && menor > 0.9 && anda < 0.01 && va < 0.2 && alto > 14.0
+            assert sube < 0.002
+            fines.push(cuadros[n - 1].clone())
+            // Quieto no es pegado: el viento lo despierta.
+            for k in 0..600u64 { m.sopla(id, motor.Viento { va: motor.v3(20000.0, 0.0, 0.0), rafagas: 0.0, semilla: 1 }, -200.0, 200.0, k.to_f64() * 0.0005); m.paso()? }
+            let movio: f64 = 0.0
+            let ahora = m.puntos(id, r.ancho)
+            for i in 0..r.ancho { movio = std.f64.max(movio, ahora[i].sub(cuadros[n - 1][i]).len()) }
+            assert movio > 3.0
+            m.cerrar()
+        }
+        assert fines[0] == fines[1]
+    }
+}
+
+test "a pasos grandes y muy rápido un cable no salta a través de otro" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        for choca in [true, false] {
+            let m = Mundo.abrir([], motor.v3(0.0, 0.0, -400.0), 1.0 / 60.0, "jolt")?
+            let fijo = por_aqui([motor.v3(-300.0, 0.0, 0.0), motor.v3(300.0, 0.0, 0.0)], 10.0, 15.0)
+            for i in 0..fijo.sujetos.len() { fijo.sujetos[i] = 1u8 }
+            let cae = por_aqui([motor.v3(4.0, -300.0, 2000.0), motor.v3(4.0, 300.0, 2000.0)], 10.0, 15.0)
+            let a = m.tela(cable("Fijo", choca), fijo)?
+            let b = m.tela(cable("Bala", choca), cae)?
+            let menor: f64 = 1.0e300
+            let rapido: f64 = 0.0
+            let antes = m.puntos(b, cae.ancho)
+            for _ in 0..7u64 {
+                m.paso()?
+                let p = m.puntos(b, cae.ancho)
+                rapido = std.f64.max(rapido, p[cae.ancho / 2].sub(antes[cae.ancho / 2]).len())
+                antes = p.clone()
+                menor = std.f64.min(menor, p[cae.ancho / 2].z)
+            }
+            dilo("bala, choca $choca: hasta $rapido mm por paso, su mitad baja a $menor, pasa ${m.cruces(b)}")
+            assert rapido > 300.0
+            if choca { assert menor > 5.0 && m.cruces(b) == 0i32 } else { assert menor < -100.0 }
+            m.cerrar()
+        }
+    }
+}
+
+test "dos cables que caen en cruz se detienen, y si ya empiezan encimados lo dice y los separa despacio" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        for encimado in [false, true] {
+            let alto = if encimado { 503.0 } else { 540.0 }
+            let armadas: Vec<Armada> = [caja_de("Tendido", motor.v3(800.0, 12.0, 12.0), motor.v3(0.0, 0.0, 500.0)), caja_de("Suelto", motor.v3(12.0, 500.0, 12.0), motor.v3(30.0, 0.0, alto))]
+            let s = fisica.Simulacion { toma: "t", motor: "jolt", telas: [fisica.Tela { pieza: "Tendido", forma: "cuerda", gramos: 100.0, sujeta: "izquierda,derecha", choca: .Some(true) }, fisica.Tela { pieza: "Suelto", forma: "cuerda", gramos: 100.0, choca: .Some(true) }], grabado: .None }
+            let m = Medida {}
+            let g = grabar(armadas, s, toma_de(armadas, 1.0), mut m)?
+            for a in g.avisos { dilo("  ${a.texto()}") }
+            let (a, b) = (g.telas[0].abrir()?, g.telas[1].abrir()?)
+            let menor: f64 = 1.0e300
+            for k in (if encimado { 5u64 } else { 0u64 })..31 { menor = std.f64.min(menor, junto_mas(a.en(k.to_f64() / 30.0), b.en(k.to_f64() / 30.0), false, 12.0, 18.0)) }
+            let fin = b.en(1.0)[b.ancho / 2].z
+            dilo("cruz, encimado $encimado: se acercan a $menor de su grueso, la mitad del suelto acaba en $fin, ${m.segundos} s")
+            assert menor > 0.93 && fin > 300.0
+            let nacen: Vec<fisica.Aviso> = []
+            for x in g.avisos { assert x.tipo != "pasa"; if x.tipo == "nace" { nacen.push(x.clone()) } }
+            if !encimado { assert nacen.len() == 0; continue }
+            assert nacen.len() == 1 && nacen[0].con == "Suelto" && std.f64.abs(nacen[0].cuanto - 9.0) < 0.2
+            let .Some(l) = nacen[0].lugar else { assert false; return }
+            assert std.f64.abs(l[0] - 30.0) < 0.5 && std.f64.abs(l[1]) < 0.5 && std.f64.abs(l[2] - 501.5) < 0.5
+            // Nueve milímetros no se abren de golpe: ninguno sale disparado.
+            for k in 0..30u64 { let (p, q) = (b.en(k.to_f64() / 30.0), b.en((k + 1).to_f64() / 30.0)); assert q[b.ancho / 2].sub(p[b.ancho / 2]).len() < 40.0 }
+        }
+    }
+}
+
+test "por línea y por MCP se prende el choque de dos cables, y revisar dice dónde nacen encimados" {
+    provide { Puente, std.os.Libc, std.sys.MemFs, std.sys.Clock.Live } {
+        let texto = "{\"formato\":1,\"piezas\":[{\"id\":1,\"nombre\":\"Rojo\",\"z\":100,\"pasos\":[{\"id\":2,\"nombre\":\"cuerpo\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":400,\"fondo\":10,\"alto\":10}}]},{\"id\":3,\"nombre\":\"Azul\",\"z\":104,\"pasos\":[{\"id\":4,\"nombre\":\"cuerpo\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":10,\"fondo\":400,\"alto\":10}}]}],\"modulos\":[{\"nombre\":\"escena\",\"datos\":{\"siguiente\":9,\"tomas\":[{\"id\":5,\"nombre\":\"a\",\"segundos\":0.5,\"camara\":[{\"id\":6,\"segundo\":0,\"desde\":[0,-200,80],\"hacia\":[0,0,0],\"abertura\":40}]}]}}]}"
+        for mcp_ in [false, true] {
+            std.sys.Fs.write("a.formir", std.bytes.of_str(texto))?
+            let ordenes: Vec<str> = ["tela a Rojo forma=cuerda sujeta=izquierda,derecha choca=si", "tela a Azul forma=cuerda sujeta=arriba,abajo choca=si"]
+            let sale = ""
+            if mcp_ {
+                let r = cumplir(Llamada { proyecto: "a.formir", ordenes, simular: true, revisar: true }, lib(), "letras")
+                for c in r.content { if c is .Text { text } { sale = text.clone() } }
+            } else {
+                let args: Vec<str> = ["a.formir"]
+                for o in ordenes { args.push(o.clone()) }
+                args.push("--simular")
+                args.push("--revisar")
+                sale = atender(args, lib(), "letras", 1i64).texto
+            }
+            if !sale.contains("«Rojo» ya empieza encimado con «Azul», 6 mm cerca de 0,0,107") { dilo(sale) }
+            assert sale.contains("«Rojo» ya empieza encimado con «Azul», 6 mm cerca de 0,0,107")
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("a.formir")?.view_of()).contains("\"choca\":true")
+        }
+    }
+}
+
+test "buscar los choques de un cable largo cuesta casi lo mismo por tramo" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        let cada: Vec<f64> = []
+        for vueltas in [20.0f64, 80.0f64] {
+            let r = por_aqui(rollo(80.0, vueltas, 11.0, 12.0), 10.0, 12.0)
+            let m = Mundo.abrir([], motor.v3(0.0, 0.0, 0.0), 0.0005, "jolt")?
+            let _ = m.tela(cable("Largo", true, 0.2), r)?
+            m.paso()?
+            let mejor: f64 = 1.0e300
+            for _ in 0..5u64 {
+                let t0 = std.perf.now_ns()
+                for _ in 0..40u64 { m.paso()? }
+                mejor = std.f64.min(mejor, (std.perf.now_ns() - t0).to_f64() / 40000000000.0)
+            }
+            dilo("largo: ${r.ancho} puntos, ${mejor * 1000.0} ms por paso")
+            cada.push(mejor / r.ancho.to_f64())
+            m.cerrar()
+        }
+        assert cada[1] < cada[0] * 1.8
+    }
+}

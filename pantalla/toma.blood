@@ -12,6 +12,9 @@ pub struct Rodaje {
     hasta_cara: Vec<u64> = []
     puestas: Vec<escena.Lugar> = []
     suelo: f64 = 0.0
+    pieles: Vec<PielViva> = []
+    /// De qué segundo son los puntos de las pieles.
+    doblada: f64 = -1.0
     /// Solo si el proyecto dice cómo se termina esta toma: entonces se traza con luz completa.
     plato: Vec<Plato> = []
     /// Trazar en la tarjeta gráfica lo que se pueda. Si algo falla, el cuadro sale completo del procesador.
@@ -23,7 +26,20 @@ pub struct Rodaje {
     /// Revelar en la tarjeta y bajar solo 8 bits cuando sea posible.
     revelar_tarjeta: bool = false
     guardar_hilo: bool = false
+    /// Guarda también la luz lineal en un OpenEXR.
+    exr: bool = false
+    exr_error: str = ""
+    /// Medir el costo detallado de cada cuadro. Apagado no añade trabajo ni cambia la imagen.
+    costo_activo: bool = false
+    ultimo_costo: Option<InformeCosto> = .None
     notas: Vec<str> = []
+    /// Una imagen pedida por MCP: solo se escribe ese archivo y la tarjeta sigue abierta.
+    suelta: Suelta = Suelta {}
+}
+
+fn Rodaje.activar_costo(mut r: Rodaje, activo: bool) {
+    r.costo_activo = activo
+    if r.plato.len() > 0 { r.plato[0].costo.activo = activo }
 }
 
 pub fn Escena.cajas(e: Escena) -> Vec<escena.Caja> {
@@ -38,6 +54,7 @@ pub fn Escena.cajas(e: Escena) -> Vec<escena.Caja> {
 pub fn Rodaje.de(e: Escena, move toma: escena.Toma) -> Rodaje {
     let estudio = Estudio.de(e)
     let r = Rodaje { toma, puntos: estudio.solido.pts.clone(), normales: estudio.solido.normals.clone(), estudio }
+    for p in e.pieles { r.pieles.push(p.copia()) }
     let p: u64 = 0
     let f: u64 = 0
     for c in e.cosas {
@@ -47,7 +64,7 @@ pub fn Rodaje.de(e: Escena, move toma: escena.Toma) -> Rodaje {
         r.hasta_cara.push(f)
     }
     let primero = r.toma.en(0.0)
-    r.poner(primero.piezas)
+    r.poner(primero.piezas, 0.0)
     r.suelo = 1.0e30
     for q in r.estudio.solido.pts { r.suelo = motor.least(r.suelo, q.z.to_f64()) }
     r.asentar()
@@ -56,11 +73,15 @@ pub fn Rodaje.de(e: Escena, move toma: escena.Toma) -> Rodaje {
 }
 
 /// Lo mismo, con la imagen que pide el proyecto para esta toma. `sin` lleva los efectos que se apagan y `muestras`, si no es 0, manda.
-pub fn Rodaje.final(e: Escena, move toma: escena.Toma, sin: Vec<str> = [], muestras: u64 = 0, solo: str = "", una_vez: bool = false, modo: ModoMateria = ModoMateria {}) -> Rodaje needs { std.tasks.Tasks } fails { Falla } {
+pub fn Rodaje.final(e: Escena, move toma: escena.Toma, sin: Vec<str> = [], muestras: u64 = 0, solo: str = "", una_vez: bool = false, modo: ModoMateria = ModoMateria {}, lado_mapa: u64 = 0) -> Rodaje needs { std.tasks.Tasks } fails { Falla } {
     let imagen: Option<Imagen> = .None
     for (n, m) in e.imagenes { if n == toma.nombre { imagen = .Some(m.clone()) } }
     for s in sin { toma.apagar(s) }
-    if imagen.is_none() { return Rodaje.de(e, move toma) }
+    if imagen.is_none() {
+        // La vista sencilla abre color y relieve de todas las texturas.
+        if e.fotos.len() > 0 { e.comprobar_memoria(512)? }
+        return Rodaje.de(e, move toma)
+    }
     let estudio = Estudio { solido: trazo.dibujo.Solid {}, luces: estudio_fijo() }
     let r = Rodaje { toma, puntos: [], normales: [], estudio }
     if imagen is .Some(m) {
@@ -76,7 +97,7 @@ pub fn Rodaje.final(e: Escena, move toma: escena.Toma, sin: Vec<str> = [], muest
             for i in 0..e.cosas.len() { d.cielos.push(i) }
         }
         x.viento.semilla = r.toma.semilla_viento(x.viento.semilla)
-        let plato = Plato.de(e, x, !sin.contains("relieve"), d, r.toma, modo, sin.contains("planeta"))?
+        let plato = Plato.de(e, x, !sin.contains("relieve"), d, r.toma, modo, sin.contains("planeta"), sin.contains("texturas") || solo.len() > 0, lado_mapa)?
         plato.sin_tarjeta = e.falta_en_tarjeta(x, r.toma.en(0.0).luces.len(), modo)
         plato.una_vez = una_vez
         if una_vez { plato.tabla = tabla_bytes() }
@@ -95,8 +116,8 @@ priv fn mover(l: escena.Lugar, p: trazo.dibujo.F3) -> trazo.dibujo.F3 { trazo.di
 priv fn girado(l: escena.Lugar, p: trazo.dibujo.F3) -> trazo.dibujo.F3 { trazo.dibujo.narrow(l.girar(motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()))) }
 
 /// Lleva cada pieza a su lugar. Dice si algo cambió.
-fn Rodaje.poner(mut r: Rodaje, lugares: Vec<escena.Lugar>) -> bool {
-    if r.puestas == lugares { return false }
+fn Rodaje.poner(mut r: Rodaje, lugares: Vec<escena.Lugar>, segundo: f64 = 0.0) -> bool {
+    if r.puestas == lugares && (r.pieles.len() == 0 || r.doblada == segundo) { return false }
     // Antes de las normales de las caras van las de los puntos.
     let caras = r.puntos.len()
     let p0: u64 = 0
@@ -119,6 +140,7 @@ fn Rodaje.poner(mut r: Rodaje, lugares: Vec<escena.Lugar>) -> bool {
         f0 = f1
     }
     r.puestas = lugares.clone()
+    if r.pieles.len() > 0 { let _ = r.doblar(segundo); r.doblada = segundo }
     true
 }
 
@@ -148,7 +170,7 @@ fn Rodaje.con_capas(mut r: Rodaje, segundo: f64, ancho: u64, alto: u64, mut capa
     }
     let i = r.toma.en(segundo)
     let luces = r.toma.con_luces()
-    if r.poner(i.piezas) {
+    if r.poner(i.piezas, segundo) {
         r.asentar()
         if luces { r.estudio.arbol = trazo.arbol.Arbol.nuevo(r.estudio.solido) }
     }

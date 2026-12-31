@@ -1,0 +1,250 @@
+/// Endereza una pieza a lo largo de una línea para que el dibujo de un relieve la siga.
+namespace escultura
+
+/// El lugar de un punto en el dibujo: `q` como si la pieza corriera derecha en Z, y sus placas a lo largo y alrededor.
+@derive(Copy)
+struct Guia { q: motor.V3, u: f64 = 0.0, v: f64 = 0.0, cruce: f64 = 0.0, atras: f64 = 0.0 }
+
+priv fn tramo_unido(p: Vec<motor.V3>) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    let n = p.len()
+    for k in 0..n { out.push(p[std.num.min(k + 1, n - 1)].sub(p[if k > 0 { k - 1 } else { 0 }]).unit()) }
+    out
+}
+
+priv fn suavizar(mut p: Vec<motor.V3>) {
+    let a = p.clone()
+    for k in 1..p.len() - 1 { p[k] = a[k].mul(0.5).add(a[k - 1].add(a[k + 1]).mul(0.25)) }
+}
+
+/// Suaviza una medida a lo largo del camino, también en sus puntas.
+priv fn alisar_medida(mut v: Vec<f64>, veces: u64) {
+    let n = v.len()
+    for _ in 0..veces {
+        let a = v.clone()
+        for k in 0..n { v[k] = 0.5 * a[k] + 0.25 * (a[if k > 0 { k - 1 } else { 0 }] + a[std.num.min(k + 1, n - 1)]) }
+    }
+}
+
+/// En qué tramo cae y a qué parte de él. Se decide con planos que barren el camino, así no hay saltos donde dobla.
+@derive(Copy)
+priv struct Sitio2 { k: u64 = 0, t: f64 = 0.0 }
+priv fn sitio_en(c: Vec<motor.V3>, t: Vec<motor.V3>, p: motor.V3) -> Sitio2 {
+    let n = c.len() - 1
+    let mejor = NUNCA
+    let r = Sitio2 {}
+    let d0 = p.sub(c[0]).dot(t[0])
+    if d0 < 0.0 { mejor = p.sub(c[0]).len(); r.t = d0 / std.f64.max(c[1].sub(c[0]).len(), 1.0e-9) }
+    let cerca = NUNCA
+    let j: u64 = 0
+    for k in 0..n {
+        let a = p.sub(c[k])
+        if a.len() < cerca { cerca = a.len(); j = k }
+        let d1 = p.sub(c[k + 1]).dot(t[k + 1])
+        if d0 >= 0.0 && d1 < 0.0 {
+            let x = d0 / (d0 - d1)
+            let l = p.sub(c[k].add(c[k + 1].sub(c[k]).mul(x))).len()
+            if l < mejor { mejor = l; r = Sitio2 { k, t: x } }
+        }
+        d0 = d1
+    }
+    if d0 >= 0.0 && p.sub(c[n]).len() < mejor { return Sitio2 { k: n - 1, t: 1.0 + d0 / std.f64.max(c[n].sub(c[n - 1]).len(), 1.0e-9) } }
+    if mejor == NUNCA { Sitio2 { k: j, t: 0.0 } } else { r }
+}
+
+priv fn entre_dos(v: Vec<motor.V3>, s: Sitio2) -> motor.V3 {
+    let x = std.f64.clamp(s.t, 0.0, 1.0)
+    v[s.k].mul(1.0 - x).add(v[s.k + 1].mul(x))
+}
+priv fn entre_num(v: Vec<f64>, s: Sitio2) -> f64 { v[s.k] + (v[s.k + 1] - v[s.k]) * s.t }
+
+/// Rellena los huecos con el vecino que sí tiene.
+priv fn rellenar(mut v: Vec<f64>, hay: Vec<bool>) {
+    let n = v.len()
+    for k in 0..n {
+        if hay[k] { continue }
+        for d in 1..n {
+            if k >= d && hay[k - d] { v[k] = v[k - d]; break }
+            if k + d < n && hay[k + d] { v[k] = v[k + d]; break }
+        }
+    }
+}
+
+fn guia_de(m: Malla, ids: Vec<u64>, t: Trazo, linea: Vec<motor.V3>, cerrada: bool) -> Vec<Guia> fails { Falla } {
+    let largo_l = largo_pts(linea)
+    if linea.len() < 2 || !(largo_l > 0.0) { fail Falla { por: "la línea «${t.sigue}» no tiene recorrido" } }
+    let e1 = if t.escala > 0.0 { t.escala } else { t.radio * 0.5 }
+    let e2 = if t.ancho > 0.0 { t.ancho } else { e1 }
+    let rodea = t.rodea ?? !cerrada
+    if rodea && cerrada { fail Falla { por: "«${t.sigue}» ya da la vuelta; rodea=si va con una línea abierta" } }
+    let n = std.num.clamp(std.f64.ceil(largo_l / (2.0 * promedio_lado(m, ids))).to_u64(), 2u64, if rodea { 64u64 } else { 256u64 })
+    let nodos = remuestrear(linea, cerrada, largo_l / n.to_f64(), .None, 0.0)
+    // La última vuelta de la cuenta puede dejar un tramo de nada.
+    if nodos.len() > 2 && nodos[nodos.len() - 1].sub(nodos[nodos.len() - 2]).len() < 0.01 * largo_l / n.to_f64() {
+        let fin = nodos[nodos.len() - 1]
+        nodos.truncate(nodos.len() - 1)
+        nodos[nodos.len() - 1] = fin
+    }
+    if nodos.len() < 2 { fail Falla { por: "la línea «${t.sigue}» es demasiado corta" } }
+    if rodea { guia_alrededor(m, ids, t, mut nodos, e1, e2)? } else { guia_lados(m, ids, nodos, cerrada, e1, e2) }
+}
+
+/// Busca el centro de la pieza a lo largo de la línea y mide el ángulo desde ella.
+priv fn guia_alrededor(m: Malla, ids: Vec<u64>, t: Trazo, mut nodos: Vec<motor.V3>, e1: f64, e2: f64) -> Vec<Guia> fails { Falla } {
+    let n = nodos.len()
+    let areas: Vec<f64> = []
+    let piel = 0.0f64
+    for v in ids { let a = area_punto(m, v); areas.push(a); piel += a }
+    // El eje no se tuerce en menos trecho que el grueso de la pieza: si no, el ruido de la malla ladea el dibujo.
+    let largo = largo_pts(nodos)
+    let grueso = std.f64.min(piel / (VUELTA * largo), 0.25 * largo) * (n - 1).to_f64() / largo
+    let veces = std.f64.clamp(std.f64.ceil(grueso * grueso), 1.0, 256.0).to_u64()
+    for _ in 0..veces { suavizar(mut nodos) }
+    let c = nodos.clone()
+    let hay = std.Vec.filled<bool>(n, false)
+    for _ in 0..8u64 {
+        let tg = tramo_unido(c)
+        let suma = std.Vec.filled<motor.V3>(n, cero())
+        let peso = std.Vec.filled<f64>(n, 0.0)
+        for i in 0..ids.len() {
+            let p = pos(m, ids[i])
+            let s = sitio_en(c, tg, p)
+            if s.t < 0.0 || s.t > 1.0 { continue }
+            for (k, x) in [(s.k, 1.0 - s.t), (s.k + 1, s.t)] { suma[k] = suma[k].add(p.mul(x * areas[i])); peso[k] += x * areas[i] }
+        }
+        let dx = std.Vec.filled<f64>(n, 0.0)
+        let dy = dx.clone()
+        let dz = dx.clone()
+        let alguno = false
+        for k in 0..n {
+            hay[k] = peso[k] > 0.0
+            if !hay[k] { continue }
+            alguno = true
+            let d = suma[k].mul(1.0 / peso[k]).sub(c[k])
+            d = d.sub(tg[k].mul(d.dot(tg[k])))
+            let total = c[k].add(d).sub(nodos[k])
+            dx[k] = total.x
+            dy[k] = total.y
+            dz[k] = total.z
+        }
+        if !alguno { fail Falla { por: "la línea «${t.sigue}» no pasa junto a la zona" } }
+        rellenar(mut dx, hay)
+        rellenar(mut dy, hay)
+        rellenar(mut dz, hay)
+        alisar_medida(mut dx, veces)
+        alisar_medida(mut dy, veces)
+        alisar_medida(mut dz, veces)
+        for k in 0..n { c[k] = nodos[k].add(motor.v3(dx[k], dy[k], dz[k])) }
+    }
+    let tg = tramo_unido(c)
+    let arriba: Vec<motor.V3> = []
+    for k in 0..n {
+        let d = nodos[k].sub(c[k])
+        d = d.sub(tg[k].mul(d.dot(tg[k])))
+        // Si la línea va por el centro, sigue con la dirección de atrás.
+        if d.len() < 1.0e-6 * largo_pts(nodos) {
+            d = if k > 0 { arriba[k - 1] } else if std.f64.abs(tg[0].z) < 0.9 { motor.v3(0.0, 0.0, 1.0) } else { motor.v3(1.0, 0.0, 0.0) }
+            d = d.sub(tg[k].mul(d.dot(tg[k])))
+        }
+        arriba.push(d.unit())
+    }
+    let sitios: Vec<Sitio2> = []
+    let radio = std.Vec.filled<f64>(n, 0.0)
+    let peso = std.Vec.filled<f64>(n, 0.0)
+    let medio = 0.0f64
+    let todo = 0.0f64
+    for i in 0..ids.len() {
+        let p = pos(m, ids[i])
+        let s = sitio_en(c, tg, p)
+        sitios.push(s)
+        if s.t < 0.0 || s.t > 1.0 { continue }
+        let r = p.sub(entre_dos(c, s)).len()
+        medio += r * areas[i]
+        todo += areas[i]
+        for (k, x) in [(s.k, 1.0 - s.t), (s.k + 1, s.t)] { radio[k] += r * x * areas[i]; peso[k] += x * areas[i] }
+    }
+    if !(medio > 0.0) { fail Falla { por: "la línea «${t.sigue}» no pasa junto a la zona" } }
+    medio /= todo
+    for k in 0..n { hay[k] = peso[k] > 0.0; if hay[k] { radio[k] /= peso[k] } }
+    rellenar(mut radio, hay)
+    alisar_medida(mut radio, 2)
+    // Las placas dan una vuelta entera y se achican con la pieza, a lo largo igual que alrededor.
+    let vueltas = std.f64.max(std.f64.floor(VUELTA * medio / e2 + 0.5), 1.0)
+    let arco: Vec<f64> = [0.0]
+    let placas: Vec<f64> = [0.0]
+    for k in 1..n {
+        let l = c[k].sub(c[k - 1]).len()
+        arco.push(arco[k - 1] + l)
+        placas.push(placas[k - 1] + l / (e1 * std.f64.clamp(0.5 * (radio[k] + radio[k - 1]) / medio, 0.2, 5.0)))
+    }
+    let out: Vec<Guia> = []
+    for i in 0..ids.len() {
+        let s = sitios[i]
+        let eje = entre_dos(tg, s).unit()
+        let a = entre_dos(arriba, s)
+        a = a.sub(eje.mul(a.dot(eje))).unit()
+        let b = eje.cross(a)
+        let d = pos(m, ids[i]).sub(entre_dos(c, s))
+        let x = d.dot(a)
+        let y = d.dot(b)
+        out.push(Guia { q: motor.v3(x / e2, y / e2, entre_num(arco, s) / e1), u: entre_num(placas, s), v: std.f64.atan2(y, x) / VUELTA * vueltas })
+    }
+    out
+}
+
+/// Mide desde la línea hacia sus dos lados. En una línea cerrada las placas cierran al dar la vuelta.
+priv fn guia_lados(m: Malla, ids: Vec<u64>, c: Vec<motor.V3>, cerrada: bool, e1: f64, e2: f64) -> Vec<Guia> {
+    let n = c.len()
+    let normal: Vec<motor.V3> = []
+    for q in c {
+        let mejor = NUNCA
+        let cual = ids[0]
+        for v in ids { let d = pos(m, v).sub(q); let l = d.dot(d); if l < mejor { mejor = l; cual = v } }
+        normal.push(normal_punto(m, cual))
+    }
+    suavizar(mut normal)
+    let arco: Vec<f64> = [0.0]
+    for k in 1..n { arco.push(arco[k - 1] + c[k].sub(c[k - 1]).len()) }
+    let total = arco[n - 1]
+    let placas = std.f64.max(std.f64.floor(total / e1 + 0.5), 1.0)
+    let out: Vec<Guia> = []
+    for v in ids {
+        let p = pos(m, v)
+        let mejor = NUNCA
+        let k: u64 = 0
+        let t = 0.0f64
+        for j in 0..n - 1 {
+            let d = c[j + 1].sub(c[j])
+            let l = d.dot(d)
+            let x = if l > 0.0 { p.sub(c[j]).dot(d) / l } else { 0.0 }
+            let y = std.f64.clamp(x, if !cerrada && j == 0 { -NUNCA } else { 0.0 }, if !cerrada && j == n - 2 { NUNCA } else { 1.0 })
+            let q = p.sub(c[j].add(d.mul(y)))
+            if q.dot(q) < mejor { mejor = q.dot(q); k = j; t = y }
+        }
+        let s = Sitio2 { k, t }
+        let eje = c[k + 1].sub(c[k]).unit()
+        let d = p.sub(c[k].add(c[k + 1].sub(c[k]).mul(t)))
+        let arriba = entre_dos(normal, s)
+        arriba = arriba.sub(eje.mul(arriba.dot(eje))).unit()
+        let alto = d.dot(arriba)
+        let lejos = std.f64.sqrt(mejor) * (if d.dot(arriba.cross(eje)) < 0.0 { -1.0 } else { 1.0 })
+        let z = entre_num(arco, s)
+        let g = Guia { q: motor.v3(lejos / e2, alto / e2, z / e1), u: if cerrada { z / total * placas } else { z / e1 }, v: lejos / e2 }
+        if cerrada {
+            // Lo irregular se mezcla con su arranque para cerrar sin costura.
+            let mezcla = std.f64.min(2.0 * e1, 0.25 * total)
+            g.cruce = std.f64.clamp((z - total + mezcla) / mezcla, 0.0, 1.0)
+            g.atras = (z - total) / e1
+        }
+        out.push(g)
+    }
+    out
+}
+
+/// Lo que da el dibujo en ese lugar.
+fn Dibujo.en_guia(d: Dibujo, g: Guia, semilla: u64) -> f64 {
+    let a = d.en(g.q, semilla, g.u, g.v)
+    if !(g.cruce > 0.0) { return a }
+    let b = d.en(motor.v3(g.q.x, g.q.y, g.atras), semilla, g.u, g.v)
+    a + (b - a) * g.cruce
+}

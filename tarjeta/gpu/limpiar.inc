@@ -145,7 +145,23 @@ static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
         if (detenido()) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
         if (L.calor.activo && !enfriar((Lote){.fase=(int)fase})) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
         uint64_t antes = ahora();
-        if (!g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (filas+7)/8)) return false;
+        if (costo.activo) { reloj.n = 0; envios.medir = reloj.pedir; }
+        bool bien = g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (filas+7)/8);
+        if (costo.activo) {
+            envios.medir = false;
+            bool traza = fase == 12 || fase == 13;
+            if (traza) costo.trazar += ahora() - antes;
+            else costo.limpiar += ahora() - antes;
+            if (bien && reloj.n) {
+                double previo = reloj.activo;
+                g_tiempos();
+                if (!traza) {
+                    costo.limpieza_gpu += (uint64_t)(reloj.activo - previo);
+                    reloj.activo = previo;
+                }
+            }
+        }
+        if (!bien) return false;
         if (!enfriar((Lote){(int)fase, filas, ahora() - antes})) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
     }
     return true;

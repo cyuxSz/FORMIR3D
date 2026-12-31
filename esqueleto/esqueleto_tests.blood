@@ -50,7 +50,8 @@ test "brazo a 120 grados, volumen del codo y placa rígida sobre la piel" {
         contar("Brazo 120°, variación de arista=$peor mm, volumen=$volumen a ${m.volume()} mm³")
         assert peor < 1.0e-12
         assert ahora.giro.girar(motor.v3(0.0, 0.0, 1.0)).sub(n).len() < 1.0e-12
-        assert std.f64.is_finite(m.volume())
+        // La caja no tiene vértices en el codo: al doblarse le queda (1 + cos 120°) / 2 de su volumen.
+        assert std.f64.abs(m.volume() / volumen - 0.25) < 1.0e-9
     }
 }
 
@@ -410,5 +411,194 @@ test "una cadena recta dobla hacia una meta en su misma línea o fuera del plano
             contar("Cadena, $nombre, falta=$mm mm")
             assert mm < 0.1
         }
+    }
+}
+
+/// Lo que avanzó la meta en mm, o el giro en radianes.
+priv fn ver(a: esqueleto.Arbol, plan: esqueleto.Plan, con_meta: bool, s: f64) -> f64 fails { esqueleto.Falla } {
+    if con_meta { return a.pose(s, plan)?.mundo[2].lugar.y - 1.0 }
+    let m = a.pose(s)?.mundo[1].lugar
+    std.f64.atan2(-m.y, m.z)
+}
+
+test "suave pasa por sus claves sin frenar, no se rebasa y termina despacio" {
+    let v: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0 }, esqueleto.Clave { segundo: 1.0, giro: motor.v3(30.0, 0.0, 0.0) }, esqueleto.Clave { segundo: 2.0, giro: motor.v3(60.0, 0.0, 0.0) }]
+    let pista: Vec<esqueleto.Cita> = [esqueleto.Cita { segundo: 0.0, lugar: motor.v3(0.0, 1.0, 1.0) }, esqueleto.Cita { segundo: 1.0, lugar: motor.v3(0.0, 1.2, 0.8) }, esqueleto.Cita { segundo: 2.0, lugar: motor.v3(0.0, 1.4, 0.6) }]
+    let juntas: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: v, suave: true }, esqueleto.Junta { id: 2, padre: .Some(1), lugar: motor.v3(0.0, 0.0, 1.0) }, esqueleto.Junta { id: 3, padre: .Some(2), lugar: motor.v3(0.0, 0.0, 1.0) }]
+    let a = esqueleto.armar(juntas)?
+    let plan = esqueleto.Plan {}
+    plan.cadenas.push(esqueleto.Cadena { punta: 3, tramos: 2, pista, suave: true })
+    for con_meta in [false, true] {
+        let todo = ver(a, plan, con_meta, 2.0)?
+        assert std.f64.abs(ver(a, plan, con_meta, 1.0)? - todo * 0.5) < 1.0e-4 && std.f64.abs(ver(a, plan, con_meta, 0.0)?) < 1.0e-4
+        // En medio pasa a la velocidad media; en las orillas casi no se mueve.
+        assert std.f64.abs((ver(a, plan, con_meta, 1.01)? - ver(a, plan, con_meta, 0.99)?) / 0.02 / (todo * 0.5) - 1.0) < 0.01
+        assert std.f64.abs(ver(a, plan, con_meta, 0.01)?) < todo * 0.001 && std.f64.abs(ver(a, plan, con_meta, 1.99)? - todo) < todo * 0.001
+        let antes = ver(a, plan, con_meta, 0.0)?
+        for k in 1..101u64 { let x = ver(a, plan, con_meta, k.to_f64() * 0.02)?; assert x > antes - 1.0e-4 && x < todo + 1.0e-4; antes = x }
+    }
+}
+
+priv fn ejes(x: f64, y: f64, a: f64, b: f64) -> esqueleto.Ejes {
+    esqueleto.Ejes { min: motor.v3(-x, -y, a), max: motor.v3(x, y, b) }
+}
+
+test "al cruzar el polo la bisagra elige el giro más próximo y no salta" {
+    provide { std.sys.SystemStdio } {
+        for y in [89.0f64, 89.999, 90.001, 91.0] {
+            let k: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0, giro: motor.v3(90.0, y, 0.0) }]
+            let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: k, ejes: ejes(0.0, 0.0, -180.0, 180.0) }]
+            let p = esqueleto.armar(v)?.pose(0.0)?
+            let x = p.mundo[0].giro.girar(motor.v3(1.0, 0.0, 0.0))
+            contar("Polo, y=$y z=${std.f64.atan2(x.y, x.x) * 57.29577951308232} desvío=${p.faltas[0].grados}")
+            assert std.f64.abs(p.faltas[0].grados - 90.0) < 0.01 && std.f64.abs(x.y + 1.0) < 0.001
+        }
+    }
+}
+
+test "dos tramos no dan media vuelta al estirarse" {
+    provide { std.sys.SystemStdio } {
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0 }, esqueleto.Junta { id: 1, padre: .Some(0), lugar: DIEZ, ejes: ejes(0.0, 0.0, 0.0, 130.0) }, esqueleto.Junta { id: 2, padre: .Some(1), lugar: DIEZ }, esqueleto.Junta { id: 3, padre: .Some(0), lugar: motor.v3(0.0, 0.0, 10.0) }]
+        let a = esqueleto.armar(v)?
+        let antes = motor.v3(0.0, 0.0, 0.0)
+        let peor = 0.0
+        for k in 0..401u64 {
+            let x = 19.0 + k.to_f64() * 0.005
+            let p = a.pose(0.0, esqueleto.Plan { dos: [esqueleto.Dos { punta: 2, lado: motor.v3(0.0, 1.0, 0.0), meta: motor.v3(x, 0.0, 0.0) }] })?
+            assert p.mundo[2].lugar.sub(motor.v3(motor.least(x, 20.0), 0.0, 0.0)).len() < 1.0e-4 && p.mundo[1].lugar.y > -1.0e-6
+            if k > 0 { peor = motor.most(peor, p.mundo[3].lugar.sub(antes).len()) }
+            antes = p.mundo[3].lugar
+        }
+        contar("Estirarse, mayor paso de la pieza=$peor mm")
+        assert peor < 1.0
+    }
+}
+
+test "mirar sale de un punto donde ningún eje mejora solo" {
+    provide { std.sys.SystemStdio } {
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, ejes: ejes(90.0, 0.0, -180.0, 180.0) }]
+        let p = esqueleto.armar(v)?.pose(0.0, esqueleto.Plan { miradas: [esqueleto.Mirar { id: 1, eje: motor.v3(0.0, 0.0, 1.0), meta: motor.v3(1.0, 0.0, 0.0) }] })?
+        contar("Mirar, desvío=${p.faltas[1].grados}")
+        assert p.faltas[1].grados < 0.001
+    }
+}
+
+test "dos tramos con el segundo oblicuo a su bisagra llegan a la meta" {
+    provide { std.sys.SystemStdio } {
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0 }, esqueleto.Junta { id: 1, padre: .Some(0), lugar: DIEZ, ejes: ejes(0.0, 0.0, -90.0, 90.0) }, esqueleto.Junta { id: 2, padre: .Some(1), lugar: motor.v3(0.0, 8.0, 6.0) }]
+        let p = esqueleto.armar(v)?.pose(0.0, esqueleto.Plan { dos: [esqueleto.Dos { punta: 2, lado: motor.v3(1.0, 0.0, 0.0), meta: motor.v3(10.0, 10.0, 0.0) }] })?
+        contar("Oblicuo, falta=${p.faltas[3].mm} mm")
+        assert p.faltas[3].mm < 1.0e-4 && p.mundo[1].lugar.x > p.mundo[1].lugar.y
+    }
+}
+
+test "una cadena con el codo fijo se acerca lo más que puede" {
+    provide { std.sys.SystemStdio } {
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0 }, esqueleto.Junta { id: 1, padre: .Some(0), lugar: DIEZ, giro: motor.v3(0.0, 0.0, 90.0), ejes: ejes(0.0, 0.0, 0.0, 0.0) }, esqueleto.Junta { id: 2, padre: .Some(1), lugar: DIEZ }]
+        let a = esqueleto.armar(v)?
+        for x in [19.0f64, 19.999999, 20.0, 25.0] {
+            let p = a.pose(0.0, esqueleto.Plan { cadenas: [esqueleto.Cadena { punta: 2, tramos: 2, meta: motor.v3(x, 0.0, 0.0) }] })?
+            contar("Codo fijo, x=$x falta=${p.faltas[3].mm} mm")
+            assert std.f64.abs(p.faltas[3].mm - (x - 14.142135623730951)) < 0.001
+        }
+    }
+}
+
+test "una junta bloqueada no impide doblar a las demás" {
+    provide { std.sys.SystemStdio } {
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0, ejes: ejes(0.0, 0.0, 0.0, 0.0) }]
+        for i in 1..9u64 { v.push(esqueleto.Junta { id: i, padre: .Some(i - 1), lugar: DIEZ, ejes: ejes(0.0, 110.0, 0.0, 0.0) }) }
+        let p = esqueleto.armar(v)?.pose(0.0, esqueleto.Plan { cadenas: [esqueleto.Cadena { punta: 8, tramos: 8, meta: motor.v3(75.0, 0.0, 0.0) }] })?
+        contar("Base bloqueada, falta=${p.faltas[9].mm} mm")
+        assert p.faltas[9].mm < 0.01
+    }
+}
+
+test "una cadena que cuelga de la punta de un resorte no se resuelve en cada muestra" {
+    provide { std.sys.SystemStdio } {
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0 }]
+        for i in 1..60u64 { v.push(esqueleto.Junta { id: i, padre: .Some(i - 1), lugar: DIEZ, ejes: if i == 1 { ejes(0.0, 0.0, 0.0, 0.0) } else { ejes(0.0, 110.0, 0.0, 0.0) } }) }
+        let a = esqueleto.armar(v)?
+        let plan = esqueleto.Plan { cadenas: [esqueleto.Cadena { punta: 59, tramos: 58, meta: motor.v3(585.0, 0.0, 0.0) }] }
+        let t = std.perf.now_ns()
+        let sola = a.pose(0.0, plan)?
+        let uno = std.perf.now_ns() - t
+        plan.resortes.push(esqueleto.Resorte { punta: 1, tramos: 1, frecuencia: 12.0, amortigua: 0.5 })
+        t = std.perf.now_ns()
+        let junta = a.pose(0.0, plan)?
+        let dos = std.perf.now_ns() - t
+        contar("Cadena de 58, sola=${uno / 1000} us, con resorte=${dos / 1000} us")
+        assert junta.mundo[59].lugar.sub(sola.mundo[59].lugar).len() < 1.0e-6
+        assert dos < uno * 20 + 20000000
+    }
+}
+
+/// El giro alrededor de Z, en grados.
+priv fn en_z(p: esqueleto.Pose) -> f64 { let x = p.mundo[0].giro.girar(motor.v3(1.0, 0.0, 0.0)); std.f64.atan2(x.y, x.x) * 57.29577951308232 }
+
+test "entre dos claves permitidas no se pasa de los topes, y una vuelta escrita se da" {
+    provide { std.sys.SystemStdio } {
+        for suave in [false, true] {
+            let k: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0, giro: motor.v3(0.0, 0.0, -120.0) }, esqueleto.Clave { segundo: 1.0, giro: motor.v3(0.0, 0.0, 120.0) }]
+            let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: k, suave, ejes: ejes(0.0, 0.0, -170.0, 170.0) }]
+            let a = esqueleto.armar(v)?
+            let antes = -120.001
+            for h in 0..101u64 {
+                let p = a.pose(h.to_f64() * 0.01)?
+                let z = en_z(p)
+                assert p.faltas[0].grados < 1.0e-6 && z > antes - 1.0e-6 && z < antes + 4.0
+                antes = z
+            }
+            contar("De -120 a 120, a la mitad=${en_z(a.pose(0.5)?)}")
+        }
+        // Dos ejes con topes, los dos cruzan.
+        let k: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0, giro: motor.v3(-20.0, 0.0, -120.0) }, esqueleto.Clave { segundo: 1.0, giro: motor.v3(20.0, 0.0, 120.0) }]
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: k, ejes: ejes(30.0, 0.0, -170.0, 170.0) }]
+        let a = esqueleto.armar(v)?
+        for h in 0..101u64 { assert a.pose(h.to_f64() * 0.01)?.faltas[0].grados < 1.0e-5 }
+        for eje in [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0)] {
+            let base = motor.v3(10.0, 20.0, 30.0)
+            let c: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0, giro: base }, esqueleto.Clave { segundo: 1.0, giro: base.add(eje.mul(360.0)) }]
+            let d: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0, giro: base.add(eje.mul(90.0)) }]
+            let j: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: c }]
+            let f: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: d }]
+            let p = motor.v3(1.0, 2.0, 3.0)
+            let mm = esqueleto.armar(j)?.pose(0.25)?.mundo[0].giro.girar(p).sub(esqueleto.armar(f)?.pose(0.0)?.mundo[0].giro.girar(p)).len()
+            contar("Un cuarto de una vuelta escrita, error=$mm")
+            assert mm < 1.0e-9
+        }
+    }
+}
+
+test "una cadena recta dobla aunque su base solo se tuerza" {
+    provide { std.sys.SystemStdio } {
+        for fija in [0.0f64, 170.0] {
+            let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0, ejes: ejes(0.0, 0.0, -fija, fija) }]
+            for i in 1..4u64 { v.push(esqueleto.Junta { id: i, padre: .Some(i - 1), lugar: motor.v3(0.0, 0.0, 40.0), ejes: ejes(150.0, 0.0, 0.0, 0.0) }) }
+            let p = esqueleto.armar(v)?.pose(0.0, esqueleto.Plan { cadenas: [esqueleto.Cadena { punta: 3, tramos: 3, meta: motor.v3(0.0, 0.0, 115.0) }] })?
+            contar("Base que se tuerce $fija, falta=${p.faltas[4].mm} mm")
+            assert p.faltas[4].mm < 0.01
+        }
+    }
+}
+
+test "un giro muy lejos de los topes se queda en el más próximo" {
+    provide { std.sys.SystemStdio } {
+        let k: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0, giro: motor.v3(150.0, -30.0, 180.0) }]
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: k, ejes: esqueleto.Ejes { min: motor.v3(0.0, 0.0, 0.0), max: motor.v3(60.0, 60.0, 60.0) } }]
+        let p = esqueleto.armar(v)?.pose(0.0)?
+        contar("Lejos de los topes, desvío=${p.faltas[0].grados}")
+        assert std.f64.abs(p.faltas[0].grados - 131.7795) < 0.001
+    }
+}
+
+test "una corredera suave no se detiene en la clave de en medio" {
+    provide { std.sys.SystemStdio } {
+        let k: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0 }, esqueleto.Clave { segundo: 1.0, avance: 0.5 }, esqueleto.Clave { segundo: 2.0, avance: 1.0 }]
+        let v: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 1, claves: k, corre: motor.v3(100.0, 0.0, 0.0), suave: true }]
+        let a = esqueleto.armar(v)?
+        let x = (a.pose(1.01)?.mundo[0].lugar.x - a.pose(0.99)?.mundo[0].lugar.x) / 0.02
+        contar("Corredera, a la mitad va a $x mm/s y al salir avanza ${a.pose(0.01)?.mundo[0].lugar.x} mm")
+        assert std.f64.abs(x - 50.0) < 1.0 && a.pose(0.01)?.mundo[0].lugar.x < 0.1 && std.f64.abs(a.pose(1.0)?.mundo[0].lugar.x - 50.0) < 1.0e-9
     }
 }

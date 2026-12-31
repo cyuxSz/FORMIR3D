@@ -84,7 +84,7 @@ def principal():
             q = rng.uniform(-3, 3, 3) * e if i % 8 else np.round(rng.uniform(-3, 3, 3)) * e
             mira, canto = (m.u, m.v, m.w)[i % 3], f((.42, .55, 0., .7)[i % 4])
             h = SimpleNamespace(u=V3(*m.u), v=V3(*m.v), w=V3(*m.w), clase=NOMBRES[cl], escala=e, semilla=i,
-                                relieve=m.relieve, desgaste=m.desgaste, azar32=bool(m.n1 & 4), derivada=True, lados=False, dibujo=False)
+                                relieve=m.relieve, desgaste=m.desgaste, azar32=bool(m.n1 & 4), derivada=True, lados=False, dibujo=False, limpio=False)
             assert p.deriva(h) == s.deriva(m) == (cl != PAPEL)
             if cl == PAPEL:
                 continue

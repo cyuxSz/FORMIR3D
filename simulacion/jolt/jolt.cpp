@@ -564,6 +564,345 @@ struct Red {
     }
 };
 
+// Cables que chocan consigo mismos y entre sí. Cada tramo es una cápsula. Después de que Jolt mueve los puntos se busca en qué momento del
+// paso se tocan dos tramos, y se corrigen lugar y velocidad por separado: apartar lo encimado nunca se vuelve velocidad.
+struct Cables {
+    struct Uno { uint32_t cuerpo; float radio, roce; uint32_t salta; uint32_t desde = 0, puntos = 0; std::vector<Vec3> toca = {}; };
+    struct Tramo { uint32_t a, cable; float radio; };
+    struct Hilo { uint32_t a, b; float largo; };
+    // Un encuentro: en qué lugar de cada tramo, hacia dónde y a qué distancia deben acabar.
+    struct Roce { uint32_t q[4]; float b[4]; Vec3 n, corre; float debe, mu, empuja = 0, jn = 0; Vec3 jt = Vec3::sZero(); };
+    struct Cerca { float s, w, d; Vec3 n; };
+    struct Nudo { uint32_t cable, otro; Vec3 donde; float hondo; };
+    std::vector<Uno> unos;
+    std::vector<Tramo> tramos;
+    std::vector<Hilo> hilos;
+    std::vector<Vec3> antes, va, vel, lugar, tope; // `tope`: hacia dónde sale del cuerpo que toca cada punto
+    std::vector<float> suelta, piso;               // lo que pesa, al revés, y lo más hondo que puede quedar contra ese cuerpo
+    std::vector<uint8_t> toca;
+    std::vector<uint32_t> pasan;                   // cuántas veces no se pudo evitar que un cable atravesara algo
+    std::vector<AABox> cajas;                      // árbol sobre los tramos en su orden: los que van seguidos están juntos
+    std::vector<std::pair<uint32_t, uint32_t>> pares;
+    std::vector<Roce> roces;
+    // Un montón que en un cuarto de segundo casi no se movió se queda ahí hasta que lo toque algo que se mueve o le dé el viento.
+    struct Reposo { std::vector<Vec3> lugar; float lleva = 0; bool juntos = false; };
+    static constexpr float CALMA = 0.25f, POCO = 1.0e-3f;
+    Reposo reposo, guardado;
+    bool molesta = false;
+    uint32_t hojas = 0;
+    static constexpr float CASI = 1.0e-6f; // una milésima de milímetro
+    RVec3 cero = RVec3::sZero();
+
+    // Los dos lugares más cercanos de dos tramos.
+    static Cerca medir(Vec3 a, Vec3 b, Vec3 c, Vec3 e) {
+        const Vec3 x = b - a, y = e - c, z = a - c;
+        const float xx = std::max(x.LengthSq(), 1.0e-16f), yy = std::max(y.LengthSq(), 1.0e-16f), xy = x.Dot(y), xz = x.Dot(z), yz = y.Dot(z), den = xx * yy - xy * xy;
+        const auto entre = [](float v) { return std::min(std::max(v, 0.0f), 1.0f); };
+        float s = den > 1.0e-6f * xx * yy ? entre((xy * yz - xz * yy) / den) : 0.5f;
+        float w = entre((yz + s * xy) / yy);
+        s = entre((w * xy - xz) / xx);
+        w = entre((yz + s * xy) / yy);
+        const Vec3 n = z + x * s - y * w;
+        const float d = n.Length();
+        if (d > 1.0e-7f) return {s, w, d, n / d};
+        // Encimados justo uno sobre otro: se separan por la perpendicular a los dos.
+        const Vec3 m = x.Cross(y);
+        return {s, w, 0.0f, m.LengthSq() > 1.0e-10f * xx * yy ? m.Normalized() : x.LengthSq() > 0 ? x.GetNormalizedPerpendicular() : Vec3::sAxisZ()};
+    }
+
+    bool vecinos(uint32_t i, uint32_t j) const {
+        if (tramos[i].cable != tramos[j].cable) return false;
+        const uint32_t a = tramos[i].a, b = tramos[j].a;
+        return (a > b ? a - b : b - a) <= unos[tramos[i].cable].salta;
+    }
+
+    // Junta los puntos de todos los cables en un solo lugar. Devuelve si hay algo que hacer.
+    template <class M> bool leer(M &m, bool inicio) {
+        uint32_t n = 0;
+        if (inicio) antes.clear(); else va.clear(), vel.clear(), suelta.clear(), tope.clear(), piso.clear(), toca.clear();
+        for (auto &u : unos) {
+            const BodyLockRead l(m.sistema.GetBodyLockInterfaceNoLock(), m.ids[u.cuerpo]);
+            if (!l.Succeeded()) return false;
+            const RVec3 c = l.GetBody().GetCenterOfMassPosition();
+            if (inicio && n == 0) cero = c;
+            const Vec3 corre = Vec3(c - cero);
+            const auto &v = static_cast<const SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties())->GetVertices();
+            u.desde = n, u.puntos = uint32_t(v.size()), n += u.puntos;
+            if (inicio) u.toca.assign(v.size(), Vec3::sZero());
+            for (const auto &x : v) {
+                if (inicio) { antes.push_back(corre + x.mPosition); continue; }
+                va.push_back(corre + x.mPosition), vel.push_back(x.mVelocity), suelta.push_back(x.mInvMass);
+                const Vec3 t = u.toca[suelta.size() - 1 - u.desde];
+                toca.push_back(!t.IsNearZero()), tope.push_back(t), piso.push_back(t.Dot(va.back()));
+            }
+        }
+        if (!inicio) return antes.size() == va.size();
+        if (tramos.empty()) armar(m);
+        return true;
+    }
+    template <class M> void armar(M &m) {
+        hilos.clear();
+        pasan.resize(unos.size(), 0);
+        for (uint32_t k = 0; k < unos.size(); k++) {
+            const Uno &u = unos[k];
+            for (uint32_t i = 0; i + 1 < u.puntos; i++) tramos.push_back({u.desde + i, k, u.radio});
+            const BodyLockRead l(m.sistema.GetBodyLockInterfaceNoLock(), m.ids[u.cuerpo]);
+            // Solo lo que no se estira se vuelve a medir: así lo que aprieta un nudo no lo alarga.
+            for (const auto &e : static_cast<const SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties())->GetSettings()->mEdgeConstraints)
+                if (e.mCompliance <= 0 && (e.mVertex[0] + 1 == e.mVertex[1] || e.mVertex[1] + 1 == e.mVertex[0])) hilos.push_back({u.desde + e.mVertex[0], u.desde + e.mVertex[1], e.mRestLength});
+        }
+        std::sort(hilos.begin(), hilos.end(), [](const Hilo &x, const Hilo &y) { return std::min(x.a, x.b) < std::min(y.a, y.b); });
+        hojas = 1;
+        while (hojas < tramos.size()) hojas *= 2;
+        cajas.resize(size_t(hojas) * 2);
+    }
+
+    // Todos los pares que pudieron encontrarse yendo de `antes` a `va`.
+    void buscar(float aire) {
+        for (uint32_t i = 0; i < hojas; i++) {
+            AABox &c = cajas[hojas + i];
+            c = AABox();
+            if (i >= tramos.size()) continue;
+            const uint32_t a = tramos[i].a;
+            for (uint32_t p = a; p < a + 2; p++) c.Encapsulate(antes[p]), c.Encapsulate(va[p]);
+            c.ExpandBy(Vec3::sReplicate(tramos[i].radio + aire));
+        }
+        for (uint32_t i = hojas - 1; i > 0; i--) cajas[i] = cajas[i * 2], cajas[i].Encapsulate(cajas[i * 2 + 1]);
+        pares.clear();
+        if (tramos.size() > 1) dentro(1);
+    }
+    bool hay(uint32_t i) const { return cajas[i].IsValid(); }
+    void dentro(uint32_t i) {
+        if (i >= hojas || !hay(i)) return;
+        dentro(i * 2), dentro(i * 2 + 1), contra(i * 2, i * 2 + 1);
+    }
+    void contra(uint32_t i, uint32_t j) {
+        if (!hay(i) || !hay(j) || !cajas[i].Overlaps(cajas[j])) return;
+        if (i >= hojas) { if (!vecinos(i - hojas, j - hojas)) pares.push_back({i - hojas, j - hojas}); return; }
+        for (uint32_t x = 0; x < 2; x++) for (uint32_t y = 0; y < 2; y++) contra(i * 2 + x, j * 2 + y);
+    }
+
+    // Anota los encuentros de este paso. Los que ya estaban se quedan con lo que llevan.
+    void tocar(float dt) {
+        roces.clear();
+        for (const auto &[i, j] : pares) {
+            const uint32_t q[4] = {tramos[i].a, tramos[i].a + 1, tramos[j].a, tramos[j].a + 1};
+            if (suelta[q[0]] + suelta[q[1]] + suelta[q[2]] + suelta[q[3]] <= 0) continue;
+            const float junto = tramos[i].radio + tramos[j].radio;
+            Vec3 p[4], c[4];
+            for (int k = 0; k < 4; k++) p[k] = antes[q[k]], c[k] = va[q[k]] - p[k];
+            float rapido = 0;
+            for (int x = 0; x < 2; x++) for (int y = 2; y < 4; y++) rapido = std::max(rapido, (c[x] - c[y]).Length());
+            // Avanza hasta que se tocan, sin pasarse nunca.
+            float t = 0;
+            Cerca z = medir(p[0], p[1], p[2], p[3]);
+            const float era = z.d;
+            bool llega = z.d <= junto * 1.0005f;
+            for (int vez = 0; !llega && vez < 64; vez++) {
+                if (rapido <= 0) break;
+                t += std::max(z.d - junto, junto * 1.0e-4f) / rapido;
+                if (t > 1) break;
+                z = medir(p[0] + c[0] * t, p[1] + c[1] * t, p[2] + c[2] * t, p[3] + c[3] * t);
+                llega = z.d <= junto * 1.0005f;
+            }
+            if (!llega) continue;
+            const float debe = era >= junto ? junto : std::min(junto, era + 0.2f * dt);
+            const Uno &u = unos[tramos[i].cable], &w = unos[tramos[j].cable];
+            const auto pon = [&](float s, float o, Vec3 n) {
+                Roce r;
+                const float b[4] = {1 - s, s, o - 1, -o};
+                r.corre = Vec3::sZero();
+                for (int k = 0; k < 4; k++) r.q[k] = q[k], r.b[k] = b[k];
+                r.n = n, r.debe = debe, r.mu = std::sqrt(u.roce * w.roce);
+                roces.push_back(r);
+            };
+            // Dos tramos casi paralelos se apoyan en las dos puntas de lo que comparten: con un solo lugar, brincaría de una a otra.
+            const Vec3 a = p[0] + c[0] * t, x = p[1] + c[1] * t - a, g = p[2] + c[2] * t, y = p[3] + c[3] * t - g;
+            const float xx = x.LengthSq(), yy = y.LengthSq();
+            if (x.Cross(y).LengthSq() < 0.03f * xx * yy) {
+                float s0 = (g - a).Dot(x) / xx, s1 = (g + y - a).Dot(x) / xx;
+                if (s0 > s1) std::swap(s0, s1);
+                s0 = std::max(s0, 0.0f), s1 = std::min(s1, 1.0f);
+                if (s1 - s0 > 0.05f) {
+                    for (const float s : {s0, s1}) {
+                        const float o = std::min(std::max((a + x * s - g).Dot(y) / yy, 0.0f), 1.0f);
+                        const Vec3 n = a + x * s - g - y * o;
+                        if (n.Dot(z.n) < junto * 1.02f) pon(s, o, z.n);
+                    }
+                    continue;
+                }
+            }
+            pon(z.s, z.w, z.n);
+        }
+    }
+    float pesa(const Roce &r) const { float w = 0; for (int k = 0; k < 4; k++) w += r.b[k] * r.b[k] * suelta[r.q[k]]; return w; }
+    static Vec3 suma(const Roce &r, const std::vector<Vec3> &v) { Vec3 x = Vec3::sZero(); for (int k = 0; k < 4; k++) x += v[r.q[k]] * r.b[k]; return x; }
+    void mueve(const Roce &r, std::vector<Vec3> &v, Vec3 j) const { for (int k = 0; k < 4; k++) v[r.q[k]] += j * (r.b[k] * suelta[r.q[k]]); }
+    // Ningún punto se mete más en el cuerpo que toca de lo que lo dejó Jolt.
+    // Lo que otro tramo lo aprieta contra él también lo agarra: sin ese roce, un montón camina solo por el piso.
+    static void agarra(Vec3 &x, Vec3 n, Vec3 u, float alcanza) {
+        u -= n * u.Dot(n);
+        const float l = u.Length();
+        if (l > 0) x -= u * std::min(1.0f, alcanza / l);
+    }
+    void asienta(const Roce &r) {
+        for (const uint32_t p : r.q) {
+            if (!toca[p] || suelta[p] <= 0) continue;
+            const float h = piso[p] - tope[p].Dot(va[p]);
+            if (h > 0) va[p] += tope[p] * h, agarra(va[p], tope[p], va[p] - antes[p], r.mu * h);
+        }
+    }
+
+    void acomodar(int vueltas, bool medidos) {
+        for (int vez = 0; vez < vueltas; vez++) {
+            float peor = 0;
+            if (medidos) for (const Hilo &h : hilos) {
+                const float w = suelta[h.a] + suelta[h.b];
+                const Vec3 x = va[h.b] - va[h.a];
+                const float l = x.Length();
+                // Solo se acorta lo que quedó estirado; encoger lo hace Jolt.
+                if (w <= 0 || l <= h.largo) continue;
+                const Vec3 j = x * ((l - h.largo) / (l * w));
+                peor = std::max(peor, l - h.largo);
+                va[h.a] += j * suelta[h.a], va[h.b] -= j * suelta[h.b];
+            }
+            for (Roce &r : roces) {
+                const float w = pesa(r);
+                if (w <= 0) continue;
+                const float falta = r.debe - suma(r, va).Dot(r.n), e = std::max(r.empuja + falta / w, 0.0f);
+                peor = std::max(peor, falta);
+                if (e != r.empuja) mueve(r, va, r.n * (e - r.empuja)), r.empuja = e;
+                if (e <= 0) continue;
+                // Lo que resbalaron en el paso, hasta donde alcance el roce.
+                Vec3 u = suma(r, va) - suma(r, antes);
+                u -= r.n * u.Dot(r.n);
+                const Vec3 ya = r.corre;
+                r.corre -= u / w;
+                const float tope_ = r.mu * e, lleva = r.corre.Length();
+                if (lleva > tope_) r.corre *= tope_ / lleva;
+                mueve(r, va, r.corre - ya);
+                asienta(r);
+            }
+            if (peor < CASI) break;
+        }
+    }
+    void frenar() {
+        std::vector<float> baja(va.size(), 0.0f);
+        for (size_t i = 0; i < va.size(); i++) if (toca[i]) baja[i] = std::min(tope[i].Dot(vel[i]), 0.0f);
+        std::vector<float> w(roces.size(), 0.0f);
+        // Solo los que de verdad acabaron juntos.
+        for (size_t k = 0; k < roces.size(); k++) if (suma(roces[k], va).Dot(roces[k].n) < roces[k].debe * 1.002f + 1.0e-6f) w[k] = pesa(roces[k]);
+        for (int vez = 0; vez < 12; vez++) for (size_t k = 0; k < roces.size(); k++) {
+            Roce &r = roces[k];
+            if (w[k] <= 0) continue;
+            const float jn = std::max(r.jn - suma(r, vel).Dot(r.n) / w[k], 0.0f);
+            mueve(r, vel, r.n * (jn - r.jn));
+            r.jn = jn;
+            Vec3 u = suma(r, vel);
+            u -= r.n * u.Dot(r.n);
+            const Vec3 ya = r.jt;
+            r.jt -= u / w[k];
+            const float alcanza = r.mu * jn, lleva = r.jt.Length();
+            if (lleva > alcanza) r.jt *= alcanza / lleva;
+            mueve(r, vel, r.jt - ya);
+            for (const uint32_t p : r.q) if (toca[p] && suelta[p] > 0) { const float h = baja[p] - tope[p].Dot(vel[p]); if (h > 0) vel[p] += tope[p] * h, agarra(vel[p], tope[p], vel[p], r.mu * h); }
+        }
+    }
+    // Si dos tramos pasaron uno a través del otro entre `antes` y `va`.
+    bool pasa(uint32_t i, uint32_t j) const {
+        const uint32_t a = tramos[i].a, c = tramos[j].a;
+        const auto lado = [&](const std::vector<Vec3> &v) { return (v[a] - v[c]).Dot((v[a + 1] - v[a]).Cross(v[c + 1] - v[c])); };
+        const float era = lado(antes), es = lado(va);
+        if (era * es >= 0) return false;
+        const float t = era / (era - es);
+        const auto en = [&](uint32_t p) { return antes[p] + (va[p] - antes[p]) * t; };
+        return medir(en(a), en(a + 1), en(c), en(c + 1)).d < (tramos[i].radio + tramos[j].radio) * 0.05f;
+    }
+
+    // Devuelve si se quedan quietos en este paso.
+    bool descansa(float dt) {
+        bool igual = !molesta && reposo.juntos && reposo.lugar.size() == va.size();
+        for (size_t i = 0; igual && i < va.size(); i++) igual = (va[i] - reposo.lugar[i]).LengthSq() < POCO * POCO;
+        if (!igual) { reposo.lugar = va, reposo.lleva = 0; return false; }
+        reposo.lleva += dt;
+        if (reposo.lleva < CALMA) return false;
+        va = antes;
+        std::fill(vel.begin(), vel.end(), Vec3::sZero());
+        return true;
+    }
+    template <class M> void escribir(M &m, const std::vector<Vec3> &fue, const std::vector<Vec3> &iba) const {
+        for (const auto &u : unos) {
+            const BodyLockWrite l(m.sistema.GetBodyLockInterfaceNoLock(), m.ids[u.cuerpo]);
+            if (!l.Succeeded()) continue;
+            auto &v = static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties())->GetVertices();
+            for (uint32_t i = 0; i < u.puntos; i++) if (v[i].mInvMass > 0) v[i].mPosition += va[u.desde + i] - fue[u.desde + i], v[i].mVelocity += vel[u.desde + i] - iba[u.desde + i];
+        }
+    }
+    template <class M> void resolver(M &m, float dt) {
+        if (!leer(m, false)) return;
+        const std::vector<Vec3> fue = va, iba = vel;
+        const bool quieto = descansa(dt);
+        molesta = false;
+        if (quieto) { escribir(m, fue, iba); return; }
+        reposo.juntos = false;
+        const auto lejos = [&] { float d = 0; for (size_t i = 0; i < va.size(); i++) d = std::max(d, (va[i] - fue[i]).LengthSq()); return std::sqrt(d); };
+        float aire = 0.25f * unos[0].radio;
+        buscar(aire);
+        if (pares.empty()) return;
+        bool algo = false;
+        // Apartar a unos puede acercar a otros: se vuelve a mirar hasta que nada nuevo se toque.
+        for (int vez = 0; vez < 4; vez++) {
+            tocar(dt);
+            if (roces.empty()) break;
+            float falta = 0;
+            for (const Roce &r : roces) falta = std::max(falta, r.debe - suma(r, va).Dot(r.n));
+            if (algo && falta < CASI * 2) break;
+            algo = reposo.juntos = true;
+            acomodar(12, true);
+            acomodar(vez == 3 ? 80 : 20, false);
+            const float d = lejos();
+            if (d > aire) aire = d * 1.5f, buscar(aire);
+        }
+        if (!algo) return;
+        // El último recurso: los cuatro puntos avanzan juntos y no hay forma de que se crucen.
+        for (int vez = 0; vez < 12; vez++) {
+            bool mal = false;
+            for (const auto &[i, j] : pares) {
+                if (!pasa(i, j)) continue;
+                mal = true;
+                if (vez == 11) { pasan[tramos[i].cable]++; if (tramos[i].cable != tramos[j].cable) pasan[tramos[j].cable]++; continue; }
+                const uint32_t q[4] = {tramos[i].a, tramos[i].a + 1, tramos[j].a, tramos[j].a + 1};
+                Vec3 x = Vec3::sZero(), u = Vec3::sZero();
+                float masa = 0;
+                for (const uint32_t p : q) {
+                    if (suelta[p] <= 0) { x = u = Vec3::sZero(), masa = 1; break; }
+                    x += (va[p] - antes[p]) / suelta[p], u += vel[p] / suelta[p], masa += 1 / suelta[p];
+                }
+                for (const uint32_t p : q) va[p] = antes[p] + x / masa, vel[p] = u / masa;
+            }
+            if (!mal) break;
+        }
+        frenar();
+        escribir(m, fue, iba);
+    }
+
+    // Dónde están encimados en este momento, lo más hondo primero.
+    template <class M> std::vector<Nudo> nudos(M &m) {
+        std::vector<Nudo> out;
+        if (unos.empty() || !leer(m, true)) return out;
+        va = antes;
+        buscar(0);
+        for (const auto &[i, j] : pares) {
+            const uint32_t a = tramos[i].a, c = tramos[j].a;
+            const Cerca z = medir(va[a], va[a + 1], va[c], va[c + 1]);
+            const float junto = tramos[i].radio + tramos[j].radio;
+            if (z.d < junto * 0.98f) out.push_back({tramos[i].cable, tramos[j].cable, va[a] + (va[a + 1] - va[a]) * z.s - z.n * (z.d * 0.5f), junto - z.d});
+        }
+        std::stable_sort(out.begin(), out.end(), [](const Nudo &x, const Nudo &y) { return x.hondo > y.hondo; });
+        return out;
+    }
+};
+
 struct Mundo final : ContactListener, SoftBodyContactListener {
     TempAllocatorImplWithMallocFallback memoria{16 * 1024 * 1024};
     // Un solo hilo: el orden no cambia y el resultado tampoco.
@@ -592,6 +931,7 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     std::vector<Toque> toques;
     std::vector<Pliegue> pliegues;
     std::vector<Blando> blandos;
+    Cables cables;
     float dt = 0.001f;
     bool listo = false;
 
@@ -649,10 +989,15 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
             }
         }
     }
+    void pisa(const BodyID &q) {
+        const Body *c = sistema.GetBodyLockInterfaceNoLock().TryGetBody(q);
+        if (!c || !c->IsStatic()) cables.molesta = true;
+    }
     void OnSoftBodyContactAdded(const Body &a, const SoftBodyManifold &m) override {
         for (auto &b : blandos) {
             if (ids[b.cuerpo] != a.GetID()) continue;
             const auto &v = m.GetVertices();
+            for (auto &u : cables.unos) if (u.cuerpo == b.cuerpo && u.toca.size() == v.size()) for (size_t i = 0; i < v.size(); i++) if (m.HasContact(v[i])) u.toca[i] = -m.GetContactNormal(v[i]), pisa(m.GetContactBodyID(v[i]));
             const Vec3 g = sistema.GetGravity();
             for (size_t i = 0; i < v.size(); i++) {
                 if (!m.HasContact(v[i]) || v[i].mInvMass <= 0) continue;
@@ -901,6 +1246,7 @@ SALE void jf_guardar(void *h) {
     m->sistema.SaveState(m->guardado);
     m->lados.clear();
     for (const auto &r : m->redes) m->lados.push_back(r.lado);
+    m->cables.guardado = m->cables.reposo;
 }
 SALE int32_t jf_volver(void *h) {
     auto *m = static_cast<Mundo *>(h);
@@ -909,6 +1255,7 @@ SALE int32_t jf_volver(void *h) {
     for (auto &p : m->pliegues) p.base.clear();
     for (size_t k = 0; k < m->redes.size() && k < m->lados.size(); k++) m->redes[k].lado = m->lados[k];
     for (auto &b : m->blandos) b.dibujo.clear(), b.toca.clear();
+    m->cables.reposo = m->cables.guardado;
     return 1;
 }
 
@@ -1096,9 +1443,45 @@ SALE int32_t jf_blando(void *h, const double *puntos, uint32_t n, const uint8_t 
     return int32_t(m->ids.size() - 1);
 }
 
-// Cuántas veces se cruza la tela consigo misma en este momento.
+// Desde ahora esa cuerda choca consigo misma y con las demás que también chocan. `curva` es el radio más cerrado con que se dobla, en metros:
+// lo que quepa en esa vuelta no cuenta como choque.
+SALE int32_t jf_chocar(void *h, int32_t i, double radio, double roce, double curva) {
+    auto *m = static_cast<Mundo *>(h);
+    if (m->listo || !(radio > 0)) return 0;
+    for (const auto &b : m->blandos) {
+        if (int32_t(b.cuerpo) != i || b.tela || b.hilos.empty()) continue;
+        for (size_t k = 0; k < b.hilos.size(); k++) if (b.hilos[k].first != k || b.hilos[k].second != k + 1) return 0;
+        for (const auto &u : m->cables.unos) if (int32_t(u.cuerpo) == i) return 1;
+        double largo = 0;
+        for (const float x : b.largos) largo += std::sqrt(double(x)) / 10;
+        largo /= double(b.largos.size());
+        // Entre los dos tramos queda uno menos de lo que se saltan.
+        const double salta = std::ceil(3.141592653589793 * std::max(curva, radio) / largo - 1.0e-6);
+        m->cables.unos.push_back({uint32_t(i), float(radio), float(roce), uint32_t(std::max(salta, 1.0))});
+        m->cables.tramos.clear();
+        return 1;
+    }
+    return 0;
+}
+
+// Los lugares donde los cables están encimados ahora: con cuál, dónde y cuánto, en metros. Devuelve cuántos son en total.
+SALE int32_t jf_nudos(void *h, int32_t i, double *out, uint32_t caben) {
+    auto *m = static_cast<Mundo *>(h);
+    const auto &c = m->cables;
+    uint32_t n = 0;
+    for (const auto &z : m->cables.nudos(*m)) {
+        const int32_t a = int32_t(c.unos[z.cable].cuerpo), b = int32_t(c.unos[z.otro].cuerpo);
+        if (a != i && b != i) continue;
+        if (n < caben) { const RVec3 p = c.cero + z.donde; const double v[5] = {double(a == i ? b : a), double(p.GetX()), double(p.GetY()), double(p.GetZ()), z.hondo}; std::copy(v, v + 5, out + n * 5); }
+        n++;
+    }
+    return int32_t(n);
+}
+
+// Cuántas veces se cruza la tela consigo misma en este momento, o cuántas ha pasado un cable a través de otro.
 SALE int32_t jf_cruces(void *h, int32_t i) {
     auto *m = static_cast<Mundo *>(h);
+    for (size_t k = 0; k < m->cables.unos.size(); k++) if (int32_t(m->cables.unos[k].cuerpo) == i) return k < m->cables.pasan.size() ? int32_t(m->cables.pasan[k]) : 0;
     for (auto &p : m->pliegues) {
         if (int32_t(p.cuerpo) != i) continue;
         const BodyLockRead l(m->sistema.GetBodyLockInterface(), m->ids[i]);
@@ -1168,6 +1551,7 @@ SALE void jf_viento(void *h, int32_t i, const double *v, uint32_t n, double aire
     if (i < 0 || size_t(i) >= m->ids.size()) return;
     const BodyLockWrite l(m->sistema.GetBodyLockInterface(), m->ids[i]);
     if (!l.Succeeded() || !l.GetBody().IsSoftBody()) return;
+    for (const auto &u : m->cables.unos) if (int32_t(u.cuerpo) == i) m->cables.molesta = true;
     auto *t = static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties());
     auto &p = t->GetVertices();
     const Vec3 medio{float(v[0]), float(v[1]), float(v[2])};
@@ -1233,6 +1617,7 @@ SALE int32_t jf_paso(void *h) {
         if (sola && puntos >= 4000 && hilos > 1) m->varios = std::make_unique<JobSystemThreadPool>(cMaxPhysicsJobs, cMaxPhysicsBarriers, hilos - 1);
     }
     m->toques.clear();
+    const bool chocan_cables = !m->cables.unos.empty() && m->cables.leer(*m, true);
     for (auto &b : m->blandos) {
         b.toca.clear();
         b.dibujo.clear();
@@ -1311,6 +1696,7 @@ SALE int32_t jf_paso(void *h) {
         for (auto &x : p.previa) x -= corre;
         p.deshacer(static_cast<SoftBodyMotionProperties *>(l.GetBody().GetMotionProperties()), m->varios.get());
     }
+    if (chocan_cables) m->cables.resolver(*m, m->dt);
     // Un hilo diez veces más largo ya no es una tela: la cuenta estalló y seguir no sirve.
     for (const auto &b : m->blandos) {
         const BodyLockRead l(m->sistema.GetBodyLockInterfaceNoLock(), m->ids[b.cuerpo]);

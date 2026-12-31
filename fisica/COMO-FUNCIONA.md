@@ -76,8 +76,12 @@ formir-fisica plaza.formir 'tela ondea Bandera sujeta=izquierda viento=9000,1500
   la tela y llegan después a lo que está más lejos. Es el mismo viento de las partículas y el humo si llevan los mismos números.
 - Queda guardada punto por punto, treinta veces por segundo. `sintela` la quita.
 - `--revisar` avisa si se mete en algo, si se atraviesa a sí misma o si al final tiembla. `forma=cuerda` hace una cuerda o un cable (gramos por metro; el viento también la mueve, y si la inclina menos de un grado `--revisar` lo dice) y
-  `forma=blando`, un cuerpo de goma (gramos por litro) que conserva su volumen; por ahora no chocan consigo mismos ni entre sí. `propia=no` la deja
+  `forma=blando`, un cuerpo de goma (gramos por litro) que conserva su volumen; un blando todavía no choca consigo mismo. `propia=no` la deja
   doblarse sin tocarse, más rápido.
+- `choca=si` hace que una cuerda choque consigo misma y con las demás que también chocan, con su grueso y su `roce`: así se amontona, se
+  enrolla y aprieta un nudo. Se busca en qué momento del paso se tocan, así que ir rápido no las cruza. Los tramos seguidos que caben en su
+  vuelta más cerrada no cuentan. Si dos empiezan encimadas, `--revisar` dice dónde y se separan despacio. Lo amontonado que ya casi no se mueve
+  se queda quieto hasta que algo lo toque o le dé el viento. Pide la biblioteca de Jolt rearmada con `armar.sh`. Sin esa opción todo sale igual que antes.
 - Va con piezas que se rompen. Las piezas siguen en su motor y la tela en Jolt: cada milésima se avisan dónde están y cuánto se empujaron.
   La tela no rompe nada al tocarlo. Todavía no siente el agua.
 

@@ -1,0 +1,117 @@
+diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+index a0c9239..d61d4a9 100644
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -650,6 +650,12 @@ pub extern service AndroidViewHost {
+     fn set_frame_rate(host: u64, kind: u32, hz_milli: u32) = "blood_android_set_frame_rate"
+ }
+ 
++/// Raw native access: the window's `HWND` (0 on hosts without one). Separate from `WindowHost`
++/// for the same reason as `MacUnsafeHost`: an `HWND` lets the caller do anything to the window.
++pub extern service NativeWindowHost {
++    fn native_window(host: u64) -> u64 = "blood_ui_native_window"
++}
++
+ /// Queries the linked platform host's capability bitmask without opening a window.
+ @budget(max_heap_allocs: 0)
+ pub fn host_capabilities() -> ui.Capabilities needs { ui.WindowHost } {
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 2d96dc3..760a2ab 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -3088,3 +3088,6 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
+     (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
+     return 0uLL;
+ }
++
++// ui.NativeWindowHost: only the Windows host has these so far. 0 means "none".
++uint64_t blood_ui_native_window(uint64_t host) { (void)host; return 0uLL; }
+diff --git a/pkg/ui/mac/shell_mac.m b/pkg/ui/mac/shell_mac.m
+index d9d240d..33edb28 100644
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -7307,3 +7307,6 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
+ 
+ uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
+ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }
++
++// ui.NativeWindowHost: only the Windows host has these so far. 0 means "none".
++uint64_t blood_ui_native_window(uint64_t host) { (void)host; return 0uLL; }
+diff --git a/pkg/ui/win/shell_win.c b/pkg/ui/win/shell_win.c
+index 26e6051..c65e043 100644
+--- a/pkg/ui/win/shell_win.c
++++ b/pkg/ui/win/shell_win.c
+@@ -6120,6 +6120,11 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
+     return n;
+ }
+ 
++// The live HWND as an integer, 0 when headless or closed.
++uint64_t blood_ui_native_window(uint64_t host) {
++    return (uint64_t)(uintptr_t)ui_win_hwnd_for_host(host);
++}
++
+ // 44. blood_ui_watch_fd (unsupported on Windows; returns 0 cleanly)
+ uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+     (void)host; (void)fd; (void)event_kind;
+diff --git a/pkg/ui/win/smoke_shell_win.c b/pkg/ui/win/smoke_shell_win.c
+index 69c83a9..58741ae 100644
+--- a/pkg/ui/win/smoke_shell_win.c
++++ b/pkg/ui/win/smoke_shell_win.c
+@@ -805,6 +805,19 @@ static bool test_set_logical_size_clamp(void) {
+            rect_ok, resize_ok, exp_w, exp_h, patch_ok, quiet_ok, ok ? "ok" : "FAILED");
+     return ok;
+ }
++// 2b. The native window handle is live while the window is open and 0 afterwards.
++static bool test_native_window(void) {
++    static const uint8_t title[] = "Blood Native Window";
++    uint64_t h = blood_ui_open(320uLL, 200uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
++    if (h == 0uLL) return false;
++    HWND hw = (HWND)(uintptr_t)blood_ui_native_window(h);
++    bool ok = hw != NULL && IsWindow(hw) && hw == (HWND)ui_win_hwnd_for_host(h);
++    (void)blood_ui_close(h);
++    ok &= blood_ui_native_window(h) == 0uLL;
++    printf("smoke_shell_win[native_window]: %s\n", ok ? "ok" : "FAILED");
++    return ok;
++}
++
+ // 3. C23 UI Automation provider COM verification
+ // -----------------------------------------------------------------------------
+ static bool test_uia_provider_com(void) {
+@@ -3810,6 +3823,7 @@ int main(int argc, char **argv) {
+     ok &= test_shell_polish();
+     ok &= test_open_title_255();
+     ok &= test_dcomp_glass_and_theme();
++    ok &= test_native_window();
+     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
+     return ok ? 0 : 1;
+ }
+diff --git a/pkg/ui/win/ui_win.h b/pkg/ui/win/ui_win.h
+index 679517a..e766215 100644
+--- a/pkg/ui/win/ui_win.h
++++ b/pkg/ui/win/ui_win.h
+@@ -414,6 +414,8 @@ uint64_t ui_win_debug_error_count(uint64_t host);
+ void    *ui_win_a11y_root_for_host(uint64_t host);
+ // Returns the live Win32 HWND (opaque void*) for internal shell tests, or NULL when headless.
+ void    *ui_win_hwnd_for_host(uint64_t host);
++// ui.NativeWindowHost service entry point (pkg/ui/host/abi.blood).
++uint64_t blood_ui_native_window(uint64_t host);
+ 
+ // -----------------------------------------------------------------------------
+ // C23 UI Automation provider (uia_win.c)
+diff --git a/pkg/ui/window/shell.blood b/pkg/ui/window/shell.blood
+index 458a23e..dfedffe 100644
+--- a/pkg/ui/window/shell.blood
++++ b/pkg/ui/window/shell.blood
+@@ -1081,6 +1081,12 @@ pub fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui
+         && sh.replace_slot(slot, true)
+ }
+ 
++/// This window's Win32 `HWND` as an integer, `0` when headless or closed. Valid until the window closes.
++pub fn Window.native_window(sh: ui.Window) -> u64 needs { ui.NativeWindowHost } {
++    let h = sh.core.host_handle()
++    if h == 0u64 { 0u64 } else { ui.NativeWindowHost.native_window(h) }
++}
++
+ /// Unbinds external slot `slot` (`CAP_EXTERNAL_TEX`).
+ @budget(max_heap_allocs: 0)
+ pub fn Window.clear_external(mut sh: ui.Window, slot: ui.ExternalSlot) needs { ui.WindowHost } {
