@@ -61,6 +61,10 @@ struct Movimiento {
     /// Qué hace en un andar, si es parte de uno, y la caja que recorre entonces.
     papel: Option<(u64, Papel)> = .None
     cubre: Option<(motor.V3, motor.V3)> = .None
+    /// Su esqueleto y su lugar en él, si la mueve una junta.
+    hueso: Option<(u64, u64)> = .None
+    /// Su esqueleto y su piel, si se dobla. La forma ya va en el mundo.
+    piel: Option<(u64, u64)> = .None
 }
 
 /// Lo que se le agrega a las claves de la cámara. Los estados del brazo se guardan cada `CADA` pasos: ningún cuadro depende del anterior.
@@ -84,9 +88,11 @@ pub struct Toma {
     propias: bool = false
     brio: Brio = Brio {}
     empalme: Option<Empalme> = .None
-    marchas: Vec<Marcha> = []
+    marchas: Vec<Marcha> = [], huesos: Vec<Huesos> = []
     /// La simulación de esta toma, para saber en qué segundo va si hay cámara lenta.
     simulacion: Option<fisica.Simulacion> = .None
+    /// Un instante que se sostiene en todos los segundos, si se pidió.
+    sostenido: Option<Instante> = .None
 }
 
 @derive(Eq, Show)
@@ -324,6 +330,7 @@ fn Toma.pesar(mut t: Toma) {
 
 /// La cámara que filma: la de las claves con su montura, su peso, su temblor y su soporte.
 fn Toma.camara_en(t: Toma, s: f64) -> Camara {
+    if t.sostenido is .Some(i) { return i.camara }
     let c = t.montada(s)
     if t.brio.estados.len() > 0 {
         let k = std.num.min(std.f64.floor(motor.most(s, 0.0) * PASOS_BRAZO).to_u64() / CADA, t.brio.estados.len() - 1)
@@ -393,6 +400,9 @@ pub fn Toma.apagar(mut t: Toma, que: str) {
     }
 }
 
+/// Las cajas de sus piezas, en el orden de `Instante.piezas`.
+pub fn Toma.sus_cajas(t: Toma) -> Vec<Caja> { t.cajas.clone() }
+
 pub fn Toma.cual_pieza(t: Toma, nombre: str) -> Option<u64> {
     for i in 0..t.cajas.len() { if t.cajas[i].nombre == nombre { return .Some(i) } }
     .None
@@ -416,8 +426,11 @@ pub fn Toma.semilla_viento(t: Toma, propia: u64) -> u64 {
 }
 
 fn Toma.pieza_en(t: Toma, i: u64, s: f64) -> Lugar {
+    if t.sostenido is .Some(x) { return x.piezas[i] }
     if t.movimientos[i].grabada is .Some(p) { return lugar_de(p, t.reloj(s)) }
     if t.movimientos[i].papel is .Some((m, papel)) { return t.marchas[m].lugar(papel, t.movimientos[i], s) }
+    if t.movimientos[i].piel.is_some() { return Lugar {} }
+    if t.movimientos[i].hueso is .Some((e, k)) { return t.huesos[e].lugares(s)[k] }
     t.movimientos[i].en(s)
 }
 
@@ -437,22 +450,45 @@ fn Movimiento.en(m: Movimiento, s: f64) -> Lugar {
 /// Agrega una pieza que no se mueve.
 pub fn Toma.agregar_caja(mut t: Toma, nombre: str, bajo: motor.V3, alto: motor.V3) { t.cajas.push(Caja { nombre: nombre.clone(), bajo, alto }); t.movimientos.push(Movimiento {}) }
 
-/// Si la persona le puso claves a esa pieza.
+/// Si la persona le puso claves a esa pieza o la mueve una junta.
 pub fn Toma.se_mueve(t: Toma, pieza: str) -> bool {
-    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].tiempos.len() > 0 } }
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].tiempos.len() > 0 || t.movimientos[i].hueso.is_some() || t.movimientos[i].piel.is_some() } }
     false
 }
 
-/// Dónde va la pieza por sus claves, sin contar lo simulado.
+/// Dónde va la pieza por sus claves, sin contar lo simulado. Las que lleva una junta salen de `llevadas`.
 pub fn Toma.a_mano(t: Toma, pieza: str, segundo: f64) -> Lugar {
     for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].en(segundo) } }
     Lugar {}
 }
 
+/// Deja la cámara, las piezas y las luces quietas en ese instante, en cualquier segundo; con `.None` vuelven a moverse.
+/// Si no trae un lugar por pieza, no se sostiene.
+pub fn Toma.sostener(mut t: Toma, i: Option<Instante>) {
+    t.sostenido = .None
+    if i is .Some(x) { if x.piezas.len() == t.movimientos.len() { t.sostenido = .Some(x.clone()) } }
+}
+
 pub fn Toma.en(t: Toma, segundo: f64) -> Instante {
-    let out = Instante { camara: t.camara_en(segundo) }
-    for i in 0..t.movimientos.len() { out.piezas.push(t.pieza_en(i, segundo)) }
+    if t.sostenido is .Some(x) { return x.clone() }
+    let out = Instante { camara: t.camara_en(segundo), piezas: t.piezas_en(segundo) }
     for f in t.focos { out.luces.push(f.luz_en(segundo)) }
+    out
+}
+
+fn Toma.piezas_en(t: Toma, segundo: f64) -> Vec<Lugar> {
+    let out: Vec<Lugar> = []
+    // Un esqueleto se resuelve una vez y no por cada pieza.
+    let poses: Vec<Vec<Lugar>> = []
+    for h in t.huesos { poses.push(h.lugares(segundo)) }
+    for i in 0..t.movimientos.len() {
+        let m = t.movimientos[i]
+        if m.grabada.is_none() {
+            if m.piel.is_some() { out.push(Lugar {}); continue }
+            if m.hueso is .Some((e, k)) { out.push(poses[e][k]); continue }
+        }
+        out.push(t.pieza_en(i, segundo))
+    }
     out
 }
 

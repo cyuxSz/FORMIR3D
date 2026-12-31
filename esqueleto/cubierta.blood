@@ -1,0 +1,521 @@
+namespace esqueleto
+
+priv const TOPE_TRI: u64 = 400000
+priv const GIRO_N: f64 = 1.0e-12
+priv const BASE_PESO_CUB: f64 = 1.0e-12
+
+/// suave y volumen de 0 a 1. detalle en mm; 0 = un octavo del tramo permitido más cercano. juntas vacío = todas.
+pub struct Ajuste {
+    pub suave: f64 = 0.5
+    pub volumen: f64 = 1.0
+    pub detalle: f64 = 0.0
+    pub juntas: Vec<u64> = []
+}
+
+@derive(Copy)
+pub struct Estira { pub estira: f64, pub comprime: f64, pub volteados: u64 }
+
+@derive(Copy)
+priv struct Dual { giro: Giro, dw: f64, dv: motor.V3 }
+
+@derive(Copy)
+priv struct Cambio { origen: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3 }
+
+priv struct Hecha {
+    puntos: Vec<motor.V3>, esquinas: Vec<u64>, normales: Vec<motor.V3>, esquinas_normal: Vec<u64>
+    origen: Vec<u64> = [], detalle: f64 = 0.0, aviso: str = ""
+    limites: Vec<f64> = [], pesos: Vec<Pesos> = []
+}
+
+/// Malla afinada, pesos y pares (punto, normal). `poner` no guarda estado.
+pub struct Cubierta {
+    pub esquinas: Vec<u64> = []
+    pub esquinas_normal: Vec<u64> = []
+    pub origen: Vec<u64> = []
+    pub aviso: str = ""
+    pub detalle: f64 = 0.0
+    /// En reposo: dónde y hacia dónde estaba cada punta.
+    pub puntos: Vec<motor.V3> = []
+    pub pares_normal: Vec<motor.V3> = []
+    suma_reposo: Vec<motor.V3> = []
+    // Los ids de cada peso son índices de reposo, de mayor a menor influencia.
+    pesos: Vec<Pesos> = []
+    reposo: Vec<Marco> = []
+    volumen: f64 = 1.0
+    aristas: Vec<u64> = []
+}
+
+priv fn clave_par(a: u64, b: u64) -> u64 { (std.num.min(a, b) << 32u64) | std.num.max(a, b) }
+
+priv fn mismo_v(a: motor.V3, b: motor.V3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+priv fn cruz_cara(p: motor.V3, q: motor.V3, r: motor.V3) -> motor.V3 { q.sub(p).cross(r.sub(p)) }
+
+priv fn Cambio.punto(m: Cambio, v: motor.V3) -> motor.V3 {
+    m.origen.add(m.x.mul(v.x)).add(m.y.mul(v.y)).add(m.z.mul(v.z))
+}
+
+priv fn Dual.punto(d: Dual, p: motor.V3) -> motor.V3 {
+    let t = d.dv.mul(d.giro.w).sub(d.giro.v.mul(d.dw)).sub(d.dv.cross(d.giro.v)).mul(2.0)
+    d.giro.girar(p).add(t)
+}
+
+priv fn Dual.unidad(d: Dual) -> Dual {
+    let n = d.giro.w * d.giro.w + d.giro.v.dot(d.giro.v)
+    if !(n > 1.0e-24) || !std.f64.is_finite(n) { return Dual { giro: Giro {}, dw: 0.0, dv: O } }
+    let k = 1.0f64 / std.f64.sqrt(n)
+    let g = Giro { w: d.giro.w * k, v: d.giro.v.mul(k) }
+    let dw = d.dw * k
+    let dv = d.dv.mul(k)
+    let e = g.w * dw + g.v.dot(dv)
+    Dual { giro: g, dw: dw - g.w * e, dv: dv.sub(g.v.mul(e)) }
+}
+
+priv fn dual_de(g: Giro, t: motor.V3) -> Dual {
+    Dual { giro: g, dw: -0.5 * t.dot(g.v), dv: t.mul(0.5 * g.w).add(t.cross(g.v).mul(0.5)) }
+}
+
+priv fn Ajuste.mira(a: Ajuste) fails { Falla } {
+    if !std.f64.is_finite(a.suave) || a.suave < 0.0 || a.suave > 1.0 { fail Falla { por: "suave debe estar entre 0 y 1" } }
+    if !std.f64.is_finite(a.volumen) || a.volumen < 0.0 || a.volumen > 1.0 { fail Falla { por: "volumen debe estar entre 0 y 1" } }
+    if !std.f64.is_finite(a.detalle) || a.detalle < 0.0 { fail Falla { por: "detalle no puede ser negativo" } }
+}
+
+priv fn malla_vale(puntos: Vec<motor.V3>, esquinas: Vec<u64>, normales: Vec<motor.V3>, esquinas_normal: Vec<u64>) fails { Falla } {
+    if esquinas.len() != esquinas_normal.len() { fail Falla { por: "faltan esquinas de normal" } }
+    if esquinas.len() % 3 != 0 { fail Falla { por: "las esquinas no cierran triángulos" } }
+    if esquinas.len() == 0 { fail Falla { por: "la malla no tiene triángulos" } }
+    if normales.len() == 0 { fail Falla { por: "faltan normales" } }
+    for i in 0..puntos.len() { if !finito(puntos[i]) { fail Falla { por: "punto $i no finito" } } }
+    for i in 0..normales.len() { if !finito(normales[i]) { fail Falla { por: "normal $i no finita" } } }
+    for i in 0..esquinas.len() {
+        if esquinas[i] >= puntos.len() { fail Falla { por: "falta el punto ${esquinas[i]}" } }
+        if esquinas_normal[i] >= normales.len() { fail Falla { por: "falta la normal ${esquinas_normal[i]}" } }
+    }
+}
+
+@derive(Copy)
+priv struct TramoCub { j: u64, inicio: motor.V3, v: motor.V3, l2: f64 }
+
+/// Si de esa junta cuelga otra a cierta distancia.
+priv fn Arbol.tiene_hijas(a: Arbol, i: u64) -> bool {
+    for k in 0..a.padres.len() { if k != i && a.padres[k] == i && a.reposo[k].lugar != a.reposo[i].lugar { return true } }
+    false
+}
+
+priv fn tramos_cub(a: Arbol, ids: Vec<u64>) -> Vec<TramoCub> fails { Falla } {
+    let usa = std.Vec.filled<bool>(a.juntas.len(), ids.len() == 0)
+    for id in ids { let j = a.indice(id)?; usa[j] = true }
+    let tramos: Vec<TramoCub> = []
+    for i in 0..a.padres.len() {
+        let j = a.padres[i]
+        if i == j || !usa[j] { continue }
+        let inicio = a.reposo[j].lugar
+        let v = a.reposo[i].lugar.sub(inicio)
+        let l2 = v.dot(v)
+        if l2 > 0.0 && std.f64.is_finite(l2) { tramos.push(TramoCub { j, inicio, v, l2 }) }
+    }
+    // Una punta con giros propios dobla lo que queda más allá: sigue derecho el tramo que llega a ella.
+    for i in 0..a.padres.len() {
+        let j = a.padres[i]
+        if i == j || !usa[i] || a.tiene_hijas(i) { continue }
+        let gira = false
+        for m in a.pistas[i] { if m.giro.v.len() > 0.0 { gira = true } }
+        let inicio = a.reposo[i].lugar
+        let v = inicio.sub(a.reposo[j].lugar)
+        let l2 = v.dot(v)
+        if gira && l2 > 0.0 && std.f64.is_finite(l2) { tramos.push(TramoCub { j: i, inicio, v, l2 }) }
+    }
+    if tramos.len() == 0 { fail Falla { por: "ningún tramo del esqueleto la dobla" } }
+    tramos
+}
+
+priv fn cuatro(ids: Vec<u64>, vals: Vec<f64>) -> Pesos {
+    let p = Pesos {}
+    for i in 0..ids.len() {
+        let (j, w) = (ids[i], vals[i])
+        for k in 0..4u64 {
+            if w <= 0.0 { break }
+            if w > p.valores[k] || (w == p.valores[k] && j < p.ids[k]) {
+                let (otro, menor) = (p.ids[k], p.valores[k])
+                p.ids[k] = j
+                p.valores[k] = w
+                j = otro
+                w = menor
+            }
+        }
+    }
+    let suma: f64 = 0.0
+    for w in p.valores { suma += w }
+    if suma > 0.0 { for k in 0..4u64 { p.valores[k] /= suma } }
+    p
+}
+
+priv fn medio_n(a: motor.V3, b: motor.V3) -> motor.V3 {
+    if mismo_v(a, b) { return a }
+    let s = a.add(b)
+    if s.len() <= GIRO_N || !finito(s) { return a }
+    s.unit()
+}
+
+priv struct CarasCub { p: Vec<u64> = [], n: Vec<u64> = [], origen: Vec<u64> = [] }
+
+priv fn CarasCub.tri(mut f: CarasCub, t: u64, a: (u64, u64), b: (u64, u64), c: (u64, u64)) {
+    f.p.push(a.0); f.p.push(b.0); f.p.push(c.0)
+    f.n.push(a.1); f.n.push(b.1); f.n.push(c.1)
+    f.origen.push(t)
+}
+
+priv fn partir(mut h: Hecha) -> bool {
+    let mapa_p = std.Map.new<u64, u64>()
+    let mapa_n = std.Map.new<u64, u64>()
+    let f = CarasCub {}
+    for t in 0..h.origen.len() {
+        let p: [(u64, u64); 3] = [(0u64, 0u64), (0, 0), (0, 0)]
+        let m = p
+        let cortes: u64 = 0
+        let inicio: u64 = 0
+        let libre: u64 = 0
+        for e in 0..3u64 {
+            let i = t * 3 + e
+            let j = t * 3 + (e + 1) % 3
+            let (a, b) = (h.esquinas[i], h.esquinas[j])
+            let (u, v) = (h.esquinas_normal[i], h.esquinas_normal[j])
+            p[e] = (a, u)
+            if h.puntos[a].sub(h.puntos[b]).len() <= motor.least(h.limites[a], h.limites[b]) {
+                libre = e
+                continue
+            }
+            cortes += 1
+            inicio = e
+            let k = clave_par(a, b)
+            let ip = mapa_p.lookup(k) ?? h.puntos.len()
+            if ip == h.puntos.len() {
+                mapa_p.insert(k, ip)
+                let q = h.puntos[a].add(h.puntos[b]).mul(0.5)
+                h.puntos.push(q)
+            }
+            let n = u
+            if u != v {
+                let kn = clave_par(u, v)
+                n = mapa_n.lookup(kn) ?? h.normales.len()
+                if n == h.normales.len() {
+                    mapa_n.insert(kn, n)
+                    let normal_m = medio_n(h.normales[u], h.normales[v])
+                    h.normales.push(normal_m)
+                }
+            }
+            m[e] = (ip, n)
+        }
+        let o = h.origen[t]
+        if cortes == 0 { f.tri(o, p[0], p[1], p[2]); continue }
+        if f.origen.len() + cortes + h.origen.len() - t > TOPE_TRI { h.aviso = "tope"; return false }
+        // Rotación cíclica. Con dos cortes quedan partidos AB y BC.
+        if cortes == 2 { inicio = (libre + 1) % 3 }
+        let (a, b, c) = (inicio, (inicio + 1) % 3, (inicio + 2) % 3)
+        if cortes == 3 {
+            f.tri(o, p[a], m[a], m[c])
+            f.tri(o, p[b], m[b], m[a])
+            f.tri(o, p[c], m[c], m[b])
+            f.tri(o, m[a], m[b], m[c])
+        } else {
+            f.tri(o, m[a], p[c], p[a])
+            if cortes == 1 { f.tri(o, m[a], p[b], p[c]) }
+            else {
+                f.tri(o, m[a], p[b], m[b])
+                f.tri(o, m[a], m[b], p[c])
+            }
+        }
+    }
+    if f.origen.len() == h.origen.len() { return false }
+    h.esquinas = move f.p
+    h.esquinas_normal = move f.n
+    h.origen = move f.origen
+    true
+}
+
+priv fn partir_hasta(mut h: Hecha, padres: Vec<u64>, tramos: Vec<TramoCub>, fijo: f64, factor: f64) {
+    let dist = std.Vec.filled<f64>(padres.len(), -1.0)
+    let ids: Vec<u64> = []
+    let vals: Vec<f64> = []
+    for t in 0..h.esquinas.len() / 3 { h.origen.push(t) }
+    loop {
+        // Cada punto, incluidos los medios nuevos, se pesa una sola vez.
+        for i in h.pesos.len()..h.puntos.len() {
+            let p = h.puntos[i]
+            let cerca: u64 = 0
+            let mejor: f64 = -1.0
+            ids.clear()
+            vals.clear()
+            for k in 0..tramos.len() {
+                let t = tramos[k]
+                let d = p.sub(t.inicio)
+                let r = d.sub(t.v.mul(std.f64.clamp(d.dot(t.v) / t.l2, 0.0, 1.0)))
+                let d2 = r.dot(r)
+                if dist[t.j] < 0.0 { ids.push(t.j) }
+                if dist[t.j] < 0.0 || d2 < dist[t.j] { dist[t.j] = d2 }
+                if mejor < 0.0 || d2 < mejor || (d2 == mejor && t.j < tramos[cerca].j) { cerca = k; mejor = d2 }
+            }
+            let j = tramos[cerca].j
+            for k in ids {
+                let d2 = dist[k]
+                dist[k] = -1.0
+                let misma_rama = k == j || k == padres[j] || k == padres[padres[j]] || j == padres[k] || j == padres[padres[k]]
+                vals.push(if misma_rama { 1.0f64 / (BASE_PESO_CUB + d2 * d2) } else { 0.0 })
+            }
+            h.pesos.push(cuatro(ids, vals))
+            let limite = if fijo > 0.0 { fijo } else { std.f64.sqrt(tramos[cerca].l2) * factor / 8.0 }
+            h.limites.push(limite)
+            if i == 0 || limite < h.detalle { h.detalle = limite }
+        }
+        if h.origen.len() > TOPE_TRI {
+            h.aviso = "la malla ya tiene ${h.origen.len()} triángulos, más de $TOPE_TRI"
+            return
+        }
+        if !partir(mut h) { return }
+    }
+}
+
+priv fn suma_peso(mut ids: Vec<u64>, mut vals: Vec<f64>, id: u64, w: f64) {
+    if !(w > 0.0) { return }
+    for i in 0..ids.len() { if ids[i] == id { vals[i] += w; return } }
+    ids.push(id)
+    vals.push(w)
+}
+
+priv fn suavizar_pesos(puntos: Vec<motor.V3>, aristas: Vec<u64>, mut pesos: Vec<Pesos>, suave: f64, detalle: f64) {
+    if suave == 0.0 { return }
+    let orden: Vec<u64> = []
+    for i in 0..puntos.len() { orden.push(i) }
+    orden.sort_by(|i: u64, j: u64| -> Ordering {
+        let (a, b) = (puntos[i], puntos[j])
+        if a.x.to_bits() != b.x.to_bits() { a.x.to_bits().cmp(b.x.to_bits()) }
+        else if a.y.to_bits() != b.y.to_bits() { a.y.to_bits().cmp(b.y.to_bits()) }
+        else { a.z.to_bits().cmp(b.z.to_bits()) }
+    })
+    let lugar = std.Vec.filled<u64>(puntos.len(), 0)
+    let actual: Vec<Pesos> = []
+    let vecinos: Vec<Vec<(u64, f64)>> = []
+    for k in 0..orden.len() {
+        let i = orden[k]
+        if k == 0 || !mismo_v(puntos[i], puntos[orden[k - 1]]) {
+            actual.push(pesos[i])
+            vecinos.push([])
+        }
+        lugar[i] = actual.len() - 1
+    }
+    let ya = std.Map.new<u64, u64>()
+    let suma = std.Vec.filled<f64>(actual.len(), 0.0)
+    let largo: f64 = 0.0
+    let cuenta: u64 = 0
+    for e in 0..aristas.len() / 2 {
+        let (i, j) = (aristas[e * 2], aristas[e * 2 + 1])
+        let (a, b) = (lugar[i], lugar[j])
+        let k = clave_par(a, b)
+        if a == b || ya.lookup(k) is .Some(_) { continue }
+        let l = puntos[i].sub(puntos[j]).len()
+        if !(l > 0.0) { continue }
+        ya.insert(k, 1u64)
+        largo += l
+        cuenta += 1
+        let w = 1.0f64 / l
+        vecinos[a].push((b, w))
+        vecinos[b].push((a, w))
+        suma[a] += w
+        suma[b] += w
+    }
+    if cuenta == 0 { return }
+    let escala = detalle / (largo / cuenta.to_f64())
+    let vueltas = std.f64.clamp(std.f64.round(8.0f64 * suave * escala * escala), 1.0, 64.0).to_u64()
+    let sigue = actual.clone()
+    let ids: Vec<u64> = []
+    let vals: Vec<f64> = []
+    for _ in 0..vueltas {
+        for s in 0..actual.len() {
+            if suma[s] == 0.0 { continue }
+            ids.clear()
+            vals.clear()
+            let propio = actual[s]
+            for k in 0..4u64 { suma_peso(mut ids, mut vals, propio.ids[k], propio.valores[k] * suma[s]) }
+            for (v, peso) in vecinos[s] {
+                let w = actual[v]
+                for k in 0..4u64 { suma_peso(mut ids, mut vals, w.ids[k], w.valores[k] * peso) }
+            }
+            sigue[s] = cuatro(ids, vals)
+        }
+        std.mem.swap<Vec<Pesos>>(mut actual, mut sigue)
+    }
+    for i in 0..puntos.len() { pesos[i] = actual[lugar[i]] }
+}
+
+priv fn pose_reposo(c: Cubierta, p: Pose) -> bool {
+    if p.mundo.len() != c.reposo.len() { return false }
+    for i in 0..c.reposo.len() {
+        if p.mundo[i].lugar != c.reposo[i].lugar || p.mundo[i].giro != c.reposo[i].giro { return false }
+    }
+    true
+}
+
+priv fn sumar_cruces(esquinas: Vec<u64>, pares: Vec<u64>, puntos: Vec<motor.V3>, mut suma: Vec<motor.V3>) {
+    for t in 0..esquinas.len() / 3 {
+        let i = t * 3
+        let n = cruz_cara(puntos[esquinas[i]], puntos[esquinas[i + 1]], puntos[esquinas[i + 2]])
+        for e in 0..3u64 {
+            let j = pares[i + e]
+            suma[j] = suma[j].add(n)
+        }
+    }
+}
+
+priv fn Cubierta.normales_pose(c: Cubierta, puntos: Vec<motor.V3>, mut normales: Vec<motor.V3>) {
+    for _ in 0..c.pares_normal.len() { normales.push(O) }
+    sumar_cruces(c.esquinas, c.esquinas_normal, puntos, mut normales)
+    for i in 0..normales.len() {
+        let (r, d) = (c.suma_reposo[i], normales[i])
+        let n = c.pares_normal[i]
+        if r.len() > GIRO_N && d.len() > GIRO_N && finito(r) && finito(d) {
+            let girada = entre(r, d).girar(n)
+            if finito(girada) { n = girada }
+        }
+        normales[i] = n
+    }
+}
+
+/// Prepara la cubierta: afina, pesa y deja pares de normal.
+pub fn Arbol.cubierta(a: Arbol, puntos: Vec<motor.V3>, esquinas: Vec<u64>, normales: Vec<motor.V3>, esquinas_normal: Vec<u64>, ajuste: Ajuste) -> Cubierta fails { Falla } {
+    ajuste.mira()?
+    malla_vale(puntos, esquinas, normales, esquinas_normal)?
+    let tramos = tramos_cub(a, ajuste.juntas)?
+    let factor: f64 = 1.0
+    let h = Hecha { puntos: puntos.clone(), esquinas: esquinas.clone(), normales: normales.clone(), esquinas_normal: esquinas_normal.clone() }
+    loop {
+        partir_hasta(mut h, a.padres, tramos, ajuste.detalle, factor)
+        if h.aviso != "tope" { break }
+        if ajuste.detalle > 0.0 { fail Falla { por: "al afinar se pasa de $TOPE_TRI triángulos" } }
+        factor *= 1.5
+        h = Hecha { puntos: puntos.clone(), esquinas: esquinas.clone(), normales: normales.clone(), esquinas_normal: esquinas_normal.clone() }
+    }
+    if factor > 1.0 { h.aviso = "el detalle mínimo creció a ${h.detalle} mm para no pasar de $TOPE_TRI triángulos" }
+    let mapa = std.Map.new<u64, u64>()
+    let pares_normal: Vec<motor.V3> = []
+    let esquinas_par: Vec<u64> = []
+    let aristas: Vec<u64> = []
+    let ya = std.Map.new<u64, u64>()
+    for t in 0..h.origen.len() {
+        for e in 0..3u64 {
+            let i = t * 3 + e
+            let (ip, inn) = (h.esquinas[i], h.esquinas_normal[i])
+            // Punto y normal pertenecen a listas distintas. El orden importa.
+            let par = (ip << 32u64) | inn
+            let pi = mapa.lookup(par) ?? pares_normal.len()
+            if pi == pares_normal.len() {
+                mapa.insert(par, pi)
+                pares_normal.push(h.normales[inn])
+            }
+            esquinas_par.push(pi)
+            let ib = h.esquinas[t * 3 + (e + 1) % 3]
+            let k = clave_par(ip, ib)
+            if ya.lookup(k) is .Some(_) { continue }
+            ya.insert(k, 1u64)
+            aristas.push(ip)
+            aristas.push(ib)
+        }
+    }
+    let suma_reposo = std.Vec.filled<motor.V3>(pares_normal.len(), O)
+    sumar_cruces(h.esquinas, esquinas_par, h.puntos, mut suma_reposo)
+    suavizar_pesos(h.puntos, aristas, mut h.pesos, ajuste.suave, h.detalle)
+    Cubierta { esquinas: h.esquinas, esquinas_normal: esquinas_par, origen: h.origen, aviso: h.aviso,
+        detalle: h.detalle, puntos: h.puntos, pares_normal, suma_reposo, pesos: h.pesos,
+        reposo: a.reposo.clone(), volumen: ajuste.volumen, aristas }
+}
+
+/// Función pura de la pose. Reusa las dos listas. En reposo copia los bits de la malla afinada.
+pub fn Cubierta.poner(c: Cubierta, pose: Pose, mut puntos: Vec<motor.V3>, mut normales: Vec<motor.V3>) fails { Falla } {
+    if pose.mundo.len() != c.reposo.len() { fail Falla { por: "la pose y la cubierta tienen distinta cantidad de juntas" } }
+    puntos.clear()
+    normales.clear()
+    if pose_reposo(c, pose) {
+        for q in c.puntos { puntos.push(q) }
+        for n in c.pares_normal { normales.push(n) }
+        return
+    }
+    let cambios: Vec<Cambio> = []
+    let duales: Vec<Dual> = []
+    for i in 0..pose.mundo.len() {
+        let g = pose.mundo[i].giro.por(c.reposo[i].giro.inverso())
+        let origen = pose.mundo[i].lugar.sub(g.girar(c.reposo[i].lugar))
+        if c.volumen < 1.0 { cambios.push(Cambio { origen, x: g.girar(X), y: g.girar(Y), z: g.girar(motor.v3(0.0, 0.0, 1.0)) }) }
+        if c.volumen > 0.0 { duales.push(dual_de(g, origen)) }
+    }
+    for i in 0..c.puntos.len() {
+        let (q, w) = (c.puntos[i], c.pesos[i])
+        let v = O
+        let guia = if c.volumen > 0.0 { duales[w.ids[0]].giro } else { Giro {} }
+        let acc = Dual { giro: Giro { w: 0.0, v: O }, dw: 0.0, dv: O }
+        for k in 0..4u64 {
+            let (j, peso) = (w.ids[k], w.valores[k])
+            if peso == 0.0 { break }
+            if c.volumen < 1.0 { v = v.add(cambios[j].punto(q).mul(peso)) }
+            if c.volumen > 0.0 {
+                let d = duales[j]
+                let s = if d.giro.w * guia.w + d.giro.v.dot(guia.v) < 0.0 { -peso } else { peso }
+                acc.giro.w += d.giro.w * s
+                acc.giro.v = acc.giro.v.add(d.giro.v.mul(s))
+                acc.dw += d.dw * s
+                acc.dv = acc.dv.add(d.dv.mul(s))
+            }
+        }
+        if c.volumen > 0.0 {
+            let b = acc.unidad().punto(q)
+            v = if c.volumen == 1.0 { b } else { v.mul(1.0 - c.volumen).add(b.mul(c.volumen)) }
+        }
+        puntos.push(v)
+    }
+    c.normales_pose(puntos, mut normales)
+}
+
+/// Peor estiramiento, mayor compresión (razón con el reposo) y triángulos volteados.
+pub fn Cubierta.estira(c: Cubierta, pose: Pose) -> Estira fails { Falla } {
+    let puntos: Vec<motor.V3> = []
+    let normales: Vec<motor.V3> = []
+    c.poner(pose, mut puntos, mut normales)?
+    let peor: f64 = 1.0
+    let menor: f64 = 1.0
+    for i in 0..c.aristas.len() / 2 {
+        let a = c.aristas[i * 2]
+        let b = c.aristas[i * 2 + 1]
+        let l0 = c.puntos[a].sub(c.puntos[b]).len()
+        if !(l0 > 0.0) { continue }
+        let r = puntos[a].sub(puntos[b]).len() / l0
+        if r > peor { peor = r }
+        if r < menor { menor = r }
+    }
+    let giros: Vec<Giro> = []
+    for j in 0..c.reposo.len() { giros.push(pose.mundo[j].giro.por(c.reposo[j].giro.inverso())) }
+    let volteados: u64 = 0
+    for t in 0..c.esquinas.len() / 3 {
+        let a = c.esquinas[t * 3]
+        let b = c.esquinas[t * 3 + 1]
+        let e = c.esquinas[t * 3 + 2]
+        let n0 = cruz_cara(c.puntos[a], c.puntos[b], c.puntos[e])
+        let n1 = cruz_cara(puntos[a], puntos[b], puntos[e])
+        if n0.len() <= GIRO_N || n1.len() <= GIRO_N { continue }
+        // El giro que le toca es el de la mezcla: con la junta mayor sola, torcer mucho contaría de más.
+        let w = c.pesos[a]
+        let g = Giro { w: 0.0, v: O }
+        for k in 0..4u64 {
+            if w.valores[k] == 0.0 { break }
+            let d = giros[w.ids[k]]
+            let s = if d.w * giros[w.ids[0]].w + d.v.dot(giros[w.ids[0]].v) < 0.0 { -w.valores[k] } else { w.valores[k] }
+            g.w += d.w * s
+            g.v = g.v.add(d.v.mul(s))
+        }
+        let largo = std.f64.sqrt(g.w * g.w + g.v.dot(g.v))
+        if largo <= GIRO_N { continue }
+        g = Giro { w: g.w / largo, v: g.v.mul(1.0 / largo) }
+        if n1.dot(g.girar(n0)) < 0.0 { volteados += 1 }
+    }
+    Estira { estira: peor, comprime: menor, volteados }
+}

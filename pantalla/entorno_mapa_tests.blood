@@ -53,6 +53,106 @@ test "Radiance lee paquetes literales y repetidos y rechaza filas cortadas y med
     }
 }
 
+test "los mapas distintos comparten el tope abierto y la cabecera basta para rechazar el exceso" {
+    provide { std.sys.MemFs } {
+        escribir_hdr("-Y 1 +X 8", [2, 2, 0, 8, 136, 128, 136, 64, 136, 32, 136, 129])?
+        std.sys.Fs.write("otro.hdr", std.sys.Fs.read("estudio.hdr")?)?
+        let e = Escena {}
+        let m = MapaEntorno { archivo: "estudio.hdr" }
+        e.cargar_mapa("", m, 64)?
+        m.gira = 90.0
+        e.cargar_mapa("", m, 64)?
+        e.cargar_mapa("", MapaEntorno { archivo: "otro.hdr" }, 64)?
+        assert e.mapas.len() == 2
+        std.sys.Fs.write("tercero.hdr", std.bytes.of_str("#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n"))?
+        let error = try { e.cargar_mapa("", MapaEntorno { archivo: "tercero.hdr" }, 64)?; "" } catch { f => f.por.clone() }
+        assert error.contains("tercero.hdr") && error.contains("68 bytes") && error.contains("64 bytes") && error.contains("quedan 0 libres")
+        assert e.mapas.len() == 2
+    }
+}
+
+test "RGBE 255 con fuerza 1000 conserva finitos el color y la suma de cuadrados" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        escribir_hdr("-Y 1 +X 1", [255, 255, 255, 255])?
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Cubo\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":2,\"fondo\":2,\"alto\":2}}]}]}")?
+        p.poner("pantalla", "{\"imagen\":{\"fondo\":{\"muestras\":512,\"entorno\":{\"mapa\":{\"archivo\":\"estudio.hdr\",\"fuerza\":1000}}}}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"fondo\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[0,-60,40],\"hacia\":[0,-120,40],\"abertura\":30}]}]}")?
+        let e = Escena.de(p)?
+        e.cargar("")?
+        let toma = escena.leer(p, e.cajas(), 1.5)?[0].clone()
+        let r = Rodaje.final(e, toma.clone(), [])?
+        let c = r.plato[0].cielo.luz_de(motor.v3(1.0, 0.0, 0.0), true)
+        assert c.x == 255.0 * 4398046511104.0 * 1000.0 && c.x == c.y && c.y == c.z
+        let (suma, n, _) = r.plato[0].capturar(toma, 0.0, 1, 1, 0, 1, [], false)
+        for x in suma { assert std.f32.is_finite(x) }
+        assert n == 512.0 && suma[10] == std.f32.from_bits(0x7f7fffffu32)
+        assert std.f64.abs(suma[0].to_f64() / n / c.x - 1.0) < 0.0001
+    }
+}
+
+/// Deshacer el acumulado y el piso uniforme para medir la luz de una celda.
+priv fn luz_celda(t: TablaCielo, x: u64, y: u64) -> f64 {
+    let i = y * (ANCHO_CIELO + 1) + x
+    (t.columnas[i + 1] - t.columnas[i] - t.media / 49.0) * area_cielo(y)
+}
+
+test "el mapa máximo conserva las dos filas polares encendidas" {
+    let m = Radiancia { ancho: 4096, alto: 2048, rgbe: std.Vec.filled<u8>(4096 * 2048 * 4, 0u8) }
+    for x in 0..m.ancho {
+        let i = 4 * x
+        let j = 4 * (m.alto - 1) * m.ancho + i
+        m.rgbe[i] = 128u8
+        m.rgbe[i + 3] = 129u8
+        m.rgbe[j] = 128u8
+        m.rgbe[j + 3] = 130u8
+    }
+    let c = Cielo.de(Escena {}, Entorno {})?
+    c.mapa = .Some(move m)
+    c.giro = 0.12345
+    let t = TablaCielo.de(c)
+    let banda = 0.2126 * 2.0 * PI * (1.0 - std.f64.cos(PI / 2048.0))
+    assert std.f64.abs(t.media * 4.0 * PI / banda - 3.0) < 1.0e-8
+    for x in 0..ANCHO_CIELO {
+        assert std.f64.abs(luz_celda(t, x, 0) * 512.0 / banda - 1.0) < 1.0e-8
+        assert std.f64.abs(luz_celda(t, x, 255) * 512.0 / banda - 2.0) < 1.0e-8
+    }
+}
+
+test "el giro reparte un punto por área a los dos lados de la costura" {
+    let c = Cielo.de(Escena {}, Entorno {})?
+    let datos = std.Vec.filled<u8>(512 * 4, 0u8)
+    datos[511 * 4] = 128u8
+    datos[511 * 4 + 3] = 129u8
+    c.mapa = .Some(Radiancia { ancho: 512, alto: 1, rgbe: datos })
+    c.giro = 0.25 / 512.0
+    let t = TablaCielo.de(c)
+    assert std.f64.abs(t.media * 512.0 - 0.2126) < 1.0e-10
+    for y in 0..ALTO_CIELO {
+        let luz = 0.2126 * area_cielo(y)
+        assert std.f64.abs(luz_celda(t, 511, y) / luz - 0.75) < 1.0e-10
+        assert std.f64.abs(luz_celda(t, 0, y) / luz - 0.25) < 1.0e-10
+    }
+}
+
+test "una ventana de 0.1 grados reparte toda la luz en el polo y en la costura" {
+    for polo in [true, false] {
+        let direccion: Vec<f64> = if polo { [0.0, 0.0, 1.0] } else { [-1.0, 0.0, 0.0] }
+        let v = Ventana { direccion, ancho: 0.1, fuerza: 7.0 }
+        let c = Cielo.de(Escena {}, Entorno { fuerza: 0.0, ventanas: [v] })?
+        let t = TablaCielo.de(c)
+        let g = 0.1 * PI / 360.0
+        let total = 7.0 * PI * (2.0 - std.f64.cos(g) - std.f64.cos(0.75 * g))
+        assert std.f64.abs(t.media * 4.0 * PI / total - 1.0) < 1.0e-8
+        if polo {
+            for x in 0..ANCHO_CIELO { assert std.f64.abs(luz_celda(t, x, 0) * 512.0 / total - 1.0) < 1.0e-8 }
+        } else {
+            for y in 127..129u64 { for x in [0u64, 511] {
+                assert std.f64.abs(luz_celda(t, x, y) * 4.0 / total - 1.0) < 1.0e-8
+            } }
+        }
+    }
+}
+
 priv fn sector_hdr(d: motor.V3) -> u64 {
     let i: u64 = 0
     if d.x > 0.0 { i += 1 }
@@ -91,9 +191,16 @@ test "la tabla promedia dos columnas por celda y la densidad integrada predice l
         assert std.f64.abs(total - 1.0) < 0.01
         for k in 0..8192u64 {
             let (u, v) = Reparto { punto: 37, muestra: k.to_u32() }.par(BUSCA_CIELO)
-            veces[sector_hdr(t.sortear(u, v))] += 1
+            let (mira, pdf) = t.sortear(u, v)
+            assert pdf > 0.0
+            veces[sector_hdr(mira)] += 1
         }
         for i in 0..8u64 { assert std.f64.abs(veces[i].to_f64() / 8192.0 - masa[i]) < 0.01 }
+        for (u, v) in [(0.0f64, 0.0f64), (0.0f64, 1.0f64), (1.0f64, 0.0f64), (1.0f64, 1.0f64)] {
+            let (d, pdf) = t.sortear(u, v)
+            assert pdf > 0.0
+            if d.x != 0.0 || d.y != 0.0 { assert std.f64.abs(pdf / t.densidad(d) - 1.0) < 1.0e-12 }
+        }
     }
 }
 
@@ -178,6 +285,18 @@ test "buscar la luz del entorno no cambia la media en barniz ni cera" {
     }
 }
 
+test "con el tope de 8 la búsqueda acerca la media del piso a la referencia sin recorte" {
+    provide { std.tasks.PoolTasks } {
+        let mate = "{\"metal\":0,\"aspereza\":0.9}"
+        let fuerte = "{\"fuerza\":0,\"ventanas\":[{\"direccion\":[0,0.6,0.8],\"ancho\":12,\"fuerza\":500}]}"
+        let referencia = media_piso(piso_de(mate, fuerte, "", 2048, true, ["tope"])?)
+        let sin_buscar = media_piso(piso_de(mate, fuerte, "", 1024, false, [])?)
+        let buscando = media_piso(piso_de(mate, fuerte, "", 1024, true, [])?)
+        assert referencia > 0.1 && sin_buscar < referencia * 0.5
+        assert std.f64.abs(buscando - referencia) < 0.5 * std.f64.abs(sin_buscar - referencia)
+    }
+}
+
 test "con una ventana chica y fuerte la varianza sobre un mate baja al menos cuatro veces" {
     provide { std.tasks.PoolTasks } {
         let mate = "{\"metal\":0,\"aspereza\":0.9}"
@@ -200,6 +319,14 @@ test "revisar recomienda buscar la luz con una ventana fuerte y calla si ya se b
         e.muestreo.entorno = false
         m.entorno.ventanas.clear()
         assert e.aviso_entorno(m, "")? == ""
+        m.entorno.arriba = "#ffffff"
+        m.entorno.horizonte = "#ffffff"
+        m.entorno.abajo = "#ffffff"
+        m.entorno.fuerza = 1.0
+        assert e.aviso_entorno(m, "")? == ""
+        m.entorno.ventanas = [Ventana { direccion: [1.0, 0.0, 0.0], ancho: 0.2, fuerza: 500.0 }]
+        assert e.aviso_entorno(m, "")?.contains("FORMIR_ENTORNO=1")
+        m.entorno.ventanas.clear()
         m.entorno.mapa = .Some(MapaEntorno { archivo: "falta.hdr" })
         let falta = try { let _ = e.aviso_entorno(m, "")?; "" } catch { f => f.por.clone() }
         assert falta.contains("falta.hdr")

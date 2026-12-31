@@ -22,7 +22,7 @@ ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z ap
 
 | Campo | Qué es |
 |---|---|
-| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura; `4` si hay una jaula. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
+| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura; `4` si hay una jaula; `5` si hay un boceto y `6` si hay un barrido. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
 | `piezas` | Lista de piezas. Obligatorio |
 | `siguiente` | Próximo id libre. Lo lleva la app; a mano se omite |
 | `modulos` | Datos de partes de la app que no todos usan, como la electrónica: `[{ "nombre": "electrónica", "datos": { … } }]`. Puede omitirse |
@@ -74,6 +74,8 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `agujero` | `hondo`. Lleva `tornillo` (`M2`, `M2.5`, `M3`, `M4`), `boca` (`simple` si se omite, `avellanada`, `cilindrica`, `tuerca` o `inserto`) y `hacia`, el lado al que mira la boca (`arriba` si se omite). `x`, `y`, `z` es el centro de la boca |
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
 | `barra rectangular` | `ancho`, `alto` y `curva`. También lleva `puntos` |
+| `boceto` | `alto` para estirar. Ninguna para girar |
+| `barrido` | Ninguna. La receta va en `barrido` |
 | `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
 | `jaula` | `detalle`, el lado de los cuadros de la superficie. Lleva el campo `jaula` con `puntos` y `caras` |
 | `escultura` | `detalle`, el lado de los triángulos antes de esculpir. Lleva el campo `escultura` con `partes` y `trazos` |
@@ -149,6 +151,72 @@ Una `escultura` guarda partes y trazos de pincel, nunca triángulos, y eleva `fo
 - Los pinceles son `jalar`, `inflar`, `alisar`, `pellizcar`, `aplanar`, `surco` y `ruido`, con caída `suave`, `lineal`, `punta` o `plana`.
 - Con `zona`, los `puntos` se miden desde el centro de esa parte y la siguen si se mueve; sin `puntos`, el pincel abarca toda la zona con `radio` en su orilla.
 - `tope` fija el máximo de triángulos del paso (si es 0 usa 1,000,000, hasta 2,000,000). No lleva `modo` ni posición.
+
+## Bocetos
+
+El paso guarda las posiciones resueltas en `puntos`. Abrir el archivo conserva esas coordenadas.
+Este disco tiene el centro en el origen y deja libres los dos movimientos del centro.
+
+```json
+{
+  "tipo": "boceto", "nombre": "base", "plano": "xy", "hacer": "estirar", "medidas": {"alto": 3},
+  "puntos": [[0, 0]], "trazos": [{"id": 1, "tipo": "circulo", "a": 1, "radio": 12}],
+  "reglas": [{"tipo": "radio", "a": 1, "valor": 12}], "siguiente_trazo": 2
+}
+```
+
+Los planos `xy`, `xz` e `yz` se estiran hacia +Z, −Y y +X. El primer contorno por área es el exterior y los demás son agujeros.
+Con `hacer` igual a `girar`, dibuja un solo contorno cerrado. La primera coordenada es el radio, desde cero.
+La segunda va sobre el eje de la vuelta completa. El paso puede unir, quitar o cruzar como una caja.
+
+Para crear el disco y cambiar su radio, pasa estas órdenes juntas a `hacer` o `--editar`.
+El contorno debe cerrar al final del lote.
+
+```text
+pieza Caja
+poner Caja boceto nombre=base plano=xy hacer=estirar alto=3
+boceto Caja/base punto 0,0
+boceto Caja/base circulo 1 12
+regla Caja/base radio trazo1 12
+medir Caja/base regla1=16
+```
+
+- Los puntos y las reglas se cuentan desde 1. `linea 1 2` une los puntos `a` y `b`.
+  `arco 1 2 3` va de 1 a 2 alrededor del punto `centro` 3 en sentido antihorario. Añade `horario` para el otro sentido.
+  En `circulo 1 12`, `a` es el centro y `radio` vale 12.
+- `boceto Caja/base -3` borra el trazo 3 si ya no lo usa ninguna regla.
+  `siguiente_trazo` conserva el próximo id. Las caras se llaman `base.trazo1`, `base.trazo2` y así sucesivamente.
+- Tras `regla Caja/base` escribe el tipo y las referencias `a` y, si hace falta, `b`.
+  `fijo punto1` guarda las coordenadas en `valor` e `y`. `coincidir punto1 punto2` junta dos puntos.
+- `horizontal`, `vertical` y `distancia` aceptan una línea o dos puntos. Usa `puntos: true` para referirte a puntos en el archivo.
+  En `distancia trazo1 40` y `radio trazo2 8`, `valor` va en mm.
+- `paralela`, `perpendicular` e `igual` llevan dos trazos. La igualdad compara largos o radios.
+  `angulo trazo1 trazo2 90` mide el giro en grados desde la primera línea. Con una sola línea se mide desde el eje horizontal.
+- `tangente trazo1 trazo2` admite línea y curva o dos curvas. Para tangencia interior entre curvas añade `interna`.
+- `regla Caja/base -2` quita la segunda regla. Las siguientes bajan un número.
+  Si una medida contradice otras, el cambio se rechaza. `--revisar` informa del estado sin cambiar la pieza.
+  Un contorno cerrado se puede exportar aunque aún tenga movimientos libres.
+  Un proyecto con boceto eleva `formato` a `5`.
+
+### Barridos
+
+```text
+poner Asa barrido nombre=asa guia=0,0,0;40,0,30;0,0,60 seccion=circulo,6
+editar Asa/asa escala=1;1.3;0.8 gira=0;0;45
+poner Casco barrido nombre=c secciones=S1,S2,S3,Otra/S4
+```
+
+La guía pasa por los puntos. Usa `camino=recto` para unirlos con rectas y `cierra=si` para volver al inicio sin repetirlo.
+La sección se centra en la guía. Admite `circulo,r`, `elipse,a,b` (semiejes), `rect,ancho,alto,redondeo` y un boceto de un solo contorno.
+Da una escala general o una por punto. Un giro en grados se reparte por longitud. Una lista da los ángulos en cada punto.
+
+Con `secciones`, los bocetos conservan su posición y plano. Usa `hacer=seccion` sin alto para dibujarlos sin agregar sólidos.
+Ponlos antes del barrido en el mismo lote. Los de la propia pieza se leen por nombre en cada cambio.
+Los de otra se copian en coordenadas locales al elegirlos. Para actualizar la copia, vuelve a indicar las secciones con `editar`.
+
+Las tapas son planas. Admite `tapas=redondas` o `tapas=no pared=2` para dejar la boca abierta.
+Por defecto el círculo tiene 64 lados. `detalle` da el error de cuerda en mm.
+Hasta 100 puntos de guía o bocetos, 2048 puntos por sección y 250000 triángulos.
 
 ## Acabados
 

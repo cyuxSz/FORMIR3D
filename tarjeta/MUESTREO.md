@@ -1,10 +1,11 @@
 # Muestreo de luz
 
-Las mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defecto para conservar la imagen idéntica byte por byte. Cada interruptor se lee una sola vez en `main()` (`pantalla/pantalla.blood`) y se pasa como dato hasta el trazador en procesador y en tarjeta (`Ajustes.sin_mezcla`, desde el bit 8; los bits 0 a 5 llevan otros interruptores).
+Las mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defecto para conservar la imagen idéntica byte por byte. Cada interruptor se lee una sola vez en `main()` (`pantalla/pantalla.blood`) y se pasa como dato hasta el trazador en procesador y en tarjeta (`Ajustes.sin_mezcla`, desde el bit 8; los bits 0 a 7 llevan otros interruptores).
 
 | Variable | Valor | Bit en tarjeta (sobre el 8) | Efecto |
 | --- | --- | --- | --- |
-| `FORMIR_ENTORNO` | `1` | Solo procesador | Busca luz del entorno con un rayo de sombra adicional por superficie, con o sin mapa. Viene apagado. Tanto activarlo como usar `entorno.mapa` lleva la toma al procesador. |
+| `entorno.mapa` | archivo HDR | `16384` | Bit 22. Reemplaza el degradado para iluminar. Con `se_ve` apagado, la cámara conserva el degradado. Las ventanas se suman en ambos casos. |
+| `FORMIR_ENTORNO` | `1` | `32768` | Bit 23. Busca luz del entorno con un rayo de sombra adicional por superficie, con o sin mapa. Viene apagado. |
 | `FORMIR_REFLEJO` | `acotado` | `1` | Muestreo acotado de caras visibles (Eto y Tokuyoshi, SIGGRAPH Asia 2023) con densidad especular corregida en rebote y en mezcla con lámparas (MIS). |
 | `FORMIR_PISO` | `0.02` | `2` | Baja el piso del reparto entre reflejo y mate de `0.12` a `0.02` (mantiene el techo `0.9`). |
 | `FORMIR_SOMBRA_CARAS` | `correlada` | `4` | Sombra y ocultación correlacionadas en altura de Smith (Heitz, JCGT 2014, ec. 99). Es corrección física: sube el brillo rasante. |
@@ -23,6 +24,24 @@ Las mejoras de muestreo de `pantalla/` y `tarjeta/gpu/` están apagadas por defe
 | `FORMIR_CRUDO` | `limpia` | — | Lo mismo, pero con la luz ya limpia por la limpieza de vídeo, justo antes de revelar. |
 | `FORMIR_ORILLA` | `1`, `2`, `3` | — | Cuánto regresa el limpiador de la tarjeta a la imagen con ruido. Sin él: según las dos mitades de ese punto. `1`: según el ruido de su vecindad. `2`: nunca. `3`: nunca, y con más de 128 muestras pesa lo medido, como en el procesador. |
 | `FORMIR_CRUDO` | `1` | — | Guarda junto a cada cuadro su luz lineal sin limpiar ni revelar (`cuadro-0000.luz`: ancho y alto en `u32`, luego RGB en `f32`). |
+
+## Entorno en tarjeta
+
+Los bits 0 a 20 conservan sus usos. El 21 queda sin tocar y el 24 y el 25 se reservan para imágenes y programas. Cualquiera de los bits 22 y 23 elige `amplio` o, si hay volúmenes, `humo`. Se mantiene el límite de 192 bytes de `Ajustes`.
+
+El enlace 6 recibe una sola subida por banco, también entre cuadros mientras la misma toma conserve la lista. El directorio de dos `vec4u` abre el banco. El primero guarda inicio y cantidad de claros, inicio y longitud del entorno. Los inicios y la longitud se miden en `vec4u`. El segundo queda en cero. Cada claro ocupa dos vectores con los bits de dirección, límite lejano, tono y límite cercano. Sin mapa ni búsqueda se conserva la lista original desde el byte cero, incluso para el amplio.
+
+Tras los claros, dos vectores guardan ancho, alto, giro en vueltas, fuerza, opciones del mapa y tres desplazamientos absolutos en palabras de 32 bits hacia los puntos RGBE, las filas y las columnas. Un desplazamiento cero indica ausencia. En las opciones, el bit 0 indica `se_ve` y el bit 1 apaga la iluminación del mapa en `espacio` sin licencia de `relleno`. Cada RGBE ocupa un entero, con el rojo en el byte bajo. Al leer el color se limita el exponente a 178. Al final se rellena a 32 bytes para las copias residentes. El mapa máximo ocupa 32 MiB y la tabla 1 MiB más 1 KiB. La lista entera tiene un tope de 128 MiB.
+
+Se usa el par entero `2300 + b`. Las 256 filas y las 512 columnas de cada fila guardan el primer entero del intervalo, redondeado hacia arriba tras normalizar a 2³². El último extremo se sobreentiende. Así los intervalos pequeños cerca del polo siguen siendo distintos. La búsqueda tarda 8 y 9 vueltas. El resto se interpola en altura en `f32`. Detrás de las columnas van las densidades por estereorradián, calculadas antes del redondeo.
+
+El peso de potencia se aplica a la búsqueda y al rebote que alcanza el fondo, independientemente de `FORMIR_PESO`. Con el bit 0 se cuenta solo la búsqueda donde se hizo. Se omiten el último choque, los planetas lejanos nítidos y las superficies con aire. Dispersar en humo borra la densidad anterior.
+
+La búsqueda conserva la media antes del recorte. El tope de brillo por camino de `imagen` vale 8 de fábrica y se aplica a cada aporte de rebote antes de promediar. Con un entorno muy brillante, los aciertos escasos sin búsqueda pueden perder más luz por el recorte que los aportes más frecuentes al buscar. Por eso las medias con tope pueden diferir. Para comprobar la media sin recorte, se usa `--sin tope` con la búsqueda encendida y apagada.
+
+- Funcionan el recorrido manual de wgpu y Direct3D 12, DXR con o sin piezas, la foto y el vídeo. Las telas y partículas actualizan su geometría por separado. El limpiador ajeno recibe la misma suma.
+- Se apartan BREVE, SOMBRAS, CONTAR, ESCENA y SER con su causa. El amplio y el humo omiten las parejas como antes. Humo con derivada sigue fuera. Vulkan directo avisa y usa el respaldo habitual.
+- En Windows se requieren `FORMIR_ENTORNO_GPU` y `FORMIR_ENTORNO_DXR`, que añade `generar.sh luz`. Si faltan, se indica la causa y se usa el procesador.
 
 ## Con las demás funciones
 
@@ -53,6 +72,7 @@ Si solo se va a correr `formir-pantalla` y `probar-rayos`, basta `sh tarjeta/gpu
 ## Generación, verificación y medida
 
 - Regenerar la tabla propia de ruido azul (`pantalla/azul.blood` y `tarjeta/gpu/azul.inc`, 32 KB): `python tarjeta/generar-azul.py`.
+- Paridad del entorno contra `f64`, lectura del banco y texto de las variantes de `camino.inc` frente a `4667ee95` con Python y NumPy 2 mediante `python -B tarjeta/probar-entorno.py`.
 - Verificación matemática, paridad `f64`/`f32`, horno blanco (`< 0.5 %`) y prueba contra referencia de 2048 muestras sin compilar: `python tarjeta/probar-muestreo.py`.
 - Medida real con `formir-pantalla` compilado. Traza cada modo con varias cantidades de muestras y compara el error en el mismo tiempo, en luz lineal sin limpiar, contra una referencia de 4096 muestras. Se conserva lo que gana 3 % o más sin que ninguna escena empeore más de 1 %; `--anterior` comprueba que apagado salga idéntico:
 

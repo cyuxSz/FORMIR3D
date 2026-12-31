@@ -3,10 +3,15 @@
 // Lo que mide un elemento de cada lista: ramas, triángulos, normales, pintadas, marcos, lámparas y claros.
 static const uint64_t MIDE[LISTAS] = {64, 48, 48, 112, 80, 64, 32};
 #define AJUSTES 192u
+#define MAPA_ENTORNO (1u << 22)
+#define BUSCAR_ENTORNO (1u << 23)
+#define BITS_ENTORNO (MAPA_ENTORNO | BUSCAR_ENTORNO)
 // Lo que dura un envío, para no congelar la tarjeta.
 #define ENVIO_US 80000u
 // Cuántas veces se subió la escena completa: dice si lo que hay en la tarjeta sigue siendo de quien pregunta.
 static uint64_t vuelta;
+// Independiente de las subidas de geometría. El cero indica que no hay banco.
+static uint64_t serie_banco;
 
 static struct {
     struct {
@@ -22,6 +27,7 @@ static struct {
     } calor;
     bool abierta; Paso paso, dibujo, completo, rapida, amplio, humo;
     bool pide_dibujo, pide_completo, pide_cielo, pide_lejos, pide_amplio, semilla_larga;
+    uint32_t entorno, claros;
     int modo_anterior;
     // Los interruptores de los materiales (FORMIR_MATERIA_*) llevan su propio programa: así los demás no crecen.
     bool pide_rapida, pide_humo; Caja lista[LISTAS], suma; uint64_t por_envio;
@@ -62,6 +68,7 @@ static const void *tablas_luz(void) {
 }
 #ifdef HAY_VULKAN
 #define EN_VULKAN (K.d != VK_NULL_HANDLE)
+static bool vk_cayo;
 static bool abrir_normal(void);
 #ifdef _WIN32
 static void vigilar(void);
@@ -201,7 +208,14 @@ static void vigilar(void) {
         vuelo.vigilando = SetConsoleCtrlHandler(interrumpir, TRUE);
 }
 #endif
+void ft_luz_marcas(uint32_t pedir) {
+    if (costo.activo == (pedir != 0)) return;
+    // WebGPU negocia las marcas al abrir el dispositivo.
+    if (L.abierta && !activo("FORMIR_RELOJ")) ft_luz_cerrar();
+    costo.activo = pedir != 0;
+}
 static void empezar_cuentas(void) {
+    if (costo.activo) costo.espera = costo.trazar = costo.limpiar = costo.limpieza_gpu = 0;
     cerrar_linea();
     bool continuo = activo("FORMIR_CALOR_CONTINUO");
     if (continuo != L.calor.activo) memset(&L.calor, 0, sizeof L.calor);
@@ -288,6 +302,9 @@ static uint32_t abrir_luz(uint32_t medir, bool foto) {
     // El vídeo y el revelado dejan abierto el dispositivo habitual, incluso sin trazado directo.
     if (foto && (L.pico_video || bytes_revelado()) && activo("FORMIR_VULKAN")) ft_luz_cerrar();
     if (L.abierta) return 1;
+#ifdef HAY_VULKAN
+    vk_cayo = false;
+#endif
     L.abrir_us = L.programas_us = 0;
     soltar_video();
     if (!en_vuelo) atomic_store(&parada, 0);
@@ -296,7 +313,7 @@ static uint32_t abrir_luz(uint32_t medir, bool foto) {
     const char *envio = getenv("FORMIR_ENVIO");
     L.objetivo = envio && !strcmp(envio, "400") ? 400000u :
                  envio && !strcmp(envio, "100") ? 100000u : ENVIO_US;
-    reloj.pedir = activo("FORMIR_RELOJ");
+    reloj.pedir = costo.activo || activo("FORMIR_RELOJ");
     L.medir = reloj.pedir || activo("FORMIR_MEDIR");
     L.sombras = activo("FORMIR_SOMBRAS");
     L.breve = L.sombras || activo("FORMIR_BREVE");
@@ -486,11 +503,10 @@ uint32_t ft_luz_empezar(uint32_t ancho, uint32_t alto) {
     return g_borrar(&L.suma);
 }
 static uint32_t llenar(uint32_t cual, const void *datos, size_t n) {
-    if (detenido()) return 0;
+    if (detenido() || n > SIZE_MAX / MIDE[cual]) return 0;
     uint64_t t0 = ahora(), bytes = n * MIDE[cual], pide = bytes ? bytes : MIDE[cual];
 #ifdef HAY_VULKAN
     if (K.d) {
-        if (n > SIZE_MAX / MIDE[cual]) return 0;
         if ((pide <= L.lista[cual].bytes || vk_reservar(cual, pide)) &&
             vk_escribir(cual, 0, datos, n, true)) {
             uint64_t us = ahora() - t0;
@@ -644,7 +660,49 @@ uint32_t ft_luz_marcos(const void *d, size_t n) {
     return llenar(4, d, n);
 }
 uint32_t ft_luz_lamparas(const void *d, size_t n) { return n <= 2097152u && llenar(5, d, n); }
-uint32_t ft_luz_claros(const void *d, size_t n) { return llenar(6, d, n); }
+uint32_t ft_luz_claros(const void *d, size_t n) {
+    L.entorno = 0;
+    return llenar(6, d, n);
+}
+
+// Un solo envío. La copia residente compara bloques de 32 bytes, dos vec4u.
+// Hasta 128 MiB por enlace como las lámparas, también con el relleno final.
+uint32_t ft_luz_banco(const void *d, size_t n) {
+#if defined(_WIN32) && (!defined(FORMIR_ENTORNO_GPU) || !defined(FORMIR_ENTORNO_DXR))
+    snprintf(motivo, sizeof motivo, "para el entorno falta regenerar con generar.sh luz");
+    return 0;
+#endif
+    L.entorno = 0;
+    const uint32_t *b = d;
+    if (!b || n < 16 || n % 8 || n > 134217728u / 4 ||
+        b[0] != 2 || b[1] > 16 || b[2] != 2 + 2*b[1] || b[2] > n/4 - 2 || b[3] != n/4 - b[2]) goto mal_banco;
+    const uint32_t *e = b + 4*b[2];
+    if (e[0] > 4096 || e[1] > 2048) goto mal_banco;
+    size_t fin = 4*b[2] + 8;
+    if (e[5]) {
+        if (!e[0] || !e[1] || e[5] != fin) goto mal_banco;
+        fin += e[0]*e[1];
+    }
+    if (e[6]) {
+        if (e[6] != fin || e[7] != fin + 256) goto mal_banco;
+        fin += 256 + 2*256*512;
+    }
+    if ((!e[5] && !e[6]) || fin > n || n - fin >= 8) goto mal_banco;
+#ifdef HAY_VULKAN
+    if (K.d) {
+        vk_error("el banco de entorno requiere " RESPALDO);
+        if (!vk_respaldo(true)) return 0;
+    }
+#endif
+    if (!llenar(6, d, n / 8)) return 0;
+    L.entorno = (e[5] ? MAPA_ENTORNO : 0) | (e[6] ? BUSCAR_ENTORNO : 0);
+    L.claros = b[1];
+    serie_banco++;
+    return 1;
+mal_banco:
+    snprintf(motivo, sizeof motivo, "tamaño o desplazamientos incorrectos del banco de entorno");
+    return 0;
+}
 
 // Las estrellas y la nebulosa no dependen de una pieza: las piden los ajustes de cada cuadro.
 static bool va_completo(void) { return L.pide_humo || L.pide_amplio || L.pide_rapida || L.pide_completo || L.pide_cielo || L.pide_lejos; }
@@ -747,7 +805,7 @@ static Paso *con_unidad(void) {
 static bool falta_arbol(void) { return L.directa || (L.sin_arbol && !L.lista[0].r); }
 #endif
 // FORMIR_BREVE, SOMBRAS, CONTAR, ESCENA y SER salen del programa sencillo y suman 13 números por punto.
-// Con dibujo, con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo o dibujo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales, 6 las parejas.
+// Con dibujo, con el completo o con los 25 del vídeo se apartan; `apartada` dice por qué: 1 completo o dibujo, 2 vídeo, 3 no se pudo preparar, 4 falta variantes.inc, 5 la derivada de los materiales, 6 las parejas, 7 el entorno.
 static Paso *variante(Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
     cajas[4] = &L.lista[4];
     L.escena = 0;
@@ -757,7 +815,7 @@ static Paso *variante(Caja **cajas, uint32_t *a, bool unidad, uint32_t video) {
     if (L.apartada == 6) L.apartada = 0;
 #endif
     if (!L.breve && !L.contar && !L.especializar && (!L.pide_ser || L.apartada == 4)) return NULL;
-    L.apartada = video ? 2 : L.pide_rapida ? 5 : va_completo() || L.pide_dibujo ? 1 : 0;
+    L.apartada = L.entorno ? 7 : video ? 2 : L.pide_rapida ? 5 : va_completo() || L.pide_dibujo ? 1 : 0;
     if (L.apartada) return NULL;
     float densidad;
     memcpy(&densidad, a + 30, 4);
@@ -800,11 +858,15 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     const uint32_t ancho = a[16], alto = a[17], van = a[18], cuantas = a[19];
     if (!video && (ancho != L.ancho || alto != L.alto)) return 0;
     if (a[22] > L.lista[5].bytes / MIDE[5]) return 0;
-    L.pide_amplio = a[22] > 8u || L.semilla_larga || (a[27] & 64u);
+    if ((a[27] & BITS_ENTORNO) != L.entorno || (L.entorno && a[23] != L.claros)) {
+        snprintf(motivo, sizeof motivo, "el banco de entorno no corresponde a la toma");
+        return 0;
+    }
+    L.pide_amplio = a[22] > 8u || L.semilla_larga || (a[27] & 64u) || L.entorno;
     L.pide_cielo = (a[31] | a[35]) != 0;
     Caja *cajas[8];
     for (int i = 0; i < LISTAS; i++) cajas[i] = &L.lista[i];
-    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 7 dibujo nuevo, 8-15 muestreo, 16 humo, 17 potencia, 18 vidrio, 19 mate, 20 barniz.
+    // Bits 0 mezcla, 1-2 vídeo, 3-5 material, 6 sueltos, 7 dibujo nuevo, 8-15 muestreo, 16 humo, 17 potencia, 18 vidrio, 19 mate, 20 barniz, 22 mapa, 23 búsqueda del entorno.
     L.pide_rapida = (a[27] & 16u) != 0;
     L.pide_humo = (a[27] & 1u << 16) != 0;
 #ifdef HAY_VULKAN
@@ -832,7 +894,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
     L.pide_pareja = (a[27] & (192u << 8)) != 0;
 #endif
     const uint32_t extras = L.pide_amplio || L.pide_humo ? (7u << 3) | 64u : 0u;
-    a[27] = (a[27] & (1u | 128u | 255u << 8 | 1u << 17 | 1u << 18 | 3u << 19 | extras)) | (video << 1);
+    a[27] = (a[27] & (1u | 128u | 255u << 8 | 1u << 17 | 1u << 18 | 3u << 19 | BITS_ENTORNO | extras)) | (video << 1);
     cajas[LISTAS] = destino;
     Paso *paso = NULL;
 #ifdef _WIN32
@@ -956,6 +1018,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         if (bien && unidad) R.uso_unidad = true;
 #endif
         uint64_t fin = ahora(), us = fin - t1, hecho = (uint64_t)ancho * filas * muestras;
+        if (costo.activo) costo.trazar += us;
         if (bien && L.medir) {
             envios.fin = fin;
             envios.puntos += (uint64_t)ancho * filas;
@@ -1036,9 +1099,12 @@ uint32_t ft_luz_bajar_desde(uint64_t desde, float *out, size_t n, uint32_t ultim
     bool bien;
 #ifdef HAY_VULKAN
     if (K.d) {
-        // El primer pedazo trae la suma entera; los demás solo la copian.
+        // El primer pedazo pedido, empiece donde empiece, trae la suma entera; los demás solo la copian.
         if (!L.suma.r || L.suma.bytes != (uint64_t)L.ancho * L.alto * 52u) return 0;
-        if (!desde && !vk_bajar()) return vk_descartar();
+        if (!K.al_dia) {
+            if (!vk_bajar()) return vk_descartar();
+            K.al_dia = true;
+        }
         memcpy(out, (const char *)L.suma.r + desde * 4, n * 4);
         if (ultimo) {
             if (L.medir) vk_consumo(true);
@@ -1091,9 +1157,20 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
 }
 // En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso del cuadro. 7 los grados más altos, 8 cuántas veces se subió la escena completa.
 uint64_t ft_luz_medida(uint32_t cual) {
+    if (cual >= 100 && cual <= 105 && !costo.activo) return 0;
+    if (cual == 100) return reloj.medidos != 0;
+    if (cual == 101) return (uint64_t)reloj.activo;
+    if (cual == 102) return costo.limpieza_gpu;
+    if (cual == 103) return costo.espera;
+    if (cual == 104) return costo.trazar;
+    if (cual == 105) return costo.limpiar;
     if (cual == 87) return L.revelar_us;
     if (cual == 88) return L.bajada_bytes;
     if (cual == 89) return L.contar;
+#ifdef HAY_VULKAN
+    if (cual == 90) return vk_cayo;
+#endif
+    if (cual == 91) return L.entorno ? serie_banco : 0;
     if (cual >= 80 && cual <= 86) return medida_vecinos(cual);
     if (cual == 52) return L.programas_us;
     if (cual == 67) return L.conservar;

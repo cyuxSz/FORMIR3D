@@ -1,0 +1,97 @@
+/// Los estilos para una IA, por MCP: una sola herramienta con las mismas órdenes sin ventana.
+/// Toda edición por MCP corre como propuesta (nunca pisa campos en `a_mano`) y `liberar` queda reservado al usuario.
+namespace estilos
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LlamadaMcp { ordenes: Vec<str> }
+
+const ESQUEMA_MCP: str = "{\"type\":\"object\",\"properties\":{\"ordenes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":32}},\"required\":[\"ordenes\"],\"additionalProperties\":false}"
+const AYUDA_MCP: str = "Estilos de FORMIR. Órdenes dentro de la carpeta: controles; nuevo archivo.json [campo=valor ...]; ver archivo.json; editar archivo.json campo=valor ... (siempre como propuesta: nunca pisa lo marcado a mano); versiones archivo.json; volver archivo.json N; revisar archivo.json [proyecto.formir] [--toma TOMA] [--personaje A,B]; proponer-camara proyecto.formir TOMA archivo.json [--sujeto A,B]; aplicar-camara proyecto.formir TOMA archivo.json 1|2|3 [--sujeto A,B]; aplicar proyecto.formir TOMA archivo.json [--mezcla 0..1]; aplicar-corto mi.corto PLANO archivo.json [--mezcla 0..1]; ayuda."
+
+/// Separa una orden por espacios respetando comillas simples y dobles.
+fn partir_orden(s: str) -> Vec<str> fails { Falla } {
+    let out: Vec<str> = []
+    let va = ""
+    let hay = false
+    let comilla = 0u8
+    let desde: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if comilla != 0u8 { if c == comilla { va.push(s[desde..i]); comilla = 0u8; desde = i + 1 }; continue }
+        if c == 34u8 || c == 39u8 { va.push(s[desde..i]); comilla = c; hay = true; desde = i + 1; continue }
+        if c == 32u8 { va.push(s[desde..i]); if hay || va.len() > 0 { out.push(va.clone()) }; va = ""; hay = false; desde = i + 1 }
+    }
+    if comilla != 0u8 { fail Falla { por: "falta cerrar una comilla" } }
+    va.push(s[desde..s.len()])
+    if hay || va.len() > 0 { out.push(va) }
+    out
+}
+
+/// Un enlace llevaría fuera. `stat` no lo sigue: dice que lo es. Lo que aún no existe no estorba.
+fn sin_enlace(ruta: str) needs { std.sys.Fs } fails { Falla } {
+    let llano = try { let s = std.sys.Fs.stat(ruta)?; if s.kind is .Dir { true } else if s.kind is .File { true } else { false } } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true,
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+    }
+    if !llano { fail Falla { por: "«$ruta» es un enlace; usa una carpeta o un archivo de verdad" } }
+}
+
+/// El archivo, lo que se guarda a su lado y su historial.
+fn sin_enlaces(ruta: str) needs { std.sys.Fs } fails { Falla } {
+    for r in [ruta.clone(), "$ruta.estilos.json"] {
+        sin_enlace(r)?
+        sin_enlace("$r.historial")?
+        sin_enlace("$r.historial/versiones")?
+    }
+}
+
+/// Comprueba que una ruta relativa no salga de la carpeta autorizada, tampoco por un enlace.
+pub fn ruta_en_carpeta(carpeta: str, ruta: str) -> str needs { std.sys.Fs } fails { Falla } {
+    if carpeta.len() == 0 { return ruta.clone() }
+    if !corto.ruta_sirve(ruta) { fail Falla { por: "«$ruta» debe estar dentro de la carpeta autorizada, sin .. ni rutas absolutas" } }
+    let base = if carpeta == "." { "" } else if carpeta.ends_with("/") || carpeta.ends_with("\\") { carpeta.clone() } else { "$carpeta/" }
+    for i in 0..ruta.len() { if ruta.byte(i) == 47u8 { sin_enlace("$base${ruta[0..i]}")? } }
+    sin_enlaces("$base$ruta")?
+    "$base$ruta"
+}
+
+/// Cumple una lista de órdenes de IA dentro de `carpeta`. Siempre aplica protección `a_mano` y bloquea `liberar` y render pesado.
+pub fn cumplir_mcp(ordenes: Vec<str>, carpeta: str, letras: str, ahora: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tarjeta.Luz } {
+    let out = ""
+    for o in ordenes {
+        let args = try { partir_orden(o)? } catch { x => return (false, "$out$o: ${x.por}") }
+        let s = correr(args, letras, ahora, carpeta, true)
+        if s.codigo != 0 { return (false, "$out$o: ${s.texto}") }
+        out.push(s.texto)
+        if out.len() > 60000 { return (false, "$out\nHay demasiado que decir; pide menos órdenes.") }
+    }
+    (true, out)
+}
+
+fn servir(carpeta: str, letras: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, tarjeta.Luz } {
+    try {
+        let catalogo = mcp.Catalog.new(tools: [mcp.Tool.new("estilo", "$AYUDA_MCP", mcp.Schema.parse(ESQUEMA_MCP)?)])?
+        let sesion = mcp.Session.new(mcp.Session.Config.new("formir-estilos", "0.1.0"), move catalogo)?
+        let lector = mcp.stdio.Runner.new()
+        while lector.next(mut sesion)? is .Some(evento) {
+            match move evento {
+                .CallTool(llamada) => {
+                    let sale = match try llamada.decode<LlamadaMcp>() {
+                        .Ok(x) => {
+                            let (bien, texto) = cumplir_mcp(x.ordenes, carpeta, letras, std.sys.Clock.wall().ns)
+                            if bien { mcp.Tool.Result.text(texto) } else { mcp.Tool.Result.error(texto) }
+                        }
+                        .Err(e) => mcp.Tool.Result.error(e.format()),
+                    }
+                    let _ = sesion.reply_tool(llamada.id, move sale)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+    }
+}

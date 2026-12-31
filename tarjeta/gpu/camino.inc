@@ -10,13 +10,15 @@ struct Ajustes {
   ancho: u32, alto: u32, van: u32, cuantas: u32, fila: u32, filas: u32, luces: u32, claros: u32,
   semilla: vec2u, rebotes: u32, sin_mezcla: u32, punto: f32, tope: f32, densidad: f32, @si estrellas: f32, @no n0: f32, @fin
   @si horizonte: vec3f, nebulosa: f32, cielo: vec3f, aires: u32, suelo: vec3f, primer_aire: u32, niebla: vec3f, nitido: u32
-  @no horizonte: vec3f, nebulosa: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, n4: f32 @fin
+  @no horizonte: vec3f, nebulosa: f32, cielo: vec3f, n2: f32, suelo: vec3f, n3: f32, niebla: vec3f, nitido: u32 @fin
 }
 @group(0) @binding(2) var<storage, read> normales: array<vec4f>;
 @group(0) @binding(3) var<storage, read> pintadas: array<Pintada>;
 @group(0) @binding(4) var<storage, read> marcos: array<Marco>;
 @group(0) @binding(5) var<storage, read> lamparas: array<Lampara>;
-@group(0) @binding(6) var<storage, read> claros: array<Claro>;
+@amplio
+@group(0) @binding(6) var<storage, read> banco_luz: array<vec4u>;
+@normal@group(0) @binding(6) var<storage, read> claros: array<Claro>;@finA
 @group(0) @binding(7) var<storage, read_write> suma: array<f32>;
 @group(0) @binding(8) var<uniform> aj: Ajustes;
 @si
@@ -199,11 +201,124 @@ fn cara_vista_acotada(v: vec3f, alfa: f32, p: vec2f) -> vec3f {
   let z = (1.0 - p.x) * (1.0 + b) - b;
   let r = sqrt(max(1.0 - z * z, 0.0)); let g = 2.0 * PI * p.y;
   return normalize(vec3f((r * cos(g) + e.x) * alfa, (r * sin(g) + e.y) * alfa, max(z + e.z, 0.0)));
+}@amplio
+const BUSCA_CIELO: u32 = 2300u;
+fn palabra_banco(i: u32) -> u32 { return banco_luz[i >> 2u][i & 3u]; }
+fn claro_de(inicio: u32, i: u32) -> Claro {
+  let a = bitcast<vec4f>(banco_luz[inicio + 2u * i]);
+  let b = bitcast<vec4f>(banco_luz[inicio + 2u * i + 1u]);
+  return Claro(a.xyz, a.w, b.xyz, b.w);
 }
-fn fondo(d: vec3f) -> vec3f {
+struct Entorno { mapa: vec4u, datos: vec4u }
+fn entorno_de() -> Entorno {
+  let inicio = banco_luz[0].z;
+  return Entorno(banco_luz[inicio], banco_luz[inicio + 1u]);
+}
+fn columna_hdr(d: vec3f, ancho: u32, giro: f32) -> u32 {
+  var a = 0.0;
+  if (d.x != 0.0 || d.y != 0.0) { a = atan2(d.y, d.x); }
+  let u = 0.5 + a / (2.0 * PI) - giro;
+  return u32((u - floor(u)) * f32(ancho)) % ancho;
+}
+fn fila_hdr(d: vec3f, alto: u32) -> u32 {
+  return min(u32(acos(clamp(d.z, -1.0, 1.0)) / PI * f32(alto)), alto - 1u);
+}
+fn color_mapa(d: vec3f, m: Entorno) -> vec3f {
+  let x = columna_hdr(d, m.mapa.x, bitcast<f32>(m.mapa.z));
+  let y = fila_hdr(d, m.mapa.y);
+  let p = palabra_banco(m.datos.y + y * m.mapa.x + x);
+  let e = min(p >> 24u, 178u);
+  if (e == 0u) { return vec3f(0.0); }
+  // 2^(e-136). Con e bajo escalamos los canales antes de llegar al rango subnormal.
+  let escala = bitcast<f32>((max(e, 10u) - 9u) << 23u) * bitcast<f32>(m.mapa.w);
+  let ajuste = bitcast<f32>((127u + min(e, 10u) - 10u) << 23u);
+  return vec3f(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u)) * ajuste * escala;
+}
+struct TramoCielo { cual: u32, resto: f32 }
+fn intervalo_cielo(inicio: u32, vueltas: u32, u: u32) -> TramoCielo {
+  var a = 0u;
+  let n = 1u << vueltas;
+  var b = n;
+  for (var i = 0u; i < vueltas; i++) {
+    let m = (a + b) >> 1u;
+    if (u < palabra_banco(inicio + m)) { b = m; } else { a = m; }
+  }
+  let antes = palabra_banco(inicio + a);
+  var largo = f32(0xffffffffu - antes) + 1.0;
+  if (b < n) { largo = f32(palabra_banco(inicio + b) - antes); }
+  return TramoCielo(a, clamp(f32(u - antes) / largo, 1.0e-10, 1.0 - 1.0e-10));
+}
+struct SorteoCielo { mira: vec3f, pdf: f32 }
+// En f32, cual + resto puede redondear a cual + 1. 1 - 2^-14 cabe en todas las columnas.
+fn resto_en_celda(cual: u32, resto: f32) -> f32 {
+  if (f32(cual) + resto < f32(cual + 1u)) { return resto; }
+  return 0.99993896484375;
+}
+fn rumbo_sorteo(y: u32, dy: f32, x: u32, dx: f32) -> vec3f {
+  // Interpolar 1 - |z| desde el polo más cercano equivale a interpolar z.
+  // Así se conserva la longitud incluso si z redondea a 1 o a -1.
+  let sur = y >= 128u;
+  let banda = select(y, 255u - y, sur);
+  let u = sin(PI * f32(banda) / 512.0);
+  let v = sin(PI * f32(banda + 1u) / 512.0);
+  let h = 2.0 * (u * u + select(dy, 1.0 - dy, sur) * (v * v - u * u));
+  let z = select(1.0 - h, h - 1.0, sur);
+  let a = ((f32(x) + dx) / 512.0 - 0.5) * (2.0 * PI);
+  let r = sqrt(h * (2.0 - h));
+  return vec3f(r * cos(a), r * sin(a), z);
+}
+fn sortear_cielo(par_uv: vec2u) -> SorteoCielo {
+  let t = entorno_de().datos;
+  let y = intervalo_cielo(t.z, 8u, par_uv.x);
+  let x = intervalo_cielo(t.w + y.cual * 512u, 9u, par_uv.y);
+  let dy = resto_en_celda(y.cual, y.resto);
+  let dx = resto_en_celda(x.cual, x.resto);
+  var mira = rumbo_sorteo(y.cual, dy, x.cual, dx);
+  // En el polo la dirección no guarda la columna. Si el redondeo sale de la celda, se mira al centro.
+  if (fila_hdr(mira, 256u) != y.cual || ((mira.x != 0.0 || mira.y != 0.0) && columna_hdr(mira, 512u, 0.0) != x.cual)) {
+    mira = rumbo_sorteo(y.cual, 0.5, x.cual, 0.5);
+  }
+  let pdf = bitcast<f32>(palabra_banco(t.w + 256u * 512u + y.cual * 512u + x.cual));
+  return SorteoCielo(mira, pdf);
+}
+fn densidad_cielo(d: vec3f) -> f32 {
+  let i = fila_hdr(d, 256u) * 512u + columna_hdr(d, 512u, 0.0);
+  return bitcast<f32>(palabra_banco(entorno_de().datos.w + 256u * 512u + i));
+}
+fn peso_cielo(propia: f32, otra: f32) -> f32 {
+  return propia * propia / (propia * propia + otra * otra);
+}
+// Con cientos de muestras HDR puede llenarse el indicador de ruido.
+// Comprobar el espacio antes de multiplicar y sumar en f32.
+fn sumar_duda(suma_previa: f32, bien: f32, divisor: f32) -> f32 {
+  if (pide_muestreo(16384u) && bien > 100000000000000.0) {
+    let limite = bitcast<f32>(0x7f7fffffu);
+    if (bien >= sqrt(limite) || bien >= ((limite - suma_previa) / bien) * divisor) { return limite; }
+  }
+  return suma_previa + bien * bien / divisor;
+}
+fn luz_del_entorno(d: vec3f, camara: bool) -> vec3f {
   var c = aj.horizonte + (select(aj.suelo, aj.cielo, d.z > 0.0) - aj.horizonte) * sqrt(abs(d.z));
-  for (var i = 0u; i < aj.claros; i++) { let x = claros[i]; c += x.tono * escalar(x.lejos, x.cerca, dot(d, x.hacia)); }
+  var inicio = 0u;
+  var n = aj.claros;
+  if (pide_muestreo(49152u)) {
+    inicio = banco_luz[0].x;
+    n = banco_luz[0].y;
+    if (pide_muestreo(16384u)) {
+      let m = entorno_de();
+      if ((camara && (m.datos.x & 1u) != 0u) || (!camara && (m.datos.x & 2u) == 0u)) { c = color_mapa(d, m); }
+    }
+  }
+  for (var i = 0u; i < n; i++) { let x = claro_de(inicio, i); c += x.tono * escalar(x.lejos, x.cerca, dot(d, x.hacia)); }
   return c;
+}
+@finA
+fn fondo(d: vec3f) -> vec3f {
+@amplio
+  return luz_del_entorno(d, false);
+@normal  var c = aj.horizonte + (select(aj.suelo, aj.cielo, d.z > 0.0) - aj.horizonte) * sqrt(abs(d.z));
+  for (var i = 0u; i < aj.claros; i++) { let x = claros[i]; c += x.tono * escalar(x.lejos, x.cerca, dot(d, x.hacia)); }
+  return c;@finA
 }
 )
 #ifdef CONTAR
@@ -448,7 +563,9 @@ fn orbe_en(i: u32, segundo: f32) -> Orbe {
     b.m.desgaste, b.m.polvo, b.metal, b.aspereza, c.u.x, c.u.y, c.u.z, c.v.x, segundo * c.escala, b.m.w, c.v.y, c.v.z);
 }
 fn fondo_de_camara(d: vec3f) -> vec3f {
-  var c = fondo(d);
+@amplio
+  var c = luz_del_entorno(d, true);
+@normal  var c = fondo(d);@finA
   if (aj.nebulosa < 0.0) { return c + firmamento(d); }
   if (aj.nebulosa > 0.0) { c += nebulosa(d) * aj.nebulosa; }
   if (aj.estrellas > 0.0) { c += estrellas(d, aj.punto) * aj.estrellas; }
@@ -1033,6 +1150,7 @@ TEXTO(
 TEXTO(
   var paso = vec3f(1.0); var luce = vec3f(1.0); var espejo = true;
   @amplio
+  var pdf_anterior = 0.0;
   var reflejo = Reflejo(vec3f(0.0), 0.0, 1.0, false);
   @normal
   var cuantas_cruza = 0u;
@@ -1107,7 +1225,12 @@ TEXTO(
 #if ESCENA < 1
 TEXTO(
     if (b == 0u && aj.densidad > 0.0) {
-      let largo = min(lejos, 3000.0); let azar = par_azul(h, k, 2u, azul_par); let va = azar.x * largo; let p = o + d * va;
+      // Desde el bit 1 de `nitido` va el alcance en centímetros; 0 es el corte de siempre. El bit 31 es la luz propia.
+      let corte = (aj.nitido & 0x7fffffffu) >> 1u; let largo = min(lejos, select(3000.0, f32(corte) * 10.0, corte != 0u));
+      let azar = par_azul(h, k, 2u, azul_par); let queda = exp(-aj.densidad * largo);
+      var va = azar.x * largo; var parte = aj.densidad * largo; var cae = exp(-aj.densidad * va);
+      if (corte != 0u && aj.densidad * largo > 0.01) { parte = 1.0 - queda; va = min(-log(1.0 - azar.x * parte) / aj.densidad, largo); cae = 1.0; }
+      let p = o + d * va;
       if (n > 0u) {
         let cual = min(u32(azar.y * f32(n)), n - 1u);
         let x = desde_luz(lamparas[cual], p, par_azul(h, k, 3u, azul_par));
@@ -1116,7 +1239,7 @@ TEXTO(
 TEXTO(
         if (brillo(x.tono) > 0.0) {
           let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
-          luz += velo * deja(p, x.mira, x.largo) * aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
+          luz += velo * deja(p, x.mira, x.largo) * aj.niebla * x.tono * (parte * motas * cae * 0.3 * f32(n));
 )
 #else
 TEXTO(
@@ -1127,13 +1250,13 @@ TEXTO(
         if (brillo(x.tono) > 0.0 && libre(p, x.mira, x.largo)) {
         @fin
           let motas = 1.0 + 0.8 * nubes(p * 0.035, 3u, 400u);
-          luz += @si pasa * @fin aj.niebla * x.tono * (aj.densidad * largo * motas * exp(-aj.densidad * va) * 0.3 * f32(n));
+          luz += @si pasa * @fin aj.niebla * x.tono * (parte * motas * cae * 0.3 * f32(n));
 )
 #endif
 TEXTO(
         }
       }
-      paso *= exp(-aj.densidad * largo);
+      paso *= queda;
     }
 )
 #endif
@@ -1273,6 +1396,7 @@ TEXTO(
       d = rumbo_en_aire(m.hacia, d, par_azul(h, k, toca + 2u, azul_par));
       paso *= tinta.tono; luce = vec3f(0.0); espejo = false;
       reflejo.seguido = 0.0;
+      pdf_anterior = 0.0;
       continue;
     }
 )
@@ -1282,7 +1406,14 @@ TEXTO(
       @si
       if (b == 0u) { luz += paso * fondo_de_camara(d); break; }
       @fin
-      luz += aporta(paso * fondo(d), b); break;
+@amplio
+      var f = paso * fondo(d);
+      if (pdf_anterior > 0.0) {
+        if ((aj.sin_mezcla & 1u) != 0u) { break; }
+        f *= peso_cielo(pdf_anterior, densidad_cielo(d));
+      }
+      luz += aporta(f, b); break;
+@normal      luz += aporta(paso * fondo(d), b); break;@finA
     }
 )
 #ifdef CONTAR
@@ -1299,7 +1430,7 @@ TEXTO(
 #endif
 TEXTO(
     let brilla = brillo(c.luz) > 0.0;
-    if (brilla && !es_foco) { luz += aporta(select(luce, paso, b == 0u) * c.luz, b); }
+    if (brilla && !es_foco) { luz += aporta(select(luce, paso, b == 0u || (aj.nitido & 0x80000000u) != 0u) * c.luz, b); }
     let v = -d; var nv = max(dot(c.n, v), 0.0001); let r = max(0.045, c.t.aspereza); let alfa2 = r * r * r * r;
     var f0 = vec3f(0.04 * (1.0 - c.t.metal)) + c.t.color * c.t.metal;
     let cota = select(1.0, cota_acotada(nv, alfa2), pide_muestreo(1u));
@@ -1378,7 +1509,7 @@ TEXTO(
     var con_aire = false; var alza = vec3f(0.0);
     for (var i = 0u; i < aj.aires; i++) { let a = marcos[aj.primer_aire + i]; if (a.n0 == c.pieza && a.x.y > 0.0) { con_aire = true; alza = normalize(p - a.o); break; } }
     // En el espacio algo chico no le hace sombra a un planeta lejano.
-    let lejano = aj.nitido != 0u && (c.clase == 6u || c.clase == 15u || c.clase == 16u);
+    let lejano = (aj.nitido & 1u) != 0u && (c.clase == 6u || c.clase == 15u || c.clase == 16u);
     @fin
     let mezcla = b < aj.rebotes && (aj.sin_mezcla & 1u) == 0u @si && !con_aire && !lejano @fin;
     let directo_mate = b == 0u && parte < 0.5;
@@ -1508,6 +1639,34 @@ TEXTO(
 #endif
 TEXTO(
     }
+    let busca_cielo = pide_muestreo(32768u) && !lejano && !con_aire && b < aj.rebotes;
+    if (busca_cielo) {
+      let sorteo = sortear_cielo(par_entero(h, k, BUSCA_CIELO + b));
+      let mira = sorteo.mira;
+      if (dot(c.n, mira) > 0.0 && dot(c.cara, mira) > 0.0) {
+        let tono = fondo(mira);
+        if (brillo(tono) > 0.0) {
+)
+#ifdef HUMO
+TEXTO(
+          let pasa = deja(p, mira, 1.0e30);
+)
+#else
+TEXTO(
+          let pasa = llega_luz(p, mira, 1.0e30);
+)
+#endif
+TEXTO(
+          if (brillo(pasa) > 0.0) {
+            let manda_cielo = manda_piel(piel, sup, mira, parte);
+            let pdf = sorteo.pdf;
+            let peso = select(1.0, peso_cielo(pdf, manda_cielo.seguido / PI), mezcla);
+            let llega = paso * ((manda_cielo.mate + manda_cielo.reflejo) * (tono * pasa));
+            luz += aporta(llega * (peso / (PI * pdf)), b + 1u);
+          }
+        }
+      }
+    }
     @normal
       pruebas[i] = Prueba(x.mira, x.largo, llega, peso);
       if (i >= primera_otra) { total += peso; }
@@ -1592,6 +1751,7 @@ TEXTO(
 #else
 TEXTO(
     @amplio
+    pdf_anterior = select(0.0, sale.seguido / PI, busca_cielo);
     reflejo = Reflejo(paso * (sale.mate + sale.reflejo), select(0.0, sale.seguido, mezcla), 1.0, directo_mate);
     @normal
     if (mezcla) {
@@ -1761,7 +1921,9 @@ TEXTO(
     va[0] += r.luz.x; va[1] += r.luz.y; va[2] += r.luz.z;
     va[3] += r.color.x; va[4] += r.color.y; va[5] += r.color.z;
     va[6] += r.mira.x; va[7] += r.mira.y; va[8] += r.mira.z;
-    va[9] += cerca; va[10] += bien * bien / (brillo(r.color) + 0.02); va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
+@amplio
+    va[9] += cerca; va[10] = sumar_duda(va[10], bien, brillo(r.color) + 0.02);
+@normal    va[9] += cerca; va[10] += bien * bien / (brillo(r.color) + 0.02);@finA va[11] += cerca * cerca; va[12] += abs(1.0 - aj.foco * cerca);
     if (video) {
       if (k % 2u == 0u) { pares += r.luz; } else { impares += r.luz; }
       if (k == 0u) {

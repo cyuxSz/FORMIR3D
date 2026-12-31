@@ -1,0 +1,384 @@
+/// Coordenadas por pares, puntos desde uno. Cada círculo aporta otra incógnita.
+namespace motor
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Trazo {
+    pub id: u64
+    pub tipo: str
+    pub a: u64
+    pub b: u64 = 0
+    pub centro: u64 = 0
+    pub radio: f64 = 0.0
+    pub horario: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Regla {
+    pub tipo: str
+    pub a: u64
+    pub b: u64 = 0
+    pub puntos: bool = false
+    pub valor: f64 = 0.0
+    pub y: f64 = 0.0
+    pub interna: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Boceto {
+    pub xy: Vec<f64> = []
+    pub trazos: Vec<Trazo> = []
+    pub reglas: Vec<Regla> = []
+    pub siguiente: u64 = 1
+}
+
+pub struct EstadoBoceto {
+    pub libres: u64 = 0
+    pub sobran: Vec<u64> = []
+    pub chocan: Vec<u64> = []
+    pub motivo: str = ""
+}
+
+pub fn EstadoBoceto.texto(e: EstadoBoceto) -> str {
+    let s = e.motivo.clone()
+    if e.chocan.len() > 0 {
+        s.push(" Se contradicen")
+        for i in e.chocan { s.push(" regla$i") }
+        return "$s. Prueba quitar regla${e.chocan[e.chocan.len() - 1]}."
+    }
+    if s.len > 0 { return s }
+    s = if e.libres == 0 { "Completo" } else { "Quedan ${e.libres} movimientos libres" }
+    if e.sobran.len() > 0 { s.push(". Sobran"); for i in e.sobran { s.push(" regla$i") } }
+    s
+}
+
+pub fn Boceto.indice(d: Boceto, id: u64) -> u64 {
+    for i in 0..d.trazos.len() { if d.trazos[i].id == id { return i } }
+    d.trazos.len()
+}
+
+pub fn Boceto.validar(d: Boceto) -> str {
+    let n = d.xy.len() / 2
+    if n * 2 != d.xy.len() { return "faltan coordenadas" }
+    for v in d.xy { if !(std.f64.abs(v) <= 1000000.0) { return "punto fuera de alcance" } }
+    for i in 0..d.trazos.len() {
+        let t = d.trazos[i]
+        if t.id == 0 || t.id > 4000000000 || d.indice(t.id) != i { return "id de trazo repetido o fuera de alcance" }
+        if t.a == 0 || t.a > n { return "falta el punto ${t.a}" }
+        if t.tipo == "circulo" {
+            if !(t.radio > 0.0 && t.radio <= 1000000.0) { return "el círculo necesita un radio positivo" }
+            continue
+        }
+        if t.tipo != "linea" && t.tipo != "arco" { return "se esperaba linea, arco o circulo" }
+        if t.b == 0 || t.b > n || t.b == t.a { return "se necesitan dos extremos distintos" }
+        if t.tipo == "arco" && (t.centro == 0 || t.centro > n || t.centro == t.a || t.centro == t.b) { return "falta el centro del arco" }
+    }
+    for i in 0..d.reglas.len() {
+        let r = d.reglas[i]
+        let k = r.tipo
+        let mal = "revisa los datos de regla${i + 1} ($k)"
+        if !(std.f64.abs(r.valor) <= 1000000.0 && std.f64.abs(r.y) <= 1000000.0) { return mal }
+        if (k == "distancia" || k == "radio") && r.valor <= 0.0 { return mal }
+        let simple = k == "horizontal" || k == "vertical" || k == "distancia"
+        if k == "fijo" || k == "coincidir" || r.puntos {
+            if !simple && k != "fijo" && k != "coincidir" { return mal }
+            if r.a == 0 || r.a > n || r.b > n || (r.b == 0) != (k == "fijo") { return mal }
+            continue
+        }
+        let a = d.indice(r.a)
+        let b = d.indice(r.b)
+        if a == d.trazos.len() { return mal }
+        let recta = d.trazos[a].tipo == "linea"
+        if simple || k == "radio" || (k == "angulo" && r.b == 0) {
+            if r.b != 0 || recta == (k == "radio") { return mal }
+        } else {
+            if b == d.trazos.len() || a == b { return mal }
+            let otra = d.trazos[b].tipo == "linea"
+            if k == "igual" { if recta != otra { return mal } }
+            else if k == "tangente" { if recta && otra { return mal } }
+            else if !recta || !otra || (k != "paralela" && k != "perpendicular" && k != "angulo") { return mal }
+        }
+    }
+    ""
+}
+
+priv fn punto2(x: Vec<f64>, i: u64) -> P2 { P2 { x: x[2 * i - 2], y: x[2 * i - 1] } }
+
+@derive(Copy)
+priv struct Dato { a: u64, b: u64, radio: u64 = 0, recta: bool = true }
+
+priv fn Boceto.dato(d: Boceto, id: u64) -> Dato {
+    let i = d.indice(id)
+    let t = d.trazos[i]
+    if t.tipo == "circulo" { return Dato { a: t.a, b: t.a, radio: d.xy.len() + i, recta: false } }
+    if t.tipo == "arco" { return Dato { a: t.centro, b: t.a, recta: false } }
+    Dato { a: t.a, b: t.b }
+}
+
+priv struct Ecuacion { k: str, id: u64, u: Dato, v: Dato, meta: f64, vars: Vec<u64> = [] }
+
+priv fn Ecuacion.residuo(e: Ecuacion, x: Vec<f64>) -> f64 {
+    let a = punto2(x, e.u.a)
+    let b = punto2(x, e.u.b)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let k = e.k
+    if k == "x" { return a.x - e.meta }
+    if k == "y" { return a.y - e.meta }
+    if k == "horizontal" { return dy }
+    if k == "vertical" { return dx }
+    let l = if e.u.radio > 0 { x[e.u.radio] } else { gap(a, b) }
+    if k == "distancia" || k == "radio" { return l - e.meta }
+    let c = punto2(x, e.v.a)
+    let f = punto2(x, e.v.b)
+    let h = if e.v.radio > 0 { x[e.v.radio] } else { gap(c, f) }
+    if k == "igual" { return l - h }
+    let vx = f.x - c.x
+    let vy = f.y - c.y
+    if k == "tangente" {
+        if e.u.recta { return (dx * (c.y - a.y) - dy * (c.x - a.x)) / l - e.meta * h }
+        return gap(a, c) - if e.meta < 0.0 { std.f64.abs(l - h) } else { l + h }
+    }
+    let cruz = dx * vy - dy * vx
+    let dot = dx * vx + dy * vy
+    if k == "paralela" || k == "perpendicular" {
+        let a1 = std.f64.atan2(cruz, dot)
+        let meta = if k == "paralela" { 0.0 } else { FULL_TURN / 4.0 }
+        let dif = a1 - meta
+        return std.f64.atan2(std.f64.sin(2.0 * dif), std.f64.cos(2.0 * dif)) / 2.0
+    }
+    let ang = if e.v.a == e.v.b { std.f64.atan2(dy, dx) } else { std.f64.atan2(cruz, dot) }
+    let dif = ang - e.meta * (FULL_TURN / 360.0)
+    std.f64.atan2(std.f64.sin(dif), std.f64.cos(dif))
+}
+
+priv fn agregar_ec(mut es: Vec<Ecuacion>, k: str, id: u64, u: Dato, v: Dato, meta: f64) {
+    let e = Ecuacion { k: k.clone(), id, u, v, meta }
+    for t in [u, v] {
+        for i in [t.a, t.b] {
+            if !e.vars.contains(2 * i - 2) { e.vars.push(2 * i - 2); e.vars.push(2 * i - 1) }
+        }
+        if t.radio > 0 && !e.vars.contains(t.radio) { e.vars.push(t.radio) }
+    }
+    es.push(move e)
+}
+
+priv fn Boceto.ecuaciones(d: Boceto) -> Vec<Ecuacion> {
+    let es: Vec<Ecuacion> = []
+    for t in d.trazos {
+        if t.tipo == "arco" { agregar_ec(mut es, "igual", 0, d.dato(t.id), Dato { a: t.centro, b: t.b }, 0.0) }
+    }
+    for i in 0..d.reglas.len() {
+        let r = d.reglas[i]
+        let k = r.tipo
+        let id = i + 1
+        let puntos = r.puntos || k == "fijo" || k == "coincidir"
+        let u = if puntos { Dato { a: r.a, b: if r.b == 0 { r.a } else { r.b } } } else { d.dato(r.a) }
+        let v = if puntos || r.b == 0 { Dato { a: u.a, b: u.a } } else { d.dato(r.b) }
+        if k == "fijo" {
+            agregar_ec(mut es, "x", id, u, v, r.valor)
+            agregar_ec(mut es, "y", id, u, v, r.y)
+        } else if k == "coincidir" {
+            agregar_ec(mut es, "horizontal", id, u, v, 0.0)
+            agregar_ec(mut es, "vertical", id, u, v, 0.0)
+        } else if k == "tangente" {
+            if v.recta { let tmp = u; u = v; v = tmp }
+            let signo: f64 = if r.interna { -1.0 } else { 1.0 }
+            if u.recta {
+                let a = punto2(d.xy, u.a)
+                let b = punto2(d.xy, u.b)
+                let c = punto2(d.xy, v.a)
+                if (b.x - a.x) * (c.y - a.y) < (b.y - a.y) * (c.x - a.x) { signo = -1.0 }
+            }
+            agregar_ec(mut es, k, id, u, v, signo)
+        } else { agregar_ec(mut es, k, id, u, v, r.valor) }
+    }
+    es
+}
+
+priv fn ceros(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn fila(e: Ecuacion, vars: Vec<u64>, mut x: Vec<f64>) -> Vec<f64> {
+    let j = ceros(vars.len())
+    for i in 0..vars.len() {
+        let k = vars[i]
+        if !e.vars.contains(k) { continue }
+        let v = x[k]
+        x[k] = v + 0.00001
+        let a = e.residuo(x)
+        x[k] = v - 0.00001
+        let b = e.residuo(x)
+        x[k] = v
+        let dif = a - b
+        if e.k == "angulo" && std.f64.abs(dif) > 3.14 { dif = std.f64.atan2(std.f64.sin(dif), std.f64.cos(dif)) }
+        if (e.k == "paralela" || e.k == "perpendicular") && std.f64.abs(dif) > 1.57 {
+            dif = std.f64.atan2(std.f64.sin(2.0 * dif), std.f64.cos(2.0 * dif)) / 2.0
+        }
+        j[i] = dif / 0.00002
+    }
+    j
+}
+
+priv fn costo(es: Vec<Ecuacion>, x: Vec<f64>) -> f64 {
+    let suma: f64 = 0.0
+    for e in es { let r = e.residuo(x); suma += r * r }
+    suma
+}
+
+/// Triangulariza las filas del jacobiano con rotaciones de Givens. Las primeras filas amortiguan el paso.
+priv fn ajustar(es: Vec<Ecuacion>, vars: Vec<u64>, mut x: Vec<f64>) -> bool {
+    let n = vars.len()
+    let peso: f64 = 0.001
+    let antes = costo(es, x)
+    for _ in 0..80 {
+        if antes <= 1.0e-18 { return true }
+        let m: Vec<Vec<f64>> = []
+        for i in 0..n { let a = ceros(n + 1); a[i] = peso; m.push(move a) }
+        for e in es {
+            let j = fila(e, vars, mut x)
+            j.push(-e.residuo(x))
+            for i in 0..n {
+                if j[i] == 0.0 { continue }
+                let l = std.f64.hypot(m[i][i], j[i])
+                let c = m[i][i] / l
+                let s = j[i] / l
+                for k in i..(n + 1) {
+                    let v = m[i][k]
+                    m[i][k] = c * v + s * j[k]
+                    j[k] = c * j[k] - s * v
+                }
+            }
+        }
+        let y = x.clone()
+        for t in 0..n {
+            let i = n - 1 - t
+            let v = m[i][n]
+            for k in (i + 1)..n { v -= m[i][k] * m[k][n] }
+            m[i][n] = v / m[i][i]
+            y[vars[i]] += m[i][n]
+        }
+        let nuevo = costo(es, y)
+        if nuevo < antes {
+            x = y
+            antes = nuevo
+            peso = most(1.0e-9, peso / 4.0)
+        } else {
+            peso *= 8.0
+            if peso > 1.0e6 { break }
+        }
+    }
+    antes <= 1.0e-18
+}
+
+/// Quita de la explicación cada regla sin la cual sigue habiendo conflicto.
+priv fn conflicto(es: Vec<Ecuacion>, vars: Vec<u64>, x: Vec<f64>) -> Vec<u64> {
+    let quedan = es.clone()
+    let ids: Vec<u64> = []
+    for e in es {
+        if e.id == 0 || ids.contains(e.id) { continue }
+        let prueba: Vec<Ecuacion> = []
+        for f in quedan { if f.id != e.id { prueba.push(f.clone()) } }
+        let y = x.clone()
+        if ajustar(prueba, vars, mut y) { ids.push(e.id) } else { quedan = prueba }
+    }
+    ids
+}
+
+/// Ortogonaliza en orden de escritura para señalar la última regla dependiente.
+priv fn rango(es: Vec<Ecuacion>, vars: Vec<u64>, mut x: Vec<f64>, mut estado: EstadoBoceto) {
+    let base: Vec<Vec<f64>> = []
+    for e in es {
+        let j = fila(e, vars, mut x)
+        for b in base {
+            let v: f64 = 0.0
+            for i in 0..j.len() { v += j[i] * b[i] }
+            for i in 0..j.len() { j[i] -= v * b[i] }
+        }
+        let l: f64 = 0.0
+        for v in j { l += v * v }
+        if l > 1.0e-16 {
+            let norma = std.f64.sqrt(l)
+            for i in 0..j.len() { j[i] /= norma }
+            base.push(move j)
+            estado.libres -= 1
+        } else if e.id > 0 && !estado.sobran.contains(e.id) { estado.sobran.push(e.id) }
+    }
+}
+
+priv fn lado_arco(t: Trazo, x: Vec<f64>) -> f64 {
+    let a = punto2(x, t.a)
+    let b = punto2(x, t.b)
+    let c = punto2(x, t.centro)
+    (a.x - c.x) * (b.y - c.y) - (a.y - c.y) * (b.x - c.x)
+}
+
+/// Solo toca los grupos con una ecuación pendiente. Publica las coordenadas juntas al terminar.
+priv fn calcular(mut d: Boceto, mover: bool, cambio: u64) -> EstadoBoceto {
+    let estado = EstadoBoceto { motivo: d.validar(), libres: d.xy.len() }
+    if estado.motivo.len > 0 { return estado }
+    let x = d.xy.clone()
+    for t in d.trazos { x.push(t.radio); if t.tipo == "circulo" { estado.libres += 1 } }
+    let todas = d.ecuaciones()
+    let grupos: Vec<u64> = []
+    for i in 0..x.len() { grupos.push(i) }
+    for e in todas {
+        let g = grupos[e.vars[0]]
+        for i in e.vars {
+            let otro = grupos[i]
+            if otro != g { for k in 0..grupos.len() { if grupos[k] == otro { grupos[k] = g } } }
+        }
+    }
+    for g in 0..x.len() {
+        if grupos[g] != g { continue }
+        let es: Vec<Ecuacion> = []
+        let toca = cambio == 0
+        for e in todas {
+            if grupos[e.vars[0]] == g { es.push(e.clone()); if e.id == cambio { toca = true } }
+        }
+        if es.len() == 0 { continue }
+        let vars: Vec<u64> = []
+        for i in 0..grupos.len() { if grupos[i] == g { vars.push(i) } }
+        if toca && !(costo(es, x) <= 1.0e-18) {
+            let y = x.clone()
+            if !ajustar(es, vars, mut y) {
+                estado.motivo = "El dibujo conserva sus posiciones."
+                estado.chocan = conflicto(es, vars, x)
+                return estado
+            }
+            if !mover {
+                estado.motivo = "Las posiciones guardadas no cumplen las reglas."
+                return estado
+            }
+            x = y
+        }
+        rango(es, vars, mut x, mut estado)
+    }
+    if mover {
+        for t in d.trazos {
+            if t.tipo == "arco" && lado_arco(t, x) * lado_arco(t, d.xy) < -1.0e-12 {
+                estado.motivo = "El arco cambiaría de lado."
+                return estado
+            }
+        }
+        let nuevo = d.clone()
+        for i in 0..d.trazos.len() { nuevo.trazos[i].radio = x[d.xy.len() + i] }
+        x.truncate(d.xy.len())
+        nuevo.xy = x
+        estado.motivo = nuevo.validar()
+        if estado.motivo.len == 0 { d = nuevo }
+    }
+    estado
+}
+
+pub fn Boceto.resolver(mut d: Boceto, cambio: u64 = 0) -> EstadoBoceto { calcular(mut d, true, cambio) }
+
+pub fn Boceto.estado(d: Boceto) -> EstadoBoceto {
+    let copia = d.clone()
+    calcular(mut copia, false, 0)
+}

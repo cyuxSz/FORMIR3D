@@ -9,14 +9,14 @@ static bool vk_enlaces(void) {
     }
     VkDescriptorSetLayoutCreateInfo forma = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount=VK_LUZ_ENLACES, .pBindings=b};
-    if (!VK_BIEN(K.f.CreateDescriptorSetLayout(K.d, &forma, NULL, &K.forma))) return false;
+    if (!VK_CREAR(K.forma, K.f.CreateDescriptorSetLayout(K.d, &forma, NULL, &K.forma))) return false;
     VkPipelineLayoutCreateInfo firma = {.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount=1, .pSetLayouts=&K.forma};
-    if (!VK_BIEN(K.f.CreatePipelineLayout(K.d, &firma, NULL, &K.firma))) return false;
+    if (!VK_CREAR(K.firma, K.f.CreatePipelineLayout(K.d, &firma, NULL, &K.firma))) return false;
     VkDescriptorPoolSize cupo[] = {{b[0].descriptorType,1}, {b[1].descriptorType,VK_LUZ_ENLACES - 2}, {b[VK_LUZ_AJUSTES].descriptorType,1}};
     VkDescriptorPoolCreateInfo pool = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets=1, .poolSizeCount=3, .pPoolSizes=cupo};
-    if (!VK_BIEN(K.f.CreateDescriptorPool(K.d, &pool, NULL, &K.enlaces))) return false;
+    if (!VK_CREAR(K.enlaces, K.f.CreateDescriptorPool(K.d, &pool, NULL, &K.enlaces))) return false;
     VkDescriptorSetAllocateInfo grupo = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool=K.enlaces, .descriptorSetCount=1, .pSetLayouts=&K.forma};
     if (!VK_BIEN(K.f.AllocateDescriptorSets(K.d, &grupo, &K.grupo)) ||
@@ -57,7 +57,6 @@ static bool vk_comprobar(unsigned modo, const uint8_t *datos, size_t n) {
 }
 
 static bool vk_programa(unsigned modo) {
-    if (K.programas[modo]) return true;
     static const char *const entradas[] = {"exponer_tarjeta", "exponer_tarjeta_completo",
                                            "exponer_tarjeta_amplio", "exponer_tarjeta_rapida"};
     const char *dir = getenv("FORMIR_VULKAN_DIR");
@@ -86,7 +85,7 @@ static bool vk_programa(unsigned modo) {
     VkComputePipelineCreateInfo p = {.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout=K.firma, .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage=VK_SHADER_STAGE_COMPUTE_BIT, .module=modulo, .pName=entradas[modo]}};
-    bien = VK_BIEN(K.f.CreateComputePipelines(K.d, VK_NULL_HANDLE, 1, &p, NULL, &K.programas[modo]));
+    bien = VK_CREAR(K.programas[modo], K.f.CreateComputePipelines(K.d, VK_NULL_HANDLE, 1, &p, NULL, &K.programas[modo]));
     K.f.DestroyShaderModule(K.d, modulo, NULL);
     return bien;
 }
@@ -116,6 +115,7 @@ static bool vk_correr(unsigned modo, const uint32_t *a) {
     if (x > K.propiedades.limits.maxComputeWorkGroupCount[0] ||
         y > K.propiedades.limits.maxComputeWorkGroupCount[1]) return vk_error("franja demasiado grande");
     if (a[21] < a[17]) K.franjas++;
+    K.al_dia = false;
     memcpy(K.cajas[VK_LUZ_AJUSTES].mapa, a, AJUSTES);
     if (!vk_empezar()) return false;
     K.f.CmdBindPipeline(K.orden, VK_PIPELINE_BIND_POINT_COMPUTE, K.programas[modo]);

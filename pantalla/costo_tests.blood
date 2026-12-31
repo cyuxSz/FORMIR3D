@@ -1,0 +1,292 @@
+/// Pruebas del medidor de costo por cuadro: identidad de imagen, separación en procesador,
+/// marcas de tiempo y reparto de pared en tarjeta, consejos, MCP y avisos en --revisar.
+namespace pantalla
+
+priv fn escena_costo(imagen_extra: str = "") -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":80,\"fondo\":60,\"alto\":4}}]},{\"nombre\":\"Bloque\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":20,\"fondo\":20,\"alto\":20},\"z\":4}]}]}")?
+    let img = "{\"muestras\":4,\"rebotes\":2,\"limpiar\":1,\"niebla\":{\"densidad\":0.5},\"tono\":{\"exposicion\":0.2,\"contraste\":1.1}$imagen_extra}"
+    p.poner("pantalla", "{\"materiales\":{\"Base\":{\"tipo\":\"madera\",\"escala\":30,\"relieve\":0.5}},\"colores\":{\"Bloque\":\"#d85030\"},\"imagen\":{\"va\":$img}}")?
+    p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[60,-95,70],\"hacia\":[0,0,10],\"abertura\":38}],\"luces\":[{\"tipo\":\"punto\",\"lugar\":[40,-50,90],\"tamano\":10,\"fuerza\":4}]},{\"nombre\":\"rapida\",\"segundos\":1}]}")?
+    p
+}
+
+priv fn buscar_parte(inf: InformeCosto, clave: str) -> Option<ParteCosto> {
+    for p in inf.partes { if p.clave == clave { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn hay_tarjeta_costo() -> bool needs { tarjeta.Luz, std.sys.Env, std.sys.Stdio } {
+    if tarjeta.abrir(false) { return true }
+    std.sys.Stdio.eprintln("Sin tarjeta para prueba de costo: ${tarjeta.por_que()}")
+    let exige = std.sys.Env.var("FORMIR_EXIGIR_GPU") ?? ""
+    exige == "1"
+}
+
+test "con --costo apagado o encendido la imagen PNG sale idéntica" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = escena_costo()?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let sin = correr(["a.formir", "--toma", "va", "sin", "--cuadro", "0", "--tamano", "48x32", "--muestras", "4"], "letras", 1)
+        let con = correr(["a.formir", "--toma", "va", "con", "--cuadro", "0", "--tamano", "48x32", "--muestras", "4", "--costo"], "letras", 1)
+        assert sin.codigo == 0u8 && con.codigo == 0u8
+        assert !sin.texto.contains("Costo de")
+        assert std.sys.Fs.read("sin/cuadro-0000.png")? == std.sys.Fs.read("con/cuadro-0000.png")?
+        for etiqueta in ["Costo de «va»", "Pared:", "Trazado", "Texturas y materiales", "Sombras", "Niebla", "Limpieza", "Revelado", "Guardado", "Esperas", "Descansos por calor", "Más cara:", "Consejo:"] {
+            assert con.texto.contains(etiqueta)
+        }
+    }
+}
+
+test "en procesador separa etapas en tabla y JSON y no escribe disco sin carpeta" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let texto = escena_costo()?.a_texto()
+        std.sys.Fs.write("a.formir", std.bytes.of_str(texto))?
+        let s = correr(["a.formir", "--toma", "va", "--costo", "--cuadro", "0", "--tamano", "48x32", "--muestras", "4", "--json"], "letras", 1)
+        assert s.codigo == 0u8
+        assert std.sys.Fs.read("a.formir")? == std.bytes.of_str(texto)
+        let inf = std.json.decode<InformeCosto>(s.texto)?
+        assert inf.toma == "va" && inf.cuadro == 0 && inf.ancho == 48 && inf.alto == 32 && inf.muestras == 4
+        assert inf.donde == "procesador" && !inf.marcas_tarjeta && inf.total_us > 0
+        assert inf.pared.espera_tarjeta_us == 0 && inf.pared.descanso_calor_us == 0 && inf.pared.procesador_pct == 100.0
+        assert inf.partes.len() == 10 && inf.mas_cara.len() > 0 && inf.consejo.len() > 0
+        let suma: u64 = 0
+        for clave in ["preparacion", "trazado", "materiales", "sombras", "niebla", "limpieza", "revelado", "guardado", "esperas", "descansos_calor"] {
+            let .Some(p) = buscar_parte(inf, clave) else { assert false; continue }
+            assert p.separable
+            suma += p.us
+        }
+        assert suma == inf.total_us
+        let .Some(g) = buscar_parte(inf, "guardado") else { assert false; return }
+        assert g.nota.contains("sin escribir en disco")
+        // La escena tiene madera, una lámpara y niebla: si no se mide dentro del camino, esto queda en 0.
+        let .Some(ma) = buscar_parte(inf, "materiales") else { assert false; return }
+        let .Some(so) = buscar_parte(inf, "sombras") else { assert false; return }
+        let .Some(ni) = buscar_parte(inf, "niebla") else { assert false; return }
+        assert ma.origen == "procesador" && so.origen == "procesador" && ni.origen == "procesador"
+        assert ma.us + so.us + ni.us > 0
+        // Al apagar niebla y limpieza, se marcan como apagadas y en 0.
+        let sin_ef = correr(["a.formir", "--toma", "va", "--costo", "--cuadro", "0", "--tamano", "48x32", "--muestras", "2", "--sin", "niebla,limpiar", "--json"], "letras", 1)
+        assert sin_ef.codigo == 0u8
+        let inf2 = std.json.decode<InformeCosto>(sin_ef.texto)?
+        let .Some(nie) = buscar_parte(inf2, "niebla") else { assert false; return }
+        let .Some(lim) = buscar_parte(inf2, "limpieza") else { assert false; return }
+        assert nie.origen == "apagada" && nie.us == 0 && lim.origen == "apagada" && lim.us == 0
+        // Toma sin imagen final: también funciona y dice lo que no se puede separar.
+        let rap = correr(["a.formir", "--toma", "rapida", "--costo", "--cuadro", "0", "--tamano", "32x24", "--json"], "letras", 1)
+        assert rap.codigo == 0u8
+        let inf3 = std.json.decode<InformeCosto>(rap.texto)?
+        let .Some(mat3) = buscar_parte(inf3, "materiales") else { assert false; return }
+        assert !mat3.separable && mat3.incluida_en == "trazado"
+    }
+}
+
+test "en tarjeta cuenta el reparto tipo RTX, marcas de tiempo y lo no separable sin inventar" {
+    let a = AcumuladoCosto {
+        activo: true,
+        en_tarjeta: true,
+        video_en_tarjeta: true,
+        hay_luces: true,
+        hay_niebla: true,
+        hay_materiales: true,
+        hay_limpieza: true,
+        revelado_us: 12000,
+        guardado_us: 13000,
+        guardado_en_disco: true,
+        total_us: 1000000,
+        tiempos_tarjeta: TiemposTarjeta {
+            marcas_activas: true,
+            trazado_gpu_us: 610000,
+            limpieza_gpu_us: 35000,
+            trazado_pared_us: 630000,
+            limpieza_pared_us: 40000,
+            espera_total_us: 680000,
+            subir_us: 8000,
+            bajar_us: 10000,
+            armar_dxr_us: 4000,
+            descanso_calor_us: 290000,
+            grados_max: 79,
+            envios: 24,
+            rayos_en_tarjeta: true,
+        },
+    }
+    let inf = construir_informe_costo("medir", 0, 1, 1280, 720, 176, a)
+    assert inf.donde == "tarjeta" && inf.marcas_tarjeta && inf.rayos == "tarjeta"
+    assert inf.pared.espera_tarjeta_pct == 68.0 && inf.pared.descanso_calor_pct == 29.0 && inf.pared.procesador_pct == 3.0
+    let .Some(tr) = buscar_parte(inf, "trazado") else { assert false; return }
+    let .Some(ma) = buscar_parte(inf, "materiales") else { assert false; return }
+    let .Some(so) = buscar_parte(inf, "sombras") else { assert false; return }
+    let .Some(ni) = buscar_parte(inf, "niebla") else { assert false; return }
+    let .Some(li) = buscar_parte(inf, "limpieza") else { assert false; return }
+    let .Some(es) = buscar_parte(inf, "esperas") else { assert false; return }
+    let .Some(ca) = buscar_parte(inf, "descansos_calor") else { assert false; return }
+    assert tr.us == 610000 && tr.origen == "marcas_tarjeta"
+    assert li.us == 35000 && li.origen == "marcas_tarjeta"
+    assert es.us == 35000 && ca.us == 290000 && ca.porcentaje == 29.0
+    assert !ma.separable && ma.us == 0 && ma.incluida_en == "trazado"
+    assert !so.separable && so.us == 0 && so.incluida_en == "trazado"
+    assert !ni.separable && ni.us == 0 && ni.incluida_en == "trazado"
+    let suma: u64 = 0
+    for p in inf.partes { if p.separable { suma += p.us } }
+    assert suma == inf.total_us
+    assert std.json.decode<InformeCosto>(inf.json())? == inf
+    // Nombres con comillas, barras, saltos y letras no ASCII salen escapados y vuelven iguales.
+    let raro = construir_informe_costo("toma \"rara\" \\ con\nsalto\t«eñe»", 0, 1, 1280, 720, 176, a)
+    let js = raro.json()
+    assert js.ends_with("\n") && !js[0..js.len() - 1].contains("\n") && !js.contains("\t")
+    assert std.json.decode<InformeCosto>(js)?.toma == raro.toma
+    let tab = inf.tabla()
+    assert tab.contains("68.0% espera a la tarjeta") && tab.contains("29.0% descanso por calor") && tab.contains("3.0% procesador") && tab.contains("—")
+
+    // Sin marcas de tiempo de hardware: no se inventan y se avisa claramente.
+    let sin_marcas = a.clone()
+    sin_marcas.tiempos_tarjeta.marcas_activas = false
+    let inf_sm = construir_informe_costo("medir", 0, 1, 1280, 720, 176, sin_marcas)
+    assert !inf_sm.marcas_tarjeta
+    let .Some(tr2) = buscar_parte(inf_sm, "trazado") else { assert false; return }
+    let .Some(ma2) = buscar_parte(inf_sm, "materiales") else { assert false; return }
+    assert tr2.origen == "pared_tarjeta" && tr2.nota.contains("sin marcas") && !ma2.separable
+
+    // Si los descansos por calor son la parte más cara, el consejo apunta a refrigeración.
+    let caliente = a.clone()
+    caliente.tiempos_tarjeta.descanso_calor_us = 600000
+    caliente.tiempos_tarjeta.espera_total_us = 360000
+    caliente.tiempos_tarjeta.trazado_gpu_us = 300000
+    let inf_cal = construir_informe_costo("medir", 0, 1, 1280, 720, 176, caliente)
+    assert inf_cal.mas_cara == "descansos_calor" && inf_cal.consejo.contains("calor") && inf_cal.consejo.contains("79 °C")
+}
+
+test "el reparto del camino suma exacto y sigue la proporción medida" {
+    let (t, m, s, n) = reparto_exponer(1000, 10000, 2000, 3000, 1000)
+    assert t + m + s + n == 1000 && m == 200 && s == 300 && n == 100 && t == 400
+    // Si las partes suman más que el camino (redondeos de reloj), no pasan del total ni lo inventan.
+    let (t2, m2, s2, n2) = reparto_exponer(1000, 100, 600, 300, 300)
+    assert t2 + m2 + s2 + n2 == 1000 && t2 <= 1
+    let (t3, m3, s3, n3) = reparto_exponer(777, 0, 0, 0, 0)
+    assert t3 == 777 && m3 + s3 + n3 == 0
+}
+
+test "ningún consejo propone bajar muestras, resolución ni efectos" {
+    for clave in ["preparacion", "trazado", "materiales", "sombras", "niebla", "limpieza", "revelado", "guardado", "esperas", "descansos_calor"] {
+        for (donde, rayos) in [("procesador", ""), ("tarjeta", "mano"), ("tarjeta", "tarjeta")] {
+            let c = std.text.ascii_lower_str(consejo_para(clave, donde, rayos, 78, true, [], false))
+            assert c.len() > 20
+            for mal_consejo in ["baja las muestras", "bajar muestras", "menos muestras", "baja la resolución", "bajar resolución", "apaga el efecto", "quita el efecto"] {
+                assert !c.contains(mal_consejo)
+            }
+        }
+    }
+}
+
+test "por MCP funciona --costo en tabla y JSON y nunca escribe carpeta" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(escena_costo()?.a_texto()))?
+        let (tab, ok1) = pedir("a.formir", ["--toma", "va", "--costo", "--cuadro", "0", "--tamano", "32x24", "--muestras", "2"], "letras", 1)
+        assert ok1 && tab.contains("Costo de «va»") && tab.contains("Consejo:")
+        let (js, ok2) = pedir("a.formir", ["--toma", "va", "--costo", "--cuadro", "0", "--tamano", "32x24", "--muestras", "2", "--json"], "letras", 1)
+        assert ok2 && std.json.decode<InformeCosto>(js)?.toma == "va"
+        let (_, ok_dir) = pedir("a.formir", ["--toma", "va", "fuera", "--costo", "--cuadro", "0"], "letras", 1)
+        assert !ok_dir && !std.sys.Fs.exists("fuera")?
+        let (_, ok_sin) = pedir("a.formir", ["--toma", "va", "--cuadro", "0"], "letras", 1)
+        assert !ok_sin
+    }
+}
+
+test "--revisar avisa configuraciones caras sin fallar y respeta revision apagada" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let t = escena.Toma { nombre: "va", segundos: 1.0 }
+        assert Imagen {}.costo_mal(t).len() == 0
+        assert Imagen { muestras: 256, ruido: 0.0 }.costo_mal(t).len() == 1
+        assert Imagen { rebotes: 10 }.costo_mal(t).len() == 1
+        assert Imagen { relieve_lejos: RelieveLejos { fuerza: 1.0, puntos: 24 } }.costo_mal(t).len() == 1
+        // Lo habitual no avisa: muestras altas con ahorro por zonas, obturador abierto con limpieza, relieve lejano de fábrica.
+        assert Imagen { muestras: 176, ruido: 0.0 }.costo_mal(t).len() == 0
+        assert Imagen { muestras: 1024, ruido: 0.02 }.costo_mal(t).len() == 0
+        assert Imagen { obturador: 0.04, muestras: 64, limpiar: 1.0 }.costo_mal(t).len() == 0
+        assert Imagen { relieve_lejos: RelieveLejos { fuerza: 1.0 } }.costo_mal(t).len() == 0
+        for extra in ["", ",\"obturador\":0.04"] {
+            std.sys.Fs.write("normal.formir", std.bytes.of_str(escena_costo(extra)?.a_texto()))?
+            assert !correr(["normal.formir", "--revisar"], "letras", 1).texto.contains("costo:")
+        }
+
+        let caro = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":40,\"fondo\":40,\"alto\":10}}]}]}")?
+        caro.poner("pantalla", "{\"imagen\":{\"va\":{\"muestras\":176,\"rebotes\":10}}}")?
+        caro.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[60,-90,60],\"hacia\":[0,0,5],\"abertura\":35}]}]}")?
+        std.sys.Fs.write("caro.formir", std.bytes.of_str(caro.a_texto()))?
+        let r = correr(["caro.formir", "--revisar"], "letras", 1)
+        assert r.codigo == 0u8 && r.texto.contains("costo:") && r.texto.contains("--costo")
+
+        caro.poner("pantalla", "{\"imagen\":{\"va\":{\"muestras\":176,\"rebotes\":10,\"revision\":{\"cuando\":\"apagada\"}}}}")?
+        std.sys.Fs.write("callado.formir", std.bytes.of_str(caro.a_texto()))?
+        let q = correr(["callado.formir", "--revisar"], "letras", 1)
+        assert q.codigo == 0u8 && !q.texto.contains("costo:")
+    }
+}
+
+test "--costo y --json rechazan órdenes mal escritas" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(escena_costo()?.a_texto()))?
+        assert correr(["a.formir", "--costo"], "letras", 1).codigo == 2u8
+        assert correr(["a.formir", "--json"], "letras", 1).codigo == 2u8
+        assert correr(["a.formir", "--toma", "va", "--costo", "--giro", "x"], "letras", 1).codigo == 2u8
+        assert correr(["a.formir", "--toma", "va", "--costo", "--cuadro", "0-2"], "letras", 1).codigo == 2u8
+    }
+}
+
+test "en tarjeta real --costo entrega JSON válido e imagen idéntica" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if !hay_tarjeta_costo() { return }
+        std.sys.Fs.write("a.formir", std.bytes.of_str(escena_costo()?.a_texto()))?
+        let sin = correr(["a.formir", "--toma", "va", "g_sin", "--cuadro", "0", "--tamano", "48x32", "--muestras", "4", "--tarjeta"], "letras", 1)
+        let con = correr(["a.formir", "--toma", "va", "g_con", "--cuadro", "0", "--tamano", "48x32", "--muestras", "4", "--tarjeta", "--costo", "--json"], "letras", 1)
+        assert sin.codigo == 0u8 && con.codigo == 0u8
+        assert std.sys.Fs.read("g_sin/cuadro-0000.png")? == std.sys.Fs.read("g_con/cuadro-0000.png")?
+        let inf = std.json.decode<InformeCosto>(con.texto)?
+        assert inf.donde == "tarjeta" && inf.total_us > 0
+        for i in 100..106 { assert tarjeta.medida(i.to_u32()) == 0u64 }
+        let despues = correr(["a.formir", "--toma", "va", "g_despues", "--cuadro", "0", "--tamano", "48x32", "--muestras", "4", "--tarjeta"], "letras", 1)
+        assert despues.codigo == 0u8 && !despues.texto.contains("Costo de")
+        assert std.sys.Fs.read("g_sin/cuadro-0000.png")? == std.sys.Fs.read("g_despues/cuadro-0000.png")?
+        let .Some(ma) = buscar_parte(inf, "materiales") else { assert false; return }
+        let .Some(tr) = buscar_parte(inf, "trazado") else { assert false; return }
+        assert !ma.separable && tr.separable
+    }
+}
+
+test "MCP distingue costo de imagen y conserva el JSON al cambiar las muestras de calidad" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(escena_costo()?.a_texto()))?
+        let a = Abierto { entrada: "a.formir", letras: "letras" }
+        let (texto, ok) = a.atender(["--toma", "va", "--cuadro", "0", "--tamano", "32x24", "--calidad", "final", "--muestras", "2", "--costo", "--json"], 1)
+        assert ok && std.json.decode<InformeCosto>(texto)?.muestras == 2
+        let (_, escribe) = a.atender(["--toma", "va", "foto.png", "--cuadro", "0", "--costo"], 1)
+        assert !escribe && !std.sys.Fs.exists("foto.png")?
+        let (_, edita) = a.atender(["--toma", "va", "--costo", "--revision", "apagada"], 1)
+        assert !edita
+    }
+}
+
+test "el revelado en tarjeta no duplica las esperas ni los descansos" {
+    let a = AcumuladoCosto {
+        en_tarjeta: true, total_us: 1000,
+        tiempos_tarjeta: TiemposTarjeta { espera_total_us: 750, descanso_calor_us: 150, trazado_pared_us: 600 },
+    }
+    a.anotar_revelado(250, 600, 100)
+    let inf = construir_informe_costo("va", 0, 1, 32, 24, 2, a)
+    let .Some(r) = buscar_parte(inf, "revelado") else { assert false; return }
+    assert r.us == 200 && inf.total_us == 1000 && inf.pared.procesador_us == 100
+    let suma: u64 = 0
+    for p in inf.partes { if p.separable { suma += p.us } }
+    assert suma == inf.total_us
+}
+
+test "costo con capas y borrador informa el último cuadro de la serie en JSON" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(escena_costo()?.a_texto()))?
+        let s = correr(["a.formir", "--toma", "va", "serie", "--cuadro", "0-1", "--tamano", "32x24", "--calidad", "borrador", "--muestras", "2", "--capas", "directa", "--costo", "--json"], "letras", 1)
+        assert s.codigo == 0u8
+        let inf = std.json.decode<InformeCosto>(s.texto)?
+        assert inf.cuadro == 1 && inf.muestras == 2
+        assert std.sys.Fs.exists("serie/cuadro-0000-directa.png")?
+        assert std.sys.Fs.exists("serie/cuadro-0001-directa.png")?
+    }
+}

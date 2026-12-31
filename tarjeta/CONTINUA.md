@@ -25,7 +25,7 @@ COPY usa su propia lista y valla, con una sola subida pendiente para mantener el
 
 | Opción | Qué pasa |
 | --- | --- |
-| `FORMIR_PIEZAS` | Tiene prioridad sobre `FORMIR_DIRECTA` en cada foto y en el vídeo. Con telas o partículas no se usa y queda `FORMIR_DIRECTA`. Ante un fallo de la unidad de rayos, las dos suben el árbol y siguen a mano. |
+| `FORMIR_PIEZAS` | Tiene prioridad sobre `FORMIR_DIRECTA` en cada foto y en el vídeo. Con telas y partículas también vale: solo se manda la forma que cambió. Encendido, la imagen es equivalente y no idéntica: cambian algunos puntos. Apagado, no cambia nada. Ante un fallo de la unidad de rayos, las dos suben el árbol y siguen a mano. |
 | `FORMIR_RESIDENTE` | Convive. Los pedazos cambiados van por la cola de cómputo, después de recoger la copia pendiente. |
 | Vídeo | Usa los envíos continuos, el ritmo, la copia y la malla directa. |
 | `FORMIR_VECINOS` | Convive con todas. Es lo normal en vídeo: cada cuadro trazado se guarda en la tarjeta para los que lo usan de vecino. Con 0 se traza cada vez, para comparar. |

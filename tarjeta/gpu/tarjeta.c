@@ -195,6 +195,8 @@ static size_t elegir_modo(char *s, size_t n) {
         else if (!strncmp(s + i, "@medio ", 7)) { va = dibujo; i += 7; }
         else if (!strncmp(s + i, "@base ", 6)) { va = !completo && !dibujo; i += 6; }
         else if (!strncmp(s + i, "@amplio ", 8)) { usar = amplio; i += 8; }
+        // @normal@group conserva exactamente la separación de los enlaces originales.
+        else if (!strncmp(s + i, "@normal@", 8)) { usar = !amplio; i += 7; }
         else if (!strncmp(s + i, "@normal ", 8)) { usar = !amplio; i += 8; }
         else if (!strncmp(s + i, "@finA", 5)) { usar = true; i += 5; }
         else if (!strncmp(s + i, "@fin", 4)) { va = true; i += 4; }

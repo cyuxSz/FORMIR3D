@@ -155,7 +155,9 @@ static bool g_caja_opcional(Caja *c, uint64_t n) { return g_caja(c, n); }
 static bool g_copiar(Caja *a, uint64_t en, Caja *de, uint64_t desde, uint64_t bytes) {
     return en + bytes <= a->bytes && desde + bytes <= de->bytes;
 }
+#define envios envios_gpu
 #include "gpu/limpiar.inc"
+#undef envios
 
 static void probar(enum Caso prueba, unsigned plazas, unsigned causa, uint64_t espera) {
     caso = prueba;

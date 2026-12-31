@@ -70,7 +70,7 @@ Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en
   con su color de siempre, y un punto hace lo mismo a 100 mm: al doble de distancia llega la cuarta parte.
 - `claves` cambia la fuerza con el tiempo: `"claves": [{ "segundo": 0, "fuerza": 0 }, { "segundo": 2, "fuerza": 1 }]`.
 - Todas dan sombra, entre piezas y en el suelo, con el borde nítido. Una parte de la luz rebota, así que la sombra no queda negra. Lo
-  transparente da sombra como si fuera opaco, salvo en una toma con imagen final, y una pieza con luz propia brilla pero no alumbra a las demás.
+  transparente da sombra como si fuera opaco, salvo en una toma con imagen final, y una pieza con luz propia brilla pero no alumbra a las demás si no se enciende `luz_propia`.
 - `tamano` es lo que mide la lámpara: radio en milímetros para un punto, grados para un sol. `cono` son los grados que abre un punto
   que solo alumbra hacia `direccion`. El tamaño solo suaviza sombras en una toma con imagen final.
 
@@ -102,6 +102,25 @@ antenas, que llegan tarde. Cada pie queda fijo en su huella mientras sostiene el
 - `--toma paseo --recorrido va.png` dibuja sin filmar por dónde va la cámara, la pedida y la real, dónde pisa cada pie y cuándo.
 - `--toma paseo --lamina hoja.png --instantes 0,1.5,3` junta esos momentos en una sola imagen, para revisarlos de un vistazo.
 
+**Unir con juntas.** `esqueletos` une piezas rígidas en un árbol de juntas con topes. Sirve para una grúa, un brazo, una lámpara o una cola.
+Al girar una junta se lleva todo lo que cuelga de ella.
+
+```json
+"esqueletos": [{ "nombre": "brazo", "juntas": [
+  { "id": 1, "pieza": "Base", "lugar": [0, 0, 0] },
+  { "id": 2, "padre": 1, "pieza": "Brazo", "lugar": [0, 0, 14], "min": [-60, 0, 0], "max": [60, 0, 0], "claves": [{ "segundo": 1, "giro": [45, 0, 0] }] },
+  { "id": 3, "padre": 2, "lugar": [0, 0, 54] }],
+  "alcanza": [{ "junta": 3, "tramos": 1, "claves": [{ "segundo": 2, "lugar": [0, 20, 48] }] }] }]
+```
+
+- Los lugares van en el proyecto, con todo en reposo. Los giros y los topes van en grados alrededor de X, luego Y, luego Z. Sin topes gira libre.
+- Entre claves va suave: arranca y termina despacio, y no frena en las de en medio.
+- Una junta sin `pieza` marca un punto, como la punta de una cadena.
+- `alcanza` dobla los `tramos` que hay antes de la junta para llevarla a cada lugar; sin `tramos` usa todos hasta la raíz. Manda sobre los giros de esas juntas.
+- Una pieza con junta no lleva claves propias ni es parte de un andar.
+- `--revisar` avisa si una clave pide más de lo que deja su tope, que nunca se rompe, o si la cadena no llega a su meta. Una pieza que cuelga de otra por una junta no cuenta como suelta en el aire.
+- La orden es `esqueleto`, igual en la terminal y para la IA: `formir funcion esqueleto`. `ejemplos/cadena-con-topes.formir` trae las dos formas.
+
 ## Imagen final
 
 Una toma con su nombre en `imagen`, dentro del módulo `pantalla`, se calcula siguiendo la luz: sale de la cámara, rebota y llega a las
@@ -118,6 +137,8 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 ```
 
 - `entorno.mapa` admite `{"archivo":"estudio.hdr","gira":0,"fuerza":1,"se_ve":true}`. La ruta es relativa al proyecto. La imagen equirrectangular tiene Z arriba y +X al centro. Con `gira` de 90° la luz de +X pasa a +Y. Con `se_ve` en `false` la cámara ve el degradado y el mapa sigue iluminando y reflejándose. Las ventanas se suman en ambos casos.
+- Los mapas HDR distintos de la escena pueden ocupar hasta 256 MiB una vez abiertos. Cada punto ocupa cuatro bytes. En el ambiente `espacio` el mapa sigue visible si `se_ve` está activado, pero solo alumbra con la licencia `relleno`.
+- Con `FORMIR_ENTORNO=1` se busca la luz del cielo y de las ventanas para reducir el grano. En `imagen`, el tope de brillo por camino vale 8 de fábrica. Con un entorno muy brillante, buscar la luz reparte el aporte entre más caminos y el tope puede recortar menos luz. Por eso la media puede cambiar al activar la búsqueda. Para comparar las medias sin recorte, usa `--sin tope` en ambas tomas.
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
   la calidad y `--cuadro N` saca uno solo.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
@@ -132,6 +153,12 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   la nota dice cuántos trazó y cuántos reutilizó. Si no cabe, se traza de nuevo y sale igual. Admite hasta 1920×1080 y 16384 piezas. En Windows hay que generar los programas antes de compilar
   con `sh tarjeta/gpu/generar.sh`. En Linux usa wgpu. Si falla, el mensaje final lo indica y el procesador repite el cuadro.
   Sin limpieza temporal, `--tarjeta` intenta trazar el cuadro en la tarjeta con las limitaciones del trazador de fotos.
+- `"luz_propia": 1` deja que las piezas con `luz` en su acabado alumbren a las demás, también a lo mate. Viene en 0: así solo se ven y se
+  reflejan en lo que tiene aspereza menor que 0.6. Necesita al menos un rebote. Si la pieza ya lleva una lámpara dentro, quítala o se suman
+  las dos. Una pieza chica deja más grano que una grande: sube las `muestras`. `--sin luz_propia` lo apaga.
+- `niebla.densidad` es cuánta luz se queda en cada metro: a `d` metros pasa `exp(-densidad × d)`. `niebla.alcance` dice hasta cuántos metros
+  espesa. Viene en 3, y entonces lo que está más lejos se ve como si estuviera a 3 metros. Con 100, a 10 metros y densidad 0.3 pasa el 3 % de la
+  luz. El cielo queda detrás de todo ese aire: con mucho alcance y mucha densidad se tapa. Una toma guardada sin `alcance` no cambia.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
@@ -154,7 +181,7 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   con historia no cambian. Lo ya filmado de un corto se vuelve a filmar una vez.
 - `FORMIR_MATERIA_DERIVADA=1` saca el relieve con una cuenta en vez de tres. Viene apagado: no ganó tiempo.
 - Una pieza con `transparencia` es un vidrio delgado: se ve a través teñida de su color, refleja más de lado que de frente y su sombra deja
-  pasar luz. Con 1 es vidrio limpio; con menos, el resto queda como una capa opaca. No dobla la luz, así que sirve para ventanas y tapas, no
+  pasar luz. La luz cruza hasta 15 vidrios seguidos. Con 1 es vidrio limpio. Con menos, el resto queda como una capa opaca. No dobla la luz, así que sirve para ventanas y tapas, no
   para una lupa. En ella no cuentan `metal`, los materiales ni los brillos. Cada placa va como una pieza cerrada y delgada. Sale igual con `--tarjeta`.
   `reflejo` (de 0 a 6, normal 1) sube o quita lo que refleja, `capa` tiñe el reflejo de azul de frente y ámbar de lado, y `suciedad` pone
   polvo, motas y marcas de limpieza que se notan donde pega la luz. Una ventana doble son dos placas separadas. Contra un cielo negro no hay
@@ -267,7 +294,20 @@ deja un solo sol. Son luces normales: se cambian o se quitan. `--revisar` tambi�
 el sujeto se confunde con el fondo; son consejos y no cuentan como falla.
 
 **Por MCP.** `formir-pantalla proyecto.formir --mcp` da una herramienta, `toma`, con estas mismas órdenes para ese proyecto. No filma ni abre
-otros archivos.
+otros archivos. También admite `--costo` (y `--json`) sin carpeta para medir un cuadro en memoria.
+
+**Costo de un cuadro.** `--toma abrir --costo [--cuadro 0] [--tamano 1280x720] [--muestras N] [--tarjeta] [--json]` explica en qué se va el
+tiempo de un cuadro: preparación, trazado, texturas y materiales, sombras, niebla, limpieza, revelado, guardado, esperas y descansos por calor,
+más el reparto de pared entre espera a la tarjeta, descanso por calor y procesador, y un consejo por la parte más cara (nunca propone bajar
+muestras, resolución ni efectos).
+
+- Con `--costo` apagado el medidor no pide marcas de tiempo ni mide por píxel. Se conservan las opciones de diagnóstico independientes.
+- En el procesador se separan trazado, texturas y materiales, sombras y niebla dentro del camino de luz.
+- En la tarjeta se usan sus marcas de tiempo de hardware cuando el dispositivo las admite; lo que corre junto en el mismo programa de la tarjeta
+  (texturas y materiales, sombras y niebla) se marca como no separable. Vulkan informa tiempo de pared y esperas sin marcas de hardware.
+- Sin carpeta, codifica el PNG en memoria para medir `guardado` sin escribir en disco. Con carpeta guarda los cuadros en serie para medir la escritura e informa del último cuadro.
+- `--revisar` señala como aviso (sin fallar) configuraciones especialmente caras como muchas muestras fijas sin `ruido`, muchos rebotes o muchos
+  puntos de relieve lejano.
 
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
