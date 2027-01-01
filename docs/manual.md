@@ -143,7 +143,7 @@ en ese mismo lugar; al tocarla salen su fuerza, su tono y **Traer aquí**. La vi
 **Ver solo este efecto** filma un cuadro con ese efecto y sin los demás. Mientras se filma, sobre la vista se ve cuántos cuadros van, cuánto
 falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`; los cuadros quedan en `<proyecto>.cuadros`.
 
-`--panel imagen` o `--panel modulos` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
+`--panel imagen`, `--panel modulos` o `--panel guardado` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
 `--tema claro` u `--tema oscuro` elige el modo y `--menu archivo`, `agregar`, `acabado` o `ver` abre ese menú.
 `--daltonismo` abre con esos colores. `--esculpir` abre la primera pieza lista para esculpir. `--notas` abre en las notas.
 

@@ -6,7 +6,7 @@ AQUI="$(cd "$(dirname "$0")" && pwd)"
 case "$1" in revisar | probar | compilar | orden | pantalla | sprites | estilos | puente | sonido | estudio | paquetes | ventana | fisica) ;; *) echo "Uso: ./construir.sh [revisar|probar|compilar|orden|pantalla|sprites|estilos|puente|sonido|estudio|paquetes|ventana|fisica]" >&2; exit 2 ;; esac
 if [ "$1" = revisar ]; then
   # Estos paquetes se usan sin ventana. Conserva las cadenas al quitar los comentarios.
-  (cd "$AQUI" && find agua fisica sonido espacio biblioteca brillos corto estilos filtro modulos orden escena esqueleto escultura jaula particulas terreno pantalla sprites procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
+  (cd "$AQUI" && find agua fisica sonido espacio biblioteca brillos corto estilos servidor filtro modulos orden escena esqueleto escultura jaula particulas terreno pantalla sprites procesos proyecto puente revisor tarjeta trazo vara -name '*.blood' -type f -exec awk '
     /\/\// {
       pos = 1
       while (match(substr($0, pos), /"([^"\\]|\\.)*"|\/\//)) {
@@ -22,7 +22,7 @@ if [ "$1" = revisar ]; then
     END { if (fallo) exit 1 }
   ' {} +) >&2
 fi
-PAQUETES_BASE="motor esqueleto escultura jaula agua trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla sprites estilos puente sonido espacio estudio"
+PAQUETES_BASE="servidor motor esqueleto escultura jaula agua trazo tarjeta visor versiones proyecto biblioteca revisor modulos orden fisica escena corto filtro procesos vara brillos particulas terreno pantalla sprites estilos puente sonido espacio estudio"
 if [ -z "$BLOOD_DIR" ]; then "$AQUI/preparar.sh"; BLOOD_DIR="$AQUI/blood"; for p in $PAQUETES_BASE simulacion; do rm -rf "$BLOOD_DIR/apps/$p"; done; fi
 BLOOD_DIR="$(cd "$BLOOD_DIR" && pwd)"
 ruta() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
@@ -100,7 +100,13 @@ case "$1" in
       esac
       set -- "$@" "apps/$p/"
     done
-    "$BLOOD" "$@" ;;
+    "$BLOOD" "$@"
+    # Blood calla lo que dice una prueba que pasa: aquí se ve cuál no comprobó nada por falta de tarjeta.
+    if [ "$1" = test ]; then
+      case " $seleccion " in *" pantalla "*)
+        BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" test --tag tarjeta --show-output apps/pantalla/ 2>&1 | grep -a OMITIDA || : ;;
+      esac
+    fi ;;
   compilar) mkdir -p "$AQUI/salida"; "$BLOOD" build --release motor.programa.main -o "$(ruta "$AQUI")/salida/motor$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   orden) letras; mkdir -p "$AQUI/salida/biblioteca"; cp -r "$AQUI"/biblioteca/entradas/* "$AQUI/salida/biblioteca/"; "$BLOOD" build --release orden.programa.main -o "$(ruta "$AQUI")/salida/formir$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;
   pantalla) letras; "$BLOOD" build --release pantalla.programa.main -o "$(ruta "$AQUI")/salida/formir-pantalla$(case "$BLOOD" in *.exe) echo .exe ;; esac)" ;;

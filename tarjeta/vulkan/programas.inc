@@ -122,10 +122,14 @@ static bool vk_correr(unsigned modo, const uint32_t *a) {
     if (!vk_empezar()) return false;
     K.f.CmdBindPipeline(K.orden, VK_PIPELINE_BIND_POINT_COMPUTE, K.programas[modo]);
     K.f.CmdBindDescriptorSets(K.orden, VK_PIPELINE_BIND_POINT_COMPUTE, K.firma, 0, 1, &K.grupo, 0, NULL);
+    vk_marcar(0);
     K.f.CmdDispatch(K.orden, x, y, 1);
+    vk_marcar(1);
     // La suma queda visible tanto para la siguiente franja como para la bajada.
     vk_barrera(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-    return vk_enviar();
+    if (!vk_enviar()) return false;
+    vk_sumar_marcas();
+    return true;
 }
