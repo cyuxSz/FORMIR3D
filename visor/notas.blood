@@ -1,0 +1,400 @@
+/// Notas pegadas en la ventana: señalar, escribir corto y revisar lo que hizo la IA. Se dibujan encima de la vista, así que
+/// nunca salen en una imagen final ni en un archivo exportado.
+namespace visor.vista
+
+@derive(Eq, Show)
+pub enum QueNota {
+    Modo
+    Ocultar
+    Elegir { id: u64 }
+    /// Lo que se va escribiendo en la nota nueva, y ponerla.
+    Escribir { text: str }
+    Poner
+    /// Lo que se va escribiendo para contestar una nota, y mandarlo.
+    Responder { text: str }
+    Contestar
+    Aprobar
+    Otra
+    Quitar
+    /// Pone o quita en la nota nueva el cuadro de la toma que se está viendo, y enseña el de la elegida.
+    Cuadro
+    VerCuadro
+    /// Enseña o esconde las aprobadas en la lista.
+    Aprobadas
+}
+
+/// Una nota sin texto todavía: dónde quedó y hacia dónde se tiró de ella, en mm del proyecto.
+pub struct Borrador { pub nota: proyecto.notas.Nota, en: motor.V3, punta: Option<motor.V3> = .None, copia: u64 = 0, donde: str = "" }
+
+/// Una nota puesta y su lugar de hoy. Sin lugar, `perdida` dice por qué.
+pub struct Pegada { pub id: u64, en: motor.V3, punta: Option<motor.V3> = .None, pub perdida: str = "" }
+
+pub struct Pegadas {
+    pub activo: bool = false
+    pub ocultas: bool = false
+    pub elegida: u64 = 0
+    pub borrador: Option<Borrador> = .None
+    pub respuesta: str = ""
+    /// La lista enseña también las aprobadas.
+    pub aprobadas: bool = false
+    pub puestas: Vec<Pegada> = []
+    /// El botón sigue abajo desde que se señaló, y dónde empezó.
+    tira: Option<(f32, f32, f32, f32)> = .None
+    /// El cursor debe pasar al texto.
+    enfocar: bool = false
+}
+
+/// Las que caben en la vista sin estorbar; la lista las enseña todas.
+const EN_VISTA: u64 = 24
+const ALTO_NOTA: f32 = 26.0
+const ANCHO_CARTA: f32 = 268.0
+
+/// De un punto de la pantalla al plano que pasa por `en` de frente a la cámara, en mm del proyecto.
+fn App.al_plano(s: App, copia: u64, en: motor.V3, x: f32, y: f32, w: f32, h: f32) -> motor.V3 {
+    let c = s.solid.places[copia]
+    let r = s.cam.ray(s.solid, x, y, w, h)
+    let f = ancho_v(s.cam.ray(s.solid, w / 2.0, h / 2.0, w, h).d)
+    let o = ancho_v(r.o)
+    let d = ancho_v(r.d)
+    let baja = d.dot(f)
+    if std.f64.abs(baja) < 0.000001 { return en }
+    visor.arrastre.local(c, o.add(d.mul(c.point(en).sub(o).dot(f) / baja)))
+}
+
+/// La nota que empieza donde se hizo clic: sobre una pieza o en un lugar vacío.
+fn App.senalar(s: App, x: f32, y: f32, w: f32, h: f32) -> Borrador fails { proyecto.Falla } {
+    let n = proyecto.notas.Nota { id: 0, texto: "" }
+    let .Some(q) = s.picker.hit(s.solid, s.cam, x, y, w, h) else {
+        let centro = visor.arrastre.local(s.solid.places[0], ancho_v(s.solid.center))
+        let en = cerrado(s.al_plano(0, centro, x, y, w, h))
+        n.tipo = "vacio"
+        n.punto = proyecto.notas.terna(en)
+        return Borrador { nota: n, en, donde: "Lugar vacío" }
+    }
+    let .Some((i, op, parte)) = s.picker.origen(s.doc.p, q) else { fail proyecto.Falla.NoSale { por: "no se sabe de qué pieza es esa cara" } }
+    let a = s.doc.p.piezas[i]
+    n.pieza = a.id
+    n.paso = op
+    n.tipo = "punto"
+    let donde = a.nombre.clone()
+    if a.buscar(op) is .Some(j) {
+        let paso = a.pasos[j]
+        if paso.escultura is .Some(e) {
+            if parte > 0 && parte <= e.partes.len() { n.zona = e.partes[parte - 1].nombre.clone(); donde = "${a.nombre}/${n.zona}" }
+        } else { donde = "${a.nombre}/${visor.edicion.titulo(paso)}" }
+    }
+    let en = visor.arrastre.local(s.solid.places[q.copy.to_u64()], q.at)
+    let lugar = proyecto.notas.posar(proyecto.notas.caras_de(s.picker.suya(a), a, n.paso, n.zona)?, a.dentro(en))?
+    n.punto = proyecto.notas.terna(lugar.punto)
+    n.bajo = proyecto.notas.terna(lugar.bajo)
+    n.alto = proyecto.notas.terna(lugar.alto)
+    Borrador { nota: n, en, copia: q.copy.to_u64(), donde }
+}
+
+priv fn cerrado(q: motor.V3) -> motor.V3 { motor.v3(medido(q.x, 10.0), medido(q.y, 10.0), medido(q.z, 10.0)) }
+
+/// Tirar de la nota da hacia dónde y cuánto; en un lugar vacío, el tamaño de lo que se pide. `libre` no la endereza a un eje.
+fn App.tirar(mut s: App, x: f32, y: f32, libre: bool) {
+    let .Some((x0, y0, w, h)) = s.notas.tira else { return }
+    let .Some(b0) = s.notas.borrador else { return }
+    let b = b0.clone()
+    let lejos = (x - x0) * (x - x0) + (y - y0) * (y - y0) > 16.0
+    b.punta = .None
+    b.nota.hacia = []
+    b.nota.caja = []
+    if b.nota.tipo == "direccion" { b.nota.tipo = "punto" }
+    if lejos {
+        let d = s.al_plano(b.copia, b.en, x, y, w, h).sub(b.en)
+        if b.nota.tipo == "vacio" {
+            let lados = [std.f64.abs(d.x), std.f64.abs(d.y), std.f64.abs(d.z)]
+            let mayor = std.f64.max(lados[0], std.f64.max(lados[1], lados[2]))
+            let menor = mayor
+            for v in lados { if v > mayor * 0.05 && v < menor { menor = v } }
+            // De frente no se ve el fondo: se toma el lado menor.
+            for v in lados { b.nota.caja.push(std.f64.max(medido(if v > mayor * 0.05 { v } else { menor }, 10.0), 0.1)) }
+            b.nota.punto = proyecto.notas.terna(cerrado(b.en.add(d.mul(0.5))))
+            b.punta = .Some(b.en.add(d))
+        } else {
+            let largo = d.len()
+            let u = d.mul(1.0 / motor.most(largo, 0.000001))
+            if !libre {
+                for e in [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0)] {
+                    let k = u.dot(e)
+                    if std.f64.abs(k) > 0.92 { u = e.mul(if k < 0.0 { -1.0 } else { 1.0 }); largo = largo * std.f64.abs(k); break }
+                }
+            }
+            largo = std.f64.max(medido(largo, if largo < 10.0 { 10.0 } else { 1.0 }), 0.1)
+            b.nota.tipo = "direccion"
+            b.nota.hacia = proyecto.notas.terna(u.mul(largo))
+            b.punta = .Some(b.en.add(u.mul(largo)))
+        }
+    }
+    s.notas.borrador = .Some(b)
+}
+
+/// Lo que se pide con una flecha, en palabras.
+priv fn pide_nota(n: proyecto.notas.Nota) -> str {
+    if n.hacia.len() == 3 { let d = proyecto.notas.vector(n.hacia); return " · hacia ${proyecto.notas.lados(d.unit())} ${proyecto.cifra(medido(d.len(), 10.0))} mm" }
+    if n.caja.len() == 3 { return " · ${proyecto.cifra(medido(n.caja[0], 10.0))}×${proyecto.cifra(medido(n.caja[1], 10.0))}×${proyecto.cifra(medido(n.caja[2], 10.0))} mm" }
+    ""
+}
+
+/// Guarda la libreta. Si no había nada más sin guardar, también el archivo: así la IA ve la nota en seguida.
+fn App.anotar_libreta(mut s: App, l: proyecto.notas.Libreta) fails { proyecto.Falla } {
+    let p = s.doc.p.clone()
+    l.en(mut p)?
+    let limpio = !s.doc.cambiado
+    s.doc.datos(p, "")
+    if limpio && s.doc.cambiado { s.keep = true }
+    s.note = if limpio { "" } else { "La IA verá la nota cuando guardes" }
+    s.ubicar_notas()
+}
+
+fn App.poner_nota(mut s: App) fails { proyecto.Falla } {
+    let .Some(b) = s.notas.borrador else { return }
+    let l = proyecto.notas.de(s.doc.p)?
+    let id = l.sumar(b.nota)?
+    s.notas.borrador = .None
+    s.notas.elegida = id
+    s.anotar_libreta(l)?
+}
+
+/// Atiende el modo de notas. Devuelve si el mensaje ya quedó atendido.
+fn App.gesto_nota(mut s: App, msg: Msg) -> bool fails { proyecto.Falla } {
+    match msg {
+        .Nota { que } => { s.pedir_nota(que)?; true }
+        .Down { x, y, w, h, hand, pick: true, .. } => {
+            if hand != .Turn { return false }
+            // Señalar otro lugar no pierde lo que ya se escribió.
+            if s.notas.borrador is .Some(b) { if b.nota.texto.trim().len > 0 { s.poner_nota()? } }
+            s.tall = h
+            s.notas.borrador = .Some(s.senalar(x, y, w, h)?)
+            s.notas.tira = .Some((x, y, w, h))
+            s.drag = .On { hand, x, y }
+            true
+        }
+        .Move { x, y } => { if s.notas.tira.is_none() { return false }; s.tirar(x, y, false); true }
+        .Fine { x, y } => { if s.notas.tira.is_none() { return false }; s.tirar(x, y, true); true }
+        .Release { x, y, fine } => {
+            if s.notas.tira.is_none() { return false }
+            s.tirar(x, y, fine)
+            s.notas.tira = .None
+            s.drag = .None
+            s.notas.enfocar = true
+            true
+        }
+        .Up | .Lost => {
+            if s.notas.tira.is_none() { return false }
+            s.notas.tira = .None
+            s.drag = .None
+            s.notas.enfocar = true
+            true
+        }
+        .Clear => {
+            s.drag = .None
+            s.notas.tira = .None
+            if !s.notas.borrador.is_none() { s.notas.borrador = .None } else if s.notas.elegida > 0 { s.notas.elegida = 0 } else { s.notas.activo = false }
+            true
+        }
+        // Suprimir quita la nota elegida, nunca la pieza.
+        .Remove => { if s.notas.elegida > 0 { s.pedir_nota(.Quitar)? }; true }
+        _ => false
+    }
+}
+
+fn App.pedir_nota(mut s: App, que: QueNota) fails { proyecto.Falla } {
+    match que {
+        .Modo => {
+            if !s.doc.hay() { return }
+            s.notas.activo = !s.notas.activo
+            s.notas.borrador = .None
+            s.notas.tira = .None
+            s.notas.respuesta = ""
+            s.menu = NINGUNO
+            if s.notas.activo { s.notas.ocultas = false; s.left = true; s.right = true; s.dirty = true }
+        }
+        .Ocultar => { s.notas.ocultas = !s.notas.ocultas }
+        .Elegir { id } => {
+            s.notas.elegida = id
+            s.notas.respuesta = ""
+            s.notas.borrador = .None
+            if !s.notas.activo { s.notas.activo = true; s.left = true; s.right = true; s.dirty = true }
+        }
+        .Escribir { text } => { if s.notas.borrador is .Some(b) { let c = b.clone(); c.nota.texto = text.clone(); s.notas.borrador = .Some(c) } }
+        .Poner => s.poner_nota()?
+        .Responder { text } => { s.notas.respuesta = text.clone() }
+        .Contestar => {
+            if s.notas.respuesta.trim().len == 0 { return }
+            let l = proyecto.notas.de(s.doc.p)?
+            l.responder(s.notas.elegida, "persona", s.notas.respuesta)?
+            s.notas.respuesta = ""
+            s.anotar_libreta(l)?
+        }
+        .Aprobar => { let l = proyecto.notas.de(s.doc.p)?; l.aprobar(s.notas.elegida)?; s.anotar_libreta(l)? }
+        .Otra => {
+            let l = proyecto.notas.de(s.doc.p)?
+            l.otra(s.notas.elegida, s.notas.respuesta)?
+            s.notas.respuesta = ""
+            s.anotar_libreta(l)?
+        }
+        .Quitar => { let l = proyecto.notas.de(s.doc.p)?; l.quitar(s.notas.elegida)?; s.notas.elegida = 0; s.anotar_libreta(l)? }
+        .Cuadro => s.poner_cuadro()
+        .VerCuadro => s.ver_cuadro()?
+        .Aprobadas => { s.notas.aprobadas = !s.notas.aprobadas }
+    }
+}
+
+/// Busca dónde quedó cada nota en las piezas que se ven. Las aprobadas ya no se pintan.
+fn App.ubicar_notas(mut s: App) {
+    s.notas.puestas = []
+    let l = try { proyecto.notas.de(s.doc.p)? } catch { f => { s.note = "No se leen las notas: ${f.texto()}"; return } }
+    if s.notas.elegida > 0 { let esta = false; for n in l.notas { if n.id == s.notas.elegida { esta = true } }; if !esta { s.notas.elegida = 0 } }
+    let hechas: Vec<(u64, motor.Mesh)> = []
+    for n in l.notas {
+        if n.estado == "aprobada" || n.tipo == "general" { continue }
+        let q = Pegada { id: n.id, en: proyecto.notas.vector(n.punto) }
+        if n.tipo == "vacio" { s.notas.puestas.push(q); continue }
+        try {
+            let .Some(i) = s.doc.p.buscar(n.pieza) else { fail proyecto.Falla.NoEsta { por: "se quitó su pieza" } }
+            let a = s.doc.p.piezas[i]
+            let ya: Option<u64> = .None
+            for k in 0..hechas.len() { if hechas[k].0 == a.id { ya = .Some(k) } }
+            if ya.is_none() { hechas.push((a.id, s.picker.suya(a))); ya = .Some(hechas.len() - 1) }
+            let .Some(k) = ya else { continue }
+            q.en = a.fuera(n.sitio(s.doc.p, hechas[k].1)?.punto)
+            if n.hacia.len() == 3 { q.punta = .Some(q.en.add(proyecto.notas.vector(n.hacia))) }
+        } catch { f => { q.perdida = f.texto() } }
+        s.notas.puestas.push(q)
+    }
+}
+
+/// El color de cada estado. El nombre del estado va siempre escrito: el color solo ayuda.
+priv fn tono(t: visor.tinta.Tema, estado: str) -> u32 { t.avisos[if estado == "lista" { 1u64 } else if estado == "otra vez" { 2u64 } else if estado == "aprobada" { 3u64 } else { 0u64 }] }
+/// Con los colores para daltonismo, la inicial del estado va antes del texto.
+fn inicial(t: visor.tinta.Tema, estado: str) -> str { if t.formas { "[${estado_dicho(estado)[0..1]}] " } else { "" } }
+priv fn estado_dicho(estado: str) -> str { if estado == "lista" { "Lista para revisar" } else if estado == "otra vez" { "Otra vez" } else if estado == "aprobada" { "Aprobada" } else { "Pendiente" } }
+
+priv fn parrafo(mut v: ui.View<Msg>, key: str, texto: str, tope: u64, w: f32, st: ui.StyleId) {
+    let lineas = renglones_de(texto, tope)
+    for k in 0..lineas.len() { v.text_box("$key$k", lineas[k], .Fixed(w), .Fixed(19.0), st) }
+}
+priv fn corto_de(texto: str, tope: u64) -> str { let v = renglones_de(texto, tope); if v.len() > 1 { "${v[0]}…" } else { texto.clone() } }
+
+/// Dónde va el cartel de una nota: del lado de afuera, sin salirse de la vista ni tapar otro.
+priv fn cartel(x: f32, y: f32, ancho: f32, z: ui.Rect, puestos: Vec<ui.Rect>) -> ui.Rect {
+    let r = ui.Rect.new(std.f32.clamp(if x < z.w / 2.0 { x - 44.0 - ancho } else { x + 44.0 }, 6.0, std.f32.max(z.w - ancho - 6.0, 6.0)), std.f32.clamp(y - 46.0, 6.0, std.f32.max(z.h - 40.0, 6.0)), ancho, ALTO_NOTA)
+    for _ in 0..EN_VISTA {
+        let choca = false
+        for q in puestos { if r.x < q.x + q.w && q.x < r.x + r.w && r.y < q.y + q.h + 3.0 && q.y < r.y + r.h + 3.0 { choca = true } }
+        if !choca { break }
+        r.y += ALTO_NOTA + 4.0
+    }
+    r
+}
+
+fn App.punto_en_vista(s: App, copia: u64, q: motor.V3, z: ui.Rect) -> Option<(f32, f32)> { s.cam.spot(s.solid, s.solid.places[copia].point(q), z.w, z.h) }
+
+/// Las notas sobre la vista y, si se está poniendo una, su texto.
+priv fn notas_en_vista(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
+    if s.notas.ocultas || s.talla.activo || s.suelo.activo || s.com.hay_foto() || !s.mano.is_none() || s.solid.places.len() == 0 { return }
+    let t = s.tema()
+    let l = try { proyecto.notas.de(s.doc.p)? } catch { _ => return }
+    let puestos: Vec<ui.Rect> = []
+    for q in s.notas.puestas {
+        if puestos.len() >= EN_VISTA { break }
+        if q.perdida.len > 0 { continue }
+        let .Some((x, y)) = s.punto_en_vista(0, q.en, z) else { continue }
+        if x < 0.0 || y < 0.0 || x > z.w || y > z.h { continue }
+        let k: Option<u64> = .None
+        for i in 0..l.notas.len() { if l.notas[i].id == q.id { k = .Some(i) } }
+        let .Some(i) = k else { continue }
+        let n = l.notas[i]
+        let dice = "${inicial(t, n.estado)}#${n.id} ${corto_de(n.texto, 26)}"
+        let r = cartel(x, y, 22.0 + 7.4 * dice.len.to_f32(), z, puestos)
+        puestos.push(r)
+        let punta: Option<(f32, f32)> = if q.punta is .Some(e) { s.punto_en_vista(0, e, z) } else { .None }
+        visor.iconos.flecha_nota(mut v, "flecha${n.id}", ui.Size { w: z.w, h: z.h }, orilla(r, x), (x, y), punta, tono(t, n.estado))
+        v.col("nota${n.id}", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+            v.stack("cartel", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h) }) { mut v =>
+                let text = ui.Style { pad: .xy(9.0, 0.0), ..letter(14.0, if n.id == s.notas.elegida { visor.tinta.TITLE } else { visor.tinta.STRONG }, trazo.tema.INK) }
+                press(mut v, t, dice, r.w, r.h, tono(t, n.estado), trazo.tema.YELLOW_DEEP, text, .Nota { que: .Elegir { id: n.id } })
+                v.describe(if n.id == s.notas.elegida { ui.CHECKED } else { 0u8 }, "Nota ${n.id}, ${estado_dicho(n.estado)}: ${n.texto}")
+            }
+        }
+    }
+    let .Some(b) = s.notas.borrador else { return }
+    let .Some((x, y)) = s.punto_en_vista(b.copia, b.en, z) else { return }
+    let punta: Option<(f32, f32)> = if b.punta is .Some(e) { s.punto_en_vista(b.copia, e, z) } else { .None }
+    let r = cartel(x, y - 26.0, ANCHO_CARTA, z, [])
+    let momento = s.momento()
+    let alto: f32 = if momento.is_some() { 92.0 } else { 62.0 }
+    visor.iconos.flecha_nota(mut v, "flecha nueva", ui.Size { w: z.w, h: z.h }, orilla(ui.Rect.new(r.x, r.y, r.w, alto), x), (x, y), punta, trazo.tema.YELLOW)
+    let card = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.paper)), radius: 6.0 })
+    let small = v.style(letter(13.0, visor.tinta.TEXT, t.muted))
+    v.col("nota nueva", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+        v.col("carta", ui.Box { w: .Fixed(r.w), h: .Fixed(alto), pad: .all(6.0), gap: 4.0, style: card }) { mut v =>
+            v.text_box("donde", "${b.donde}${pide_nota(b.nota)}", .Fixed(r.w - 12.0), .Fixed(18.0), small)
+            v.row("fila", ui.Box { w: .Fixed(r.w - 12.0), h: .Fixed(28.0), gap: 4.0 }) { mut v =>
+                escribe_nota(mut v, t, b.nota.texto, "Qué hacer aquí", r.w - 80.0, .Nota { que: .Poner }) { move text => .Nota { que: .Escribir { text: move text } } }
+                chip(mut v, t, "poner", "Poner", "Poner la nota (Intro)", 60.0, true, .Nota { que: .Poner })
+            }
+            if momento is .Some((toma, segundo)) {
+                let va = b.nota.cuadro.is_some()
+                chip(mut v, t, "cuadro", "${if va { "En" } else { "Pegar a" }} ${corto_de(toma, 18)}, cuadro ${cuadro_de(segundo, 24)}", "La nota habla de ese cuadro de la toma, no solo de la pieza", r.w - 12.0, va, .Nota { que: .Cuadro })
+            }
+        }
+        v.on_input { move e => shield(move e) }
+    }
+}
+
+/// El borde del cartel de donde sale la flecha.
+priv fn orilla(r: ui.Rect, x: f32) -> (f32, f32) { (if x < r.x { r.x } else if x > r.x + r.w { r.x + r.w } else { x }, r.y + r.h / 2.0) }
+
+/// Un campo de una línea: Intro lo manda y Escape lo deja.
+priv fn escribe_nota(mut v: ui.View<Msg>, t: visor.tinta.Tema, texto: str, pista: str, w: f32, move manda: Msg, cambia: |move str| -> Msg) {
+    let back = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.soft)), radius: 5.0 })
+    let box = v.style(ui.Style { pad: .xy(8.0, 0.0), ..letter(14.0, visor.tinta.STRONG, t.ink) })
+    v.stack("campo", ui.Box { w: .Fixed(w), h: .Fixed(26.0), style: back }) { mut v =>
+        if t.still { v.text_box("texto", if texto.len > 0 { texto.clone() } else { pista.clone() }, .Fixed(w), .Fixed(26.0), box); return }
+        v.field("texto", pista, texto, ui.FieldSpec { w: .Fixed(w), h: .Fixed(26.0), style: box }, cambia)
+        v.on_key(.Enter, ui.Mods {}, manda)
+        v.on_key(.Escape, ui.Mods {}, .Clear)
+    }
+}
+
+/// La nota elegida: qué pide, qué contestó la IA y qué decide la persona.
+priv fn ficha_nota(s: App, mut v: ui.View<Msg>, t: visor.tinta.Tema, w: f32, h: f32) {
+    let l = try { proyecto.notas.de(s.doc.p)? } catch { _ => proyecto.notas.Libreta {} }
+    let small = v.style(letter(13.0, visor.tinta.TEXT, t.muted))
+    let i = try { l.lugar(s.notas.elegida)? } catch { _ => { heading(mut v, t, "titulo", "Ninguna nota elegida", 15.0, 24.0); return } }
+    let n = l.notas[i]
+    let fuerte = v.style(letter(14.0, visor.tinta.STRONG, t.ink))
+    let normal = v.style(letter(14.0, visor.tinta.TEXT, t.ink))
+    heading(mut v, t, "titulo", "Nota #${n.id}", 15.0, 24.0)
+    v.row("estado", ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, gap: 6.0 }) { mut v =>
+        let dot = v.style(ui.Style { bg: .Some(visor.tinta.ink(tono(t, n.estado))), radius: 2.0 })
+        v.rect("color", ui.Box { w: .Fixed(6.0), h: .Fixed(16.0), style: dot })
+        v.text_box("dice", "${if n.de == "ia" { "De la IA · " } else { "" }}${estado_dicho(n.estado)}${pide_nota(n)}", .Fixed(w - 12.0), .Fixed(18.0), small)
+    }
+    for q in s.notas.puestas { if q.id == n.id && q.perdida.len > 0 { parrafo(mut v, "sin", "Sin lugar: ${q.perdida}", 28, w, small) } }
+    if n.toma.len > 0 { chip(mut v, t, "cuadro", "Ver ${corto_de(n.toma, 14)}, ${proyecto.cifra(medido(n.desde, 100.0))} s", "Mirar desde la cámara de la toma en ese segundo", w, false, .Nota { que: .VerCuadro }) }
+    // Un texto largo se recorre; los botones nunca se salen del panel.
+    let filas = renglones_de(n.texto, 26).len()
+    for r in n.respuestas { filas += renglones_de(dicho_por(r), 28).len() }
+    let alto = std.f32.min(filas.to_f32() * 23.0, std.f32.max(h - 250.0, 69.0))
+    v.scroll("dicho", ui.Box { w: .Fixed(w), h: .Fixed(alto), gap: 4.0 }) { mut v =>
+        parrafo(mut v, "texto", n.texto, 26, w, fuerte)
+        for j in 0..n.respuestas.len() { parrafo(mut v, "r$j-", dicho_por(n.respuestas[j]), 28, w, normal) }
+    }
+    v.spacer("aire", .Fill, .Fixed(6.0))
+    escribe_nota(mut v, t, s.notas.respuesta, "Contestar", w, .Nota { que: .Contestar }) { move text => .Nota { que: .Responder { text: move text } } }
+    let half = (w - 4.0) / 2.0
+    v.row("decide", ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 4.0 }) { mut v =>
+        chip(mut v, t, "aprobar", if n.de == "ia" { "Resuelta" } else { "Aprobar" }, "Dar la nota por buena", half, n.estado == "lista" || (n.de == "ia" && n.espera()), .Nota { que: .Aprobar })
+        chip(mut v, t, "otra", "Otra vez", "Pedirlo otra vez; lo escrito arriba dice por qué", half, false, .Nota { que: .Otra })
+    }
+    v.row("mas", ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 4.0 }) { mut v =>
+        chip(mut v, t, "contestar", "Contestar", "Mandar lo escrito (Intro)", half, false, .Nota { que: .Contestar })
+        chip(mut v, t, "quitar", "Quitar", "Quitar la nota (Supr)", half, false, .Nota { que: .Quitar })
+    }
+}

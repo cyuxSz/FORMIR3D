@@ -1,0 +1,486 @@
+/// Elegir caras con el ratón y medir entre ellas. Las medidas salen de la malla exacta del motor, no de la imagen.
+namespace visor.elegir
+
+/// A cuántos puntos de pantalla de una esquina se toma la esquina.
+const CATCH: f32 = 8.0
+
+/// La cara bajo el ratón, de qué copia es y el punto exacto. `corner`: el punto es una esquina de la malla. `de`: la cara
+/// de la malla que se tocó, dentro de `face`.
+@derive(Copy)
+pub struct Hit { pub face: u32, pub copy: u32 = 0u32, pub at: motor.V3, pub corner: bool, pub edge: Option<u64> = .None, pub de: Option<u32> = .None }
+
+/// Lo que hace falta para elegir en una pieza.
+pub struct Picker {
+    tree: trazo.arbol.Arbol = trazo.arbol.Arbol {}
+    /// Sin esto no se elige nada: la malla está vacía o abierta.
+    topo: Option<motor.Topo> = Option.None
+    /// Cara de la malla a la que pertenece cada triángulo.
+    of: Vec<u32> = []
+    tramos: Vec<(u64, motor.V3, motor.V3)> = []
+    bultos: Vec<Bulto> = []
+    /// Los tramos de cada arista: así un cuadro no recorre toda la malla.
+    de_borde: Grupos = Grupos {}
+}
+
+/// Los lugares de una lista juntos por grupo y en su orden: los del grupo `i` van de `desde[i]` a `desde[i + 1]`.
+priv struct Grupos { desde: Vec<u32> = [], cuales: Vec<u32> = [] }
+
+priv fn agrupar(de: Vec<u32>, cuantos: u64) -> Grupos {
+    let desde = std.Vec.filled<u32>(cuantos + 1, 0u32)
+    for g in de { desde[g.to_u64() + 1] += 1u32 }
+    for i in 0..cuantos { desde[i + 1] += desde[i] }
+    let va = desde.clone()
+    let cuales = std.Vec.filled<u32>(de.len(), 0u32)
+    for i in 0..de.len() { let g = de[i].to_u64(); cuales[va[g].to_u64()] = i.to_u32(); va[g] += 1u32 }
+    Grupos { desde: move desde, cuales: move cuales }
+}
+priv fn Grupos.rango(g: Grupos, i: u64) -> (u64, u64) { if i + 1 < g.desde.len() { (g.desde[i].to_u64(), g.desde[i + 1].to_u64()) } else { (0u64, 0u64) } }
+
+/// Una esfera con unos tramos seguidos dentro: si queda lejos del ratón, no hace falta mirarlos.
+@derive(Copy)
+priv struct Bulto { desde: u64, hasta: u64, centro: motor.V3, radio: f64 }
+
+priv fn juntar(tramos: Vec<(u64, motor.V3, motor.V3)>) -> Vec<Bulto> {
+    let out: Vec<Bulto> = []
+    let desde: u64 = 0
+    while desde < tramos.len() {
+        let hasta = if desde + 32 < tramos.len() { desde + 32 } else { tramos.len() }
+        let suma = motor.v3(0.0, 0.0, 0.0)
+        for i in desde..hasta { let (_, u, v) = tramos[i]; suma = suma.add(u).add(v) }
+        let centro = suma.mul(0.5 / (hasta - desde).to_f64())
+        let radio: f64 = 0.0
+        for i in desde..hasta { let (_, u, v) = tramos[i]; radio = std.f64.max(radio, std.f64.max(u.sub(centro).len(), v.sub(centro).len())) }
+        out.push(Bulto { desde, hasta, centro, radio })
+        desde = hasta
+    }
+    out
+}
+
+/// Prepara `s`, que se hizo con la malla `m`, y le anota a qué cara completa pertenece cada triángulo.
+pub fn Picker.new(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker {
+    let p = Picker.sin_arbol(m, mut s)
+    if p.topo.is_some() { p.tree = trazo.arbol.Arbol.nuevo(s) }
+    p
+}
+
+/// Lo mismo con todos los núcleos.
+pub fn Picker.rapido(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker needs { std.tasks.Tasks } {
+    let p = Picker.sin_arbol(m, mut s)
+    if p.topo.is_some() { p.tree = trazo.arbol.Arbol.rapido(s) }
+    p
+}
+
+priv fn Picker.sin_arbol(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker {
+    let p = Picker {}
+    try {
+        let t = motor.Topo.of(m)?
+        s.skin.clear()
+        for f in 0..m.faces() {
+            for _ in 0..m.to(f) - m.from(f) - 2 { p.of.push(f.to_u32()); s.skin.push(t.of[f]) }
+        }
+        p.tramos = t.segmentos()
+        p.bultos = juntar(p.tramos)
+        let bordes = std.Vec.with_capacity<u32>(p.tramos.len())
+        for (i, _, _) in p.tramos { bordes.push(i.to_u32()) }
+        p.de_borde = agrupar(bordes, t.edges.len())
+        p.topo = .Some(move t)
+    } catch { _ => {} }
+    p
+}
+
+/// De qué paso y de qué zona es cada triángulo.
+pub fn Picker.marcas(p: Picker) -> Vec<motor.Tag> {
+    let out: Vec<motor.Tag> = []
+    let .Some(t) = p.topo else { return out }
+    for f in p.of { out.push(t.m.tags[f.to_u64()]) }
+    out
+}
+
+/// La zona con nombre de la cara tocada, o vacío.
+pub fn Picker.zona(p: Picker, a: proyecto.Pieza, h: Hit) -> str {
+    let .Some(t) = p.topo else { return "" }
+    let .Some(f) = h.de else { return "" }
+    a.zona_en(t.m.tags[f.to_u64()])
+}
+
+priv fn wide(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+/// Un rayo del mundo visto desde los ejes de una copia.
+priv fn within(r: trazo.arbol.Rayo, k: trazo.dibujo.Place) -> trazo.arbol.Rayo {
+    let o = wide(r.o).sub(k.o)
+    let d = wide(r.d)
+    trazo.arbol.Rayo { o: trazo.dibujo.narrow(motor.v3(o.dot(k.u), o.dot(k.v), o.dot(k.w))), d: trazo.dibujo.narrow(motor.v3(d.dot(k.u), d.dot(k.v), d.dot(k.w))), ..r }
+}
+
+/// Lo que hay en el punto (x, y) de una vista de `w` por `h`, todo en puntos de pantalla.
+pub fn Picker.hit(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Option<Hit> {
+    let .Some(t) = p.topo else { return .None }
+    let ray = cam.ray(s, x, y, w, h)
+    let best_of: Option<(u64, u64)> = .None
+    for c in 0..s.places.len() {
+        // Cada copia mira el rayo desde sus propios ejes: las distancias no cambian.
+        let near = within(ray, s.places[c])
+        if p.tree.elegir(near, s) is .Some((k, t)) { if t < ray.far || best_of.is_none() { ray.far = t; best_of = .Some((c, k)) } }
+    }
+    let .Some((copy, k)) = best_of else { return .None }
+    // Lo primero es una cara por dentro: ahí está la tapa del corte, que no es una cara de la pieza.
+    if trazo.arbol.dentro(within(ray, s.places[copy]), s, k) { return .None }
+    .Some(p.toque(t, s, cam, ray, copy, k, x, y, w, h))
+}
+
+/// Las caras que atraviesa el rayo de ese punto, de la más cercana a la más lejana y sin repetir. La primera es la de `hit`.
+pub fn Picker.capas(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(t) = p.topo else { return out }
+    let ray = cam.ray(s, x, y, w, h)
+    let halladas: Vec<(f32, u64, u64)> = []
+    for c in 0..s.places.len() {
+        let r = within(ray, s.places[c])
+        // Tope para una malla con miles de paredes en fila.
+        for _ in 0..256u64 {
+            let .Some((k, d)) = p.tree.elegir(r, s) else { break }
+            if !trazo.arbol.dentro(r, s, k) { halladas.push((d, c, k)) }
+            r.near = d * 1.000002
+        }
+    }
+    halladas.sort_unstable_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { motor.order_key(a.0.to_f64()).cmp(motor.order_key(b.0.to_f64())) } })
+    for (_, c, k) in halladas {
+        let q = p.toque(t, s, cam, ray, c, k, x, y, w, h)
+        let ya = false
+        for o in out { if o.copy == q.copy && o.face == q.face { ya = true; break } }
+        if !ya { out.push(q) }
+    }
+    out
+}
+
+/// El punto donde el rayo toca el triángulo `k` de una copia, o la esquina de esa cara si queda cerca.
+priv fn Picker.toque(p: Picker, t: motor.Topo, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, ray: trazo.arbol.Rayo, copy: u64, k: u64, x: f32, y: f32, w: f32, h: f32) -> Hit {
+    let place = s.places[copy]
+    let f = p.of[k].to_u64()
+    // El punto se calcula sobre el plano exacto de la cara.
+    let o = wide(ray.o)
+    let d = wide(ray.d)
+    let n = place.turn(t.m.normal(f))
+    let at = o.add(d.mul(n.dot(place.point(t.m.at(t.m.from(f))).sub(o)) / n.dot(d)))
+    let best = CATCH
+    let corner = false
+    for i in t.m.from(f)..t.m.to(f) {
+        let v = place.point(t.m.at(i))
+        if s.cut.over(trazo.dibujo.narrow(v)) > 0.0 { continue }
+        if cam.spot(s, v, w, h) is .Some((px, py)) {
+            let off = std.f32.sqrt((px - x) * (px - x) + (py - y) * (py - y))
+            if off < best { best = off; at = v; corner = true }
+        }
+    }
+    Hit { face: t.of[f], copy: copy.to_u32(), at, corner, de: .Some(f.to_u32()) }
+}
+
+/// Qué operación hizo una cara plana, hacia dónde mira y, si un corte la partió y hay otra igual, un punto para distinguirla. Nada
+/// si es curva.
+pub fn Picker.plana(p: Picker, h: Hit) -> Option<(u64, motor.V3, Option<motor.V3>)> {
+    let .Some(t) = p.topo else { return .None }
+    let q = t.patches[h.face.to_u64()]
+    if q.tag.kind != .Flat { return .None }
+    let iguales: u64 = 0
+    for o in t.patches { if o.tag.kind == .Flat && o.tag.op == q.tag.op && o.dir.dot(q.dir) > 0.999999 { iguales += 1 } }
+    .Some((q.tag.op.to_u64(), q.dir, if iguales > 1 { .Some(q.at) } else { .None }))
+}
+
+/// El lugar en la lista de la pieza a la que pertenece una cara.
+pub fn Picker.pieza(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<u64> {
+    let .Some(t) = p.topo else { return .None }
+    let op = t.patches[h.face.to_u64()].tag.op.to_u64()
+    for i in 0..doc.piezas.len() { if doc.piezas[i].buscar(op).is_some() { return .Some(i) } }
+    .None
+}
+
+/// La pieza, el paso y la parte de su escultura (desde uno; cero si no hay) que hicieron una cara.
+pub fn Picker.origen(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<(u64, u64, u64)> {
+    let .Some(t) = p.topo else { return .None }
+    let tag = t.patches[h.face.to_u64()].tag
+    let .Some(i) = p.pieza(doc, h) else { return .None }
+    .Some((i, tag.op.to_u64(), tag.part.to_u64()))
+}
+
+/// Las caras de una pieza en lo que se ve, medidas desde ella y sin su giro ni su escala.
+pub fn Picker.suya(p: Picker, a: proyecto.Pieza) -> motor.Mesh {
+    let out = motor.Mesh.new()
+    let .Some(t) = p.topo else { return out }
+    for f in 0..t.m.faces() {
+        if a.buscar(t.m.tags[f].op.to_u64()).is_none() { continue }
+        for i in t.m.from(f)..t.m.to(f) { out.idx.push(out.pts.len().to_u32()); out.pts.push(a.dentro(t.m.at(i))) }
+        out.ends.push(out.idx.len().to_u32())
+        out.tags.push(t.m.tags[f])
+    }
+    out
+}
+
+/// Una línea del panel: qué es y cuánto mide.
+pub struct Line { pub name: str = "", pub value: str = "" }
+
+priv fn mm(v: f64) -> str { "${std.text.fmt_f64_fixed(v, 2)} mm" }
+
+/// Centro y radio de un cilindro; nada si la cara no lo es.
+priv fn round(t: motor.Topo, face: u64) -> Option<(motor.V3, f64)> {
+    let q = t.patches[face]
+    if q.tag.kind != .Round || !(q.dir.len() > 0.5) { return .None }
+    // Las esquinas vistas a lo largo del eje caen en un círculo.
+    let ps: Vec<motor.V3> = []
+    let (de, hasta) = t.pieces(face)
+    for k in de..hasta {
+        let f = t.piece(k)
+        for i in t.m.from(f)..t.m.to(f) { let v = t.m.at(i); ps.push(v.sub(q.dir.mul(v.dot(q.dir)))) }
+    }
+    let a = ps[0]
+    let b = a
+    for v in ps { if v.sub(a).len() > b.sub(a).len() { b = v } }
+    let c = a
+    let big: f64 = 0.0
+    for v in ps { let k = v.sub(a).cross(b.sub(a)).len(); if k > big { big = k; c = v } }
+    if !(big > 0.0) { return .None }
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let n = u.cross(v)
+    let mid = a.add(n.cross(u).mul(v.dot(v)).add(v.cross(n).mul(u.dot(u))).mul(1.0 / (2.0 * n.dot(n))))
+    let r = mid.sub(a).len()
+    // Un corte puede dejar esquinas a media faceta, apenas dentro del círculo. Más lejos ya no es un cilindro.
+    for v in ps { let k = v.sub(mid).len(); if k > r * 1.001 || k < r * 0.97 { return .None } }
+    .Some((mid, r))
+}
+
+/// Lo que mide una arista entera y el ángulo que forman por dentro sus dos caras o, si es un círculo, su diámetro.
+priv fn Picker.de_arista(p: Picker, t: motor.Topo, i: u64) -> (Line, Line) {
+    let largo: f64 = 0.0
+    let puntos: Vec<motor.V3> = []
+    let suma = motor.v3(0.0, 0.0, 0.0)
+    let (de, hasta) = p.de_borde.rango(i)
+    for k in de..hasta {
+        let (_, u, v) = p.tramos[p.de_borde.cuales[k].to_u64()]
+        largo += v.sub(u).len()
+        puntos.push(u)
+        puntos.push(v)
+        suma = suma.add(u).add(v)
+    }
+    let e = t.edges[i]
+    let uno = Line { name: if e.straight { "Arista" } else { "Arista curva" }, value: mm(largo) }
+    if puntos.len() == 0 { return (Line {}, Line {}) }
+    let a = t.patches[e.a]
+    let b = t.patches[e.b]
+    if a.tag.kind == .Flat && b.tag.kind == .Flat {
+        let entre = std.f64.acos(std.f64.clamp(a.dir.dot(b.dir), -1.0, 1.0)) * 57.29577951308232
+        // Si la otra cara queda detrás de esta, la esquina sale; si no, es un rincón.
+        let dentro = if b.at.sub(a.at).dot(a.dir) <= 0.0 { 180.0 - entre } else { 180.0 + entre }
+        return (uno, Line { name: "Ángulo", value: "${std.text.fmt_f64_fixed(dentro, 1)}°" })
+    }
+    if e.straight { return (uno, Line {}) }
+    let centro = suma.mul(1.0 / puntos.len().to_f64())
+    let r = puntos[0].sub(centro).len()
+    for q in puntos { if std.f64.abs(q.sub(centro).len() - r) > r * 0.001 { return (uno, Line {}) } }
+    (uno, Line { name: "Círculo", value: "Ø ${mm(r * 2.0)}" })
+}
+
+/// Las dos líneas de medidas: de una cara, o entre dos, que pueden ser de copias distintas de `s`.
+pub fn Picker.lines(p: Picker, s: trazo.dibujo.Solid, a: Option<Hit>, b: Option<Hit>) -> (Line, Line) {
+    let .Some(one) = a else { return (Line { name: "Haz clic en una cara" }, Line {}) }
+    let .Some(t) = p.topo else { return (Line {}, Line {}) }
+    if one.edge is .Some(i) { return p.de_arista(t, i) }
+    let f = one.face.to_u64()
+    let q = t.patches[f]
+    let .Some(two) = b else {
+        let area = Line { name: "Área", value: "${std.text.fmt_f64_fixed(q.area / 100.0, 2)} cm²" }
+        if q.tag.kind == .Flat { return (Line { name: "Cara", value: "Plana" }, area) }
+        if round(t, f) is .Some((_, r)) { return (Line { name: "Cilindro", value: "Ø ${mm(r * 2.0)}" }, area) }
+        return (Line { name: "Cara", value: "Curva" }, area)
+    }
+    let far = Line { name: "Entre puntos", value: mm(two.at.sub(one.at).len()) }
+    let g = two.face.to_u64()
+    let o = t.patches[g]
+    let here = s.places[one.copy.to_u64()]
+    let there = s.places[two.copy.to_u64()]
+    let dir = here.turn(q.dir)
+    let same = std.f64.abs(dir.dot(there.turn(o.dir)))
+    if q.tag.kind == .Flat && o.tag.kind == .Flat {
+        if same > 0.9999999 { return (Line { name: "Distancia", value: mm(std.f64.abs(dir.dot(there.point(o.at).sub(here.point(q.at))))) }, far) }
+        return (Line { name: "Ángulo", value: "${std.text.fmt_f64_fixed(std.f64.acos(motor.least(same, 1.0)) * 57.29577951308232, 1)}°" }, far)
+    }
+    if same > 0.999999 {
+        if round(t, f) is .Some((m, _)) { if round(t, g) is .Some((n, _)) {
+            // De un eje al otro, sin contar lo que avanzan a lo largo.
+            let gap = there.point(n).sub(here.point(m))
+            return (Line { name: "Entre ejes", value: mm(gap.sub(dir.mul(gap.dot(dir))).len()) }, far)
+        } }
+    }
+    (far, Line {})
+}
+
+/// Distancia al segmento en puntos de pantalla y fracción desde el primer extremo.
+pub fn distancia(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let largo = dx * dx + dy * dy
+    let k = if largo > 0.0001 { std.f32.clamp(((x - ax) * dx + (y - ay) * dy) / largo, 0.0, 1.0) } else { 0.0 }
+    let u = x - ax - k * dx
+    let v = y - ay - k * dy
+    (std.f32.sqrt(u * u + v * v), k)
+}
+
+/// De las aristas cercanas a un clic (cuál, de qué copia y a cuántos puntos), el lugar de la más cercana. Nada si otra queda a la misma
+/// distancia, con una décima de margen: no importa en qué orden vengan.
+pub fn unica(cerca: Vec<(u64, u64, f32)>) -> Option<u64> {
+    let mejor: Option<u64> = .None
+    for i in 0..cerca.len() {
+        if mejor is .Some(j) { if cerca[i].2 >= cerca[j].2 { continue } }
+        mejor = .Some(i)
+    }
+    let .Some(m) = mejor else { return .None }
+    for c in cerca { if (c.0 != cerca[m].0 || c.1 != cerca[m].1) && c.2 - cerca[m].2 <= 0.1 { return .None } }
+    mejor
+}
+
+/// La parte de una arista que deja el corte; nada si la quitó entera.
+priv fn queda(s: trazo.dibujo.Solid, a: motor.V3, b: motor.V3) -> Option<(motor.V3, motor.V3)> {
+    let da = s.cut.over(trazo.dibujo.narrow(a)).to_f64()
+    let db = s.cut.over(trazo.dibujo.narrow(b)).to_f64()
+    if da > 0.0 && db > 0.0 { return .None }
+    if da <= 0.0 && db <= 0.0 { return .Some((a, b)) }
+    let cruce = a.add(b.sub(a).mul(da / (da - db)))
+    .Some(if da > 0.0 { (cruce, b) } else { (a, cruce) })
+}
+
+/// Si lo primero que toca el rayo en esa copia es una cara por dentro: entró por la tapa del corte.
+priv fn Picker.adentro(p: Picker, s: trazo.dibujo.Solid, r: trazo.arbol.Rayo, l: trazo.dibujo.Place) -> bool {
+    let cerca = within(r, l)
+    if p.tree.elegir(cerca, s) is .Some((i, _)) { trazo.arbol.dentro(cerca, s, i) } else { false }
+}
+
+/// Si la tapa del corte cubre esa parte de la arista, de `a` a `b` en pantalla. Un rayo justo por la arista puede caer en cualquiera de
+/// sus caras, así que se mira a medio punto de cada lado, y un poco adentro si es la punta.
+priv fn Picker.bajo_tapa(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, a: (f32, f32), b: (f32, f32), k: f32, w: f32, h: f32) -> bool {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let largo = std.f32.sqrt(dx * dx + dy * dy)
+    if !(largo > 0.01) { return false }
+    let orilla = std.f32.min(0.5, 1.5 / largo)
+    let c = std.f32.clamp(k, orilla, 1.0 - orilla)
+    let x = a.0 + c * dx
+    let y = a.1 + c * dy
+    let u = dy / largo * 0.5
+    let v = dx / largo * 0.5
+    let una = cam.ray(s, x - u, y + v, w, h)
+    let otra = cam.ray(s, x + u, y - v, w, h)
+    if !una.lid { return false }
+    for l in s.places { if p.adentro(s, una, l) && p.adentro(s, otra, l) { return true } }
+    false
+}
+
+/// En el clic se buscan también los bordes de la cara visible. En el vacío se admite el contorno exterior.
+pub fn Picker.clic(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Option<Hit> { p.clic_en(s, cam, x, y, w, h, true) }
+
+/// `saltar` no mira los tramos que quedan lejos del ratón: elige lo mismo que mirarlos todos.
+fn Picker.clic_en(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32, saltar: bool) -> Option<Hit> {
+    let cara = p.hit(s, cam, x, y, w, h)
+    let .Some(t) = p.topo else { return cara }
+    // Donde se juntan dos aristas se elige la esquina, para medir. Los vértices de una boca redonda son de una sola.
+    if cara is .Some(f) {
+        if f.corner {
+            let una: Option<u64> = .None
+            let lugar = s.places[f.copy.to_u64()]
+            for g in p.bultos {
+                if saltar && lugar.point(g.centro).sub(f.at).len() > g.radio + t.tol { continue }
+                for n in g.desde..g.hasta {
+                    let (i, u, v) = p.tramos[n]
+                    if lugar.point(u) != f.at && lugar.point(v) != f.at { continue }
+                    if una is .Some(j) { if i != j { return cara } }
+                    una = .Some(i)
+                }
+            }
+        }
+    }
+    let mejor: f32 = 6.0
+    let vistas: Vec<Hit> = []
+    let cerca: Vec<(u64, u64, f32)> = []
+    let raton = cam.ray(s, x, y, w, h)
+    let desde_ojo = wide(raton.o)
+    let hacia = wide(raton.d).unit()
+    // Lo que se ve a 7 puntos o menos del ratón se aparta del rayo a lo más esto por cada milímetro de distancia.
+    let abre = 7.0 / (h * cam.lens).to_f64()
+    for copia in 0..s.places.len() {
+        if cara is .Some(f) { if f.copy.to_u64() != copia { continue } }
+        let lugar = s.places[copia]
+        for g in p.bultos {
+            let al = lugar.point(g.centro).sub(desde_ojo)
+            if saltar && al.sub(hacia.mul(al.dot(hacia))).len() > g.radio + (al.len() + g.radio) * abre { continue }
+            for n in g.desde..g.hasta {
+                let (i, u, v) = p.tramos[n]
+                let e = t.edges[i]
+                if cara is .Some(f) { if f.face.to_u64() != e.a && f.face.to_u64() != e.b { continue } }
+                // Se mide hasta lo que se ve: lo que quitó el corte no cuenta.
+                let .Some((a, b)) = queda(s, lugar.point(u), lugar.point(v)) else { continue }
+                let .Some((ax, ay)) = cam.spot(s, a, w, h) else { continue }
+                let .Some((bx, by)) = cam.spot(s, b, w, h) else { continue }
+                let (d, k) = distancia(x, y, ax, ay, bx, by)
+                if d > mejor + 0.1 || d > 6.0 { continue }
+                let px = ax + k * (bx - ax)
+                let py = ay + k * (by - ay)
+                let r = cam.ray(s, px, py, w, h)
+                let ojo = wide(r.o)
+                let dir = wide(r.d).unit()
+                let ab = b.sub(a)
+                let plano = ab.sub(dir.mul(dir.dot(ab)))
+                let f = if plano.dot(plano) > 0.000000001 { std.f64.clamp(ojo.sub(a).dot(plano) / plano.dot(plano), 0.0, 1.0) } else { k.to_f64() }
+                let q = a.add(ab.mul(f))
+                if p.bajo_tapa(s, cam, (ax, ay), (bx, by), k, w, h) { continue }
+                // No elegir por detrás de otra pared o de otra copia.
+                let tapado = false
+                for l in s.places {
+                    if p.tree.elegir(within(r, l), s) is .Some((_, z)) {
+                        if z.to_f64() * wide(r.d).len() + t.tol * 20.0 < q.sub(ojo).len() { tapado = true; break }
+                    }
+                }
+                if tapado { continue }
+                mejor = std.f32.min(mejor, d)
+                let face = if cara is .Some(g) { g.face } else { e.a.to_u32() }
+                vistas.push(Hit { face, copy: copia.to_u32(), at: q, corner: false, edge: .Some(i) })
+                cerca.push((i, copia, d))
+            }
+        }
+    }
+    if unica(cerca) is .Some(k) { .Some(vistas[k]) } else { cara }
+}
+
+pub fn Picker.borde(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<(u64, proyecto.Arista)> {
+    let .Some(i) = h.edge else { return .None }
+    let .Some(t) = p.topo else { return .None }
+    for j in 0..doc.piezas.len() {
+        let a = doc.piezas[j]
+        if a.nombrar(t, i, motor.v3(a.x, a.y, a.z)) is .Some(e) { return .Some((j, e)) }
+    }
+    .None
+}
+
+pub fn Picker.buscar(p: Picker, a: proyecto.Pieza, texto: str) -> Option<Hit> {
+    let .Some(t) = p.topo else { return .None }
+    let e = try { a.arista(texto)? } catch { _ => return .None }
+    let lugar = motor.v3(a.x, a.y, a.z)
+    let .Some(i) = (if a.torcida() { e.indice(a.enderezar(t, lugar), motor.v3(0.0, 0.0, 0.0)) } else { e.indice(t, lugar) }) else { return .None }
+    let (de, hasta) = p.de_borde.rango(i)
+    if de == hasta { return .None }
+    let (_, u, v) = p.tramos[p.de_borde.cuales[de].to_u64()]
+    .Some(Hit { face: t.edges[i].a.to_u32(), edge: .Some(i), at: u.add(v).mul(0.5), corner: false })
+}
+
+pub fn Picker.lineas(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, h: Hit, w: f32, alto: f32) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    let .Some(i) = h.edge else { return out }
+    let lugar = s.places[h.copy.to_u64()]
+    let (de, hasta) = p.de_borde.rango(i)
+    for k in de..hasta {
+        let (_, u, v) = p.tramos[p.de_borde.cuales[k].to_u64()]
+        // De un tramo que cruza el corte se marca la parte que queda.
+        let .Some((a, b)) = queda(s, lugar.point(u), lugar.point(v)) else { continue }
+        let .Some((x, y)) = cam.spot(s, a, w, alto) else { continue }
+        let .Some((r, t)) = cam.spot(s, b, w, alto) else { continue }
+        out.push((x, y, r, t))
+    }
+    out
+}

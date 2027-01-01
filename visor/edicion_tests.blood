@@ -1,0 +1,587 @@
+/// Abrir, editar y guardar un proyecto desde la ventana.
+namespace visor.edicion_tests
+
+const PLACA: str = "{\"formato\":1,\"piezas\":[{\"id\":1,\"nombre\":\"Placa\",\"pasos\":[{\"id\":2,\"tipo\":\"caja\",\"nombre\":\"base\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}}]},{\"id\":3,\"nombre\":\"Tope\",\"x\":80,\"pasos\":[{\"id\":4,\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":20,\"alto\":10}}]}]}"
+
+priv fn placa() -> visor.edicion.Abierto needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla } {
+    std.sys.Fs.make_dir_all("dir")?
+    std.sys.Fs.write("dir/placa.formir", std.bytes.of_str(PLACA))?
+    visor.edicion.Abierto.de("dir/placa.formir", proyecto.historia.abrir("dir/placa.formir")?)
+}
+
+priv fn ventana() -> visor.vista.App needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla } {
+    let mesh = motor.box(60.0, 40.0, 5.0, motor.v3(0.0, 0.0, 0.0))
+    let solid = trazo.dibujo.Solid.of(mesh)
+    let picker = visor.elegir.Picker.new(mesh, mut solid)
+    visor.vista.App { cam: trazo.dibujo.Orbit {}.fit(solid, 800.0, 700.0), solid, picker, dirty: false, fit: false, doc: placa()? }
+}
+
+priv fn on(mut s: visor.vista.App, move msg: visor.vista.Msg, move cmds: ui.Cmds<visor.vista.Msg>) -> ui.Cmds<visor.vista.Msg> {
+    visor.vista.update(mut s, msg)
+    cmds
+}
+
+test "el nombre sale de la ruta" {
+    for (path, name) in [("C:\\cosas\\Caja.formir", "Caja"), ("/a/b/c.FORMIR", "c"), ("sola", "sola"), ("C:\\Diseño\\Año ñandú\\Cajón.formir", "Cajón"), ("/música/字.formir", "字")] {
+        assert visor.edicion.Abierto.de(path, proyecto.Proyecto.nuevo()).nombre() == name
+    }
+    assert !visor.edicion.Abierto.ninguno().hay()
+}
+
+test "una medida se cambia al escribirla y una mala deja todo igual" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        assert d.campos() == ["ancho", "fondo", "alto", "x", "y", "z"] && d.ver("ancho") == "60"
+        assert d.escribir("ancho", "8") == "" && d.escribir("ancho", "80") == "" && d.escribir("ancho", "80,5") == ""
+        assert d.ver("ancho") == "80,5" && d.p.piezas[0].pasos[0].medidas[0].valor == 80.5 && d.cambiado
+        let before = d.p.clone()
+        for bad in ["", "-", "0", "-3", "hola", "1e999"] {
+            assert d.escribir("ancho", bad).len > 0
+            assert d.p == before && d.ver("ancho") == bad
+        }
+        d.soltar()
+        assert d.ver("ancho") == "80.5"
+        assert d.escribir("x", "-12") == "" && d.p.piezas[0].pasos[0].x == -12.0
+    }
+}
+
+test "deshacer junta lo escrito en un campo y rehacer lo devuelve" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        let start = d.p.clone()
+        let _ = d.escribir("ancho", "7")
+        let _ = d.escribir("ancho", "70")
+        let _ = d.escribir("alto", "6")
+        let end = d.p.clone()
+        assert d.deshacer() && d.ver("alto") == "5" && d.ver("ancho") == "70" && d.cambiado
+        assert d.deshacer() && d.p == start && !d.cambiado && !d.deshacer()
+        assert d.rehacer() && d.rehacer() && d.p == end && !d.rehacer()
+        // Un cambio nuevo borra lo que se podía rehacer.
+        assert d.deshacer() && d.escribir("fondo", "30") == "" && !d.rehacer()
+    }
+}
+
+test "después de guardar, deshacer vuelve a lo guardado" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        let _ = d.escribir("ancho", "61")
+        d.quedo()
+        let _ = d.escribir("ancho", "62")
+        assert d.deshacer() && d.ver("ancho") == "61" && !d.cambiado
+        assert d.deshacer() && d.ver("ancho") == "60" && d.cambiado
+    }
+}
+
+test "se agregan figuras que unen o quitan y cada una se deshace" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        let start = d.p.clone()
+        let solo = start.piezas[0].malla()?.volume()
+        for figura in 0..3u64 { for quita in [false, true] {
+            assert d.agregar(figura, quita) == "" && d.cambiado
+            let a = d.p.piezas[0]
+            assert a.pasos.len() == 2 && d.paso == .Some(1u64) && a.pasos[1].tipo == visor.edicion.FIGURAS[figura] && a.pasos[1].id >= 5
+            let v = a.malla()?.volume()
+            assert if quita { v < solo - 1.0 } else { v > solo + 1.0 }
+            assert proyecto.de_texto(d.p.a_texto())? == d.p
+            assert d.deshacer() && d.p == start && d.paso == .Some(0u64) && !d.cambiado
+        } }
+        assert d.rehacer() && d.p.piezas[0].pasos.len() == 2 && d.paso == .Some(1u64)
+        assert d.ver("diametro") == "20"
+    }
+}
+
+test "una pieza nueva se construye, no repite nombre y se puede borrar" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        let start = d.p.clone()
+        d.p.piezas[1].nombre = "Pieza 3"
+        assert d.nueva(110.0) == "" && d.pieza == 2 && d.paso == .Some(0u64)
+        assert d.p.piezas[2].nombre == "Pieza 4" && d.p.piezas[2].x == 110.0 && d.p.piezas[2].malla()?.volume() > 7999.0
+        d.elegir(2, .None)
+        assert d.borrar() == "" && d.p.piezas.len() == 2 && d.pieza == 1 && d.paso.is_none()
+        assert d.borrar() == "" && d.borrar() == "" && d.p.piezas.len() == 0 && d.campos().len() == 0
+        assert d.borrar().len > 0 && d.agregar(0, false).len > 0
+        assert proyecto.de_texto(d.p.a_texto())? == d.p
+        assert d.nueva(0.0) == "" && d.p.piezas[0].nombre == "Pieza 1" && d.p.piezas[0].id > start.piezas[1].id
+        while d.deshacer() {}
+        assert d.p.piezas.len() == 2 && d.p.piezas[0] == start.piezas[0]
+    }
+}
+
+test "lo que se deshizo no presta su id a otra cosa" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        assert d.agregar(0, false) == ""
+        let id = d.p.piezas[0].pasos[1].id
+        d.quedo()
+        assert d.deshacer() && d.agregar(2, false) == "" && d.p.piezas[0].pasos[1].id == id + 1
+        assert d.deshacer() && d.nueva(110.0) == "" && d.p.piezas[2].id == id + 2
+        // Tampoco después de guardar lo deshecho y volver a abrir.
+        let app = ventana()?
+        assert app.doc.agregar(0, false) == "" && visor.keep(mut app, 5) && app.doc.deshacer() && visor.keep(mut app, 6) && !app.doc.cambiado
+        visor.open(mut app, "dir/placa.formir")
+        assert app.doc.agregar(0, false) == "" && app.doc.p.piezas[0].pasos[1].id == id + 1
+    }
+}
+
+test "la tapa entera de un cilindro no lleva punto y sigue a sus medidas" {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"T\",\"pasos\":[{\"tipo\":\"cilindro\",\"medidas\":{\"diametro\":20,\"alto\":10}}]}]}")?
+    let mesh = p.malla()?
+    let s = trazo.dibujo.Solid.of(mesh)
+    let picker = visor.elegir.Picker.new(mesh, mut s)
+    let t = motor.Topo.of(mesh)?
+    let vistas: u64 = 0
+    for i in 0..t.patches.len() {
+        if picker.plana(visor.elegir.Hit { face: i.to_u32(), at: t.patches[i].at, corner: false }) is .Some((_, _, marca)) { vistas += 1; assert marca.is_none() }
+    }
+    assert vistas == 2
+}
+
+test "deshacer y rehacer eligen lo que cambió" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        assert d.nueva(110.0) == "" && d.pieza == 2
+        assert d.deshacer() && d.pieza == 0 && d.paso == .Some(0u64)
+        assert d.rehacer() && d.pieza == 2 && d.paso == .Some(0u64)
+        // Más allá de donde se puede guardar no se agrega nada.
+        assert d.nueva(1000030.0).len > 0 && d.p.piezas.len() == 3
+    }
+}
+
+test "si no se puede agregar en otra pieza, lo elegido no cambia" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        assert d.agregar(0, false) == "" && d.agregar(0, false) == "" && d.paso == .Some(2u64)
+        let q = d.punto(4, motor.v3(0.0, 0.0, 1.0), motor.v3(80.0, 0.0, 10.0))
+        assert q.is_some()
+        d.p.siguiente = 4000000000
+        let p = d.p.clone()
+        assert d.taladrar(q).len > 0 && d.rotular(q, false).len > 0 && d.p == p && d.pieza == 0 && d.elegido().is_some()
+    }
+}
+
+test "lo que se agrega se apoya en el fondo de lo que ya se quitó" {
+    // La caja, lo que se le hace y a qué altura cae la figura siguiente.
+    for (cortes, z) in [
+        ("{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":70,\"fondo\":50,\"alto\":10},\"z\":25}", 25.0f64),
+        ("{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":55,\"fondo\":35,\"alto\":30},\"z\":2.5}", 2.5f64),
+        ("{\"tipo\":\"cilindro\",\"modo\":\"quitar\",\"medidas\":{\"diametro\":5,\"alto\":20},\"z\":20}", 30.0f64),
+        ("{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":30,\"fondo\":30,\"alto\":50},\"z\":-5}", 30.0f64),
+        ("{\"tipo\":\"cilindro\",\"modo\":\"quitar\",\"medidas\":{\"diametro\":3,\"alto\":99},\"z\":-1}", 30.0f64),
+        ("{\"tipo\":\"vaciado\",\"medidas\":{\"pared\":2},\"caras\":[\"c.arriba\"]}", 2.0f64),
+        // Lo que después vuelve a llenar el hueco también sostiene.
+        ("{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":55,\"fondo\":35,\"alto\":30},\"z\":2.5},{\"tipo\":\"torneado\",\"perfil\":[[15,0],[15,29]],\"x\":0,\"z\":1}", 30.0f64),
+        ("{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":55,\"fondo\":35,\"alto\":30},\"z\":2.5},{\"tipo\":\"torneado\",\"perfil\":[[15,0],[15,9]],\"x\":0,\"z\":1}", 10.0f64),
+        ("{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":55,\"fondo\":35,\"alto\":30},\"z\":2.5},{\"tipo\":\"barra\",\"medidas\":{\"diametro\":12,\"curva\":8},\"puntos\":[[0,0,0],[0,0,20]],\"z\":1}", 21.0f64),
+    ] {
+        let d = visor.edicion.Abierto.de("a.formir", proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"C\",\"pasos\":[{\"nombre\":\"c\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":30}},$cortes]}]}")?)
+        assert d.agregar(0, false) == ""
+        let pasos = d.p.piezas[0].pasos.clone()
+        assert std.f64.abs(pasos[pasos.len() - 1].z - z) < 1.0e-9
+        let _ = d.p.piezas[0].malla()?
+    }
+}
+
+test "al borrar se van sus colores y lo demás se queda" {
+    let paso = "{\"nombre\":\"a\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":9,\"fondo\":9,\"alto\":9}}"
+    let otro = "{\"nombre\":\"b\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":5,\"fondo\":5,\"alto\":12}}"
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"P\",\"pasos\":[$paso,$otro]},{\"nombre\":\"Q\",\"pasos\":[$paso]}]}")?
+    p.poner("pantalla", "{\"colores\":{\"P\":\"#ff0000\",\"P/b\":\"#00ff00\",\"Q/a\":\"#0000ff\",\"nadie\":\"#ffffff\"},\"acabados\":{\"P/b\":{\"metal\":1}}}")?
+    p.poner("otro", "{\"colores\":{\"P/b\":1}}")?
+    let d = visor.edicion.Abierto.de("a.formir", p)
+    d.elegir(0, .Some(1))
+    assert d.borrar() == "" && d.p.modulo("pantalla") == .Some("{\"colores\":{\"P\":\"#ff0000\",\"Q/a\":\"#0000ff\",\"nadie\":\"#ffffff\"},\"acabados\":{}}")
+    assert d.p.modulo("otro") == p.modulo("otro")
+    d.elegir(1, .None)
+    assert d.borrar() == "" && !std.text.contains(d.p.modulo("pantalla") ?? "", "Q/a")
+    assert d.deshacer() && d.deshacer() && d.p == p
+}
+
+test "al borrar un paso no pierde su color una figura que se llama igual" {
+    let paso = "{\"nombre\":\"a\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":9,\"fondo\":9,\"alto\":9}}"
+    let otro = "{\"nombre\":\"b\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":5,\"fondo\":5,\"alto\":12}}"
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"P\",\"pasos\":[$paso,$otro]}]}")?
+    for (figura, queda) in [("P/b", true), ("Q", false)] {
+        p.poner("pantalla", "{\"colores\":{\"P/b\":\"#00ff00\"},\"figuras\":[{\"nombre\":\"$figura\",\"partes\":[{\"tipo\":\"bola\",\"medidas\":{\"diametro\":20}}]}]}")?
+        let d = visor.edicion.Abierto.de("a.formir", p)
+        d.elegir(0, .Some(1))
+        assert d.borrar() == "" && std.text.contains(d.p.modulo("pantalla") ?? "", "#00ff00") == queda
+    }
+}
+
+test "borrar un paso no deja un proyecto que ya no abre" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        // El único paso de una pieza se borra con la pieza.
+        assert d.borrar().len > 0 && !d.cambiado
+        assert d.agregar(0, true) == ""
+        d.elegir(0, .Some(0))
+        // Lo que quita no puede quedar primero.
+        assert d.borrar().len > 0 && d.p.piezas[0].pasos.len() == 2
+        let _ = d.p.acabado(1, "vaciado", 1.0, [], [proyecto.Cara { paso: 5, lado: .Abajo }])?
+        d.elegir(0, .Some(1))
+        let why = d.borrar()
+        assert std.text.contains(why, "vaciado") || std.text.contains(why, "paso 3")
+        d.elegir(0, .Some(2))
+        assert d.borrar() == "" && d.paso == .Some(1u64)
+        assert d.borrar() == "" && d.paso == .Some(0u64) && d.p.piezas[0].pasos.len() == 1
+    }
+}
+
+test "elegir otra pieza muestra sus medidas y moverla no toca las demás" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        d.elegir(9, .None)
+        d.elegir(0, .Some(9))
+        assert d.pieza == 0 && d.paso == .Some(0u64)
+        d.elegir(1, .None)
+        assert d.campos() == ["x", "y", "z", "giro x", "giro y", "giro z", "escala"] && d.ver("x") == "80"
+        assert d.escribir("x", "95") == "" && d.p.piezas[1].x == 95.0 && d.p.piezas[0].x == 0.0
+        assert d.escribir("x", "2000000").len > 0 && d.p.piezas[1].x == 95.0
+        d.elegir(1, .Some(0))
+        assert d.campos()[0] == "diametro" && d.ver("x") == "0"
+    }
+}
+
+test "guardar deja en el disco lo que se ve y abrir algo malo no pierde lo abierto" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        assert app.doc.escribir("ancho", "75") == ""
+        assert visor.keep(mut app, 5) && !app.doc.cambiado && app.note == "Proyecto guardado"
+        assert proyecto.historia.abrir("dir/placa.formir")? == app.doc.p
+        std.sys.Fs.write("dir/mala.formir", std.bytes.of_str("{"))?
+        for path in ["dir/mala.formir", "dir/nada.formir"] {
+            visor.open(mut app, path)
+            assert std.text.starts_with(app.note, "No se abrió: ") && app.doc.ruta == "dir/placa.formir" && !app.build
+        }
+        visor.open(mut app, "dir/placa.formir")
+        assert app.build && app.note == "" && app.doc.ver("ancho") == "75"
+    }
+}
+
+/// Otro programa escribe el archivo recién apartado y después falla el historial.
+priv layer SeAdelantan: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.sys.Fs.write("dir/Ajeno.formir", std.bytes.of_str("de otro"))?
+        fail std.sys.io_of(std.os.EIO, dir)
+    }
+    ..
+}
+
+test "si no se pudo crear, no borra lo que otro programa puso ahí" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        provide { SeAdelantan } { assert !visor.create(mut app, "dir/Ajeno", 5) }
+        assert app.doc.ruta == "dir/placa.formir" && std.sys.Fs.read("dir/Ajeno.formir")? == std.bytes.of_str("de otro")
+    }
+}
+
+test "un proyecto nuevo queda guardado, abierto y no pisa otro archivo" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        assert visor.create(mut app, "dir/Soporte", 5) && app.doc.ruta == "dir/Soporte.formir" && app.build && app.fit && !app.doc.cambiado
+        assert proyecto.historia.abrir("dir/Soporte.formir")? == app.doc.p && proyecto.historia.listar("dir/Soporte.formir")?.versiones.len() == 1
+        assert app.doc.p.piezas.len() == 1 && app.doc.p.piezas[0].malla()?.volume() > 7999.0 && !app.doc.deshacer()
+        let old = std.sys.Fs.read("dir/placa.formir")?
+        app.build = false
+        for path in ["dir/placa.formir", "dir/placa"] {
+            assert !visor.create(mut app, path, 6) && std.text.starts_with(app.note, "No se creó: ")
+        }
+        assert app.doc.ruta == "dir/Soporte.formir" && !app.build && std.sys.Fs.read("dir/placa.formir")? == old
+        // Si no se pudo guardar, no queda un archivo vacío con ese nombre.
+        std.sys.Fs.write("dir/Roto.formir.historial", [1u8])?
+        assert !visor.create(mut app, "dir/Roto", 6) && !std.sys.Fs.exists("dir/Roto.formir")? && app.doc.ruta == "dir/Soporte.formir"
+        // Con cambios sin guardar también se pregunta antes.
+        visor.vista.update(mut app, .Write { n: 0, text: "33" })
+        visor.vista.update(mut app, .New)
+        assert app.next is .None && app.ask is .New
+        visor.vista.update(mut app, .Answer { keep: false })
+        assert app.next is .New
+    }
+}
+
+test "con cambios sin guardar se pregunta antes de cerrar o abrir otro" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        visor.vista.update(mut app, .Quit)
+        assert app.next is .Quit && app.ask is .None
+        app.next = .None
+        visor.vista.update(mut app, .Write { n: 0, text: "61" })
+        assert app.build
+        visor.vista.update(mut app, .Quit)
+        assert app.next is .None && app.ask is .Quit
+        visor.vista.update(mut app, .Stay)
+        visor.vista.update(mut app, .Answer { keep: false })
+        assert app.next is .None && app.ask is .None && !app.keep
+        visor.vista.update(mut app, .Open)
+        visor.vista.update(mut app, .Answer { keep: true })
+        assert app.next is .Open && app.keep
+        // Si se guarda con la pregunta puesta, abrir otro ya no la arrastra.
+        app.next = .None
+        visor.vista.update(mut app, .Quit)
+        assert app.ask is .Quit && visor.keep(mut app, 5)
+        visor.vista.update(mut app, .Open)
+        assert app.next is .Open && app.ask is .None
+    }
+}
+
+test "en la ventana se escribe en un campo sin disparar los atajos" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        let scene = ui.Scene.open<visor.vista.Msg>(1024, 900.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+        let side = ui.key("root").child("cuerpo").child("propiedades")
+        let z = visor.vista.Zones.of(900.0, 600.0, 1.0, true, true)
+        let keep = scene.rect_of(ui.key("root").child("barra").child("proyecto").child("conservar")) ?? ui.Rect.zero()
+        assert keep.h == 28.0 && keep.bottom() <= z.props.y
+        let field = side.child("todo").child("c1-2-ancho").child("fondo").child("valor")
+        let at = scene.rect_of(field) ?? ui.Rect.zero()
+        assert at.w == 90.0 && at.right() <= z.props.right()
+        let cam = app.cam
+        scene.input_with(mut app, .Focus { id: field }, visor.vista.draw, on)
+        scene.input_with(mut app, .Key { key: .Char { ch: 49u32 } }, visor.vista.draw, on)
+        scene.input_with(mut app, .Commit { text: "1", composed: false }, visor.vista.draw, on)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+        let now = app.doc.p.piezas[0].pasos[0].medidas[0].valor
+        assert now != 60.0 && app.build && app.cam.yaw == cam.yaw && app.cam.pitch == cam.pitch
+        // Con el cursor en un campo, Supr es del campo.
+        let steps = app.doc.p.piezas[0].pasos.len()
+        scene.input_with(mut app, .Key { key: .Delete }, visor.vista.draw, on)
+        assert app.doc.p.piezas[0].pasos.len() == steps && !std.text.starts_with(app.note, "No cambia: es el único")
+        // Ctrl+S guarda el proyecto y Ctrl+E lo saca en otro formato.
+        scene.input_with(mut app, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } }, visor.vista.draw, on)
+        assert app.keep && !app.save
+        scene.input_with(mut app, .Key { key: .Char { ch: 101u32 }, mods: ui.Mods { cmd: true } }, visor.vista.draw, on)
+        assert app.save
+    }
+}
+
+test "los botones para armar caben, agregan, quitan y Supr borra lo elegido" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        let scene = ui.Scene.open<visor.vista.Msg>(1024, 900.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+        let z = visor.vista.Zones.of(900.0, 600.0, 1.0, true, true)
+        let list = ui.key("root").child("cuerpo").child("piezas")
+        let armar = list.child("armar")
+        let top = (scene.rect_of(list.child("lista")) ?? ui.Rect.zero()).bottom()
+        for key in ["agregar", "acabar", "nueva", "borrar"] {
+            let r = scene.rect_of(armar.child(key)) ?? ui.Rect.zero()
+            assert r.h == 48.0 && r.w >= 40.0 && r.y >= top && r.bottom() <= z.list.bottom() && r.right() <= z.list.right() - 6.0
+        }
+        let hoja = ui.key("root").child("cuerpo").child("vista").child("menu").child("hoja")
+        for id in [armar.child("agregar"), hoja.child("modo").child("quitar"), hoja.child("f1").child("cilindro")] {
+            let r = scene.rect_of(id) ?? ui.Rect.zero()
+            let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+            assert r.w > 0.0
+            scene.input_with(mut app, .Down { x, y }, visor.vista.draw, on)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+            scene.input_with(mut app, .Up { x, y }, visor.vista.draw, on)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, visor.vista.draw)
+        }
+        // Elegir una figura cierra el menú; cambiar entre unir y quitar, no.
+        assert app.menu == 0
+        assert app.carve && app.build && app.doc.p.piezas[0].pasos.len() == 2 && app.doc.p.piezas[0].pasos[1].modo == "quitar"
+        app.build = false
+        scene.input_with(mut app, .Key { key: .Delete }, visor.vista.draw, on)
+        assert app.build && app.doc.p.piezas[0].pasos.len() == 1
+        // Lo que no se puede borrar lo dice y no vuelve a construir.
+        app.build = false
+        scene.input_with(mut app, .Key { key: .Delete }, visor.vista.draw, on)
+        assert !app.build && std.text.starts_with(app.note, "No cambia: ")
+        visor.vista.update(mut app, .NewPart)
+        assert app.doc.p.piezas.len() == 3 && app.doc.p.piezas[2].x == 50.0
+    }
+}
+
+test "un agujero y los acabados van en la cara elegida, también en una pieza movida" {
+    provide { std.sys.MemFs } {
+        let d = placa()?
+        let solo = d.p.piezas[0].malla()?.volume()
+        // Sin cara, el agujero va arriba y al centro.
+        assert d.taladrar(.None) == "" && d.paso == .Some(1u64) && d.p.piezas[0].pasos[1].z == 5.0
+        assert d.p.piezas[0].malla()?.volume() < solo - 20.0 && d.campos() == ["hondo", "x", "y", "z"]
+        for n in 0..proyecto.TORNILLOS.len { assert d.atornillar(.Some(n), .None) == "" && d.p.piezas[0].pasos[1].tornillo == proyecto.TORNILLOS[n] }
+        assert d.atornillar(.None, .Some(1)) == "" && d.elegido() is .Some(_) && d.p.piezas[0].pasos[1].boca == "avellanada"
+        assert proyecto.de_texto(d.p.a_texto())? == d.p
+        while d.deshacer() {}
+        assert !d.cambiado
+        // De lado, en décimas de milímetro y sin despegarse de la cara.
+        let q = d.punto(2, motor.v3(1.0, 0.0, 0.0), motor.v3(30.0, 4.03, 2.48))
+        assert d.taladrar(q) == "" && d.p.piezas[0].pasos[1].hacia == proyecto.Lado.Derecha
+        assert d.p.piezas[0].pasos[1].x == 30.0 && d.p.piezas[0].pasos[1].y == 4.0 && d.p.piezas[0].pasos[1].z == 2.5
+        assert d.p.piezas[0].malla()?.volume() < solo - 20.0 && d.deshacer()
+        // La otra pieza está en x = 80: el punto se mide desde ella y queda elegida.
+        let q = d.punto(4, motor.v3(0.0, 0.0, 1.0), motor.v3(81.0, 0.0, 10.0))
+        let tope = d.p.piezas[1].malla()?.volume()
+        assert d.taladrar(q) == "" && d.pieza == 1 && d.p.piezas[1].pasos[1].x == 1.0 && d.deshacer()
+        for k in 0..visor.edicion.ACABADOS.len {
+            assert d.acabar(k, q) == "" && d.pieza == 1 && d.paso == .Some(1u64) && d.campos().len() == 1
+            let v = d.p.piezas[1].malla()?.volume()
+            assert v > 100.0 && v < tope - 1.0 && proyecto.de_texto(d.p.a_texto())? == d.p
+            assert d.deshacer()
+        }
+        assert d.acabar(0, .None).len > 0 && !d.cambiado
+        assert d.punto(99, motor.v3(0.0, 0.0, 1.0), motor.v3(0.0, 0.0, 0.0)) is .None && d.punto(2, motor.v3(0.6, 0.0, 0.8), motor.v3(0.0, 0.0, 0.0)) is .None
+    }
+}
+
+test "si un corte partió la cara, el acabado va en la mitad elegida" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        app.doc = visor.edicion.Abierto.de("a.formir", proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"R\",\"x\":7,\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}},{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":10,\"fondo\":42,\"alto\":3},\"z\":3}]}]}")?)
+        let mesh = app.doc.p.malla()?
+        let antes = app.doc.p.piezas[0].malla()?.volume()
+        app.solid = trazo.dibujo.Solid.of(mesh)
+        app.picker = visor.elegir.Picker.new(mesh, mut app.solid)
+        app.cam = trazo.dibujo.Orbit {}.face(.Top).fit(app.solid, 800.0, 700.0)
+        for lado in [-1.0f64, 1.0f64] {
+            let .Some((x, y)) = app.cam.spot(app.solid, motor.v3(7.0 + 18.0 * lado, 3.0, 5.0), 800.0, 700.0) else { assert false; return }
+            visor.vista.update(mut app, .Clear)
+            visor.vista.update(mut app, .Down { x, y, w: 800.0, h: 700.0, hand: .Turn, twice: false, pick: true })
+            visor.vista.update(mut app, .Up)
+            visor.vista.update(mut app, .Finish { kind: 1 })
+            assert app.doc.p.piezas[0].pasos.len() == 3 && proyecto.de_texto(app.doc.p.a_texto())? == app.doc.p
+            let m = app.doc.p.piezas[0].malla()?
+            assert m.volume() < antes - 10.0
+            // Las orillas nuevas quedan solo de ese lado.
+            for f in 0..m.faces() { if m.tags[f].op.to_u64() == app.doc.p.piezas[0].pasos[2].id { assert m.at(m.from(f)).x * lado > 4.9 } }
+            visor.vista.update(mut app, .Undo)
+        }
+    }
+}
+
+test "un texto se agrega, se escribe y se deshace de una vez" {
+    provide { std.sys.SystemFs } {
+        let letra = motor.Letter.read(std.sys.Fs.read("apps/visor/letras/Barlow-SemiBold.ttf")?)?
+        for quita in [false, true] {
+            let d = visor.edicion.Abierto.de("placa.formir", proyecto.de_texto(PLACA)?)
+            let solo = d.p.piezas[0].malla()?.volume()
+            assert d.rotular(.None, quita) == "" && d.dice() == "Texto"
+            let v = d.p.piezas[0].malla(letra)?.volume()
+            assert if quita { v < solo - 1.0 } else { v > solo + 1.0 }
+            let before = d.p.clone()
+            assert d.decir("T") == "" && d.decir("Tapa") == "" && d.dice() == "Tapa" && d.p.piezas[0].pasos[1].texto == "Tapa"
+            // Vacío no sirve: el campo queda vacío y el proyecto como estaba.
+            assert d.decir("").len > 0 && d.dice() == "" && d.p.piezas[0].pasos[1].texto == "Tapa"
+            assert d.escribir("alto", "8") == "" && d.dice() == "Tapa"
+            assert d.deshacer() && d.deshacer() && d.p == before && d.dice() == "Texto"
+        }
+        let d = visor.edicion.Abierto.de("placa.formir", proyecto.de_texto(PLACA)?)
+        let q = d.punto(2, motor.v3(1.0, 0.0, 0.0), motor.v3(30.0, 0.0, 2.0))
+        assert d.rotular(q, false).len > 0 && !d.cambiado
+    }
+}
+
+test "con un clic en la vista se elige la cara y el botón trabaja ahí" {
+    provide { std.sys.MemFs } {
+        let app = ventana()?
+        // Lo mismo que hace la ventana al construir: la malla lleva el número de cada paso.
+        let mesh = app.doc.p.malla()?
+        app.solid = trazo.dibujo.Solid.of(mesh)
+        app.picker = visor.elegir.Picker.new(mesh, mut app.solid)
+        app.cam = trazo.dibujo.Orbit {}.face(.Top).fit(app.solid, 800.0, 700.0)
+        let spot = app.cam.spot(app.solid, motor.v3(10.0, 5.0, 5.0), 800.0, 700.0)
+        let .Some((x, y)) = spot else { assert false; return }
+        visor.vista.update(mut app, .Down { x, y, w: 800.0, h: 700.0, hand: .Turn, twice: false, pick: true })
+        visor.vista.update(mut app, .Up)
+        assert !app.first.is_none()
+        visor.vista.update(mut app, .Drill)
+        let s = app.doc.p.piezas[0].pasos[1]
+        assert app.build && s.tipo == "agujero" && s.x == 10.0 && s.y == 5.0 && s.z == 5.0
+        visor.vista.update(mut app, .Mouth { n: 2 })
+        assert app.doc.p.piezas[0].pasos[1].boca == "cilindrica"
+        visor.vista.update(mut app, .Undo)
+        visor.vista.update(mut app, .Undo)
+        app.build = false
+        // Con una arista elegida no se adivina en cuál de sus dos caras va.
+        let cara = app.first
+        let pasos = app.doc.p.piezas[0].pasos.len()
+        app.first = .Some(visor.elegir.Hit { face: 0u32, at: motor.v3(10.0, 5.0, 5.0), corner: false, edge: .Some(0) })
+        visor.vista.update(mut app, .Drill)
+        visor.vista.update(mut app, .Letter)
+        assert !app.build && std.text.contains(app.note, "no una arista") && app.doc.p.piezas[0].pasos.len() == pasos
+        app.first = cara
+        // El costado del cilindro es curvo: ahí no se puede y se dice.
+        let side = trazo.dibujo.Orbit {}.face(.Front).fit(app.solid, 800.0, 700.0)
+        app.cam = side
+        let .Some((x, y)) = side.spot(app.solid, motor.v3(80.0, -10.0, 7.5), 800.0, 700.0) else { assert false; return }
+        visor.vista.update(mut app, .Clear)
+        visor.vista.update(mut app, .Down { x, y, w: 800.0, h: 700.0, hand: .Turn, twice: false, pick: true })
+        visor.vista.update(mut app, .Up)
+        assert !app.first.is_none()
+        visor.vista.update(mut app, .Finish { kind: 0 })
+        assert !app.build && std.text.contains(app.note, "curva") && app.doc.p.piezas[1].pasos.len() == 1
+    }
+}
+
+test "los dos tipos de barra y el torneado se agregan, se editan y se deshacen" {
+    let d = visor.edicion.Abierto.de("caja.formir", visor.edicion.primero())
+    let antes = d.p.clone()
+    let vol = antes.malla()?.volume()
+    for k in 3..6u64 { for quita in [false, true] {
+        assert d.agregar(k, quita) == ""
+        let nuevo = d.p.clone()
+        let v = nuevo.malla()?.volume()
+        assert if quita { v < vol } else { v > vol }
+        assert d.insertar(false) == "" && d.indice == 1
+        assert d.escribir_punto(1, 0, "2") == "" && d.escribir_punto(1, 0, "2,5") == ""
+        assert d.ver_punto(1, 0) == "2,5" && d.deshacer()
+        assert d.insertar(true) == "" && d.p == nuevo
+        assert d.deshacer() && d.deshacer() && d.deshacer() && d.p == antes
+    } }
+}
+
+test "una barra de cien puntos conserva los dos extremos al navegar" {
+    let d = visor.edicion.Abierto.de("soporte.formir", visor.edicion.primero())
+    assert d.agregar(3, false) == "" && d.insertar(true).len > 0
+    d.marcar(1)
+    for _ in 2..100u64 { assert d.insertar(false) == "" }
+    assert d.indice == 99 && d.insertar(false).len > 0
+    assert d.desplazar(.Some(99), motor.v3(0.0, 3.0, 0.0)) == ""
+    assert d.ver_punto(99, 1) == "3" && d.deshacer() && d.ver_punto(99, 1) == "0"
+    assert d.insertar(true) == "" && d.indice == 98
+}
+
+test "se agrega y se quita una arista del bisel sin perder la primera" {
+    let d = visor.edicion.Abierto.de("caja.formir", visor.edicion.primero())
+    let a = d.p.piezas[0].clone()
+    let una = a.arista("#2.arriba|#2.derecha")?
+    let otra = a.arista("#2.izquierda|#2.arriba")?
+    assert d.borde(0, una, .Some(1)) == ""
+    assert d.desplazar(.None, motor.v3(1.0, 0.0, 0.0)).len > 0
+    assert d.borde(0, otra, .None) == "" && d.p.malla()?.open_edges().len() == 0
+    assert d.borde(0, proyecto.Arista { a: otra.b, b: otra.a }, .None) == ""
+    assert d.p.piezas[0].pasos[1].aristas == [una] && d.deshacer()
+    assert d.p.piezas[0].pasos[1].aristas.len() == 2
+}
+
+test "las iguales de la ventana dejan el mismo proyecto que la orden con @todas" {
+    let d = visor.edicion.Abierto.de("caja.formir", visor.edicion.primero())
+    let id = d.p.piezas[0].id
+    // Un surco parte la tapa: la misma arista queda en dos pedazos.
+    let next = d.p.clone()
+    let _ = next.paso(id, "caja", .Quitar, [10.0, 200.0, 4.0], motor.v3(0.0, 0.0, d.p.malla()?.bounds().1.z - 2.0))?
+    d = visor.edicion.Abierto.de("caja.formir", next)
+    let e = next.piezas[0].arista("#2.arriba|#2.frente@1,2,3")?
+    let _ = next.acabado(id, "bisel", 1.0, [next.piezas[0].arista("#2.arriba|#2.frente@todas")?], [])?
+    assert d.borde(0, e.iguales(), .Some(1)) == ""
+    let (a, b) = (d.p.malla()?, next.malla()?)
+    assert a.idx == b.idx && a.pts == b.pts && next.piezas[0].referencia(e.iguales()) == "#2.arriba@todas|#2.frente"
+}
+
+test "las esquinas de un vaciado se cambian igual en la ventana y con la orden" {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"L\",\"pasos\":[{\"nombre\":\"a\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":40,\"fondo\":40,\"alto\":20}},{\"tipo\":\"caja\",\"modo\":\"quitar\",\"medidas\":{\"ancho\":20,\"fondo\":20,\"alto\":30},\"x\":15,\"y\":15,\"z\":-5},{\"nombre\":\"h\",\"tipo\":\"vaciado\",\"medidas\":{\"pared\":2}}]}]}")?
+    let d = visor.edicion.Abierto.de("l.formir", p.clone())
+    d.paso = .Some(2)
+    assert d.esquinar(1) == "" && d.p.piezas[0].pasos[2].esquinas == "redondas"
+    let q = p.clone()
+    q.esquinar(q.piezas[0].id, q.piezas[0].pasos[2].id, "redondas")?
+    assert q == d.p
+    assert d.deshacer()
+    assert d.p == p
+}

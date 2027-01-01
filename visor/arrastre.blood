@@ -1,0 +1,304 @@
+/// Proyección de los controles y movimiento en los ejes locales de una copia.
+namespace visor.arrastre
+
+const CERO: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+const DERECHOS: [motor.V3; 3] = [motor.V3 { x: 1.0, y: 0.0, z: 0.0 }, motor.V3 { x: 0.0, y: 1.0, z: 0.0 }, motor.V3 { x: 0.0, y: 0.0, z: 1.0 }]
+
+/// `base` está en el proyecto; `lugar` y `puntos` se miden desde la pieza, que puede estar girada y escalada.
+pub struct Guias {
+    pub base: motor.V3
+    pub lugar: motor.V3
+    pub puntos: Vec<motor.V3> = []
+    pub ejes: [motor.V3; 3] = DERECHOS
+    pub escala: f64 = 1.0
+    /// Solo una pieza completa gira y cambia de tamaño.
+    pub entera: bool = false
+    /// Las caras de la que se puede tirar.
+    pub caras: Vec<Tirador> = []
+}
+
+/// Una cara de la que se tira: su centro y hacia dónde sale, medidos desde la pieza, y lo que mide la figura en ese sentido.
+@derive(Copy)
+pub struct Tirador { pub en: motor.V3, pub sale: motor.V3, pub cual: u64, pub mide: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum Gesto { Mover, Girar, Escalar, Tirar }
+
+/// Las seis caras de una caja, o las dos tapas y los lados de un cilindro. Las demás figuras no tienen.
+priv fn caras_de(s: proyecto.Paso) -> Vec<Tirador> {
+    let out: Vec<Tirador> = []
+    let caja = s.tipo == "caja" || s.tipo == "caja redondeada"
+    if !caja && s.tipo != "cilindro" { return out }
+    let m = s.medidas
+    let lados: [f64; 3] = [m[0].valor, if caja { m[1].valor } else { m[0].valor }, if caja { m[2].valor } else { m[1].valor }]
+    let centro = motor.v3(s.x, s.y, s.z + lados[2] / 2.0)
+    for i in 0..6u64 {
+        let sale = DERECHOS[i / 2].mul(if i % 2 == 0 { 1.0 } else { -1.0 })
+        out.push(Tirador { en: centro.add(sale.mul(lados[i / 2] / 2.0)), sale, cual: i, mide: lados[i / 2] })
+    }
+    out
+}
+
+priv fn llevar(e: [motor.V3; 3], k: f64, q: motor.V3) -> motor.V3 { e[0].mul(q.x).add(e[1].mul(q.y)).add(e[2].mul(q.z)).mul(k) }
+
+/// Un punto de la barra, en el proyecto.
+pub fn Guias.punto(g: Guias, i: u64) -> motor.V3 { g.base.add(llevar(g.ejes, g.escala, g.puntos[i])) }
+
+pub fn guias(d: visor.edicion.Abierto) -> Option<Guias> {
+    if !d.hay() || d.pieza >= d.p.piezas.len() { return .None }
+    let a = d.p.piezas[d.pieza]
+    let o = motor.v3(a.x, a.y, a.z)
+    if d.paso is .Some(k) {
+        let s = a.pasos[k]
+        if s.es_acabado() { return .None }
+        let lugar = motor.v3(s.x, s.y, s.z)
+        let base = a.fuera(lugar)
+        let puntos: Vec<motor.V3> = []
+        for q in s.puntos { puntos.push(q) }
+        return .Some(Guias { base, lugar, puntos, ejes: a.ejes(), escala: a.escala, caras: caras_de(s) })
+    }
+    .Some(Guias { base: o, lugar: o, entera: true })
+}
+
+priv fn ancho(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+pub fn local(c: trazo.dibujo.Place, q: motor.V3) -> motor.V3 {
+    let v = q.sub(c.o)
+    motor.v3(v.dot(c.u), v.dot(c.v), v.dot(c.w))
+}
+
+@derive(Copy)
+pub struct Vista { pub cam: trazo.dibujo.Orbit, pub w: f32, pub h: f32, pub copia: u64 }
+
+
+pub fn Vista.ver(v: Vista, s: trazo.dibujo.Solid, q: motor.V3) -> Option<(f32, f32)> {
+    v.cam.spot(s, s.places[v.copia].point(q), v.w, v.h)
+}
+
+priv fn Vista.frente(v: Vista, s: trazo.dibujo.Solid) -> motor.V3 {
+    let c = s.places[v.copia]
+    let d = ancho(v.cam.ray(s, v.w / 2.0, v.h / 2.0, v.w, v.h).d)
+    motor.v3(c.u.dot(d), c.v.dot(d), c.w.dot(d))
+}
+
+/// Dónde queda una cara, corrida `d` milímetros hacia afuera.
+pub fn sitio(g: Guias, k: Tirador, d: f64) -> motor.V3 { g.base.add(llevar(g.ejes, g.escala, k.en.add(k.sale.mul(d)).sub(g.lugar))) }
+
+/// Si esa cara mira hacia la cámara y no de frente: de frente no se sabe cuánto se tira.
+pub fn se_ve(v: Vista, s: trazo.dibujo.Solid, g: Guias, k: Tirador) -> bool {
+    let d = v.frente(s).dot(llevar(g.ejes, 1.0, k.sale))
+    d <= 0.0 && d > -0.98
+}
+
+/// Lo que miden en el proyecto `puntos` de pantalla a la distancia de la cámara.
+pub fn Vista.largo(v: Vista, puntos: f32) -> f64 { (puntos * v.cam.dist / (v.h * v.cam.lens)).to_f64() }
+
+/// Radio de los aros, en puntos de pantalla.
+const ARO: f32 = 88.0
+/// Dónde va el cuadro que cambia el tamaño, desde el centro.
+pub const CUADRO: f32 = 60.0
+
+/// El aro de un eje, en pedazos que se ven.
+pub fn Vista.aro(v: Vista, s: trazo.dibujo.Solid, g: Guias, eje: u64) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    let r = v.largo(ARO)
+    let u = DERECHOS[(eje + 1) % 3]
+    let w = DERECHOS[(eje + 2) % 3]
+    let antes: Option<(f32, f32)> = .None
+    for i in 0..49u64 {
+        let t = i.to_f64() * 0.1308996938995747
+        let p = v.ver(s, g.base.add(u.mul(r * std.f64.cos(t))).add(w.mul(r * std.f64.sin(t))))
+        if p is .Some((x, y)) { if antes is .Some((a, b)) { out.push((a, b, x, y)) } }
+        antes = p
+    }
+    out
+}
+
+/// Vector de la flecha en pantalla. De frente al eje, el movimiento no está definido.
+pub fn Vista.flecha(v: Vista, s: trazo.dibujo.Solid, q: motor.V3, e: motor.V3) -> Option<(f32, f32)> {
+    if std.f64.abs(v.frente(s).dot(e)) > 0.97 { return .None }
+    let .Some((x, y)) = v.ver(s, q) else { return .None }
+    let .Some((a, b)) = v.ver(s, q.add(e.mul(v.cam.dist.to_f64() * 0.01))) else { return .None }
+    let dx = a - x
+    let dy = b - y
+    let n = std.f32.sqrt(dx * dx + dy * dy)
+    if n < 0.5 { return .None }
+    .Some((dx * 64.0 / n, dy * 64.0 / n))
+}
+
+@derive(Copy)
+pub struct Agarre {
+    pub vista: Vista
+    pub punto: Option<u64> = .None
+    pub inicio: motor.V3
+    pub lugar: motor.V3
+    /// En los ejes de la pieza, si se mueve un paso.
+    pub delta: motor.V3 = CERO
+    pub ejes: [motor.V3; 3] = DERECHOS
+    pub escala: f64 = 1.0
+    pub gesto: Gesto = .Mover
+    /// Eje de la flecha o del aro; 3 mueve en el plano. Al tirar, cuál cara.
+    pub cual: u64 = 0
+    /// Grados al girar, veces al cambiar de tamaño y milímetros al tirar.
+    pub cuanto: f64 = 0.0
+    /// Lo que mide la figura en el sentido en que se tira.
+    pub mide: f64 = 0.0
+    normal: motor.V3 = CERO
+    eje: motor.V3 = CERO
+    desde: motor.V3 = CERO
+}
+
+/// Lo que se ha movido, en el proyecto.
+pub fn Agarre.corrido(a: Agarre) -> motor.V3 { llevar(a.ejes, a.escala, a.delta) }
+
+/// Si suelto aquí cambiaría algo.
+pub fn Agarre.cambia(a: Agarre) -> bool { if a.gesto == .Mover { a.delta.len() > 0.0 } else if a.gesto == .Escalar { a.cuanto != 1.0 } else { a.cuanto != 0.0 } }
+
+/// El eje del proyecto por el que va; nada si no sigue uno.
+pub fn Agarre.rumbo(a: Agarre) -> Option<motor.V3> { if a.eje == CERO { .None } else { .Some(a.eje) } }
+
+/// Lo mismo, con una medida escrita. En el plano o en un punto, alarga lo que ya se lleva.
+pub fn Agarre.fijar(a: Agarre, v: f64) -> Agarre {
+    if a.gesto == .Girar || a.gesto == .Escalar { return Agarre { cuanto: v, ..a } }
+    if a.gesto == .Tirar { return Agarre { cuanto: v - a.mide, ..a } }
+    if a.punto.is_none() && a.cual < 3 { return Agarre { delta: DERECHOS[a.cual].mul(v), ..a } }
+    let l = a.delta.len()
+    if l > 0.0 { Agarre { delta: a.delta.mul(v / l), ..a } } else { a }
+}
+
+/// Lo mismo, corrido `d` más en el proyecto.
+pub fn Agarre.empujar(a: Agarre, d: motor.V3) -> Agarre {
+    if a.gesto == .Tirar { return Agarre { cuanto: a.cuanto + d.dot(a.eje) / a.escala, ..a } }
+    Agarre { delta: a.delta.add(motor.v3(d.dot(a.ejes[0]), d.dot(a.ejes[1]), d.dot(a.ejes[2])).mul(1.0 / a.escala)), ..a }
+}
+
+/// Intersección en coordenadas del proyecto. Si el rayo roza el plano no se extrapola.
+priv fn Agarre.cruce(a: Agarre, s: trazo.dibujo.Solid, x: f32, y: f32) -> Option<motor.V3> {
+    let v = a.vista
+    let c = s.places[v.copia]
+    let r = v.cam.ray(s, x, y, v.w, v.h)
+    let o = local(c, ancho(r.o))
+    let d = ancho(r.d)
+    let u = motor.v3(c.u.dot(d), c.v.dot(d), c.w.dot(d)).unit()
+    let k = u.dot(a.normal)
+    if std.f64.abs(k) < 0.18 { return .None }
+    let t = a.inicio.sub(o).dot(a.normal) / k
+    if t <= 0.0 { return .None }
+    .Some(o.add(u.mul(t)))
+}
+
+pub fn Vista.agarrar(v: Vista, s: trazo.dibujo.Solid, g: Guias, x: f32, y: f32) -> Option<Agarre> {
+    let frente = v.frente(s)
+    let a = Agarre { vista: v, inicio: g.base, lugar: g.lugar, ejes: g.ejes, escala: g.escala }
+    let mejor: f32 = 8.0
+    for i in 0..g.puntos.len() {
+        let q = g.punto(i)
+        let .Some((px, py)) = v.ver(s, q) else { continue }
+        let d = std.f32.sqrt((x - px) * (x - px) + (y - py) * (y - py))
+        if d >= mejor { continue }
+        mejor = d
+        a.punto = .Some(i)
+        a.inicio = q
+        a.lugar = g.puntos[i]
+    }
+    for t in g.caras {
+        if !se_ve(v, s, g, t) { continue }
+        let q = sitio(g, t, 0.0)
+        let .Some((px, py)) = v.ver(s, q) else { continue }
+        let d = std.f32.sqrt((x - px) * (x - px) + (y - py) * (y - py))
+        if d >= mejor { continue }
+        let eje = llevar(g.ejes, 1.0, t.sale)
+        let normal = frente.sub(eje.mul(frente.dot(eje)))
+        mejor = d
+        a = Agarre { vista: v, inicio: q, lugar: t.en, ejes: g.ejes, escala: g.escala, gesto: .Tirar, cual: t.cual, mide: t.mide, eje, normal: normal.unit() }
+    }
+    if a.gesto == .Tirar {
+        let .Some(q) = a.cruce(s, x, y) else { return .None }
+        a.desde = q
+        return .Some(a)
+    }
+    if a.punto.is_none() {
+        let .Some((px, py)) = v.ver(s, g.base) else { return .None }
+        if std.f32.abs(x - px) < 9.0 && std.f32.abs(y - py) < 9.0 {
+            // El centro lleva la pieza por el plano que mejor se ve.
+            a.cual = 3
+            a.normal = g.ejes[2]
+            for i in 0..2u64 { if std.f64.abs(frente.dot(g.ejes[2])) < 0.3 && std.f64.abs(frente.dot(g.ejes[i])) > std.f64.abs(frente.dot(a.normal)) { a.normal = g.ejes[i] } }
+            let .Some(q) = a.cruce(s, x, y) else { return .None }
+            a.desde = q
+            return .Some(a)
+        }
+        if g.entera && std.f32.abs(x - px - CUADRO) < 9.0 && std.f32.abs(y - py + CUADRO) < 9.0 {
+            return .Some(Agarre { gesto: .Escalar, cuanto: 1.0, desde: motor.v3(px.to_f64(), py.to_f64(), 0.0), ..a })
+        }
+        for i in 0..3u64 {
+            let .Some((dx, dy)) = v.flecha(s, g.base, g.ejes[i]) else { continue }
+            let (d, _) = visor.elegir.distancia(x, y, px + dx * 0.24, py + dy * 0.24, px + dx, py + dy)
+            if d >= mejor { continue }
+            mejor = d
+            a.eje = g.ejes[i]
+            a.cual = i
+        }
+        if g.entera {
+            for i in 0..3u64 {
+                if std.f64.abs(frente.dot(DERECHOS[i])) < 0.2 { continue }
+                for (x0, y0, x1, y1) in v.aro(s, g, i) {
+                    let (d, _) = visor.elegir.distancia(x, y, x0, y0, x1, y1)
+                    if d >= std.f32.min(mejor, 6.0) { continue }
+                    mejor = d
+                    a.gesto = .Girar
+                    a.eje = DERECHOS[i]
+                    a.cual = i
+                }
+            }
+            if a.gesto == .Girar {
+                a.normal = a.eje
+                let .Some(q) = a.cruce(s, x, y) else { return .None }
+                a.desde = q
+                return .Some(a)
+            }
+        }
+        if a.eje == CERO { return .None }
+        a.normal = frente.sub(a.eje.mul(frente.dot(a.eje))).unit()
+    } else {
+        a.normal = g.ejes[0]
+        for i in 1..3u64 { if std.f64.abs(frente.dot(g.ejes[i])) > std.f64.abs(frente.dot(a.normal)) { a.normal = g.ejes[i] } }
+    }
+    let .Some(q) = a.cruce(s, x, y) else { return .None }
+    a.desde = q
+    .Some(a)
+}
+
+priv fn ajustar(x: f64, k: f64) -> f64 {
+    if x < 0.0 { -std.f64.floor(-x * k + 0.5) / k } else { std.f64.floor(x * k + 0.5) / k }
+}
+
+pub fn Agarre.mover(a: Agarre, s: trazo.dibujo.Solid, x: f32, y: f32, fino: bool) -> Agarre {
+    if a.gesto == .Escalar {
+        // Cuánto se aleja del centro, contra lo que estaba el cuadro.
+        let dx = x.to_f64() - a.desde.x
+        let dy = a.desde.y - y.to_f64()
+        let v = std.f64.max((dx + dy) / (2.0 * CUADRO.to_f64()), 0.01)
+        return Agarre { cuanto: std.f64.max(ajustar(v, if fino { 100.0 } else { 20.0 }), 0.01), ..a }
+    }
+    if a.gesto == .Girar {
+        let .Some(q) = a.cruce(s, x, y) else { return a }
+        let u = a.desde.sub(a.inicio)
+        let v = q.sub(a.inicio)
+        let grados = std.f64.atan2(u.cross(v).dot(a.eje), u.dot(v)) * 57.29577951308232
+        return Agarre { cuanto: if fino { ajustar(grados, 1.0) } else { ajustar(grados / 15.0, 1.0) * 15.0 }, ..a }
+    }
+    if a.gesto == .Tirar {
+        let .Some(q) = a.cruce(s, x, y) else { return a }
+        let v = ajustar(q.sub(a.desde).dot(a.eje) / a.escala, if fino { 10.0 } else { 1.0 })
+        // Siempre queda algo de figura.
+        return Agarre { cuanto: std.f64.max(v, 0.1 - a.mide), ..a }
+    }
+    let .Some(q) = a.cruce(s, x, y) else { return a }
+    let d = q.sub(a.desde)
+    d = motor.v3(d.dot(a.ejes[0]), d.dot(a.ejes[1]), d.dot(a.ejes[2])).mul(1.0 / a.escala)
+    if a.punto.is_none() && a.cual < 3 { d = motor.v3(if a.cual == 0 { d.x } else { 0.0 }, if a.cual == 1 { d.y } else { 0.0 }, if a.cual == 2 { d.z } else { 0.0 }) }
+    let k: f64 = if fino { 10.0 } else { 1.0 }
+    Agarre { delta: motor.v3(ajustar(d.x, k), ajustar(d.y, k), ajustar(d.z, k)), ..a }
+}
