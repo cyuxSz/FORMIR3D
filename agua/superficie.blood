@@ -1,0 +1,439 @@
+/// Reconstrucción por covarianza local (Yu y Turk, 2013).
+namespace agua
+
+/// Hasta dónde busca la pared una cara que mira hacia ella, en separaciones entre partículas.
+const ALCANCE_PEGAR: f64 = 1.0
+const PARES_ALISAR: u64 = 3
+
+pub struct Superficie {
+    pub puntos: Vec<motor.V3> = [], pub caras: Vec<u32> = []
+    pub normales: Vec<motor.V3> = [], pub velocidades: Vec<motor.V3> = []
+    /// Índice de pieza más uno, cero al aire. Resolver el contacto como una
+    /// sola interfaz agua-vidrio dando prioridad al vidrio, sin capa de aire.
+    pub contacto: Vec<u32> = []
+}
+
+struct Vecindad {
+    g: Cuadros
+    primero: Vec<u32>, otro: Vec<u32>
+}
+
+fn Vecindad.de(pos: Vec<motor.V3>, s: f64) -> Vecindad fails { FallaLiquido } {
+    let g = Cuadros.con(pos, 2.5 * s, 2.0)?
+    let primero = std.Vec.filled<u32>(g.todos(), 0u32)
+    let otro: Vec<u32> = []
+    for i in 0..pos.len() {
+        let c = g.de(pos[i])
+        otro.push(primero[c]); primero[c] = (i + 1).to_u32()
+    }
+    Vecindad { g, primero, otro }
+}
+
+fn Vecindad.cerca(v: Vecindad, p: motor.V3) -> [u64; 27] {
+    let q = p.sub(v.g.o).mul(1.0 / v.g.h)
+    let (x, y, z) = (motor.most(1.0, q.x).to_u64() - 1, motor.most(1.0, q.y).to_u64() - 1, motor.most(1.0, q.z).to_u64() - 1)
+    let a = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for k in 0..27u64 { a[k] = v.g.id(x + k % 3, y + k / 3 % 3, z + k / 9) }
+    a
+}
+
+@derive(Copy)
+struct Nucleo {
+    p: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3
+    radio: f64, peso: f64
+}
+
+priv fn nucleo(pos: Vec<motor.V3>, v: Vecindad, i: u64, s: f64, viscoso: f64) -> Nucleo {
+    let p = pos[i]
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    let (x, y, z, media) = (cero, cero, cero, cero)
+    let suma: f64 = 0.0
+    for c in v.cerca(p) {
+        let j = v.primero[c].to_u64()
+        while j > 0 {
+            let d = pos[j - 1].sub(p).mul(1.0 / s)
+            j = v.otro[j - 1].to_u64()
+            let a = 1.0 - d.dot(d) / 6.25
+            if a <= 0.0 { continue }
+            let w = a * a
+            suma += w
+            let b = d.mul(w)
+            media = media.add(b)
+            x = x.add(b.mul(d.x)); y = y.add(b.mul(d.y)); z = z.add(b.mul(d.z))
+        }
+    }
+    media = media.mul(1.0 / suma)
+    x = x.mul(1.0 / suma).sub(media.mul(media.x))
+    y = y.mul(1.0 / suma).sub(media.mul(media.y))
+    z = z.mul(1.0 / suma).sub(media.mul(media.z))
+    // En una lámina hay dos direcciones pobladas y una casi vacía.
+    // Los invariantes de la covarianza no dependen de la orientación.
+    let traza = x.x + y.y + z.z
+    let pares = x.x*y.y + x.x*z.z + y.y*z.z - x.y*x.y - x.z*x.z - y.z*y.z
+    let plana = std.f64.clamp((pares - 0.12 * traza * traza) / (0.13 * traza * traza + 0.01), 0.0, 1.0)
+        * std.f64.clamp(1.0 - 27.0 * x.dot(y.cross(z)) / (traza * traza * traza + 1.0e-6), 0.0, 1.0)
+        * std.f64.clamp((suma - 1.2) / 0.6, 0.0, 1.0) * (1.0 - viscoso)
+    let regular = 0.22 - 0.10 * plana
+    x.x += regular; y.y += regular; z.z += regular
+    let det = x.dot(y.cross(z))
+    let lleno = std.f64.clamp((suma - 1.0) / 7.0, 0.0, 1.0)
+    let r = 1.22 + (1.38 + 0.85 * viscoso) * lleno
+    let soporte = motor.most(r, 2.18 * plana)
+    let escala = std.f64.pow(det, 1.0 / 3.0) / (soporte * soporte)
+    let a = escala / det
+    let radio = std.f64.sqrt(motor.most(x.x, motor.most(y.y, z.z)) / escala)
+    Nucleo { p: p.add(media.mul(0.32 * s)), x: y.cross(z).mul(a), y: z.cross(x).mul(a), z: x.cross(y).mul(a), radio, peso: std.f64.pow((1.22 + 0.88 * lleno) / r, 3.0) * (1.0 + 3.2 * (1.0 - lleno)) }
+}
+
+@inline
+priv fn inicio_piel(a: f64) -> u64 { motor.most(0.0, std.f64.ceil(a)).to_u64() }
+
+priv fn sembrar(g: Cuadros, mut f: Vec<f64>, b: Nucleo, s: f64) {
+    let p = b.p.sub(g.o).mul(1.0 / g.h)
+    let r = b.radio * s / g.h
+    let h = g.h / s
+    for k in inicio_piel(p.z - r)..inicio_piel(p.z + r) {
+        let z = (k.to_f64() - p.z) * h
+        for j in inicio_piel(p.y - r)..inicio_piel(p.y + r) {
+            let y = (j.to_f64() - p.y) * h
+            let a = 1.0 - y * y * b.y.y - z * z * b.z.z - 2.0 * y * z * b.y.z
+            let t = 2.0 * (y * b.x.y + z * b.x.z)
+            for i in inicio_piel(p.x - r)..inicio_piel(p.x + r) {
+                let x = (i.to_f64() - p.x) * h
+                let w = a - x * (t + x * b.x.x)
+                if w > 0.0 {
+                    let c = g.id(i, j, k)
+                    if c < g.len() { f[c] += b.peso * w * w * w }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct VerticeCampo { p: motor.V3, d: f64, id: u64 }
+struct CortesPiel {
+    m: Superficie = Superficie {}
+    cabeza: Vec<u32>, claves: Vec<(u64, u64, u32)> = []
+}
+
+// De escultura/partes, con claves de arista de la rejilla dispersa.
+priv fn corte_piel(mut g: CortesPiel, a: VerticeCampo, b: VerticeCampo) -> u32 {
+    let k = (a.id * 31 + b.id) % g.cabeza.len()
+    let j = g.cabeza[k].to_u64()
+    while j > 0 {
+        let (x, y, otro) = g.claves[j - 1]
+        if x == a.id && y == b.id { return (j - 1).to_u32() }
+        j = otro.to_u64()
+    }
+    let t = std.f64.clamp(a.d / (a.d - b.d), 0.001, 0.999)
+    g.m.puntos.push(a.p.add(b.p.sub(a.p).mul(t)))
+    g.claves.push((a.id, b.id, g.cabeza[k]))
+    g.cabeza[k] = g.claves.len().to_u32()
+    (g.claves.len() - 1).to_u32()
+}
+
+priv fn cara_piel(mut g: CortesPiel, a: u32, b: u32, c: u32, fuera: motor.V3) {
+    let p = g.m.puntos[a.to_u64()]
+    let n = g.m.puntos[b.to_u64()].sub(p).cross(g.m.puntos[c.to_u64()].sub(p))
+    g.m.caras.push(a)
+    if n.dot(fuera) > 0.0 { g.m.caras.push(b); g.m.caras.push(c) }
+    else { g.m.caras.push(c); g.m.caras.push(b) }
+}
+
+priv fn tetra_piel(mut g: CortesPiel, nodos: [VerticeCampo; 4]) {
+    let dentro = nodos
+    let fuera = nodos
+    let n: u64 = 0
+    let m: u64 = 0
+    for p in nodos {
+        if p.d < 0.0 { dentro[n] = p; n += 1 } else { fuera[m] = p; m += 1 }
+    }
+    if n == 0 || m == 0 { return }
+    let dir = fuera[0].p.sub(dentro[0].p)
+    let a = corte_piel(mut g, dentro[0], fuera[0])
+    if n == 1 {
+        let b = corte_piel(mut g, dentro[0], fuera[1])
+        let c = corte_piel(mut g, dentro[0], fuera[2])
+        cara_piel(mut g, a, b, c, dir)
+    } else if m == 1 {
+        let b = corte_piel(mut g, dentro[1], fuera[0])
+        let c = corte_piel(mut g, dentro[2], fuera[0])
+        cara_piel(mut g, a, b, c, dir)
+    } else {
+        let b = corte_piel(mut g, dentro[0], fuera[1])
+        let c = corte_piel(mut g, dentro[1], fuera[1])
+        let d = corte_piel(mut g, dentro[1], fuera[0])
+        cara_piel(mut g, a, b, c, dir)
+        cara_piel(mut g, a, c, d, dir)
+    }
+}
+
+priv fn extraer_piel(g: Cuadros, f: Vec<f64>, origen: motor.V3) -> Superficie {
+    let out = CortesPiel { cabeza: std.Vec.filled<u32>(g.len(), 0u32) }
+    for c in 0..g.len() {
+        let x = g.sigue(c, 0)
+        let y = g.sigue(c, 1)
+        let xy = g.sigue(x, 1)
+        let ids = [c, x, y, xy, g.sigue(c, 2), g.sigue(x, 2), g.sigue(y, 2), g.sigue(xy, 2)]
+        let n: u64 = 0
+        for j in ids {
+            if j >= g.len() { n = 0; break }
+            if f[j] > 1.9 { n += 1 }
+        }
+        if n == 0 || n == 8 { continue }
+        let a = VerticeCampo { p: origen, id: c, d: 0.0 }
+        let v = [a, a, a, a, a, a, a, a]
+        for j in 0..8u64 {
+            let id = ids[j]
+            v[j] = VerticeCampo { p: g.esquina(id).add(origen), id, d: 1.9 - f[id] }
+        }
+        for i in [1u64, 2, 4] { for j in [1u64, 2, 4] {
+            if i != j { tetra_piel(mut out, [v[0], v[i], v[i + j], v[7]]) }
+        } }
+    }
+    out.m
+}
+
+// Una gota aislada lleva su propio volumen. No debe pagar la corrección
+// de una lámina lejana. Se integra el poliedro después de redondearlo.
+priv fn Superficie.gotas(mut m: Superficie, l: Liquido, v: Vecindad) -> Vec<u32> {
+    let s = l.separa()
+    let radio = 0.6203504908994 * s
+    let indice = std.Vec.filled<u32>(m.puntos.len(), 0u32)
+    let hay = false
+    let aislada = std.Vec.filled<bool>(l.pos.len(), true)
+    for i in 0..l.pos.len() {
+        for c in v.cerca(l.pos[i]) {
+            let k = v.primero[c].to_u64()
+            while k > 0 {
+                if k - 1 != i && l.pos[k - 1].sub(l.pos[i]).len() < v.g.h { aislada[i] = false; break }
+                k = v.otro[k - 1].to_u64()
+            }
+            if !aislada[i] { break }
+        }
+        if aislada[i] { hay = true }
+    }
+    if !hay { return indice }
+    for i in 0..m.puntos.len() {
+        let p = m.puntos[i]
+        for c in v.cerca(p) {
+            let k = v.primero[c].to_u64()
+            while k > 0 {
+                let o = l.pos[k - 1]
+                if aislada[k - 1] && p.sub(o).len() < s {
+                    indice[i] = k.to_u32()
+                    m.puntos[i] = o.add(p.sub(o).unit().mul(radio))
+                }
+                k = v.otro[k - 1].to_u64()
+            }
+        }
+    }
+    let vol = std.Vec.filled<f64>(l.pos.len(), 0.0)
+    for i in 0..m.caras.len() / 3 {
+        let a = m.caras[i * 3].to_u64()
+        let b = m.caras[i * 3 + 1].to_u64()
+        let c = m.caras[i * 3 + 2].to_u64()
+        let k = indice[a].to_u64()
+        if k == 0 || indice[b] != indice[a] || indice[c] != indice[a] { continue }
+        let o = l.pos[k - 1]
+        vol[k - 1] += m.puntos[a].sub(o).dot(m.puntos[b].sub(o).cross(m.puntos[c].sub(o))) / 6.0
+    }
+    for i in 0..m.puntos.len() {
+        let k = indice[i].to_u64()
+        if k == 0 { continue }
+        let o = l.pos[k - 1]
+        if vol[k - 1] > 0.25 * s * s * s {
+            let escala = s / std.f64.pow(vol[k - 1], 1.0 / 3.0)
+            m.puntos[i] = o.add(m.puntos[i].sub(o).mul(escala))
+        } else { indice[i] = 0u32 }
+    }
+    indice
+}
+
+pub fn Superficie.volumen(m: Superficie) -> f64 {
+    if m.puntos.len() == 0 { return 0.0 }
+    let o = m.puntos[0]
+    let total: f64 = 0.0
+    for i in 0..m.caras.len() / 3 {
+        let a = m.puntos[m.caras[i * 3].to_u64()].sub(o)
+        let b = m.puntos[m.caras[i * 3 + 1].to_u64()].sub(o)
+        let c = m.puntos[m.caras[i * 3 + 2].to_u64()].sub(o)
+        total += a.dot(b.cross(c))
+    }
+    total / 6.0
+}
+
+priv fn Superficie.orientar(mut m: Superficie, gotas: Vec<u32>) -> f64 {
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    m.normales = std.Vec.filled<motor.V3>(m.puntos.len(), cero)
+    for i in 0..m.caras.len() / 3 {
+        let a = m.caras[i * 3].to_u64()
+        let b = m.caras[i * 3 + 1].to_u64()
+        let c = m.caras[i * 3 + 2].to_u64()
+        let n = m.puntos[b].sub(m.puntos[a]).cross(m.puntos[c].sub(m.puntos[a]))
+        for j in [a, b, c] { m.normales[j] = m.normales[j].add(n) }
+    }
+    let area: f64 = 0.0
+    for i in 0..m.puntos.len() {
+        if gotas[i] == 0u32 && m.contacto[i] == 0u32 { area += m.normales[i].len() / 6.0 }
+        m.normales[i] = m.normales[i].unit()
+    }
+    area
+}
+
+fn Superficie.filtrar_piel(mut m: Superficie, viscoso: f64) {
+    // Taubin (1995): la segunda pasada recupera relieve de baja frecuencia.
+    // Para líquidos muy viscosos se conserva la difusión original.
+    for _ in 0..PARES_ALISAR {
+        m.alisar(0.63 - 0.18 * viscoso)
+        m.alisar(-0.50 + 0.95 * viscoso)
+    }
+    for _ in 0..(viscoso * 18.0).to_u64() { m.alisar(0.45) }
+}
+
+priv fn Superficie.alisar(mut m: Superficie, paso: f64) {
+    let suma = std.Vec.filled<motor.V3>(m.puntos.len(), motor.v3(0.0, 0.0, 0.0))
+    let n = std.Vec.filled<f64>(m.puntos.len(), 0.0)
+    for i in 0..m.caras.len() {
+        let a = m.caras[i].to_u64()
+        let b = m.caras[3 * (i / 3) + (i + 1) % 3].to_u64()
+        suma[a] = suma[a].add(m.puntos[b]); n[a] += 1.0
+    }
+    for i in 0..m.puntos.len() { m.puntos[i] = m.puntos[i].mul(1.0 - paso).add(suma[i].mul(paso / n[i])) }
+}
+
+// Desde el lado mojado, para no saltar a la otra cara de un vidrio fino.
+priv fn Superficie.pegar(mut m: Superficie, piezas: Vec<Pieza>, s: f64, v: Vecindad, pos: Vec<motor.V3>) {
+    for j in 0..piezas.len() {
+        let p = piezas[j]
+        if p.nx == 0 { continue }
+        for i in 0..m.puntos.len() {
+            let x = m.puntos[i]
+            let n = m.normales[i]
+            let q = p.ahora.vuelve(x)
+            if p.fuera(q) { continue }
+            let cerca = x.sub(n.mul(s))
+            let mejor = 4.0 * s * s
+            for c in v.cerca(x) {
+                let k = v.primero[c].to_u64()
+                while k > 0 {
+                    let d = pos[k - 1].sub(x)
+                    if d.dot(d) < mejor { mejor = d.dot(d); cerca = pos[k - 1] }
+                    k = v.otro[k - 1].to_u64()
+                }
+            }
+            let a = p.ahora.vuelve(cerca)
+            let b = p.ahora.vuelve(x.add(n.mul(ALCANCE_PEGAR * s)))
+            if p.cruza(a, q.sub(a)) is .Some((t, normal)) {
+                let plano = a.add(q.sub(a).mul(t))
+                m.puntos[i] = p.ahora.va(q.add(normal.mul(plano.sub(q).dot(normal))))
+                m.contacto[i] = (j + 1).to_u32()
+            } else if p.cruza(q, b.sub(q)) is .Some((t, normal)) {
+                if p.ahora.gira(normal).dot(n) < -0.25 {
+                    m.puntos[i] = p.ahora.va(q.add(normal.mul(b.sub(q).dot(normal) * t)))
+                    m.contacto[i] = (j + 1).to_u32()
+                }
+            }
+        }
+    }
+}
+
+priv fn velocidad_piel(l: Liquido, v: Vecindad, p: motor.V3) -> motor.V3 {
+    let u = motor.v3(0.0, 0.0, 0.0)
+    let suma: f64 = 0.0
+    for c in v.cerca(p) {
+        let j = v.primero[c].to_u64()
+        while j > 0 {
+            let i = j - 1
+            let d = p.sub(l.pos[i])
+            let a = 1.0 - d.dot(d) / (v.g.h * v.g.h)
+            if a > 0.0 {
+                let vel = l.vel[i]
+                if i < l.cx.len() { vel = vel.add(motor.v3(l.cx[i].vector().dot(d), l.cy[i].vector().dot(d), l.cz[i].vector().dot(d))) }
+                u = u.add(vel.mul(a * a)); suma += a * a
+            }
+            j = v.otro[i].to_u64()
+        }
+    }
+    u.mul(1.0 / motor.most(suma, 1.0e-20))
+}
+
+/// Divisiones por lado de física. Se usan al menos cuatro para resolver gotas.
+pub fn Liquido.piel(l: Liquido, piezas: Vec<Pieza>, divisiones: u64, paralelo: bool = true) -> Superficie needs { std.tasks.Tasks } fails { FallaLiquido } {
+    if l.pos.len() == 0 { return Superficie {} }
+    let s = l.separa()
+    if divisiones < 2 || !(s > 0.0) || l.vel.len() != l.pos.len() { fail FallaLiquido { por: "la piel necesita velocidades y al menos dos divisiones por lado" } }
+    let h = l.a.lado / std.num.max(4u64, divisiones).to_f64()
+    let lo = l.pos[0]
+    for p in l.pos { lo = lo.low(p) }
+    // La rejilla viaja con el líquido. No cambia de fase al trasladar todo.
+    let origen = lo.sub(motor.v3(0.25, 0.25, 0.25).mul(s))
+    let pos: Vec<motor.V3> = []
+    for p in l.pos { pos.push(p.sub(origen)) }
+    let v = Vecindad.de(pos, s)?
+    let banda: Vec<motor.V3> = []
+    let indices: Vec<u64> = []
+    for i in 0..pos.len() {
+        indices.push(i)
+        for c in v.cerca(pos[i]) {
+            if v.primero[c] == 0u32 { banda.push(pos[i]); break }
+        }
+    }
+    // Difusión del impulso en el tiempo de caída de una celda.
+    let viscoso = std.f64.clamp(l.a.viscosidad / (l.a.densidad * l.a.lado * std.f64.sqrt(9.81 * l.a.lado)), 0.0, 1.0)
+    let g = Cuadros.con(banda, h, (3.5 + viscoso) * s / h + 1.0)?
+    if g.todos().to_f64() * 12.0 + pos.len().to_f64() * 160.0 > l.a.memoria { fail FallaLiquido { por: "la piel no cabe, baja las divisiones" } }
+    let f = std.Vec.filled<f64>(g.todos(), 0.0)
+    if paralelo {
+        let lista = std.tasks.par_map_dynamic<u64, Nucleo>(indices.view_of(), 512, |i: u64| -> Nucleo { nucleo(pos, v, i, s, viscoso) })
+        for b in lista { sembrar(g, mut f, b, s) }
+    } else {
+        for i in indices { sembrar(g, mut f, nucleo(pos, v, i, s, viscoso), s) }
+    }
+    let m = extraer_piel(g, f, origen)
+    m.contacto = std.Vec.filled<u32>(m.puntos.len(), 0u32)
+    m.filtrar_piel(viscoso)
+    let meta = l.volumen()
+    let mundo = Vecindad.de(l.pos, s)?
+    let gotas = m.gotas(l, mundo)
+    m.orientar(gotas)
+    m.pegar(piezas, s, mundo, l.pos)
+    // Una gota apoyada pierde la forma esférica. Dejar libre la cara
+    // que mira al aire para recuperar lo recortado por el vidrio.
+    if piezas.len() > 0 {
+        let apoyada = std.Vec.filled<bool>(l.pos.len() + 1, false)
+        for i in 0..gotas.len() {
+            if m.contacto[i] != 0u32 { apoyada[gotas[i].to_u64()] = true }
+        }
+        for i in 0..gotas.len() {
+            if apoyada[gotas[i].to_u64()] { gotas[i] = 0u32 }
+        }
+    }
+    for _ in 0..8u64 {
+        let area = m.orientar(gotas)
+        let falta = meta - m.volumen()
+        if std.f64.abs(falta) < meta * 0.001 || area <= 0.0 { break }
+        let d = std.f64.clamp(falta / area, -0.15 * s, 0.15 * s)
+        for i in 0..m.puntos.len() {
+            if gotas[i] == 0u32 && m.contacto[i] == 0u32 { m.puntos[i] = m.puntos[i].add(m.normales[i].mul(d)) }
+        }
+        m.pegar(piezas, s, mundo, l.pos)
+    }
+    m.orientar(gotas)
+    // Filtrar normales en la propia malla, sin mover el contorno ni
+    // mezclar las normales del menisco con las que miran a la pared.
+    for _ in 0..(3u64 + (viscoso * 16.0).to_u64()) {
+        let suma = m.normales.clone()
+        for i in 0..m.caras.len() {
+            let a = m.caras[i].to_u64()
+            let b = m.caras[3 * (i / 3) + (i + 1) % 3].to_u64()
+            if m.contacto[a] != m.contacto[b] || gotas[a] != 0u32 { continue }
+            let w = std.f64.max(0.0, m.normales[a].dot(m.normales[b]))
+            suma[a] = suma[a].add(m.normales[b].mul(w * w * w * w))
+        }
+        for i in 0..suma.len() { m.normales[i] = suma[i].unit() }
+    }
+    for p in m.puntos { m.velocidades.push(velocidad_piel(l, mundo, p)) }
+    m
+}

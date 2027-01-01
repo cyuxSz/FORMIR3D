@@ -11,8 +11,7 @@ No es un programa: `formir-pantalla` lo abre si está instalado y encendido, y s
 
 | `FORMIR_LIMPIADOR` | Qué hace |
 |---|---|
-| vacío | lo usa donde gana: hasta 128 muestras por punto |
-| `oidn` | lo usa siempre |
+| vacío | lo usa siempre, también en el modo Final |
 | `propio` | no lo usa |
 
 - **Dónde corre.** Elige solo: en una NVIDIA con CUDA o en el procesador. Las notas de la toma dicen cuál tocó y cuánto tardó.

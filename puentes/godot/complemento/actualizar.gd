@@ -167,9 +167,61 @@ func terminar() -> String:
 	return ""
 
 
+func lista_huesos(n: Skeleton3D) -> Array:
+	var out := []
+	for i in n.get_bone_count():
+		out.append([n.get_bone_name(i), n.get_bone_parent(i), n.get_bone_rest(i)])
+	return out
+
+
+func huesos(n: Skeleton3D, lista: Array) -> void:
+	n.clear_bones()
+	for h in lista:
+		n.add_bone(h[0])
+	for i in lista.size():
+		n.set_bone_parent(i, lista[i][1])
+		n.set_bone_rest(i, lista[i][2])
+	n.reset_bone_poses()
+
+
+## El esqueleto que dobla a esa malla, copiado a la escena una sola vez.
+func esqueleto(m: MeshInstance3D, destinos: Dictionary) -> Skeleton3D:
+	var s := m.get_node_or_null(m.skeleton) as Skeleton3D
+	if not s:
+		return null
+	if not destinos.has(s):
+		var nombre := "Esqueleto%d" % destinos.size()
+		var n := poner("esqueleto/" + nombre, nombre, "Skeleton3D", {}) as Skeleton3D
+		if not n:
+			return null
+		var lista := lista_huesos(s)
+		if lista_huesos(n) != lista:
+			obra.paso([self, "huesos", [n, lista]], [self, "huesos", [n, lista_huesos(n)]])
+		destinos[s] = n
+	return destinos[s]
+
+
+## Pasa a la toma lo que mueve juntas y formas grabadas, con la ruta de sus nodos nuevos.
+func doblar(modelo: Node, a, destinos: Dictionary) -> void:
+	for r in modelo.find_children("*", "AnimationPlayer", true, false):
+		for nombre in r.get_animation_list():
+			var de: Animation = r.get_animation(nombre)
+			for i in de.get_track_count():
+				var ruta := de.track_get_path(i)
+				var n: Node = r.get_node(r.root_node).get_node_or_null(NodePath(ruta.get_concatenated_names()))
+				if not destinos.has(n):
+					continue
+				de.copy_track(i, a.nueva)
+				var k: int = a.nueva.get_track_count() - 1
+				a.nueva.track_set_path(k, NodePath("%s:%s" % [a.raiz.get_path_to(destinos[n]), ruta.get_concatenated_subnames()]))
+				a.nueva.track_set_interpolation_loop_wrap(k, false)
+
+
 func recibir(modelo: Node, datos: Dictionary) -> String:
 	var piezas := {}
 	var pistas := {}
+	var destinos := {}
+	var mallas := {}
 	var toma: Variant = datos.get("toma")
 	if toma is Dictionary:
 		for p in toma.piezas:
@@ -185,14 +237,28 @@ func recibir(modelo: Node, datos: Dictionary) -> String:
 			var k: Dictionary = pistas[nombre][0]
 			posicion = Vector3(k.p[0], k.p[1], k.p[2])
 			q = Quaternion(k.q[0], k.q[1], k.q[2], k.q[3]).normalized()
-		var nodo := poner(datos.ids[i], nombre, "MeshInstance3D", {"mesh": m.mesh, "position": posicion, "quaternion": q})
+		var puesto := {"mesh": m.mesh, "position": posicion, "quaternion": q}
+		var hueso: Skeleton3D = esqueleto(m, destinos) if m.skin else null
+		if falla != "":
+			return falla
+		var previo := anteriores.get(datos.ids[i]) as MeshInstance3D
+		if hueso:
+			puesto.skin = m.skin
+			puesto.skeleton = NodePath("../" + str(hueso.name))
+		elif previo and previo.skin:
+			puesto.skin = null
+			puesto.skeleton = NodePath("..")
+		var nodo := poner(datos.ids[i], nombre, "MeshInstance3D", puesto)
 		if not nodo:
 			return falla
+		mallas[m] = nodo
 		piezas[nombre] = nodo
 	if toma is Dictionary:
 		var a := preload("animar.gd").new(obra.raiz(), toma.segundos)
 		for nombre in pistas:
 			a.pieza(piezas[nombre], pistas[nombre])
+		destinos.merge(mallas)
+		doblar(modelo, a, destinos)
 		a.camara(self, toma.camara)
 		a.luces(self, toma.luces)
 		var reproductor := poner("animacion", "AnimacionFormir", "AnimationPlayer", {}) as AnimationPlayer

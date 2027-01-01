@@ -1,0 +1,462 @@
+/// Fibras sobre una pieza: pelo, melena, pasto o felpa. El proyecto guarda sus medidas y nunca las fibras: salen iguales cada vez.
+/// El cruce con los rayos vive en `trazo` y el reflejo en `brillos`; aquí se siembran, se peinan y se alumbran.
+namespace pantalla
+
+const FIBRAS_MAX: u64 = 2000000
+const GRUPOS_MAX: u64 = 16
+const GUIAS_MAX: u64 = 1024
+const MECHONES_MAX: u64 = 2048
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fibras {
+    pub nombre: str = "fibras"
+    /// Dónde nacen: un paso, una parte o una zona con nombre; con `.arriba` y los demás lados, solo lo que mira hacia allá. Vacío es toda la pieza.
+    @std.Json(omit_empty: true) pub en: str = ""
+    pub activa: bool = true
+    pub cantidad: u64 = 5000
+    /// Milímetros. `raiz` y `punta` son el grueso, de lado a lado.
+    pub largo: f64 = 10.0
+    pub raiz: f64 = 0.08
+    pub punta: f64 = 0.02
+    /// Hacia dónde se acuestan, en los ejes de la pieza, o las líneas con nombre que siguen. Sin nada, salen derechas de la superficie.
+    @std.Json(omit_empty: true) pub direccion: Vec<f64> = []
+    @std.Json(omit_empty: true) pub peina: Vec<str> = []
+    /// Cuánto se acuestan: 0 es derechas y 1 pegadas a la superficie.
+    pub acostado: f64 = 0.6
+    /// Cuánto las dobla su peso.
+    pub caida: f64 = 0.0
+    /// Radio del rizo en milímetros y cuántas vueltas da.
+    pub rizo: f64 = 0.0
+    pub vueltas: f64 = 3.0
+    /// Cuántos mechones hay y cuánto se juntan sus puntas.
+    pub mechones: u64 = 0
+    pub junta: f64 = 0.7
+    /// Cuánto cambia el largo y el rumbo de una a otra.
+    pub variacion: f64 = 0.2
+    /// Vacío es el color de la pieza; la punta sin color sigue el de la raíz.
+    @std.Json(omit_empty: true) pub color: str = ""
+    @std.Json(omit_empty: true) pub color_punta: str = ""
+    pub aspereza: f64 = 0.3
+    pub semilla: u64 = 0
+}
+
+pub fn Fibras.revisar(f: Fibras, donde: str) fails { Falla } {
+    if f.nombre.len() == 0 || f.nombre.len() > 60 || f.nombre.contains("/") { fail Falla { por: "$donde: el nombre lleva de 1 a 60 letras, sin «/»" } }
+    let q = "$donde «${f.nombre}»"
+    if f.cantidad == 0 || f.cantidad > FIBRAS_MAX { fail Falla { por: "$q: cantidad va de 1 a $FIBRAS_MAX" } }
+    dentro_de(f.largo, 0.001, 100000.0, "$q: largo")?
+    dentro_de(f.raiz, 0.0001, 1000.0, "$q: raiz")?
+    dentro_de(f.punta, 0.0, 1000.0, "$q: punta")?
+    dentro_de(f.acostado, 0.0, 1.0, "$q: acostado")?
+    dentro_de(f.caida, 0.0, 2.0, "$q: caida")?
+    dentro_de(f.rizo, 0.0, 1000.0, "$q: rizo")?
+    dentro_de(f.vueltas, 0.0, 8.0, "$q: vueltas")?
+    dentro_de(f.junta, 0.0, 1.0, "$q: junta")?
+    dentro_de(f.variacion, 0.0, 1.0, "$q: variacion")?
+    dentro_de(f.aspereza, 0.08, 1.0, "$q: aspereza")?
+    if f.mechones > MECHONES_MAX { fail Falla { por: "$q: mechones va de 0 a $MECHONES_MAX" } }
+    if f.direccion.len() > 0 {
+        if f.direccion.len() != 3 { fail Falla { por: "$q: direccion lleva tres números" } }
+        let l = motor.v3(f.direccion[0], f.direccion[1], f.direccion[2]).len()
+        if !(l > 0.000001 && l < 1000000.0) { fail Falla { por: "$q: direccion no puede ser cero" } }
+    }
+    if f.peina.len() > 16 { fail Falla { por: "$q: peina lleva hasta 16 líneas" } }
+    if f.color.len() > 0 { let _ = color(f.color)? }
+    if f.color_punta.len() > 0 { let _ = color(f.color_punta)? }
+    if f.cantidad * (f.tramos() / trazo.arbol.TRAMOS_JUNTOS) > trazo.arbol.HOJAS_MAX { fail Falla { por: "$q: son demasiadas para tantas vueltas; baja cantidad o vueltas" } }
+}
+
+/// En cuántos tramos va cada una: las derechas necesitan pocos.
+fn Fibras.tramos(f: Fibras) -> u64 {
+    let n: u64 = if f.caida == 0.0 && f.peina.len() == 0 { 4 } else { 12 }
+    if f.rizo > 0.0 && f.vueltas > 0.0 { n = std.num.max(n, (std.f64.ceil(f.vueltas * 2.0)).to_u64() * 4) }
+    n
+}
+
+/// Un grupo listo para nacer: los triángulos de su zona y las líneas que lo peinan, todo desde el origen de la pieza.
+struct Siembra { cosa: u64, f: Fibras, tris: Vec<[motor.V3; 3]> = [], lineas: Vec<Vec<motor.V3>> = [], hacia: motor.V3, escala: f64 = 1.0, tono: motor.V3, fin: motor.V3 }
+
+/// Separa `Cuerpo.arriba` en la zona y hacia dónde mira.
+priv fn con_lado(en: str) -> (str, Option<motor.V3>) {
+    if en.len() == 0 { return ("", .None) }
+    let solo = try { escultura.senalar.lado(en)? } catch { _ => motor.v3(0.0, 0.0, 0.0) }
+    if solo.len() > 0.0 { return ("", .Some(solo.unit())) }
+    let k = try { std.text.rfind(en, ".")? } catch { _ => return (en.clone(), .None) }
+    let d = try { escultura.senalar.lado(en[k + 1..en.len].clone())? } catch { _ => return (en.clone(), .None) }
+    (en[0..k].clone(), .Some(d.unit()))
+}
+
+/// Si esa pieza tiene de dónde sembrar y peinar. Vacío si está bien; se mira sin construirla.
+pub fn Fibras.pega(f: Fibras, a: proyecto.Pieza) -> str {
+    let (zona, _) = con_lado(f.en)
+    let hay = zona.len() == 0
+    let nombres: Vec<str> = []
+    let lineas: Vec<str> = []
+    for s in a.pasos {
+        nombres.push(if s.nombre.len() > 0 { s.nombre.clone() } else { "#${s.id}" })
+        if s.nombre == zona || "#${s.id}" == zona { hay = true }
+        if s.escultura is .Some(e) {
+            for q in e.partes { nombres.push(q.nombre.clone()); if q.nombre == zona { hay = true } }
+            for r in e.reglas { if r.clase == "zona" { nombres.push(r.nombre.clone()); if r.nombre == zona { hay = true } } else { lineas.push(r.nombre.clone()) } }
+        }
+    }
+    if !hay { return "no hay un paso ni una zona «$zona» en ${a.nombre}; hay ${std.text.join(nombres, ", ")}" }
+    for l in f.peina { if !lineas.contains(l) { return "no hay una línea «$l» en ${a.nombre}${if lineas.len() > 0 { "; hay ${std.text.join(lineas, ", ")}" } else { "; créala con linea" }}" } }
+    ""
+}
+
+priv fn sumar_cara(m: motor.Mesh, f: u64, mira: Option<motor.V3>, mut out: Vec<[motor.V3; 3]>) {
+    let desde = m.from(f)
+    let a = m.at(desde)
+    for j in desde + 1..m.to(f) - 1 {
+        let b = m.at(j)
+        let c = m.at(j + 1)
+        let g = b.sub(a).cross(c.sub(a))
+        if !(g.len() > 1.0e-12) { continue }
+        if mira is .Some(d) { if g.unit().dot(d) < 0.6 { continue } }
+        out.push([a, b, c])
+    }
+}
+
+/// Busca la zona de cada grupo. La escultura solo se vuelve a abrir si se pide una zona o una línea con nombre.
+fn Escena.plantar(mut e: Escena, p: proyecto.Proyecto, letra: motor.Letter, todas: std.Map<str, Vec<Fibras>>) fails { Falla } {
+    for (quien, grupos) in todas.entries() {
+        let cosa = e.cosas.len()
+        for i in 0..e.cosas.len() { if e.cosas[i].nombre == quien { cosa = i } }
+        if cosa == e.cosas.len() { fail Falla { por: "«$MODULO» da fibras a «$quien», y no hay una pieza que se llame así" } }
+        if grupos.len() > GRUPOS_MAX { fail Falla { por: "fibras de «$quien»: caben $GRUPOS_MAX grupos" } }
+        let pieza: Option<u64> = .None
+        for i in 0..p.piezas.len() { if p.piezas[i].nombre == quien { pieza = .Some(i) } }
+        let obra: Vec<escultura.Obra> = []
+        for g in 0..grupos.len() {
+            let f = grupos[g].clone()
+            f.revisar("fibras de $quien")?
+            for k in 0..g { if grupos[k].nombre == f.nombre { fail Falla { por: "fibras de «$quien»: se repite «${f.nombre}»" } } }
+            let base = rgb(e.tintas[e.cosas[cosa].tintas[0].to_u64()].color)
+            let tono = if f.color.len() > 0 { rgb(color(f.color)?) } else { base }
+            let x = Siembra { cosa, f: f.clone(), hacia: motor.v3(0.0, 0.0, 0.0), tono, fin: if f.color_punta.len() > 0 { rgb(color(f.color_punta)?) } else { tono } }
+            if f.direccion.len() == 3 { x.hacia = motor.v3(f.direccion[0], f.direccion[1], f.direccion[2]).unit() }
+            let (zona, mira) = con_lado(f.en)
+            if pieza is .Some(i) {
+                let a = p.piezas[i]
+                let mal = f.pega(a)
+                if mal.len() > 0 { fail Falla { por: "fibras «${f.nombre}»: $mal" } }
+                x.escala = a.escala
+                x.hacia = a.dirigir(x.hacia)
+                if mira is .Some(d) { mira = .Some(a.dirigir(d)) }
+                let op = 0u32
+                let parte = 0u32
+                for s in a.pasos {
+                    if zona.len() > 0 && (s.nombre == zona || "#${s.id}" == zona) { op = s.id.to_u32(); parte = 0u32; break }
+                    if s.escultura is .Some(t) { if t.zona(zona) is .Some(k) { op = s.id.to_u32(); parte = k.to_u32() + 1u32 } }
+                }
+                let marcada = zona.len() > 0 && op == 0u32
+                if (marcada || f.peina.len() > 0) && obra.len() == 0 {
+                    let (_, o) = try { a.obra(letra)? } catch { q => fail Falla { por: q.texto() } }
+                    obra.push(move o)
+                }
+                for l in f.peina {
+                    let puntos = try { obra[0].linea_pts(l)? } catch { q => fail Falla { por: q.por.clone() } }
+                    if obra[0].linea_cerrada(l) catch { _ => false } { if puntos.len() > 0 { puntos.push(puntos[0]) } }
+                    for k in 0..puntos.len() { puntos[k] = a.dirigir(puntos[k]).mul(a.escala) }
+                    if puntos.len() > 1 { x.lineas.push(puntos) }
+                }
+                if marcada {
+                    let m = obra[0].malla()
+                    a.orientar(mut m)
+                    for c in 0..m.faces() { if obra[0].cara_en(c, zona) { sumar_cara(m, c, mira, mut x.tris) } }
+                } else {
+                    let m = e.cosas[cosa].malla
+                    for c in 0..m.faces() { if op == 0u32 || (m.tags[c].op == op && (parte == 0u32 || m.tags[c].part == parte)) { sumar_cara(m, c, mira, mut x.tris) } }
+                }
+            } else {
+                if zona.len() > 0 || f.peina.len() > 0 { fail Falla { por: "fibras «${f.nombre}»: «$quien» no tiene zonas ni líneas con nombre" } }
+                let m = e.cosas[cosa].malla
+                for c in 0..m.faces() { sumar_cara(m, c, mira, mut x.tris) }
+            }
+            if x.tris.len() == 0 { fail Falla { por: "fibras «${f.nombre}»: no hay superficie en «${if f.en.len() > 0 { f.en.clone() } else { quien.clone() }}»" } }
+            if f.activa { e.siembras.push(move x) }
+        }
+    }
+}
+
+/// De dónde sacar raíces parejas: la suma de áreas hasta cada triángulo.
+struct Suelo { tris: Vec<[motor.V3; 3]>, hasta: Vec<f64>, semilla: u64 }
+
+fn Suelo.de(tris: Vec<[motor.V3; 3]>, semilla: u64) -> Suelo {
+    let hasta: Vec<f64> = []
+    let va: f64 = 0.0
+    for t in tris { va += t[1].sub(t[0]).cross(t[2].sub(t[0])).len(); hasta.push(va) }
+    Suelo { tris: tris.clone(), hasta, semilla }
+}
+
+/// La raíz `i` de `n` y hacia dónde mira su cara. Cada una ocupa su parte del área; dentro de un triángulo se reparten sin encimarse.
+fn Suelo.raiz(s: Suelo, i: u64, n: u64, sal: u64) -> (motor.V3, motor.V3) {
+    let u = (i.to_f64() + trazo.arbol.azar_de(s.semilla, i, sal)) / n.to_f64() * s.hasta[s.hasta.len() - 1]
+    let a: u64 = 0
+    let b = s.hasta.len() - 1
+    while a < b { let m = (a + b) / 2; if s.hasta[m] <= u { a = m + 1 } else { b = m } }
+    let t = s.tris[a]
+    let x = trazo.arbol.azar_de(s.semilla, 0, sal + 1) + i.to_f64() * 0.7548776662466927
+    let y = trazo.arbol.azar_de(s.semilla, 0, sal + 2) + i.to_f64() * 0.5698402909980532
+    x -= std.f64.floor(x)
+    y -= std.f64.floor(y)
+    if x + y > 1.0 { x = 1.0 - x; y = 1.0 - y }
+    let ab = t[1].sub(t[0])
+    let ac = t[2].sub(t[0])
+    (t[0].add(ab.mul(x)).add(ac.mul(y)), ab.cross(ac).unit())
+}
+
+/// Hacia dónde se peina en `q`: lo que dicen las líneas cercanas o la dirección pedida, sin lo que entra o sale de la superficie.
+priv fn Siembra.rumbo(x: Siembra, q: motor.V3, n: motor.V3) -> motor.V3 {
+    let d = x.hacia
+    if x.lineas.len() > 0 {
+        d = motor.v3(0.0, 0.0, 0.0)
+        for l in x.lineas {
+            for k in 0..l.len() - 1 {
+                let e = l[k + 1].sub(l[k])
+                let r = l[k].add(l[k + 1]).mul(0.5).sub(q)
+                let w = 1.0 / (r.dot(r) + 0.01 * x.f.largo * x.f.largo * x.escala * x.escala)
+                d = d.add(e.mul(w * w))
+            }
+        }
+    }
+    let t = d.sub(n.mul(d.dot(n)))
+    if t.len() > 1.0e-9 * std.f64.max(d.len(), 1.0e-300) && t.len() > 0.0 { t.unit() } else { motor.v3(0.0, 0.0, 0.0) }
+}
+
+/// Una guía: crece por tramos, sigue el peinado, cae por su peso y se queda por fuera de la pieza.
+priv fn Siembra.crecer_guia(x: Siembra, p: motor.V3, n: motor.V3, tramos: u64, cuerpo: trazo.dibujo.Solid, arbol: trazo.arbol.Arbol, mut out: [trazo.dibujo.F3]) {
+    let largo = x.f.largo * x.escala
+    let cada = largo / tramos.to_f64()
+    let va = x.rumbo(p, n)
+    let acuesta = if va.len() > 0.0 { x.f.acostado } else { 0.0 }
+    let d = n.mul(1.0 - acuesta).add(va.mul(acuesta)).unit()
+    let arriba = n
+    let q = p
+    out[0] = trazo.dibujo.f3(0.0, 0.0, 0.0)
+    for k in 1..tramos + 1 {
+        let t = k.to_f64() / tramos.to_f64()
+        if k > 1 {
+            if x.lineas.len() > 0 { d = d.add(x.rumbo(q, arriba).mul(acuesta * 3.0 / tramos.to_f64())).unit() }
+            if x.f.caida > 0.0 { let c = d.add(motor.v3(0.0, 0.0, -3.0 * x.f.caida / tramos.to_f64())); if c.len() > 1.0e-6 { d = c.unit() } }
+        }
+        let sigue = q.add(d.mul(cada))
+        if arbol.orden_len() > 0 {
+            // Se mira desde afuera a qué altura queda sobre la piel y, si se mete, sube hasta librarla.
+            let alza = 1.5 * cada
+            let o = sigue.add(arriba.mul(alza))
+            if arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(arriba.mul(-1.0)), near: 0.0f32, far: (2.0 * alza).to_f32() }, cuerpo) is .Some((tri, dist)) {
+                let (a, b, c) = cuerpo.triangle(tri)
+                let cara = amplio(b).sub(amplio(a)).cross(amplio(c).sub(amplio(a))).unit()
+                let falta = largo * 0.02 * std.f64.min(1.0, 4.0 * t) - (alza - dist.to_f64())
+                if falta > 0.0 {
+                    let libre = sigue.add(arriba.mul(falta)).sub(q)
+                    d = libre.unit()
+                    sigue = q.add(d.mul(cada))
+                }
+                arriba = cara
+            }
+        }
+        q = sigue
+        out[k] = trazo.dibujo.narrow(q.sub(p))
+    }
+}
+
+/// Lo que se traza de un grupo: a qué pieza sigue, sus fibras y su color.
+struct Peinado { pieza: u64, pelo: trazo.arbol.Cabellera, tono: motor.V3, fin: motor.V3, aspereza: f64 }
+
+priv struct Nacida { p: motor.V3, n: motor.V3 }
+
+fn Siembra.hacer(x: Siembra, lugar: motor.V3, malla: motor.Mesh) -> Peinado needs { std.tasks.Tasks } {
+    let f = x.f
+    let suelo = Suelo.de(x.tris, f.semilla)
+    let tramos = f.tramos()
+    let por = tramos + 1
+    let guias = std.num.min(f.cantidad, std.num.clamp(f.cantidad / 48, 32, GUIAS_MAX))
+    let mechones = std.num.min(f.mechones, f.cantidad)
+    let nacen: Vec<Nacida> = []
+    for i in 0..guias { let (p, n) = suelo.raiz(i, guias, 20); nacen.push(Nacida { p, n }) }
+    for i in 0..mechones { let (p, n) = suelo.raiz(i, mechones, 30); nacen.push(Nacida { p, n }) }
+    // La pieza solo estorba si las fibras se doblan.
+    let cuerpo = trazo.dibujo.Solid {}
+    if f.caida > 0.0 || x.lineas.len() > 0 || x.hacia.len() > 0.0 {
+        let caras: Vec<[motor.V3; 3]> = []
+        for c in 0..malla.faces() { sumar_cara(malla, c, .None, mut caras) }
+        for t in caras {
+            for q in t { cuerpo.corners.push(trazo.dibujo.Corner { p: cuerpo.pts.len().to_u32(), n: 0u32 }); cuerpo.pts.push(trazo.dibujo.narrow(q)) }
+        }
+    }
+    let arbol = trazo.arbol.Arbol.nuevo(cuerpo)
+    let formas = std.Vec.filled<trazo.dibujo.F3>(nacen.len() * por, trazo.dibujo.f3(0.0, 0.0, 0.0))
+    std.tasks.par_for_chunks_mut<trazo.dibujo.F3>(mut formas.view_of_mut(), por, |g: u64, mut out: [trazo.dibujo.F3]| -> () {
+        x.crecer_guia(nacen[g].p, nacen[g].n, tramos, cuerpo, arbol, mut out)
+    })
+    let nada = trazo.arbol.Fibra { raiz: trazo.dibujo.f3(0.0, 0.0, 0.0), guias: [0u32; 3], pesos: [1.0f32, 0.0f32] }
+    let fibras = std.Vec.filled<trazo.arbol.Fibra>(f.cantidad, nada)
+    std.tasks.par_for_chunks_mut<trazo.arbol.Fibra>(mut fibras.view_of_mut(), 512, |j: u64, mut grupo: [trazo.arbol.Fibra]| -> () {
+        for k in 0..grupo.len {
+            let i = j * 512 + k
+            let (p, n) = suelo.raiz(i, f.cantidad, 1)
+            let cual: [u64; 3] = [0u64; 3]
+            let lejos: [f64; 3] = [1.0e300, 1.0e300, 1.0e300]
+            for g in 0..guias {
+                let c = lejos_de_guia(p, n, nacen[g])
+                if c >= lejos[2] { continue }
+                let en: u64 = if c < lejos[0] { 0 } else if c < lejos[1] { 1 } else { 2 }
+                let m: u64 = 2
+                while m > en { lejos[m] = lejos[m - 1]; cual[m] = cual[m - 1]; m -= 1 }
+                lejos[en] = c
+                cual[en] = g
+            }
+            let w: [f64; 3] = [0.0, 0.0, 0.0]
+            // Con menos de tres guías, las que faltan no pesan. La tercera se apaga antes de que otra la reemplace.
+            for m in 0..3u64 { if m < guias { w[m] = 1.0 / (lejos[m] + 1.0e-9 * (1.0 + lejos[0])) } }
+            let total = w[0] + w[1] + w[2]
+            let mechon = trazo.arbol.SUELTA
+            if mechones > 0 {
+                let mejor: f64 = 1.0e300
+                for g in guias..guias + mechones { let c = lejos_de_guia(p, n, nacen[g]); if c < mejor { mejor = c; mechon = g.to_u32() } }
+            }
+            grupo[k] = trazo.arbol.Fibra {
+                raiz: trazo.dibujo.narrow(p.add(lugar)), guias: [cual[0].to_u32(), cual[1].to_u32(), cual[2].to_u32()]
+                pesos: [(w[0] / total).to_f32(), (w[1] / total).to_f32()], mechon
+                largo: (1.0 - 0.7 * f.variacion * trazo.arbol.azar_de(f.semilla, i, 5)).to_f32()
+            }
+        }
+    })
+    let sitios: Vec<trazo.dibujo.F3> = []
+    for q in nacen { sitios.push(trazo.dibujo.narrow(q.p.add(lugar))) }
+    let pelo = trazo.arbol.Cabellera {
+        tramos, nacen: sitios, formas, fibras, raiz: (0.5 * f.raiz * x.escala).to_f32(), punta: (0.5 * f.punta * x.escala).to_f32()
+        rizo: if f.vueltas > 0.0 { (f.rizo * x.escala).to_f32() } else { 0.0f32 }, vueltas: f.vueltas.to_f32(), junta: f.junta.to_f32()
+        desorden: (0.25 * f.variacion * f.largo * x.escala).to_f32(), semilla: f.semilla
+    }
+    pelo.armar()
+    Peinado { pieza: x.cosa, pelo, tono: x.tono, fin: x.fin, aspereza: f.aspereza }
+}
+
+/// Qué tan lejos queda una guía. Una del otro lado de un filo o de una hoja delgada cuenta como mucho más lejana.
+@inline
+priv fn lejos_de_guia(p: motor.V3, n: motor.V3, g: Nacida) -> f64 {
+    let r = g.p.sub(p)
+    let c = 1.0 - n.dot(g.n)
+    r.dot(r) * (1.0 + 16.0 * c * c)
+}
+
+/// Si las fibras de esa pieza no la pueden seguir: una tela o una piel cambia de forma y ellas todavía no.
+fn Escena.fibras_sin_seguir(e: Escena, cosa: u64) -> bool {
+    if e.es_piel(cosa) { return true }
+    for t in e.telas { if t.cosa == cosa { return true } }
+    false
+}
+
+fn Plato.peinar(mut s: Plato, e: Escena, fuera: Vec<u64>) needs { std.tasks.Tasks } {
+    for x in e.siembras {
+        if fuera.contains(x.cosa) || e.fibras_sin_seguir(x.cosa) { continue }
+        s.peinados.push(x.hacer(e.cosas[x.cosa].lugar, e.cosas[x.cosa].malla))
+    }
+}
+
+/// Una fibra que tocó un rayo: a qué distancia, de qué grupo y dónde.
+@derive(Copy)
+struct EnPelo { t: f64, grupo: u64, x: trazo.arbol.EnFibra }
+
+/// La fibra más cercana antes de `lejos`. No cuenta la fibra de donde sale el rayo.
+fn Plato.choca_en_pelo(s: Plato, o: motor.V3, d: motor.V3, lejos: f64, mut paso: trazo.arbol.Paso) -> Option<EnPelo> {
+    let out: Option<EnPelo> = .None
+    let hasta = lejos
+    let grupo = paso.salta[0]
+    let fibra = paso.salta[1]
+    for i in 0..s.peinados.len() {
+        let c = s.peinados[i]
+        let marco = s.marcos[c.pieza]
+        if c.pelo.elegir(marco.vuelve(o.sub(marco.o)), marco.vuelve(d), margen(o), hasta, if grupo == i + 1 { fibra } else { FIBRAS_MAX }, false, mut paso) is .Some(x) { hasta = x.t; out = .Some(EnPelo { t: x.t, grupo: i, x }) }
+    }
+    out
+}
+
+fn Plato.tapa_pelo(s: Plato, o: motor.V3, d: motor.V3, largo: f64, mut paso: trazo.arbol.Paso) -> bool {
+    let grupo = paso.salta[0]
+    let fibra = paso.salta[1]
+    for i in 0..s.peinados.len() {
+        let c = s.peinados[i]
+        let marco = s.marcos[c.pieza]
+        if c.pelo.elegir(marco.vuelve(o.sub(marco.o)), marco.vuelve(d), margen(o), largo, if grupo == i + 1 { fibra } else { FIBRAS_MAX }, true, mut paso).is_some() { return true }
+    }
+    false
+}
+
+/// La luz que recibe una fibra y hacia dónde sigue el camino: por cuánto se multiplica lo que falta, el punto, el rumbo y su densidad.
+fn Plato.peina_luz(s: Plato, a: EnPelo, o: motor.V3, d: motor.V3, b: u64, r0: Reparto, paso: motor.V3, mut mesa: Mesa, mut out: Camino, mut partes: Vec<motor.V3>) -> (motor.V3, motor.V3, motor.V3, f64) {
+    let c = s.peinados[a.grupo]
+    let marco = s.marcos[c.pieza]
+    let eje = marco.gira(a.x.eje)
+    let v = d.mul(-1.0)
+    let de_lado = v.sub(eje.mul(v.dot(eje)))
+    let y = if de_lado.len() > 1.0e-6 { de_lado.unit() } else { trazo.lampara.ejes(eje).0 }
+    let z = eje.cross(y)
+    let color = mixto(c.tono, c.fin, a.x.parte)
+    let h = brillos.hebra(motor.v3(v.dot(eje), v.dot(y), 0.0), a.x.lado, color, c.aspereza)
+    let alza = std.f64.sqrt(std.f64.max(0.0, 1.0 - a.x.lado * a.x.lado))
+    let p = o.add(d.mul(a.t)).add(y.mul(a.x.radio * alza))
+    mesa.paso.salta = [a.grupo + 1, a.x.cual]
+    if b == 0 {
+        if s.efectos.medios.len() == 0 { out.color = color.add(parejo(0.04)); out.mira = y; out.lejos = a.t; out.pieza = c.pieza + 1 }
+        if partes.len() > 0 { out.superficie(color, c.pieza.to_u32(), mut partes); partes[ASPEREZA] = parejo(c.aspereza) }
+    }
+    if b == 1 { out.reflejada = 0 }
+    let toca = REBOTE + b * POR_REBOTE
+    let (lx, ly) = r0.par(toca + OTRAS)
+    let (elige, tipo) = r0.par(toca + CUAL)
+    let suma: f64 = 0.0
+    for i in 0..s.luces.len() {
+        let (mira, hasta, luz) = s.luces[i].desde(p, lx, ly)
+        let sale = h.evaluar(motor.v3(mira.dot(eje), mira.dot(y), mira.dot(z)))
+        let llega = por_canal(paso, por_canal(sale.luz, luz))
+        let peso = brillo(llega)
+        mesa.lamparas[i] = Prueba { peso, mira, hasta, tono: llega }
+        suma += peso
+    }
+    if suma > 0.0000001 {
+        let cae = elige * suma
+        let k = s.luces.len()
+        for i in 0..s.luces.len() { let peso = mesa.lamparas[i].peso; if peso > 0.0 { k = i; cae -= peso; if cae <= 0.0 { break } } }
+        if k < s.luces.len() {
+            let q = mesa.lamparas[k]
+            let deja = s.llega(p, q.mira, q.hasta, k, mut mesa.paso)
+            if brillo(deja) > 0.0 { out.aportar(por_canal(q.tono.mul(suma / q.peso), deja), b, LAMPARAS, mut partes) }
+        }
+    }
+    let busca = s.muestreo.entorno && b < s.imagen.rebotes
+    if busca {
+        let (u, w) = r0.par(BUSCA_CIELO + b)
+        let (mira, pdf) = s.reparto_cielo.sortear(u, w)
+        let tono = s.fondo(mira, false)
+        if brillo(tono) > 0.0 {
+            let deja = s.llega(p, mira, 1.0e30, s.luces.len(), mut mesa.paso)
+            if brillo(deja) > 0.0 {
+                let sale = h.evaluar(motor.v3(mira.dot(eje), mira.dot(y), mira.dot(z)))
+                let peso = if s.sin_mezcla { 1.0 } else { peso_cielo(pdf, sale.seguido / PI) }
+                out.aportar(por_canal(paso, por_canal(sale.luz, por_canal(tono, deja))).mul(peso / (PI * pdf)), b + 1, FONDO, mut partes)
+            }
+        }
+    }
+    let (u, w) = r0.par(toca + RUMBO)
+    let (_, otra) = r0.par(toca + SEGUIR)
+    let l = h.sortear(tipo, otra, u, w)
+    let sale = h.evaluar(l)
+    if !(sale.seguido > 0.0) { return (parejo(0.0), p, d, 0.0) }
+    (sale.luz.mul(1.0 / sale.seguido), p, eje.mul(l.x).add(y.mul(l.y)).add(z.mul(l.z)).unit(), if busca { sale.seguido / PI } else { 0.0 })
+}
+
+/// Lo que se pidió y no va a verse. No cuenta como falla.
+fn fibras_mal(e: Escena) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    for x in e.siembras {
+        if e.fibras_sin_seguir(x.cosa) { out.push(Aviso { regla: "fibras", que: "«${x.f.nombre}» no sale: «${e.cosas[x.cosa].nombre}» se dobla y las fibras todavía no la siguen", arreglo: "ponlas en una pieza que no cambie de forma" }) }
+        if x.f.peina.len() > 0 && x.f.acostado == 0.0 { out.push(Aviso { regla: "fibras", que: "«${x.f.nombre}» lleva peina y acostado 0: las líneas no se notan", arreglo: "sube acostado" }) }
+    }
+    out
+}

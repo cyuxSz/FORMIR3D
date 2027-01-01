@@ -8,6 +8,18 @@ static struct {
     uint64_t creados, aciertos, rechazos, guardados;
 } etapas;
 
+// Medidas por cuadro, independientes del registro de etapas de toda la serie.
+static struct {
+    bool activo;
+    uint64_t espera, trazar, limpiar, limpieza_gpu;
+} costo;
+static inline uint64_t inicio_espera(void) { return etapas.activa || costo.activo ? ahora() : 0; }
+static inline void fin_espera(uint64_t inicio) {
+    if (!etapas.activa && !costo.activo) return;
+    uint64_t us = ahora() - inicio;
+    if (etapas.activa) etapas.espera += us;
+    if (costo.activo) costo.espera += us;
+}
 static inline uint64_t instante(void) { return etapas.activa ? ahora() : 0; }
 static inline void registrar_envio(void) {
     if (!etapas.activa) return;

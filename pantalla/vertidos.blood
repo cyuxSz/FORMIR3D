@@ -1,0 +1,308 @@
+namespace pantalla
+
+const FPS_AGUA: f64 = 30.0
+/// Divisiones de la piel por celda de física.
+const FINO_PIEL: u64 = 4
+/// Lo que la piel entra en una pared mojada, en mm: la cara de la pieza queda delante y manda.
+const HUNDE_PIEL: f64 = 0.03
+
+/// Piel de un cuadro en mm y mm/s. `toca` lleva la pieza más uno, cero al aire.
+@derive(Eq)
+struct PielAgua {
+    pts: Vec<trazo.dibujo.F3> = [], normales: Vec<trazo.dibujo.F3> = [], vel: Vec<trazo.dibujo.F3> = []
+    caras: Vec<u32> = [], toca: Vec<u32> = []
+}
+struct CuadroAgua {
+    pos: Vec<motor.V3>, vel: Vec<motor.V3>, espuma: Vec<agua.Burbuja>
+    piel: PielAgua = PielAgua {}
+}
+
+fn PielAgua.de(m: agua.Superficie) -> PielAgua {
+    let out = PielAgua { caras: m.caras.clone(), toca: m.contacto.clone() }
+    for i in 0..m.puntos.len() {
+        let p = m.puntos[i].mul(1000.0)
+        if m.contacto[i] != 0u32 { p = p.add(m.normales[i].mul(HUNDE_PIEL)) }
+        out.pts.push(trazo.dibujo.narrow(p))
+        out.normales.push(trazo.dibujo.narrow(m.normales[i]))
+        out.vel.push(trazo.dibujo.narrow(m.velocidades[i].mul(1000.0)))
+    }
+    out
+}
+
+priv fn poner_f3(mut b: Vec<u8>, lista: Vec<trazo.dibujo.F3>) {
+    for p in lista { b.push_u32_le(p.x.to_bits()); b.push_u32_le(p.y.to_bits()); b.push_u32_le(p.z.to_bits()) }
+}
+
+fn PielAgua.bytes(m: PielAgua) -> Vec<u8> {
+    let b = std.Vec.with_capacity<u8>(8 + m.pts.len() * 40 + m.caras.len() * 4)
+    b.push_u32_le(m.pts.len().to_u32())
+    b.push_u32_le(m.caras.len().to_u32())
+    poner_f3(mut b, m.pts); poner_f3(mut b, m.normales); poner_f3(mut b, m.vel)
+    for x in m.toca { b.push_u32_le(x) }
+    for x in m.caras { b.push_u32_le(x) }
+    b
+}
+
+@inline
+priv fn u32_en(b: Vec<u8>, i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8u32) | (b[i + 2].to_u32() << 16u32) | (b[i + 3].to_u32() << 24u32)
+}
+
+priv fn leer_f3(b: Vec<u8>, desde: u64, n: u64) -> Vec<trazo.dibujo.F3> {
+    let out = std.Vec.with_capacity<trazo.dibujo.F3>(n)
+    for i in 0..n {
+        let k = desde + i * 12
+        out.push(trazo.dibujo.f3(std.f32.from_bits(u32_en(b, k)), std.f32.from_bits(u32_en(b, k + 4)), std.f32.from_bits(u32_en(b, k + 8))))
+    }
+    out
+}
+
+/// Nada si el archivo no es una piel completa.
+fn PielAgua.leer(b: Vec<u8>) -> Option<PielAgua> {
+    if b.len() < 8 { return .None }
+    let n = u32_en(b, 0).to_u64()
+    let c = u32_en(b, 4).to_u64()
+    if c % 3 != 0 || b.len() != 8 + n * 40 + c * 4 { return .None }
+    let out = PielAgua { pts: leer_f3(b, 8, n), normales: leer_f3(b, 8 + n * 12, n), vel: leer_f3(b, 8 + n * 24, n) }
+    for i in 0..n { out.toca.push(u32_en(b, 8 + n * 36 + i * 4)) }
+    for i in 0..c {
+        let x = u32_en(b, 8 + n * 40 + i * 4)
+        if x.to_u64() >= n { return .None }
+        out.caras.push(x)
+    }
+    .Some(out)
+}
+struct SecuenciaAgua {
+    toma: str, datos: escena.Vertido, tinta: u32
+    cuadros: Vec<CuadroAgua> = []
+    gotas: u64 = 0, burbujas: u64 = 0, leidos: u64 = 0
+    /// Lo más que llega a medir la piel en un cuadro, y cuántas se leyeron del disco.
+    vertices: u64 = 0, caras: u64 = 0, pieles_leidas: u64 = 0
+}
+struct CalculoAgua {
+    l: agua.Liquido, muros: Vec<agua.Pieza> = [], ids: Vec<u64> = []
+    clave: str, serie: SecuenciaAgua
+}
+
+priv fn transformar_agua(l: escena.Lugar, origen: motor.V3) -> agua.Marco {
+    let m = Marco.de(l)
+    agua.Marco { x: m.x, y: m.y, z: m.z, o: l.punto(origen).mul(0.001) }
+}
+
+priv fn incluir_marco(clave: str, m: agua.Marco) -> str {
+    let s = clave.clone()
+    for p in [m.x, m.y, m.z, m.o] { s.push("/${p.x.to_bits()}/${p.y.to_bits()}/${p.z.to_bits()}") }
+    proyecto.liquidos.firma(s)
+}
+
+fn CalculoAgua.iniciar(e: Escena, t: escena.Toma, v: escena.Vertido, solo_clave: bool = false) -> CalculoAgua fails { Falla } {
+    let h = v.detalle * 0.001
+    let a = agua.Ajustes { lado: h, densidad: v.densidad, viscosidad: v.viscosidad, tension: v.tension, semilla: v.semilla, espuma: v.espuma }
+    let fisica = v.clone()
+    fisica.indice = 1.0; fisica.distancia = 1.0
+    // Los tiempos de una boca solo cuentan cuando se alcanzan.
+    if v.hasta > 0.0 { fisica.desde = 0.0; fisica.hasta = 1.0 }
+    let q = CalculoAgua { l: agua.Liquido.nuevo(a), clave: "APIC-8/$FPS_AGUA/${std.json.encode(fisica)}", serie: SecuenciaAgua { toma: t.nombre.clone(), datos: v.clone(), tinta: 0u32 } }
+    let inicial = t.en(0.0)
+    let nombres = v.choca.clone()
+    for n in v.responde {
+        let tela = false
+        for x in e.telas { if x.puesta.pieza == n { tela = true } }
+        if !tela { nombres.push(n.clone()) }
+    }
+    nombres.push(v.pieza.clone())
+    for nombre in nombres {
+        let i = e.cual(nombre)
+        if i >= e.cosas.len() { fail Falla { por: "${v.nombre} necesita la pieza $nombre" } }
+        let c = e.cosas[i]
+        let puntos: Vec<motor.V3> = []
+        let caras: Vec<u32> = []
+        c.malla.triangles(mut caras)
+        if caras.len() == 0 || c.tintas.len() == 0 { fail Falla { por: "pieza vacía en ${v.nombre}" } }
+        let marco = transformar_agua(inicial.piezas[i], c.lugar)
+        let fuente = nombre == v.pieza
+        let b: Vec<u8> = []
+        for x in c.malla.pts {
+            let local = x.mul(0.001)
+            puntos.push(local)
+            for y in [x.x, x.y, x.z] {
+                b.push_u32_le((y.to_bits() & 0xffffffffu64).to_u32())
+                b.push_u32_le((y.to_bits() >> 32u64).to_u32())
+            }
+        }
+        for x in caras { b.push_u32_le(x) }
+        let p = agua.Pieza.nueva(nombre, puntos, caras, h)
+        p.ahora = marco
+        p.antes = p.ahora
+        q.clave = incluir_marco("${q.clave}/${puntos.len()}/${std.enc.hex_32(std.hash.blake3(b.view_of()))}", marco)
+        if fuente {
+            q.serie.tinta = c.tintas[0]
+            if solo_clave && v.hasta == 0.0 { continue }
+            try {
+                if v.hasta == 0.0 { q.l.llenar(p, q.muros, v.velocidad)? }
+                else { q.l.abrir(p, v.velocidad, v.desde, v.hasta)? }
+            } catch { f => fail Falla { por: f.por } }
+        } else {
+            // Puede estar quieta ahora y cambiar más tarde. No reutilizar paredes de otra pose.
+            p.mueve = true
+            q.muros.push(move p)
+            q.ids.push(i)
+        }
+    }
+    q
+}
+
+fn CalculoAgua.situar(mut q: CalculoAgua, e: Escena, t: escena.Toma, k: u64) {
+    let instante = t.en(k.to_f64() / FPS_AGUA)
+    let fin = k.to_f64() / FPS_AGUA
+    let desde = motor.least(fin, q.serie.datos.desde)
+    let hasta = motor.least(fin, q.serie.datos.hasta)
+    q.clave = proyecto.liquidos.firma("${q.clave}/$k/${desde.to_bits()}/${hasta.to_bits()}")
+    for j in 0..q.ids.len() {
+        let i = q.ids[j]
+        let m = transformar_agua(instante.piezas[i], e.cosas[i].lugar)
+        let antes = q.muros[j].ahora
+        q.muros[j].antes = antes
+        q.muros[j].ahora = m
+        q.clave = incluir_marco(q.clave, m)
+    }
+}
+
+/// La piel sale solo del estado y de las poses: retomada o recién hecha es la misma.
+fn CalculoAgua.paso(mut q: CalculoAgua, k: u64, datos: Vec<u8>, guardada: Vec<u8>) -> (bool, bool) needs { std.tasks.Tasks } fails { Falla } {
+    let leido = false
+    if datos.len() > 0 { try { q.l.retomar(datos, k)?; leido = true; q.serie.leidos += 1 } catch { _ => {} } }
+    if !leido && k > 0 { try { q.l.avanzar(q.muros, 1.0 / FPS_AGUA)? } catch { f => fail Falla { por: f.por } } }
+    q.serie.gotas = std.num.max(q.serie.gotas, q.l.pos.len())
+    q.serie.burbujas = std.num.max(q.serie.burbujas, q.l.espumas.len())
+    let piel = PielAgua {}
+    let hecha = false
+    if guardada.len() > 0 { if PielAgua.leer(guardada) is .Some(m) { piel = move m; hecha = true; q.serie.pieles_leidas += 1 } }
+    if !hecha { piel = PielAgua.de(try { q.l.piel(q.muros, FINO_PIEL)? } catch { f => fail Falla { por: f.por } }) }
+    q.serie.vertices = std.num.max(q.serie.vertices, piel.pts.len())
+    q.serie.caras = std.num.max(q.serie.caras, piel.caras.len() / 3)
+    q.serie.cuadros.push(CuadroAgua { pos: q.l.pos.clone(), vel: q.l.vel.clone(), espuma: q.l.espumas.clone(), piel: move piel })
+    (leido, hecha)
+}
+
+fn Escena.simular_liquidos(mut e: Escena, entrada: str, t: escena.Toma) needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+    e.vertidos = []
+    let dir = "$entrada.liquidos"
+    let series: Vec<SecuenciaAgua> = []
+    for (nombre, m) in e.imagenes {
+        if nombre != t.nombre { continue }
+        for v in m.liquidos {
+            if t.fluidos.len() > 0 || v.responde.len() > 0 { series.push(serie_grabada(e, t, v)?); continue }
+            let q = CalculoAgua.iniciar(e, t, v)?
+            let id = proyecto.liquidos.firma(std.json.encode<Vec<str>>([nombre.clone(), v.nombre.clone()]))
+            for k in 0..std.f64.ceil(t.segundos * FPS_AGUA).to_u64() + 1 {
+                q.situar(e, t, k)
+                let ruta = "$dir/$id-$k.liq"
+                let datos = proyecto.liquidos.leer(ruta, q.clave)
+                let ruta_piel = "$dir/$id-$k.piel"
+                let clave_piel = proyecto.liquidos.firma("${q.clave}/piel-7/$FINO_PIEL")
+                let (leido, hecha) = q.paso(k, datos, proyecto.liquidos.leer(ruta_piel, clave_piel))?
+                if !leido {
+                    let guardado = try { proyecto.liquidos.guardar(dir, ruta, q.clave, q.l.estado())? } catch { f => fail Falla { por: "$ruta: ${proyecto.reason(f.kind)}" } }
+                    if !guardado { fail Falla { por: "$dir ocupado o sin espacio para más cuadros (8 GiB)" } }
+                }
+                if !hecha {
+                    let guardado = try { proyecto.liquidos.guardar(dir, ruta_piel, clave_piel, q.serie.cuadros[k].piel.bytes())? } catch { f => fail Falla { por: "$ruta_piel: ${proyecto.reason(f.kind)}" } }
+                    if !guardado { fail Falla { por: "$dir ocupado o sin espacio para más cuadros (8 GiB)" } }
+                }
+            }
+            series.push(move q.serie)
+        }
+    }
+    e.vertidos = move series
+}
+
+fn secuencia_agua(e: Escena, t: escena.Toma, v: escena.Vertido) -> SecuenciaAgua needs { std.tasks.Tasks } fails { Falla } {
+    for s in e.vertidos { if s.toma == t.nombre && s.datos == v { return s.clone() } }
+    if t.fluidos.len() > 0 || v.responde.len() > 0 { return serie_grabada(e, t, v)? }
+    let q = CalculoAgua.iniciar(e, t, v)?
+    for k in 0..std.f64.ceil(t.segundos * FPS_AGUA).to_u64() + 1 {
+        q.situar(e, t, k)
+        let _ = q.paso(k, [], [])?
+    }
+    move q.serie
+}
+
+fn instante_agua(s: SecuenciaAgua, segundo: f64) -> (u64, f64) {
+    let k = std.num.min(std.f64.floor(std.f64.max(0.0, segundo) * FPS_AGUA + 0.5).to_u64(), s.cuadros.len() - 1)
+    (k, segundo - k.to_f64() / FPS_AGUA)
+}
+
+// Distribución de radios de burbujas en rompientes (Deane y Stokes, 2002).
+// Invertir la integral por tramos, de 0.1 a 5 veces el radio de transición.
+// También se usa como aproximación para el rocío, que comparte estos puntos.
+priv fn diametro_espuma(numero: u64, detalle: f64) -> f64 {
+    let u = (motor.revuelve(numero) >> 11u64).to_f64() / 9007199254740992.0
+    let chicas = 2.0 * (std.f64.sqrt(10.0) - 1.0)
+    let grandes = (3.0 / 7.0) * (1.0 - std.f64.pow(5.0, -7.0 / 3.0))
+    let t = u * (chicas + grandes)
+    let radio = if t < chicas {
+        let a = std.f64.sqrt(10.0) - 0.5 * t
+        1.0 / (a * a)
+    } else { std.f64.pow(1.0 - (7.0 / 3.0) * (t - chicas), -3.0 / 7.0) }
+    // Transición a 1 mm. Las partículas secundarias caben bajo la escala de la malla.
+    2.0 * motor.least(1.0, detalle * 0.1) * radio
+}
+
+fn espuma_agua(s: SecuenciaAgua, segundo: f64) -> Vec<particulas.Particula> {
+    let (k, dt) = instante_agua(s, segundo)
+    let out: Vec<particulas.Particula> = []
+    for b in s.cuadros[k].espuma {
+        let tamano = diametro_espuma(b.numero, s.datos.detalle) * (1.0 - 0.7 * std.f64.clamp(b.edad / b.vida, 0.0, 1.0))
+        out.push(particulas.Particula { numero: b.numero, lugar: b.p.add(b.v.mul(dt)).mul(1000.0), velocidad: b.v.mul(1000.0), giro: 0.0, tamano, color: 0xffffffu32, brillo: 0.0, edad: 0.0 })
+    }
+    out
+}
+
+// Lee una piel por vez sin simular ni crear partículas durante --revisar.
+fn Escena.cupo_agua(e: Escena, entrada: str, t: escena.Toma, v: escena.Vertido) -> str needs { std.sys.Fs, tarjeta.Luz } fails { Falla } {
+    let q = CalculoAgua.iniciar(e, t, v, true)?
+    let id = proyecto.liquidos.firma(std.json.encode<Vec<str>>([t.nombre.clone(), v.nombre.clone()]))
+    let caras = 0u64
+    let espuma = 0u64
+    let libre = tarjeta.medida(92u32)
+    for k in 0..std.f64.ceil(t.segundos * FPS_AGUA).to_u64() + 1 {
+        q.situar(e, t, k)
+        let clave = proyecto.liquidos.firma("${q.clave}/piel-1/$FINO_PIEL")
+        let b = proyecto.liquidos.leer("$entrada.liquidos/$id-$k.piel", clave)
+        if b.len() < 8 { return "Aviso. Falta la piel de ${v.nombre} del cuadro $k. El límite de la tarjeta es de 1000000 caras por piel.\n" }
+        let n = u32_en(b, 4).to_u64() / 3
+        if n > CARAS_DE_GRUPO / 2 { return "Aviso. ${v.nombre} no cabe en la tarjeta. El cuadro $k tiene $n caras y admite 1000000. Sube detalle en mm.\n" }
+        caras = std.num.max(caras, n)
+        if v.espuma > 0.0 {
+            let datos = proyecto.liquidos.leer("$entrada.liquidos/$id-$k.liq", q.clave)
+            try { q.l.retomar(datos, k)? } catch { _ => return "Aviso. Falta el estado de ${v.nombre} del cuadro $k para medir la espuma.\n" }
+            espuma = std.num.max(espuma, q.l.espumas.len())
+            if espuma > CARAS_DE_GRUPO / 8 { return "Aviso. ${v.nombre} supera las 250000 partículas de espuma en el cuadro $k. Baja espuma.\n" }
+        }
+        if libre > 0 && caras * 192 + espuma * 768 + 500000000 > libre {
+            return "Aviso. ${v.nombre} no cabe en los $libre bytes disponibles con 0.5 GB de margen. Sube detalle en mm o baja espuma.\n"
+        }
+    }
+    // Dos orientaciones con 48 bytes de triángulo y 48 de normales cada una.
+    "Tarjeta. ${v.nombre} requiere ${caras * 192 + espuma * 768} bytes para triángulos y normales de piel y espuma, más el árbol. Al trazar se reservan 0.5 GB de margen.\n"
+}
+
+fn Escena.revisar_agua(e: Escena, m: Imagen) -> str {
+    let out = ""
+    for v in m.liquidos {
+        let nombres = v.choca.clone()
+        for n in v.responde { nombres.push(n.clone()) }
+        nombres.push(v.pieza.clone())
+        for nombre in nombres {
+            let i = e.cual(nombre)
+            if i == e.cosas.len() { out.push("Aviso. Falta $nombre para ${v.nombre}.\n"); continue }
+            let (lo, hi) = e.cosas[i].malla.bounds()
+            let d = hi.sub(lo)
+            if motor.least(d.x, d.y) < 12.0 * v.detalle {
+                out.push("Aviso. ${v.nombre} tiene menos de 12 celdas a lo ancho de $nombre. Baja detalle en mm.\n")
+            }
+        }
+    }
+    out
+}

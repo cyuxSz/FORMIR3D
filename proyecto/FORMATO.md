@@ -22,7 +22,7 @@ ejecuta nada de lo que haya en él. Todas las medidas van en milímetros, y Z ap
 
 | Campo | Qué es |
 |---|---|
-| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura; `4` si hay una jaula. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
+| `formato` | `1`; `2` si una pieza va girada o escalada; `3` si hay una escultura; `4` si hay una jaula; `5` si hay un boceto y `6` si hay un barrido, un boceto con `hacer=seccion` o una pieza reflejada; `7` si una pieza lleva `controles`. Obligatorio. Lo pone FORMIR al guardar: un proyecto sin eso nuevo no cambia de formato, y antes de subirlo deja el original en su historial |
 | `piezas` | Lista de piezas. Obligatorio |
 | `siguiente` | Próximo id libre. Lo lleva la app; a mano se omite |
 | `modulos` | Datos de partes de la app que no todos usan, como la electrónica: `[{ "nombre": "electrónica", "datos": { … } }]`. Puede omitirse |
@@ -36,8 +36,13 @@ El módulo `comodo` lo escribe la app. `manos` lista lo que la persona cambió e
 
 El módulo `notas` guarda las notas pegadas: `siguiente`, `cambio` y `notas`. Cada una lleva `id`, `texto`, `estado` (`pendiente`,
 `lista`, `otra vez` o `aprobada`), `tipo`, el id de su `pieza` y su `paso`, la `zona` si es una parte de una escultura, y su `punto` en
-mm de la pieza, sin giro ni escala. `bajo` y `alto` son la caja de lo señalado cuando se puso: con ella el punto sigue a la pieza. El texto
+mm de la pieza, sin giro ni escala. `de` dice quién la dejó (`persona` o `ia`; sin él, la persona). En una toma lleva `toma`, `desde` y `hasta` en
+segundos y, si es de un cuadro, `cuadro` y `cps`. `bajo` y `alto` son la caja de lo señalado cuando se puso: con ella el punto sigue a la pieza. El texto
 de una nota es solo texto; no se ejecuta.
+
+El módulo `etapas` solo aparece si se usa la guía de etapas. Lleva `objetivo`, `imagen`, `pieza`, `angulo`, `tope`, `cerradas` e `intentos`.
+Cada etapa cerrada guarda `estado` (`lista` o `a medias`), `motivo`, `medidas`, `foto` (PNG chico en base64) y `huella`, que es el BLAKE3
+de la versión del historial a la que se vuelve. `vuelta` y `hasta` dicen que se está mirando una etapa anterior. Al quitarlas no queda rastro.
 
 ## Pieza
 
@@ -48,6 +53,7 @@ de una nota es solo texto; no se ejecuta.
 | `x`, `y`, `z` | Dónde va en el proyecto. 0 si se omite |
 | `giro` | `[x, y, z]` en grados: gira primero en X, luego en Y y al final en Z, sobre el origen de la pieza. Se omite si está derecha |
 | `escala` | Cuántas veces el tamaño de sus medidas, de 0.001 a 1000. Se omite si es 1 |
+| `reflejada` | `true` si la pieza está en espejo. Se omite si no. La pone `colocar … espejo=` |
 | `uniones` | Dónde se junta con otras: `[{ "nombre": "boca", "hacia": "arriba", "z": 20 }]`, medido desde la pieza. Dos se unen si miran en sentidos contrarios. Puede omitirse |
 | `id` | Número que no se repite en todo el proyecto. Si se omite, la app pone uno |
 
@@ -74,6 +80,8 @@ Cada paso es un cuerpo que se junta con lo que ya hay en la pieza.
 | `agujero` | `hondo`. Lleva `tornillo` (`M2`, `M2.5`, `M3`, `M4`), `boca` (`simple` si se omite, `avellanada`, `cilindrica`, `tuerca` o `inserto`) y `hacia`, el lado al que mira la boca (`arriba` si se omite). `x`, `y`, `z` es el centro de la boca |
 | `barra` | `diametro` y `curva`, el radio de cada esquina medido al centro. El recorrido va en el campo `puntos` |
 | `barra rectangular` | `ancho`, `alto` y `curva`. También lleva `puntos` |
+| `boceto` | `alto` para estirar. Ninguna para girar |
+| `barrido` | Ninguna. La receta va en `barrido` |
 | `torneado` | Ninguna. Gira sobre Z el contorno del campo `perfil` |
 | `jaula` | `detalle`, el lado de los cuadros de la superficie. Lleva el campo `jaula` con `puntos` y `caras` |
 | `escultura` | `detalle`, el lado de los triángulos antes de esculpir. Lleva el campo `escultura` con `partes` y `trazos` |
@@ -146,9 +154,157 @@ Una `escultura` guarda partes y trazos de pincel, nunca triángulos, y eleva `fo
 }
 ```
 
-- Los pinceles son `jalar`, `inflar`, `alisar`, `pellizcar`, `aplanar`, `surco` y `ruido`, con caída `suave`, `lineal`, `punta` o `plana`.
-- Con `zona`, los `puntos` se miden desde el centro de esa parte y la siguen si se mueve; sin `puntos`, el pincel abarca toda la zona con `radio` en su orilla.
+- Los pinceles son `jalar`, `inflar`, `alisar`, `pellizcar`, `aplanar`, `surco`, `ruido`, `relieve`, `limpiar` y `unir`, con caída `suave`, `lineal`, `punta` o `plana`.
+- Con `zona`, los `puntos` se miden desde el centro de esa parte y la siguen si se mueve; sin `puntos`, el pincel abarca toda la zona con `radio` en su orilla. Una zona o una línea con nombre también sirve: `en=Ala`, `dentro=Ala` o `por=costura`.
+- `reglas` guarda esas zonas y líneas. Caben 64. El nombre no se repite con una parte ni con otra regla.
 - `tope` fija el máximo de triángulos del paso (si es 0 usa 1,000,000, hasta 2,000,000). No lleva `modo` ni posición.
+
+## Bocetos
+
+El paso guarda las posiciones resueltas en `puntos`. Abrir el archivo conserva esas coordenadas.
+Este disco tiene el centro en el origen y deja libres los dos movimientos del centro.
+
+```json
+{
+  "tipo": "boceto", "nombre": "base", "plano": "xy", "hacer": "estirar", "medidas": {"alto": 3},
+  "puntos": [[0, 0]], "trazos": [{"id": 1, "tipo": "circulo", "a": 1, "radio": 12}],
+  "reglas": [{"tipo": "radio", "a": 1, "valor": 12}], "siguiente_trazo": 2
+}
+```
+
+Los planos `xy`, `xz` e `yz` se estiran hacia +Z, −Y y +X. El primer contorno por área es el exterior y los demás son agujeros.
+Con `hacer` igual a `girar`, dibuja un solo contorno cerrado. La primera coordenada es el radio, desde cero.
+La segunda va sobre el eje de la vuelta completa. El paso puede unir, quitar o cruzar como una caja.
+
+Para crear el disco y cambiar su radio, pasa estas órdenes juntas a `hacer` o `--editar`.
+El contorno debe cerrar al final del lote.
+
+```text
+pieza Caja
+poner Caja boceto nombre=base plano=xy hacer=estirar alto=3
+boceto Caja/base punto 0,0
+boceto Caja/base circulo 1 12
+regla Caja/base radio trazo1 12
+medir Caja/base regla1=16
+```
+
+- Los puntos y las reglas se cuentan desde 1. `linea 1 2` une los puntos `a` y `b`.
+  `arco 1 2 3` va de 1 a 2 alrededor del punto `centro` 3 en sentido antihorario. Añade `horario` para el otro sentido.
+  En `circulo 1 12`, `a` es el centro y `radio` vale 12.
+- `boceto Caja/base -3` borra el trazo 3 si ya no lo usa ninguna regla.
+  `siguiente_trazo` conserva el próximo id. Las caras se llaman `base.trazo1`, `base.trazo2` y así sucesivamente.
+- Tras `regla Caja/base` escribe el tipo y las referencias `a` y, si hace falta, `b`.
+  `fijo punto1` guarda las coordenadas en `valor` e `y`. `coincidir punto1 punto2` junta dos puntos.
+- `horizontal`, `vertical` y `distancia` aceptan una línea o dos puntos. Usa `puntos: true` para referirte a puntos en el archivo.
+  En `distancia trazo1 40` y `radio trazo2 8`, `valor` va en mm.
+- `paralela`, `perpendicular` e `igual` llevan dos trazos. La igualdad compara largos o radios.
+  `angulo trazo1 trazo2 90` mide el giro en grados desde la primera línea. Con una sola línea se mide desde el eje horizontal.
+- `tangente trazo1 trazo2` admite línea y curva o dos curvas. Para tangencia interior entre curvas añade `interna`.
+- `regla Caja/base -2` quita la segunda regla. Las siguientes bajan un número.
+  Si una medida contradice otras, el cambio se rechaza. `--revisar` informa del estado sin cambiar la pieza.
+  Un contorno cerrado se puede exportar aunque aún tenga movimientos libres.
+  Un proyecto con boceto eleva `formato` a `5`.
+
+### Barridos
+
+```text
+poner Asa barrido nombre=asa guia=0,0,0;40,0,30;0,0,60 seccion=circulo,6
+editar Asa/asa escala=1;1.3;0.8 gira=0;0;45
+poner Casco barrido nombre=c secciones=S1,S2,S3,Otra/S4
+```
+
+La guía pasa por los puntos. Usa `camino=recto` para unirlos con rectas y `cierra=si` para volver al inicio sin repetirlo.
+La sección se centra en la guía. Admite `circulo,r`, `elipse,a,b` (semiejes), `rect,ancho,alto,redondeo` y un boceto de un solo contorno.
+Da una escala general o una por punto. Un giro en grados se reparte por longitud. Una lista da los ángulos en cada punto.
+
+Con `secciones`, los bocetos conservan su posición y plano. Usa `hacer=seccion` sin alto para dibujarlos sin agregar sólidos.
+Ponlos antes del barrido en el mismo lote. Los de la propia pieza se leen por nombre en cada cambio.
+Los de otra se copian en coordenadas locales al elegirlos. Para actualizar la copia, vuelve a indicar las secciones con `editar`.
+
+Las tapas son planas. Admite `tapas=redondas` o `tapas=no pared=2` para dejar la boca abierta.
+Por defecto el círculo tiene 64 lados. `detalle` da el error de cuerda en mm.
+Hasta 100 puntos de guía o bocetos, 2048 puntos por sección y 250000 triángulos. Una vuelta cerrada pide al menos tres puntos o secciones y no lleva tapas redondas. El giro llega a 100 vueltas; al cerrar, el giro total completa vueltas.
+
+### Zonas y líneas con nombre
+
+Van con `hacer` o MCP. Nombran una parte de cualquier escultura, también importada. Se guarda la regla y se busca otra vez al cambiar la pieza; si ya no halla su lugar, la orden falla y dice qué la usa.
+
+```text
+zona Tapa Bicho crece=Cuerpo.arriba radio=10
+linea costura Bicho corte=z,438
+zona Ala Bicho dentro=costura hacia=arriba
+esculpir Bicho surco por=costura radio=10 fuerza=3
+esculpir Bicho inflar en=Tapa radio=3 fuerza=0.4
+```
+
+- `zona Nombre Pieza crece=LUGAR radio=30` mide sobre la piel. `hasta=cuello` para en el angostamiento. `zona Nombre Pieza dentro=linea hacia=arriba` toma un lado de una línea cerrada. `hacia` es `arriba`, `abajo`, `frente`, `atras`, `derecha` o `izquierda`.
+- `linea Nombre Pieza corte=z,438`, `por=LUGAR;LUGAR` o `entre=ZonaA,ZonaB`. Si salen varias, `cerca=LUGAR`. `por=` lleva al menos dos lugares.
+- El lugar puede ser un punto, una parte, `Cuerpo.arriba` o `foto:frente:0.5,0.5`.
+- En `esculpir`: `en=Ala`, `en=Ala.arriba`, `dentro=Ala`, `salvo=Ala` o `por=costura`. Repetir el nombre cambia la regla.
+- `formir ver mi.formir Bicho` lista zonas y líneas.
+- `escultura quitar Bicho/Tapa` borra una zona o línea. Si un trazo u otra regla la usa, falla y dice cuál.
+
+### Trazos editables
+
+Cada trazo tiene un número (`#1`, `#2`…) que no cambia al reordenar. `ver Bicho` los lista y `ver Bicho/#2` da sus valores, listos para pegarlos en `medir`.
+
+```sh
+formir ver mi.formir 'Bicho/#2'
+formir hacer mi.formir "medir Bicho/#2 fuerza=1.2 radio=5"
+formir hacer mi.formir "mover Bicho/#2 0,0,1"
+formir hacer mi.formir "mover Bicho/#3 antes=#2"
+formir hacer mi.formir "escultura quitar Bicho/#2"
+```
+
+- `medir` cambia los valores del pincel: `radio`, `fuerza`, `caida` y los demás que dé `campos inflar` (o el pincel del trazo), menos `en`, `puntos`, `hacia` y `camino`. En `unir`, solo `hasta`; `limpiar` no lleva valores.
+- `mover Bicho/#2 dx,dy,dz` desplaza sus puntos en mm. No va con trazos `por=` ni con los de una zona entera, y el primer punto no puede quedar más lejos de la piel que el radio.
+- `mover Bicho/#3 antes=#2` o `tras=#2` cambia el orden.
+- `escultura quitar Bicho/#2` borra el trazo. `quitar Bicho/#2` no: ese número sería el de un paso.
+- En una pieza con escultura, `Pieza/#7` en `medir` y `mover` es el trazo.
+- Si el cambio deja una zona o línea sin lugar, o un trazo antes de la zona que usa, se rechaza y el archivo queda igual. `deshacer` regresa el cambio anterior.
+
+### Efectos pintados
+
+`ensuciar`, `trapo`, `rayar` y `escurrir` son pinceles de `esculpir`. Pintan encima sin mover la forma: cambian color, aspereza y un relieve chico de la luz. Llevan lugar, zona, línea, `dentro`, `salvo`, `simetria`, `caida` y `semilla` como los demás, y se corrigen, se ordenan o se quitan por su número.
+
+```text
+esculpir Tambor ensuciar en=Cuerpo radio=5 fuerza=0.5 escala=12 semilla=3
+esculpir Tambor escurrir por=borde radio=1.2 cuantos=9 largo=60 color=#4a2f1c
+esculpir Tambor rayar en=Tapa radio=0.4 cuantos=12 largo=25
+esculpir Tambor trapo en=Cuerpo.frente radio=15 fuerza=0.8
+```
+
+- `fuerza` va de 0 a 1. `color`, `aspereza` y `grueso` en mm tienen valor de fábrica; `campos ensuciar` los da.
+- `encima=1` deja la suciedad solo en lo que mira hacia arriba, como polvo.
+- `trapo` quita lo que se puso antes que él, no las rayas ni el material.
+- `escurrir` baja hacia el suelo del proyecto, también si la pieza está girada. En lo plano de abajo se detiene.
+- Se ven al filmar en el procesador. La tarjeta todavía no los sabe y `--revisar` lo dice. No salen en la ventana ni en un `.glb`, y un vidrio no los muestra.
+- En una pieza pintada, el relieve de `pared` y `ladrillo` se queda en la luz y no mueve la forma.
+
+### Unir cuerpos
+
+`esculpir Pieza unir` junta los cuerpos sueltos de una escultura con un puente donde más se acercan. `hasta=2` es la distancia máxima en mm, mayor que 0. Sin `hasta`, llega al 1 % del lado mayor. Lo encerrado en otro cuerpo se queda aparte. Si la pieza ya es un solo cuerpo, no cambia nada.
+
+```text
+esculpir Bicho unir hasta=2
+```
+
+### Colocar
+
+`colocar` apoya, reparte o refleja una pieza. Una sola forma por orden: `sobre`, `circulo`, `linea` o `espejo`. Hasta 256 copias. Dice los nombres y la distancia al apoyo o entre orígenes vecinos. Avisa si chocan.
+
+```text
+colocar Taza sobre=Mesa en=120,40
+colocar Rin sobre=Muro.frente en=0,0,300 giro=30
+colocar Pata circulo=4 radio=200
+colocar Pata espejo=x
+colocar Pata linea=0,0,0;1000,0,0 cada=200
+```
+
+- `sobre=Mesa en=120,40` o `sobre=Muro.frente en=0,0,300`. Apoya la base en la primera cara desde `arriba`, `abajo`, `frente`, `atras`, `izquierda` o `derecha`. Z sigue la normal. `giro` va en grados. `hunde=2` o `separa=1`, no los dos.
+- `circulo=4 radio=200` incluye el original, desde +X (+Y si `eje=x`). `centro=0,0,0` y `eje=z` si se omiten. `circulo` va de 2 a 257 piezas.
+- `espejo=x` o `espejo=x,120` refleja en ese plano y deja la copia con `reflejada`.
+- `linea=0,0,0;1000,0,0 cada=200` parte del original en el primer punto. La línea no puede ser más corta que `cada`.
 
 ## Acabados
 
@@ -214,6 +370,7 @@ Este bisel evita que la primera capa salga más ancha al imprimir:
 `formir --editar archivo.formir "orden" ["orden" …]` crea el proyecto si falta. Aplica el lote en memoria, construye
 cada pieza y guarda por el historial del proyecto. Si falla una orden o una pieza no se construye, identifica la orden y
 deja el archivo intacto. Termina con 0 si guarda, 2 si la sintaxis es incorrecta y 1 si el cambio o el guardado falla.
+Las mismas órdenes van en `formir hacer` y por MCP. Zonas, líneas, unir, estilo y esqueleto se piden con `hacer`.
 
 ```sh
 formir --editar asa.formir "pieza 'Mi soporte'" "poner 'Mi soporte' caja nombre=base ancho=90 fondo=24 alto=5"
@@ -228,11 +385,19 @@ formir --editar asa.formir "mover asa 1,0,0" "poner redondeo radio=3 aristas=bas
 | `quitar Pieza` o `quitar Pieza/paso` | Borra la pieza o el paso |
 | `poner Pieza tipo nombre=… medida=valor …` | Agrega un paso con todas las medidas de su tipo. El nombre es opcional |
 | `medir Pieza/paso medida=valor …` | Cambia medidas o coordenadas. En un vaciado, también `esquinas=redondas` |
+| `medir Pieza/#7 campo=valor …` · `mover Pieza/#7 …` | Corrige o mueve un trazo de escultura. Ver arriba |
+| `campos [tipo\|Pieza/paso] [--json]` | Dice qué se puede editar |
 | `mover Pieza[/paso] dx,dy,dz` | Suma el desplazamiento |
 | `llevar Pieza[/paso] x,y,z` | Fija la posición. La del paso se mide desde la pieza |
 | `girar Pieza grados [eje=z] [centro=x,y,z]` | Suma un giro. Un grupo gira junto. `girar Pieza a=0,0,45` deja ese giro |
 | `escalar Pieza veces` | Multiplica su tamaño, también roscas y paredes. `escalar Pieza a=1` lo regresa |
 | `alinear Pieza [con=Otra] [x=…] [y=…] [z=…]` | La mueve según las cajas que envuelven a las dos: `min`, `centro` o `max` igualan ese lado; `antes` o `despues` la pegan. Sin `con`, respecto al cero: `z=min` la apoya en el piso |
+| `colocar Pieza sobre=Mesa en=0,0` | Apoya, reparte en círculo o línea, o refleja. Ver arriba |
+| `poner Pieza barrido …` | Sigue una guía o une bocetos. `editar Pieza/paso` cambia la receta |
+| `zona Nombre Pieza …` · `linea Nombre Pieza …` | Nombra una zona o una línea de una escultura |
+| `esculpir Pieza unir [hasta=2]` | Junta los cuerpos sueltos de una escultura |
+| `estilo crear\|usar\|cambiar\|guardar\|mezclar\|quitar` | Elige cómo debe verse todo. Ver `estilos/COMO-FUNCIONA.md` |
+| `esqueleto TOMA NOMBRE …` | Juntas con topes y, si se pide, piel. Ver `pantalla/COMO-FUNCIONA.md` |
 | `copiar Pieza x,y,z [veces=N]` | Copia la pieza con su aspecto; cada copia queda a esa distancia de la anterior |
 | `agrupar Grupo Pieza Pieza …` | Junta piezas. `mover`, `girar`, `escalar`, `alinear`, `quitar`, `copiar` y `material` aceptan el nombre del grupo |
 | `desagrupar Grupo` | Las piezas dejan de ir juntas y se quedan donde están |
@@ -253,6 +418,24 @@ Los acabados no se mueven. El vaciado solo admite `caras` y `esquinas`.
 `formir archivo.formir --aristas [--pieza nombre]` imprime una línea por arista identificable con su referencia
 para `aristas=` y su largo en mm, separados por tabuladores. Si hay varias piezas y no se pidió una, primero va el
 nombre de la pieza. Las curvas se miden sumando los segmentos de la malla.
+
+## Qué se puede editar
+
+`campos` dice qué valores lleva cada cosa. No cambia el proyecto.
+
+```sh
+formir campos
+formir campos inflar
+formir campos mi.formir Tapa/base
+formir buscar mi.formir campos caja --json
+formir hacer mi.formir "campos Tapa"
+```
+
+- Sin nada, lista los tipos: pasos, `pieza`, pinceles, `luz sol`, `luz punto`, `camara`, `toma`, `material` y sus clases.
+- Con un tipo, da los nombres y unidades de sus campos.
+- Con `Pieza` o `Pieza/paso` del proyecto, da además el valor actual.
+- `--json` agrega rango, valor de fábrica, si es obligatorio y qué hace cada campo.
+- También va en `--editar` y por MCP, en `hacer` o en `buscar`.
 
 ## Comprobar cuánto mide
 

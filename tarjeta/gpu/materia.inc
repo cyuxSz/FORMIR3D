@@ -150,6 +150,24 @@ fn rayones(ab: vec2f, gira: f32, e: f32, s: u32, a32: bool) -> f32 {
   return (1.0 - escalar(0.03, 0.11, abs(y - floor(y) - 0.5))) * punta * (r - 0.86) * 7.0;
 }
 
+fn pesos_lados(m: Hecha, n: vec3f) -> vec3f {
+  let a = abs(dot(n, m.u)); let b = abs(dot(n, m.v)); let c = abs(dot(n, m.w));
+  let mayor = max(a, max(b, c)); let menor = min(a, min(b, c));
+  if (mayor == 0.0) { return vec3f(1.0 / 3.0); }
+  let corte = max(0.7 * mayor, min(menor, mayor - 0.08));
+  let x = max(0.0, a - corte); let y = max(0.0, b - corte); let z = max(0.0, c - corte);
+  let p = vec3f(x * x, y * y, z * z);
+  return p / (p.x + p.y + p.z);
+}
+
+fn cabe_tabla(ciclos: f32) -> f32 {
+  return 1.0 - escalar(0.5, 1.1, ciclos);
+}
+
+fn perdida_tabla(peso: f32, pendiente: f32) -> f32 {
+  return 0.4415 * pendiente * pendiente * (1.0 - peso * peso);
+}
+
 @si
 // Cráteres en una celda: hondo al centro y con borde levantado.
 fn crateres(p: vec3f, s: u32, a32: bool) -> f32 {
@@ -177,17 +195,11 @@ fn clave_tabla(x: f32, y: f32, z: f32, s: u32) -> u32 {
 fn parte_tabla(h: u32, i: u32) -> f32 {
   return f32((h >> i) & 255u) / 255.0;
 }
-fn cabe_tabla(ciclos: f32) -> f32 {
-  return 1.0 - escalar(0.5, 1.1, ciclos);
-}
 fn fibra_tabla(p: vec3f, s: u32, peso: f32) -> f32 {
   if (peso <= 0.0) { return 0.0; }
   return ruido32(p, s) * peso;
 }
-fn perdida_tabla(peso: f32, pendiente: f32) -> f32 {
-  return 0.4415 * pendiente * pendiente * (1.0 - peso * peso);
-}
-fn tabla_nueva(m: Hecha, base: Toca, u: f32, v: f32, w: f32, axial: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
+fn tabla_nueva(m: Hecha, base: Toca, u: f32, v: f32, w: f32, axial: f32, lateral: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
   var t = base;
   let s = m.semilla;
   let e = m.escala;
@@ -198,6 +210,7 @@ fn tabla_nueva(m: Hecha, base: Toca, u: f32, v: f32, w: f32, axial: f32, ancho: 
   var indice = 0.0;
   var ul = u;
   var junta = 1.0 - escalar(0.25, 1.1 + ancho * 0.5, orilla(v, e));
+  if ((m.n1 & 8u) != 0u) { junta *= 1.0 - escalar(0.8, 0.97, abs(lateral)); }
   if (largo > 0.0) {
     let tramo = e * largo;
     let uu = u + dado32(fila, 5.0, 1.0, s) * tramo;
@@ -416,21 +429,15 @@ fn ladrillo_nuevo(m: Hecha, base: Toca, a: f32, b: f32, ancho: f32, lejano: bool
 fn dibujo_en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
   var t = base;
   if (m.clase == 5u) { let ab = plano_ladrillo(m, q, mira); t = ladrillo_nuevo(m, base, ab.x, ab.y, ancho, lejano, solo); }
-  else { t = tabla_nueva(m, base, dot(q, m.u), dot(q, m.v), dot(q, m.w), dot(mira, m.u), ancho, lejano, solo); }
+  else {
+    var v = dot(q, m.v);
+    if ((m.n1 & 8u) != 0u) { v += m.escala * 0.5; }
+    t = tabla_nueva(m, base, dot(q, m.u), v, dot(q, m.w), dot(mira, m.u), dot(mira, m.v), ancho, lejano, solo);
+  }
   return termina_materia(m, t, q, sube, canto, solo);
 }
 
 @si
-fn pesos_lados(m: Hecha, n: vec3f) -> vec3f {
-  let a = abs(dot(n, m.u)); let b = abs(dot(n, m.v)); let c = abs(dot(n, m.w));
-  let mayor = max(a, max(b, c)); let menor = min(a, min(b, c));
-  if (mayor == 0.0) { return vec3f(1.0 / 3.0); }
-  let corte = max(0.7 * mayor, min(menor, mayor - 0.08));
-  let x = max(0.0, a - corte); let y = max(0.0, b - corte); let z = max(0.0, c - corte);
-  let p = vec3f(x * x, y * y, z * z);
-  return p / (p.x + p.y + p.z);
-}
-
 fn inclusion(a: f32, b: f32, tam: f32, ancho: f32, densidad: f32, s: u32) -> f32 {
   let media = 0.050 * densidad;
   let peso = cabe_tabla(ancho / (0.19 * tam));
@@ -533,18 +540,20 @@ fn pared_lados(m: Hecha, base: Toca, q: vec3f, mira: vec3f, solo: bool) -> Toca 
 @fin
 
 // Con `solo` basta la altura. Roca y paneles van solo en el programa completo. Los planetas se resuelven en planeta.inc.
-fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
+fn en_ancho(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, ancho: f32, lejano: bool, solo: bool) -> Toca {
   var t = base;
   let s = m.semilla; let e = m.escala; let a32 = (m.n1 & 4u) != 0u;
-  let u = dot(q, m.u); let v = dot(q, m.v); let w = dot(q, m.w);
+  let u = dot(q, m.u); var v = dot(q, m.v); let w = dot(q, m.w);
   switch (m.clase) {
     case 1u: {
+      if ((m.n1 & 8u) != 0u) { v += e * 0.5; }
       let r = dado_mat(entera(v / e), 5.0, 1.0, s, a32);
       let tuerce = nubes_mat(vec3f(u * 0.011 + r * 61.0, v * 0.045, w * 0.045), 3u, s + 1u, a32);
       let veta = suave01(0.5 + 0.5 * sin(v * 0.42 + w * 0.6 + tuerce * 17.0 + r * 40.0));
       let fibra = ruido_mat(vec3f(u * 0.09 + r * 31.0, v * 2.6, w * 2.6), s + 5u, a32);
       let poro = escalar(0.5, 0.85, ruido_mat(vec3f(u * 0.14, v * 3.7 + r * 11.0, w * 3.7), s + 6u, a32));
-      let junta = 1.0 - escalar(0.25, 1.1, orilla(v, e));
+      var junta = 1.0 - escalar(0.25, 1.1, orilla(v, e));
+      if ((m.n1 & 8u) != 0u) { junta *= 1.0 - escalar(0.8, 0.97, abs(dot(mira, m.v))); }
       let raya = escalar(0.955, 0.985, 1.0 - abs(ruido_mat(vec3f(u * 0.03 + v * 0.05, v * 0.33 - u * 0.06, 2.0), s + 17u, a32))) * escalar(0.1, 0.5, ruido_mat(vec3f(u * 0.03, v * 0.03, 9.0), s + 18u, a32)) * m.desgaste;
       t.alto = 0.035 * fibra + 0.05 * veta - 0.07 * poro - 0.7 * junta - 0.12 * raya;
       if (!solo) {
@@ -632,15 +641,35 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
       }
     }
     case 10u: {
-      let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y; let hilo = e * 0.02;
-      let cruce = sin(a * 6.283185307 / hilo) * sin(b * 6.283185307 / hilo);
-      let grueso = ruido_mat(vec3f(a * 0.4 / hilo, b * 0.05 / hilo, 1.0), s, a32) + ruido_mat(vec3f(a * 0.05 / hilo, b * 0.4 / hilo, 2.0), s + 1u, a32);
+      let hilo = e * 0.02;
+      var cruce = 0.0; var grueso = 0.0; var perdida = 0.0;
+      if ((m.n1 & 8u) != 0u) {
+        let p = pesos_lados(m, mira);
+        let vc = cabe_tabla(ancho / hilo); let vg = cabe_tabla(ancho * 0.4 / hilo);
+        for (var i = 0u; i < 3u; i++) {
+          let peso = p[i];
+          if (peso == 0.0) { continue; }
+          let a = select(u, v, i == 0u); let b = select(w, v, i == 2u);
+          if (vc > 0.0) { cruce += peso * (sin(a * 6.283185307 / hilo) * sin(b * 6.283185307 / hilo)); }
+          if (vg > 0.0) { grueso += peso * (ruido_mat(vec3f(a * 0.4 / hilo, b * 0.05 / hilo, 1.0), s, a32) + ruido_mat(vec3f(a * 0.05 / hilo, b * 0.4 / hilo, 2.0), s + 1u, a32)); }
+        }
+        cruce *= vc; grueso *= vg;
+        if (!lejano && !solo) { perdida = perdida_tabla(vc, 0.16) + 2.0 * perdida_tabla(vg, 0.1 * 0.4); }
+      } else {
+        let ab = plano_de(m, q, mira); let a = ab.x; let b = ab.y;
+        cruce = sin(a * 6.283185307 / hilo) * sin(b * 6.283185307 / hilo);
+        grueso = ruido_mat(vec3f(a * 0.4 / hilo, b * 0.05 / hilo, 1.0), s, a32) + ruido_mat(vec3f(a * 0.05 / hilo, b * 0.4 / hilo, 2.0), s + 1u, a32);
+      }
       t.alto = hilo * (0.16 * cruce + 0.1 * grueso);
       if (!solo) {
         let usado = nubes_mat(q * (5.0 / e), 4u, s + 2u, a32);
         let gasto = escalar(0.15, 0.8, canto * 1.2 + usado * 0.9) * m.desgaste;
         t.color = mix(t.color * ((0.86 + 0.14 * cruce) * (1.0 + 0.1 * grueso) * (1.0 + 0.3 * usado)), m.otro, 0.7 * gasto);
         t.aspereza = clamp(t.aspereza + 0.12 * usado + 0.1 * gasto, 0.3, 1.0);
+        if (perdida > 0.0 && m.relieve > 0.0) {
+          let alfa = t.aspereza * t.aspereza;
+          t.aspereza = sqrt(sqrt(min(1.0, alfa * alfa + 2.0 * min(0.0225, perdida * m.relieve * m.relieve))));
+        }
       }
     }
     case 11u: {
@@ -728,5 +757,9 @@ fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: 
   }
   t.alto *= m.relieve;
   return t;
+}
+
+fn en(m: Hecha, base: Toca, q: vec3f, mira: vec3f, sube: f32, canto: f32, solo: bool) -> Toca {
+  return en_ancho(m, base, q, mira, sube, canto, 0.0, false, solo);
 }
 );

@@ -1,0 +1,665 @@
+/// Visibilidad ortográfica exacta y trazado de luz por caminos en procesador (y en tarjeta gráfica).
+namespace sprites
+
+pub const NADA_PIEZA: u32 = 0xffffffffu32
+const DIRECTA: f64 = 0.8
+const TOPE_LUZ: f64 = 8.0
+const VUELTA_SOBOL: u32 = 65535u32
+const REBOTE_PAR: u64 = 4
+const POR_REBOTE: u64 = 5
+
+@derive(Copy)
+pub struct EntornoLuz {
+    pub arriba: motor.V3
+    pub horizonte: motor.V3
+    pub abajo: motor.V3
+}
+
+/// Resultado de visibilidad ortográfica exacta para un cuadro sobremuestreado `(sw, sh)`.
+pub struct Visibilidad {
+    pub sw: u64
+    pub sh: u64
+    /// Índice de pieza por subpunto, o `NADA_PIEZA` en fondo transparente.
+    pub pieza: Vec<u32>
+    /// Distancia desde el plano de cámara a lo largo de `frente`.
+    pub prof: Vec<f32>
+    /// Normal de superficie en espacio del mundo (3 floats por subpunto).
+    pub normales: Vec<f32>
+    /// Punto de impacto en el mundo (3 floats por subpunto).
+    pub puntos: Vec<f32>
+}
+
+/// Resultado combinado de visibilidad exacta + luz revelada en sRGB para un cuadro `(sw, sh)`.
+pub struct MuestraCuadro {
+    pub vis: Visibilidad
+    /// Color sRGB por subpunto (3 bytes por subpunto, solo válido donde `vis.pieza[i] != NADA_PIEZA`).
+    pub rgb: Vec<u8>
+}
+
+pub fn entorno_estudio() -> EntornoLuz {
+    EntornoLuz {
+        arriba: motor.luz_de_color(0x8fa6c8u32).mul(0.35),
+        horizonte: motor.luz_de_color(0x8a8f98u32).mul(0.35),
+        abajo: motor.luz_de_color(0x3a3532u32).mul(0.35),
+    }
+}
+
+/// Luces de estudio por defecto cuando la toma no define luces propias.
+pub fn luces_estudio() -> Vec<trazo.lampara.Bombilla> {
+    [
+        trazo.lampara.Bombilla { sol: true, lugar: motor.v3(0.0, 0.0, 0.0), hacia: motor.v3(-0.36, -0.52, 0.775).unit(), tono: motor.v3(1.15, 1.12, 1.05), radio: 0.06 },
+        trazo.lampara.Bombilla { sol: true, lugar: motor.v3(0.0, 0.0, 0.0), hacia: motor.v3(0.86, -0.2, 0.35).unit(), tono: motor.v3(0.42, 0.46, 0.54), radio: 0.1 },
+        trazo.lampara.Bombilla { sol: true, lugar: motor.v3(0.0, 0.0, 0.0), hacia: motor.v3(-0.15, 0.95, 0.55).unit(), tono: motor.v3(0.55, 0.55, 0.6), radio: 0.08 },
+    ]
+}
+
+pub fn bombillas_de(luces: Vec<escena.Luz>) -> Vec<trazo.lampara.Bombilla> {
+    if luces.len() == 0 { return luces_estudio() }
+    let out: Vec<trazo.lampara.Bombilla> = []
+    for l in luces {
+        if l.fuerza <= 0.0 { continue }
+        let b = trazo.lampara.Bombilla {
+            sol: l.tipo == .Sol,
+            lugar: l.lugar,
+            hacia: l.direccion,
+            tono: motor.luz_de_color(l.color).mul(l.fuerza * DIRECTA),
+            radio: if l.tipo == .Sol { std.f64.tan(std.f64.min(l.tamano, 60.0) * PI / 360.0) } else { l.tamano },
+        }
+        if l.cono > 0.0 {
+            b.fuera = std.f64.cos(l.cono * PI / 360.0)
+            b.dentro = std.f64.cos(l.cono * PI / 360.0 * 0.7)
+        }
+        out.push(b)
+    }
+    out
+}
+
+@inline priv fn parejo(v: f64) -> motor.V3 { motor.v3(v, v, v) }
+@inline priv fn por_canal(a: motor.V3, b: motor.V3) -> motor.V3 { motor.v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+@inline priv fn brillo(c: motor.V3) -> f64 { c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722 }
+@inline priv fn amplio(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+@inline priv fn margen(p: motor.V3) -> f64 { 0.0004 + 0.000002 * (std.f64.abs(p.x) + std.f64.abs(p.y) + std.f64.abs(p.z)) }
+
+@inline priv fn por_niveles(x: u32, sal: u32) -> u32 {
+    let v = x.wrapping_add(sal)
+    v = v ^ v.wrapping_mul(0x5b3c1d66u32)
+    v = v ^ v.wrapping_mul(0xa94f0c2au32)
+    v = v.wrapping_add((sal >> 16u32) | 1u32)
+    v = v ^ v.wrapping_mul(0xd17e8b34u32)
+    v ^ v.wrapping_mul(0x72c9e45eu32)
+}
+
+@inline priv fn segunda(i: u32) -> u32 {
+    let x = i ^ ((i >> 8u32) & 0x00ffu32)
+    x = x ^ ((x >> 4u32) & 0x0f0fu32)
+    x = x ^ ((x >> 2u32) & 0x3333u32)
+    x ^ ((x >> 1u32) & 0x5555u32)
+}
+
+@inline priv fn par_sobol(punto: u64, muestra: u32, cual: u64) -> (f64, f64) {
+    let a = motor.revuelve(punto ^ (cual + 1).wrapping_mul(0x9e3779b97f4a7c15u64))
+    let b = motor.revuelve(a)
+    let i = por_niveles(muestra.reverse_bits(), (a & 0xffffffffu64).to_u32()).reverse_bits() & VUELTA_SOBOL
+    let x = por_niveles(i, (a >> 32u64).to_u32()).reverse_bits()
+    let y = por_niveles(segunda(i), (b & 0xffffffffu64).to_u32()).reverse_bits()
+    ((x >> 8u32).to_f64() * 5.9604644775390625e-8, (y >> 8u32).to_f64() * 5.9604644775390625e-8)
+}
+
+priv fn smith(c: f64, alfa2: f64) -> f64 {
+    2.0 * c / (c + std.f64.sqrt(alfa2 + (1.0 - alfa2) * c * c))
+}
+
+@derive(Copy)
+priv struct Superficie { n: motor.V3, v: motor.V3, nv: f64, difusa: motor.V3, f0: motor.V3, alfa2: f64, sale: f64 }
+@derive(Copy)
+priv struct Manda { mate: motor.V3, reflejo: motor.V3, seguido: f64 }
+
+priv fn Superficie.manda(s: Superficie, hacia: motor.V3, parte: f64) -> Manda {
+    let nl = s.n.dot(hacia)
+    if nl <= 0.0 { return Manda { mate: parejo(0.0), reflejo: parejo(0.0), seguido: 0.0 } }
+    let h = s.v.add(hacia).unit()
+    let c = s.n.cross(h)
+    let sen2 = std.f64.clamp(c.dot(c), 0.0, 1.0)
+    let t = 1.0 - std.f64.clamp(s.v.dot(h), 0.0, 1.0)
+    let fresnel = s.f0.add(parejo(1.0).sub(s.f0).mul(t * t * t * t * t))
+    let d = s.alfa2 + (1.0 - s.alfa2) * sen2
+    let visto = s.alfa2 / (d * d) * s.sale / (4.0 * s.nv)
+    Manda { mate: por_canal(s.difusa, parejo(1.0).sub(fresnel)).mul(nl), reflejo: fresnel.mul(visto * smith(nl, s.alfa2)), seguido: parte * visto + (1.0 - parte) * nl }
+}
+
+priv fn cara_vista(v: motor.V3, alfa: f64, x: f64, y: f64) -> motor.V3 {
+    let e = motor.v3(v.x * alfa, v.y * alfa, v.z).unit()
+    let z = (1.0 - x) * (1.0 + e.z) - e.z
+    let r = std.f64.sqrt(std.f64.max(1.0 - z * z, 0.0))
+    motor.v3((r * std.f64.cos(2.0 * PI * y) + e.x) * alfa, (r * std.f64.sin(2.0 * PI * y) + e.y) * alfa, std.f64.max(z + e.z, 0.0)).unit()
+}
+
+priv fn fondo_en(c: EntornoLuz, d: motor.V3) -> motor.V3 {
+    let extremo = if d.z > 0.0 { c.arriba } else { c.abajo }
+    c.horizonte.add(extremo.sub(c.horizonte).mul(std.f64.sqrt(std.f64.abs(d.z))))
+}
+
+priv fn topar(c: motor.V3, b: u64) -> motor.V3 {
+    if b == 0 { return c }
+    let m = std.f64.max(c.x, std.f64.max(c.y, c.z))
+    if m > TOPE_LUZ { c.mul(TOPE_LUZ / m) } else { c }
+}
+
+/// Datos de un impacto en un triángulo: punto exacto sobre el plano, normal de cara y normal interpolada.
+@derive(Copy)
+priv struct Impacto { p: motor.V3, cara: motor.V3, n: motor.V3 }
+
+priv fn impactar(s: trazo.dibujo.Solid, tri: u64, o: motor.V3, d: motor.V3, t: f64) -> Impacto {
+    let (fa, fb, fc) = s.triangle(tri)
+    let a = amplio(fa)
+    let u = amplio(fb).sub(a)
+    let v = amplio(fc).sub(a)
+    let g = u.cross(v)
+    let cara = g.unit()
+    let ap = o.sub(a).add(d.mul(t))
+    ap = ap.sub(cara.mul(ap.dot(cara)))
+    let gg = g.dot(g)
+    let wb = if gg > 0.0 { std.f64.clamp(ap.cross(v).dot(g) / gg, 0.0, 1.0) } else { 0.0 }
+    let wc = if gg > 0.0 { std.f64.clamp(u.cross(ap).dot(g) / gg, 0.0, 1.0) } else { 0.0 }
+    let na = amplio(s.normal(tri * 3))
+    let nb = amplio(s.normal(tri * 3 + 1))
+    let nc = amplio(s.normal(tri * 3 + 2))
+    let n = na.mul(1.0 - wb - wc).add(nb.mul(wb)).add(nc.mul(wc)).unit()
+    let de_frente = 0.0 - n.dot(d)
+    if de_frente < 0.02 { n = n.sub(d.mul(0.02 - de_frente)).unit() }
+    Impacto { p: a.add(ap), cara, n }
+}
+
+/// Traza la visibilidad ortográfica exacta de un cuadro `(sw, sh)`.
+pub fn visibilidad_orto(e: EscenaSprites, enc: Encuadre, dir: VistaDir, ancho: u64, alto: u64, sobre: u64) -> Visibilidad needs { std.tasks.Tasks } {
+    let sw = ancho * sobre
+    let sh = alto * sobre
+    let total = sw * sh
+    let pieza = std.Vec.filled<u32>(total, NADA_PIEZA)
+    let prof = std.Vec.filled<f32>(total, 0.0f32)
+    let normales = std.Vec.filled<f32>(total * 3, 0.0f32)
+    let puntos = std.Vec.filled<f32>(total * 3, 0.0f32)
+
+    let centro = centro_camara(enc, dir, ancho, alto)
+    let medio_ancho = ancho.to_f64() * 0.5 * enc.escala
+    let medio_alto = alto.to_f64() * 0.5 * enc.escala
+    let atras = std.f64.max(enc.radio * 4.0 + 100.0, 1000.0)
+    let d_f3 = trazo.dibujo.narrow(dir.frente)
+
+    // Cada fila se calcula en paralelo sobre su propia franja.
+    let datos = std.Vec.filled<f32>(total * 8, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut datos.view_of_mut(), sw * 8, |sy: u64, mut fila: [f32]| -> () {
+        let paso = trazo.arbol.Paso.nuevo(1)
+        let vy = (1.0 - (sy.to_f64() + 0.5) / sh.to_f64() * 2.0) * medio_alto
+        let base_y = centro.sub(dir.frente.mul(atras)).add(dir.arriba.mul(vy))
+        for sx in 0..sw {
+            let ux = ((sx.to_f64() + 0.5) / sw.to_f64() * 2.0 - 1.0) * medio_ancho
+            let orig = base_y.add(dir.derecha.mul(ux))
+            let rayo = trazo.arbol.Rayo { o: trazo.dibujo.narrow(orig), d: d_f3, near: 0.001f32, far: 3.0e38f32 }
+            let en = sx * 8
+            if e.bosque.elegir(rayo, mut paso) is .Some((tri, t)) {
+                let imp = impactar(e.solido, tri, orig, dir.frente, t.to_f64())
+                fila[en] = (e.pieza[tri] + 1u32).to_f64().to_f32()
+                fila[en + 1] = t
+                fila[en + 2] = imp.n.x.to_f32()
+                fila[en + 3] = imp.n.y.to_f32()
+                fila[en + 4] = imp.n.z.to_f32()
+                fila[en + 5] = imp.p.x.to_f32()
+                fila[en + 6] = imp.p.y.to_f32()
+                fila[en + 7] = imp.p.z.to_f32()
+            }
+        }
+    })
+    for i in 0..total {
+        let en = i * 8
+        let marca = (datos[en].to_f64() + 0.5).to_u64()
+        if marca > 0 {
+            pieza[i] = (marca - 1).to_u32()
+            prof[i] = datos[en + 1]
+            normales[i * 3] = datos[en + 2]
+            normales[i * 3 + 1] = datos[en + 3]
+            normales[i * 3 + 2] = datos[en + 4]
+            puntos[i * 3] = datos[en + 5]
+            puntos[i * 3 + 1] = datos[en + 6]
+            puntos[i * 3 + 2] = datos[en + 7]
+        }
+    }
+    Visibilidad { sw, sh, pieza, prof, normales, puntos }
+}
+
+@derive(Copy)
+priv struct PruebaLuz { mira: motor.V3, hasta: f64, tono: motor.V3, peso: f64 }
+
+priv fn libre(e: EscenaSprites, p: motor.V3, hacia: motor.V3, largo: f64, lampara: u64, mut paso: trazo.arbol.Paso) -> bool {
+    let eps = margen(p)
+    if largo <= 2.0 * eps { return true }
+    !e.bosque.tapa(trazo.arbol.Rayo { o: trazo.dibujo.narrow(p), d: trazo.dibujo.narrow(hacia), near: eps.to_f32(), far: std.f64.min(largo - eps, 1.0e30).to_f32() }, lampara, mut paso)
+}
+
+/// Un camino de luz completo desde `(o, d)` con las mismas ecuaciones y reparto Sobol que `tarjeta/gpu/camino.inc`.
+priv fn camino_cpu(e: EscenaSprites, luces: Vec<trazo.lampara.Bombilla>, cielo: EntornoLuz, rebotes: u64, desde: motor.V3, hacia: motor.V3, h: u64, k: u32, mut paso_arbol: trazo.arbol.Paso) -> (motor.V3, f64) {
+    let o = desde
+    let d = hacia
+    let luz = parejo(0.0)
+    let paso = parejo(1.0)
+    let luce = parejo(1.0)
+    let espejo = true
+    let lejos0: f64 = 0.0
+    let n = luces.len()
+    let pruebas = std.Vec.filled<PruebaLuz>(n, PruebaLuz { mira: parejo(0.0), hasta: 0.0, tono: parejo(0.0), peso: 0.0 })
+    let cruzadas: Vec<PruebaLuz> = []
+
+    for b in 0..rebotes + 1 {
+        let cerca = if b == 0 { 0.001 } else { margen(o) }
+        let hit = e.bosque.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: cerca.to_f32(), far: 3.0e38f32 }, mut paso_arbol)
+        let hay = hit.is_some()
+        let lejos = if hit is .Some((_, dist)) { dist.to_f64() } else { 1.0e30 }
+        let es_foco = false
+        for cr in cruzadas {
+            if hay && lejos <= cr.hasta - margen(o) { continue }
+            luz = luz.add(topar(cr.tono, b - 1))
+            if lejos - cr.hasta < cr.peso { es_foco = true }
+        }
+        cruzadas = []
+        if !hay {
+            luz = luz.add(topar(por_canal(paso, fondo_en(cielo, d)), b))
+            break
+        }
+        let .Some((tri, _)) = hit else { break }
+        if b == 0 { lejos0 = lejos }
+        let imp = impactar(e.solido, tri, o, d, lejos)
+        let tint = e.tintas[e.tinta[tri].to_u64()]
+        let base_c = motor.luz_de_color(tint.color)
+        let emision = base_c.mul(tint.acabado.luz)
+        if brillo(emision) > 0.0 && !es_foco {
+            luz = luz.add(topar(por_canal(if b == 0 { paso } else { luce }, emision), b))
+        }
+        let v = d.mul(-1.0)
+        let nv = std.f64.max(imp.n.dot(v), 0.0001)
+        let r = std.f64.max(0.045, tint.acabado.aspereza)
+        let alfa2 = r * r * r * r
+        let f0 = parejo(0.04 * (1.0 - tint.acabado.metal)).add(base_c.mul(tint.acabado.metal))
+        let sup = Superficie { n: imp.n, v, nv, difusa: base_c.mul(1.0 - tint.acabado.metal), f0, alfa2, sale: smith(nv, alfa2) }
+
+        let p = imp.p
+        let toca_par = REBOTE_PAR + b * POR_REBOTE
+        let (ox, oy) = par_sobol(h, k, toca_par + 1)
+        let (dx, _) = par_sobol(h, k, toca_par + 3)
+
+        let lado = 1.0 - std.f64.min(nv, 1.0)
+        let borde = f0.add(parejo(1.0).sub(f0).mul(lado * lado * lado * lado * lado * (1.0 - r * 0.7)))
+        let mate = brillo(sup.difusa)
+        let parte = if mate <= 0.0001 { 1.0 } else { std.f64.clamp(brillo(borde) / (brillo(borde) + mate), 0.12, 0.9) }
+        let mezcla = b < rebotes
+        let directo_mate = b == 0 && parte < 0.5
+        let primera_otra: u64 = if b == 0 { 1 } else { 0 }
+        let total: f64 = 0.0
+        for i in 0..n {
+            let (ax, ay) = if b == 0 && i == 0 { par_sobol(h, k, toca_par) } else { (ox, oy) }
+            let (mira, largo, tono) = luces[i].desde(p, ax, ay)
+            pruebas[i].peso = 0.0
+            if imp.n.dot(mira) <= 0.0 || imp.cara.dot(mira) <= 0.0 || brillo(tono) <= 0.0 { continue }
+            let sale = sup.manda(mira, parte)
+            let llega = por_canal(paso, por_canal(sale.mate.add(sale.reflejo), tono))
+            if mezcla { llega = llega.mul(luces[i].peso_lampara(p, sale.seguido, directo_mate, false)) }
+            let peso = brillo(llega)
+            pruebas[i] = PruebaLuz { mira, hasta: largo, tono: llega, peso }
+            if i >= primera_otra { total += peso }
+        }
+        if b == 0 && n > 0 && pruebas[0].peso > 0.0 {
+            if libre(e, p, pruebas[0].mira, pruebas[0].hasta, 0, mut paso_arbol) { luz = luz.add(pruebas[0].tono) }
+        }
+        if total > 0.0 {
+            let cae = dx * total
+            let cual = n
+            for i in primera_otra..n {
+                let peso = pruebas[i].peso
+                if peso > 0.0 {
+                    cual = i
+                    cae -= peso
+                    if cae <= 0.0 { break }
+                }
+            }
+            if cual < n {
+                let pr = pruebas[cual]
+                if libre(e, p, pr.mira, pr.hasta, cual, mut paso_arbol) {
+                    luz = luz.add(topar(pr.tono.mul(total / pr.peso), b))
+                }
+            }
+        }
+        if b == rebotes { break }
+        let (rx, ry) = par_sobol(h, k, toca_par + 2)
+        let (ea, eb) = trazo.lampara.ejes(imp.n)
+        let corte = 1.0 - parte
+        espejo = rx >= corte
+        let ux = if espejo { (rx - corte) / parte } else { rx / corte }
+        let rumbo = if espejo {
+            let ve = motor.v3(ea.dot(v), eb.dot(v), nv)
+            let cara = cara_vista(ve, r * r, ux, ry)
+            let m = cara.mul(2.0 * ve.dot(cara)).sub(ve)
+            ea.mul(m.x).add(eb.mul(m.y)).add(imp.n.mul(m.z)).unit()
+        } else {
+            let (qx, qy) = trazo.lampara.disco(ux, ry)
+            ea.mul(qx).add(eb.mul(qy)).add(imp.n.mul(std.f64.sqrt(std.f64.max(1.0 - ux, 0.0)))).unit()
+        }
+        if imp.n.dot(rumbo) <= 0.0 || imp.cara.dot(rumbo) <= 0.0 { break }
+        let sale = sup.manda(rumbo, parte)
+        if !(sale.seguido > 0.0) { break }
+        if mezcla {
+            for i in 0..n {
+                let .Some(hasta) = luces[i].cruza(p, rumbo) else { continue }
+                let centro = if luces[i].sol { 1.0e30 } else { luces[i].lugar.sub(p).len() }
+                let tono = por_canal(paso, por_canal(sale.mate.add(sale.reflejo), luces[i].manda(rumbo, centro, luces[i].ancho_luz(centro)))).mul(luces[i].peso_lampara(p, sale.seguido, directo_mate, true))
+                if brillo(tono) > 0.0 { cruzadas.push(PruebaLuz { mira: rumbo, hasta, tono, peso: luces[i].radio * 2.0 }) }
+            }
+        }
+        luce = if r < 0.6 { por_canal(paso, sale.reflejo).mul(1.0 / sale.seguido) } else { parejo(0.0) }
+        espejo = espejo && r < 0.6
+        paso = por_canal(paso, sale.mate.add(sale.reflejo)).mul(1.0 / sale.seguido)
+        d = rumbo
+        o = p
+        let queda = std.f64.max(paso.x, std.f64.max(paso.y, paso.z))
+        if b >= 1 && queda < 0.25 {
+            let sigue = std.f64.max(queda * 4.0, 0.05)
+            let (corta, _) = par_sobol(h, k, toca_par + 4)
+            if corta > sigue { break }
+            paso = paso.mul(1.0 / sigue)
+            luce = luce.mul(1.0 / sigue)
+            for i in 0..cruzadas.len() { cruzadas[i].tono = cruzadas[i].tono.mul(1.0 / sigue) }
+        }
+        if !(queda > 0.0) { break }
+    }
+    (luz, lejos0)
+}
+
+/// Lo que se guarda de cada punto: los mismos 13 campos que `CAMPOS` en `pantalla/trazador.blood`.
+const CAMPOS: u64 = 13
+
+/// Curva tonal suave para pasar de luz lineal a sRGB, igual en procesador y tarjeta.
+priv fn medio_tono(c: f64) -> f64 { std.f64.pow(0.18, c) * (0.82 / 0.18) }
+
+pub fn revelar_rgb(c: motor.V3) -> [u8; 3] {
+    let contraste = 1.2
+    let medio = medio_tono(contraste)
+    let r = if c.x > 0.0 { let p = std.f64.pow(c.x, contraste); p / (p + medio) } else { 0.0 }
+    let g = if c.y > 0.0 { let p = std.f64.pow(c.y, contraste); p / (p + medio) } else { 0.0 }
+    let b = if c.z > 0.0 { let p = std.f64.pow(c.z, contraste); p / (p + medio) } else { 0.0 }
+    [srgb_byte(r), srgb_byte(g), srgb_byte(b)]
+}
+
+// Filtro triangular de la cámara de tarjeta, en unidades de subpunto.
+priv fn desplazar(x: f64) -> f64 {
+    if x < 0.5 { (std.f64.sqrt(2.0 * x) - 1.0) * 0.85 }
+    else { (1.0 - std.f64.sqrt(2.0 - 2.0 * x)) * 0.85 }
+}
+
+// El filtro alcanza los ocho vecinos. En una frontera la suma de tarjeta
+// puede incluir otra pieza y no permite separar sus colores.
+priv fn frontera(vis: Visibilidad, x: u64, y: u64) -> bool {
+    let id = vis.pieza[y * vis.sw + x]
+    let x0 = if x > 0 { x - 1 } else { 0 }
+    let y0 = if y > 0 { y - 1 } else { 0 }
+    for j in y0..std.num.min(y + 2, vis.sh) {
+        for i in x0..std.num.min(x + 2, vis.sw) {
+            if vis.pieza[j * vis.sw + i] != id { return true }
+        }
+    }
+    false
+}
+
+priv fn revelar_cuadro(e: EscenaSprites, a: Ajustes, enc: Encuadre, dir: VistaDir, vis: Visibilidad, luces: Vec<trazo.lampara.Bombilla>, cielo: EntornoLuz, semilla: u64, acumulado: Vec<f32>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let sw = vis.sw
+    let sh = vis.sh
+    let centro = centro_camara(enc, dir, a.ancho, a.alto)
+    let medio_ancho = a.ancho.to_f64() * 0.5 * enc.escala
+    let medio_alto = a.alto.to_f64() * 0.5 * enc.escala
+    let atras = std.f64.max(enc.radio * 4.0 + 100.0, 1000.0)
+    let n_m = a.muestras
+    let sem = semilla.wrapping_mul(0xd1342543de82ef95u64)
+
+    let out = std.Vec.filled<u8>(sw * sh * 3, 0u8)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), sw * 3, |sy: u64, mut fila: [u8]| -> () {
+        let paso = trazo.arbol.Paso.nuevo(std.num.max(luces.len(), 1u64))
+        let vy = (1.0 - (sy.to_f64() + 0.5) / sh.to_f64() * 2.0) * medio_alto
+        let base_y = centro.sub(dir.frente.mul(atras)).add(dir.arriba.mul(vy))
+        for sx in 0..sw {
+            let idx = sy * sw + sx
+            if vis.pieza[idx] == NADA_PIEZA { continue }
+            let ux = ((sx.to_f64() + 0.5) / sw.to_f64() * 2.0 - 1.0) * medio_ancho
+            let orig = base_y.add(dir.derecha.mul(ux))
+            let h = motor.revuelve(idx.wrapping_mul(0x9e3779b97f4a7c15u64) ^ sem)
+            let borde = frontera(vis, sx, sy)
+            let suma = parejo(0.0)
+            let validas: f64 = 0.0
+            if !borde && acumulado.len() > 0 {
+                let pos = idx * CAMPOS
+                // Con profundidades próximas, (sum 1/t)^2 / sum(1/t²)
+                // cuenta los aciertos sin depender de la distancia al centro.
+                let inv = acumulado[pos + 9].to_f64()
+                let inv2 = acumulado[pos + 11].to_f64()
+                if inv2 > 0.0 && std.f64.round(inv * inv / inv2) == n_m.to_f64() {
+                    // La tarjeta suma la luz; la media sale al dividir por las muestras, como `cruda_en`.
+                    suma = motor.v3(acumulado[pos].to_f64(), acumulado[pos + 1].to_f64(), acumulado[pos + 2].to_f64())
+                    validas = n_m.to_f64()
+                }
+            }
+            if validas == 0.0 {
+                // En las orillas se conserva el rayo ortográfico central en ambos caminos.
+                let paso_mm = enc.escala / a.sobre.to_f64()
+                for k in 0..n_m {
+                    let o = orig
+                    if !borde {
+                        let (jx, jy) = par_sobol(h, k.to_u32(), 0)
+                        o = orig.add(dir.derecha.mul(desplazar(jx) * paso_mm)).sub(dir.arriba.mul(desplazar(jy) * paso_mm))
+                    }
+                    let (c, t) = camino_cpu(e, luces, cielo, a.rebotes, o, dir.frente, h, k.to_u32(), mut paso)
+                    // Un hueco más fino que la rejilla puede escapar a frontera().
+                    if t == 0.0 && !borde {
+                        let (central, _) = camino_cpu(e, luces, cielo, a.rebotes, orig, dir.frente, h, k.to_u32(), mut paso)
+                        c = central
+                    }
+                    if std.f64.is_finite(brillo(c)) {
+                        suma = suma.add(c)
+                        validas += 1.0
+                    }
+                }
+            }
+            let media = if validas > 0.0 { suma.mul(1.0 / validas) } else { parejo(0.0) }
+            let b3 = revelar_rgb(media)
+            fila[sx * 3] = b3[0]
+            fila[sx * 3 + 1] = b3[1]
+            fila[sx * 3 + 2] = b3[2]
+        }
+    })
+    out
+}
+
+pub fn trazar_cpu(e: EscenaSprites, a: Ajustes, enc: Encuadre, dir: VistaDir, vis: Visibilidad, luces: Vec<trazo.lampara.Bombilla>, cielo: EntornoLuz, semilla: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let vacio: Vec<f32> = []
+    revelar_cuadro(e, a, enc, dir, vis, luces, cielo, semilla, vacio)
+}
+
+priv fn paso_f32(x: f64) -> f64 {
+    let f = std.f64.abs(x).to_f32()
+    if !(f > 0.0f32) { return 0.0 }
+    (std.f32.from_bits(std.f32.to_bits(f) + 1u32) - f).to_f64()
+}
+
+/// Traza la luz en la tarjeta gráfica usando `tarjeta.Luz` con cámara teleobjetivo alineada al plano del apoyo.
+/// Devuelve `None` (y anota el motivo explícito en `notas`) si la escena supera el límite de lámparas o la tarjeta falla.
+priv fn trazar_tarjeta(e: EscenaSprites, a: Ajustes, enc: Encuadre, dir: VistaDir, vis: Visibilidad, luces: Vec<trazo.lampara.Bombilla>, cielo: EntornoLuz, semilla: u64, mut notas: Vec<str>) -> Option<Vec<f32>> needs { tarjeta.Luz } {
+    if luces.len() > escena.tarjeta.LAMPARAS {
+        let msg = "tarjeta: hay ${luces.len()} lámparas (caben ${escena.tarjeta.LAMPARAS}); se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+    if vis.sw > TOPE_TARJETA || vis.sh > TOPE_TARJETA {
+        let msg = "tarjeta: el cuadro sobremuestreado mide ${vis.sw}x${vis.sh} y la tarjeta admite hasta $TOPE_TARJETA por lado; se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+    let centro0 = centro_camara(enc, dir, a.ancho, a.alto)
+    let medio_ancho0 = a.ancho.to_f64() * 0.5 * enc.escala
+    let medio_alto0 = a.alto.to_f64() * 0.5 * enc.escala
+    let dist0 = std.f64.max(1000.0 * std.f64.max(enc.radio, std.f64.max(medio_ancho0, medio_alto0)), 10000.0)
+    let desde0 = centro0.sub(dir.frente.mul(dist0))
+    let lejos0 = std.f64.max(std.f64.abs(desde0.x), std.f64.max(std.f64.abs(desde0.y), std.f64.abs(desde0.z)))
+    if paso_f32(lejos0) > 0.5 * enc.escala / a.sobre.to_f64() {
+        let msg = "tarjeta: el paso de f32 a ${proyecto.cifra(lejos0)} mm supera medio subpunto; se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+    if !tarjeta.abrir(false) {
+        let msg = "tarjeta: no se pudo abrir (${tarjeta.por_que()}); se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+    let sw = vis.sw
+    let sh = vis.sh
+    let nada = trazo.dibujo.f3(0.0f32, 0.0f32, 0.0f32)
+    let pintadas: Vec<tarjeta.Pintada> = []
+    for t in e.tintas {
+        let base_c = motor.luz_de_color(t.color)
+        let hecha = tarjeta.Hecha {
+            u: nada, clase: 0u32, v: nada, escala: 1.0f32, w: nada, semilla: 0u32,
+            otro: nada, relieve: 0.0f32, desgaste: 0.0f32, polvo: 0.0f32, n0: 0u32, n1: 0u32,
+        }
+        pintadas.push(tarjeta.Pintada {
+            m: hecha,
+            color: trazo.dibujo.narrow(base_c),
+            metal: t.acabado.metal.to_f32(),
+            luz: trazo.dibujo.narrow(base_c.mul(t.acabado.luz)),
+            aspereza: t.acabado.aspereza.to_f32(),
+        })
+    }
+    let plano = e.bosque.plano(e.solido)
+    if plano.ramas.len() == 0 {
+        let msg = "tarjeta: no se pudo aplanar el árbol de la escena; se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+    for i in 0..plano.triangulos.len() {
+        let id = plano.triangulos[i].id.to_u64()
+        plano.triangulos[i].x = e.tinta[id]
+        plano.triangulos[i].y = e.pieza[id]
+    }
+    let n_tris = e.solido.triangles()
+    let normales = std.Vec.with_capacity<tarjeta.Normales>(n_tris)
+    for i in 0..n_tris {
+        normales.push(tarjeta.Normales {
+            n0: 0u32,
+            a: e.solido.normal(i * 3),
+            b: e.solido.normal(i * 3 + 1),
+            c: e.solido.normal(i * 3 + 2),
+        })
+    }
+    let marcos: Vec<tarjeta.Marco> = []
+    for i in 0..e.marcos.len() {
+        let m = e.marcos[i]
+        marcos.push(tarjeta.Marco {
+            x: trazo.dibujo.narrow(m.x),
+            y: trazo.dibujo.narrow(m.y),
+            z: trazo.dibujo.narrow(m.z),
+            n2: 0u32,
+            o: trazo.dibujo.narrow(m.o),
+            n3: 0u32,
+            centro: trazo.dibujo.narrow(e.centros[i]),
+        })
+    }
+    let lamparas: Vec<tarjeta.Lampara> = []
+    for b in luces {
+        lamparas.push(tarjeta.Lampara {
+            lugar: trazo.dibujo.narrow(b.lugar),
+            radio: b.radio.to_f32(),
+            hacia: trazo.dibujo.narrow(b.hacia),
+            dentro: b.dentro.to_f32(),
+            tono: trazo.dibujo.narrow(b.tono),
+            fuera: b.fuera.to_f32(),
+            sol: if b.sol { 1u32 } else { 0u32 },
+            n0: 0u32, n1: 0u32, n2: 0u32,
+        })
+    }
+
+    let centro = centro_camara(enc, dir, a.ancho, a.alto)
+    let medio_ancho = a.ancho.to_f64() * 0.5 * enc.escala
+    let medio_alto = a.alto.to_f64() * 0.5 * enc.escala
+    // Cámara teleobjetivo a 1000x el tamaño de la escena: distorsión < 0.1 % manteniendo precisión f32.
+    let dist = std.f64.max(1000.0 * std.f64.max(enc.radio, std.f64.max(medio_ancho, medio_alto)), 10000.0)
+    let desde = centro.sub(dir.frente.mul(dist))
+    let alza = medio_alto / dist
+    let h = semilla.wrapping_mul(0xd1342543de82ef95u64)
+
+    let aj = tarjeta.Ajustes {
+        desde: trazo.dibujo.narrow(desde),
+        alza: alza.to_f32(),
+        frente: trazo.dibujo.narrow(dir.frente),
+        aspecto: (sw.to_f64() / sh.to_f64()).to_f32(),
+        derecha: trazo.dibujo.narrow(dir.derecha),
+        boca: 0.0f32,
+        arriba: trazo.dibujo.narrow(dir.arriba),
+        foco: dist.to_f32(),
+        ancho: sw.to_u32(),
+        alto: sh.to_u32(),
+        van: 0u32,
+        cuantas: a.muestras.to_u32(),
+        fila: 0u32,
+        filas: 0u32,
+        luces: lamparas.len().to_u32(),
+        claros: 0u32,
+        semilla_baja: (h & 0xffffffffu64).to_u32(),
+        semilla_alta: (h >> 32u64).to_u32(),
+        rebotes: a.rebotes.to_u32(),
+        sin_mezcla: 0u32,
+        punto: (2.0 * alza / sh.to_f64()).to_f32(),
+        tope: TOPE_LUZ.to_f32(),
+        densidad: 0.0f32,
+        estrellas: 0.0f32,
+        horizonte: trazo.dibujo.narrow(cielo.horizonte),
+        nebulosa: 0.0f32,
+        cielo: trazo.dibujo.narrow(cielo.arriba),
+        aires: 0u32,
+        suelo: trazo.dibujo.narrow(cielo.abajo),
+        primer_aire: 0u32,
+        niebla: nada,
+        nitido: 0u32,
+    }
+
+    let claros: Vec<tarjeta.Claro> = []
+    let bien = tarjeta.empezar(sw, sh)
+        && tarjeta.subir_quieto(pintadas, claros)
+        && tarjeta.subir_piezas(plano, normales, marcos)
+        && tarjeta.subir_lamparas(lamparas)
+        && tarjeta.trazar_luz(aj)
+    if !bien {
+        let msg = "tarjeta: falló (${tarjeta.por_que()}); se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+    let suma = std.Vec.filled<f32>(sw * sh * CAMPOS, 0.0f32)
+    if !tarjeta.bajar(mut suma) {
+        let msg = "tarjeta: falló (${tarjeta.por_que()}); se usa el procesador"
+        if !notas.contains(msg) { notas.push(msg) }
+        return .None
+    }
+
+    let rayos = if tarjeta.medida(9u32) == 1 { "tarjeta" } else { "mano" }
+    let ok_msg = "tarjeta: luz trazada en tarjeta (rayos=$rayos), fronteras en procesador"
+    if !notas.contains(ok_msg) { notas.push(ok_msg) }
+
+    .Some(suma)
+}
+
+/// Traza un cuadro completo (visibilidad ortográfica exacta + luz en procesador o tarjeta).
+pub fn trazar_cuadro(e: EscenaSprites, a: Ajustes, enc: Encuadre, dir: VistaDir, luces_escena: Vec<escena.Luz>, semilla: u64, en_tarjeta: bool, mut notas: Vec<str>) -> MuestraCuadro needs { std.tasks.Tasks, tarjeta.Luz } {
+    let vis = visibilidad_orto(e, enc, dir, a.ancho, a.alto, a.sobre)
+    let luces = bombillas_de(luces_escena)
+    let cielo = entorno_estudio()
+    if en_tarjeta {
+        if trazar_tarjeta(e, a, enc, dir, vis, luces, cielo, semilla, mut notas) is .Some(suma) {
+            let rgb = revelar_cuadro(e, a, enc, dir, vis, luces, cielo, semilla, suma)
+            return MuestraCuadro { vis, rgb }
+        }
+    }
+    let rgb = trazar_cpu(e, a, enc, dir, vis, luces, cielo, semilla)
+    MuestraCuadro { vis, rgb }
+}

@@ -1,0 +1,502 @@
+/// Piezas rígidas unidas por juntas con topes. Cada junta gira con sus claves o la cadena alcanza una meta.
+/// Los puntos van en el proyecto, con todo en reposo. Cada segundo se puede pedir solo y en cualquier orden.
+namespace escena
+
+/// Grados alrededor de X, luego Y, luego Z. Entre claves va suave: arranca y termina despacio, y pasa por las de en medio sin frenar.
+/// Con topes, o si solo cambia un ángulo, va por donde dicen los números: de 0 a 360 da la vuelta. Si no, por el lado corto.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct GiroJunta { pub segundo: f64, pub giro: Vec<f64> }
+
+/// Sin `min` ni `max` gira libre. Sin `pieza` solo marca un punto, como la punta de una cadena.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Junta {
+    pub id: u64
+    @std.Json(omit_empty: true) pub padre: Option<u64> = .None
+    @std.Json(omit_empty: true) pub pieza: str = ""
+    pub lugar: Vec<f64>
+    @std.Json(omit_empty: true) pub min: Vec<f64> = []
+    @std.Json(omit_empty: true) pub max: Vec<f64> = []
+    @std.Json(omit_empty: true) pub claves: Vec<GiroJunta> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct CitaMeta { pub segundo: f64, pub lugar: Vec<f64> }
+
+/// La junta que debe llegar y cuántos tramos antes de ella se doblan. Con 0 son todos hasta la raíz.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Alcance { pub junta: u64, pub tramos: u64 = 0, pub claves: Vec<CitaMeta> }
+
+/// Una pieza que se dobla con el esqueleto. Lo que no se escribe vale lo de fábrica: todas las juntas, suave 0.5, volumen 1, detalle 0.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct PielDe {
+    pub pieza: str
+    @std.Json(omit_empty: true) pub juntas: Vec<u64> = []
+    @std.Json(omit_empty: true) pub suave: Option<f64> = .None
+    @std.Json(omit_empty: true) pub volumen: Option<f64> = .None
+    @std.Json(omit_empty: true) pub detalle: Option<f64> = .None
+    /// En el .glb, la forma exacta punto por punto en vez del esqueleto. En la app no cambia nada.
+    @std.Json(omit_empty: true) pub grabar: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Esqueleto {
+    pub nombre: str, pub juntas: Vec<Junta> = []
+    @std.Json(omit_empty: true) pub alcanza: Vec<Alcance> = []
+    @std.Json(omit_empty: true) pub piel: Vec<PielDe> = []
+}
+
+/// Ya armado. En cada pieza: su lugar en la toma, el de su junta en el árbol y el punto donde gira.
+struct Huesos { nombre: str, arbol: esqueleto.Arbol, plan: esqueleto.Plan, piezas: Vec<(u64, u64, motor.V3)>, tiempos: Vec<f64>, sostiene: std.Map<u64, u64>, pieles: Vec<PielArmada> = [] }
+
+/// Una piel ya leída: la pieza, su ajuste y su caja, que se dobla igual para saber cuánto ocupa.
+struct PielArmada { pieza: u64, ajuste: esqueleto.Ajuste, caja: esqueleto.Cubierta, grabar: bool }
+
+/// Lo que el render pide de una pieza con piel. `hueso` dice de qué esqueleto de la toma es.
+pub struct PielEn { pub hueso: u64, pub pieza: str, pub arbol: esqueleto.Arbol, pub plan: esqueleto.Plan, pub ajuste: esqueleto.Ajuste, pub nombre: str, pub grabar: bool }
+
+priv fn Esqueleto.cual(e: Esqueleto, id: u64) -> Option<u64> {
+    for i in 0..e.juntas.len() { if e.juntas[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Si una de sus pieles tiene controles, las juntas van con la forma que dan. Se escriben siempre sobre la forma neutra.
+fn Esqueleto.seguir(mut e: Esqueleto, p: proyecto.Proyecto) fails { Falla } {
+    for q in e.piel {
+        for a in p.piezas {
+            if a.nombre != q.pieza || !a.moldea() { continue }
+            let puntos: Vec<motor.V3> = []
+            for k in 0..e.juntas.len() { puntos.push(vector(e.juntas[k].lugar, "${e.nombre}.juntas[$k].lugar")?) }
+            let van = try { a.llevar_juntas(puntos)? } catch { f => fail Falla { por: f.texto() } }
+            for k in 0..van.len() { e.juntas[k].lugar = tres(van[k]) }
+            return
+        }
+    }
+}
+
+/// Pone una junta o cambia la que ya tiene ese id.
+pub fn Esqueleto.poner(mut e: Esqueleto, j: Junta) {
+    if e.cual(j.id) is .Some(i) { e.juntas[i] = j.clone() } else { e.juntas.push(j.clone()) }
+}
+
+pub fn Esqueleto.junta(e: Esqueleto, id: u64) -> Junta fails { Falla } {
+    let .Some(i) = e.cual(id) else { fail Falla { por: "«${e.nombre}» no tiene la junta $id" } }
+    e.juntas[i].clone()
+}
+
+/// Una clave en el mismo segundo se cambia.
+pub fn Esqueleto.girar(mut e: Esqueleto, id: u64, segundo: f64, giro: motor.V3) fails { Falla } {
+    let j = e.junta(id)?
+    let v: Vec<GiroJunta> = []
+    for c in j.claves { if std.f64.abs(c.segundo - segundo) >= JUNTAS && c.segundo < segundo { v.push(c.clone()) } }
+    v.push(GiroJunta { segundo, giro: tres(giro) })
+    for c in j.claves { if std.f64.abs(c.segundo - segundo) >= JUNTAS && c.segundo > segundo { v.push(c.clone()) } }
+    j.claves = v
+    e.poner(j)
+}
+
+pub fn Esqueleto.alcanzar(mut e: Esqueleto, id: u64, segundo: f64, lugar: motor.V3, tramos: Option<u64>) fails { Falla } {
+    let _ = e.junta(id)?
+    let a = Alcance { junta: id, claves: [] }
+    let k = e.alcanza.len()
+    for i in 0..e.alcanza.len() { if e.alcanza[i].junta == id { a = e.alcanza[i].clone(); k = i } }
+    let v: Vec<CitaMeta> = []
+    for c in a.claves { if std.f64.abs(c.segundo - segundo) >= JUNTAS && c.segundo < segundo { v.push(c.clone()) } }
+    v.push(CitaMeta { segundo, lugar: tres(lugar) })
+    for c in a.claves { if std.f64.abs(c.segundo - segundo) >= JUNTAS && c.segundo > segundo { v.push(c.clone()) } }
+    a.claves = v
+    if tramos is .Some(n) { a.tramos = n }
+    if k < e.alcanza.len() { e.alcanza[k] = a } else { e.alcanza.push(a) }
+}
+
+/// Quita las claves de una junta y su meta. La junta sigue en su lugar.
+pub fn Esqueleto.soltar(mut e: Esqueleto, id: u64) fails { Falla } {
+    let j = e.junta(id)?
+    j.claves = []
+    e.poner(j)
+    let v: Vec<Alcance> = []
+    for a in e.alcanza { if a.junta != id { v.push(a.clone()) } }
+    e.alcanza = v
+}
+
+priv fn topes_de(v: Vec<f64>, falta: f64, donde: str) -> motor.V3 fails { Falla } {
+    if v.len() == 0 { return motor.v3(falta, falta, falta) }
+    for x in v { rango(x, -180.0, 180.0, donde)? }
+    vector(v, donde)?
+}
+
+/// Arma un esqueleto. Las claves de las piezas y los andares ya deben estar leídos.
+fn Toma.articular(mut t: Toma, e: Esqueleto, donde: str) fails { Falla } {
+    if e.nombre.len() == 0 || e.nombre.len() > 128 { fail Falla { por: "$donde.nombre necesita de 1 a 128 bytes" } }
+    for h in t.huesos { if h.nombre == e.nombre { fail Falla { por: "$donde repite el nombre «${e.nombre}»" } } }
+    if e.juntas.len() == 0 || e.juntas.len() > 256 { fail Falla { por: "$donde.juntas lleva de 1 a 256 juntas" } }
+    if e.alcanza.len() > 64 { fail Falla { por: "$donde.alcanza lleva hasta 64 metas" } }
+    let juntas: Vec<esqueleto.Junta> = []
+    let piezas: Vec<(u64, u64, motor.V3)> = []
+    let todos: Vec<f64> = []
+    for k in 0..e.juntas.len() {
+        let j = e.juntas[k]
+        let campo = "$donde.juntas[$k]"
+        let p = vector(j.lugar, "$campo.lugar")?
+        let local = p
+        if j.padre is .Some(x) {
+            let .Some(i) = e.cual(x) else { fail Falla { por: "$campo.padre: no existe la junta $x" } }
+            local = p.sub(vector(e.juntas[i].lugar, "$donde.juntas[$i].lugar")?)
+        }
+        let tiempos: Vec<f64> = []
+        let claves: Vec<esqueleto.Clave> = []
+        for c in j.claves {
+            anotar(mut tiempos, c.segundo, t.segundos, "$campo.claves")?
+            todos.push(c.segundo)
+            claves.push(esqueleto.Clave { segundo: c.segundo, giro: vector(c.giro, "$campo.claves.giro")? })
+        }
+        let ejes = esqueleto.Ejes { min: topes_de(j.min, -180.0, "$campo.min")?, max: topes_de(j.max, 180.0, "$campo.max")? }
+        juntas.push(esqueleto.Junta { id: j.id, padre: j.padre, lugar: local, ejes, claves, suave: true })
+        if j.pieza.len() == 0 { continue }
+        let i = sitio_de(t.cajas, j.pieza, "$campo.pieza")?
+        if t.movimientos[i].papel.is_some() || t.movimientos[i].hueso.is_some() { fail Falla { por: "$campo: «${j.pieza}» ya es parte de un andar o de otra junta" } }
+        if t.movimientos[i].tiempos.len() > 0 { fail Falla { por: "$campo: «${j.pieza}» la mueve su junta y no lleva claves propias" } }
+        t.movimientos[i].hueso = .Some((t.huesos.len(), piezas.len()))
+        piezas.push((i, k, p))
+    }
+    let sostiene: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    for (i, k, _) in piezas {
+        let sube = e.juntas[k].padre
+        // Un ciclo se rechaza al armar; aquí solo no se le da vueltas.
+        for _ in 0..e.juntas.len() {
+            let .Some(x) = sube else { break }
+            let .Some(p) = e.cual(x) else { break }
+            if e.juntas[p].pieza.len() > 0 { let _ = sostiene.insert(i, sitio_de(t.cajas, e.juntas[p].pieza, donde)?); break }
+            sube = e.juntas[p].padre
+        }
+    }
+    let plan = esqueleto.Plan {}
+    for k in 0..e.alcanza.len() {
+        let a = e.alcanza[k]
+        let campo = "$donde.alcanza[$k]"
+        if a.claves.len() == 0 { fail Falla { por: "$campo.claves necesita al menos una" } }
+        let tiempos: Vec<f64> = []
+        let pista: Vec<esqueleto.Cita> = []
+        for c in a.claves {
+            anotar(mut tiempos, c.segundo, t.segundos, "$campo.claves")?
+            todos.push(c.segundo)
+            pista.push(esqueleto.Cita { segundo: c.segundo, lugar: vector(c.lugar, "$campo.claves.lugar")? })
+        }
+        plan.cadenas.push(esqueleto.Cadena { punta: a.junta, tramos: if a.tramos > 0 { a.tramos } else { e.antes(a.junta) }, pista, suave: true })
+    }
+    let h = try {
+        let arbol = esqueleto.armar(juntas)?
+        let _ = arbol.pose(0.0, plan)?
+        Huesos { nombre: e.nombre.clone(), arbol, plan, piezas: piezas.clone(), tiempos: todos, sostiene }
+    } catch { f => fail Falla { por: "$donde: ${f.por}" } }
+    let cubre: Vec<(motor.V3, motor.V3)> = []
+    for _ in piezas { cubre.push((motor.v3(1.0e30, 1.0e30, 1.0e30), motor.v3(-1.0e30, -1.0e30, -1.0e30))) }
+    for s in h.instantes(30.0, t.segundos) {
+        try { let _ = h.arbol.pose(s, h.plan)? } catch { f => fail Falla { por: "$donde, en el segundo $s: ${f.por}" } }
+        let v = h.lugares(s)
+        for n in 0..piezas.len() {
+            let c = t.cajas[piezas[n].0]
+            for x in [c.bajo.x, c.alto.x] { for y in [c.bajo.y, c.alto.y] { for z in [c.bajo.z, c.alto.z] {
+                let p = v[n].punto(motor.v3(x, y, z))
+                cubre[n] = (cubre[n].0.low(p), cubre[n].1.high(p))
+            } } }
+        }
+    }
+    for n in 0..piezas.len() { t.movimientos[piezas[n].0].cubre = .Some(cubre[n]) }
+    t.vestir(mut h, e, donde)?
+    t.huesos.push(h)
+}
+
+priv fn fabrica(p: PielDe) -> esqueleto.Ajuste {
+    esqueleto.Ajuste { suave: p.suave ?? 0.5, volumen: p.volumen ?? 1.0, detalle: p.detalle ?? 0.0, juntas: p.juntas.clone() }
+}
+
+priv fn mira_piel(p: PielDe, donde: str) fails { Falla } {
+    if p.pieza.len() == 0 { fail Falla { por: "$donde.pieza necesita un nombre" } }
+    if p.suave is .Some(x) { rango(x, 0.0, 1.0, "$donde.suave")? }
+    if p.volumen is .Some(x) { rango(x, 0.0, 1.0, "$donde.volumen")? }
+    if p.detalle is .Some(x) { if !std.f64.is_finite(x) || x < 0.0 { fail Falla { por: "$donde.detalle no puede ser negativo" } } }
+}
+
+/// Lo más chico que se afina la caja, en partes de su lado mayor.
+const PARTES_CAJA: f64 = 16.0
+
+/// Lo que se dobla para saber cuánto ocupa la pieza: su malla en reposo, con las mismas reglas de la piel. Sin malla, la superficie de su caja.
+priv fn cubrir_caja(a: esqueleto.Arbol, c: Caja, p: PielDe) -> esqueleto.Cubierta fails { esqueleto.Falla } {
+    if c.malla is .Some(m) {
+        let arriba: Vec<motor.V3> = [motor.v3(0.0, 0.0, 1.0)]
+        return a.cubierta(m.puntos, m.esquinas, arriba, std.Vec.filled<u64>(m.esquinas.len(), 0), fabrica(p))?
+    }
+    let d = c.alto.sub(c.bajo)
+    let lo = c.bajo
+    let hi = motor.v3(if d.x > 0.0 { c.alto.x } else { lo.x + 0.001 }, if d.y > 0.0 { c.alto.y } else { lo.y + 0.001 }, if d.z > 0.0 { c.alto.z } else { lo.z + 0.001 })
+    let puntos: Vec<motor.V3> = []
+    for z in [lo.z, hi.z] { for y in [lo.y, hi.y] { for x in [lo.x, hi.x] { puntos.push(motor.v3(x, y, z)) } } }
+    let esquinas: Vec<u64> = [0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5]
+    let normales: Vec<motor.V3> = [motor.v3(0.0, 0.0, -1.0), motor.v3(0.0, 0.0, 1.0), motor.v3(0.0, -1.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(-1.0, 0.0, 0.0), motor.v3(1.0, 0.0, 0.0)]
+    let suyas: Vec<u64> = []
+    for k in 0..36u64 { suyas.push(k / 6) }
+    let ajuste = fabrica(p)
+    ajuste.detalle = motor.most(motor.most(d.x, motor.most(d.y, d.z)) / PARTES_CAJA, 0.001)
+    a.cubierta(puntos, esquinas, normales, suyas, ajuste)?
+}
+
+/// Lo que ocupa la piel doblada en ese segundo. `puntos` es una lista de trabajo.
+priv fn caja_de(h: Huesos, cubierta: esqueleto.Cubierta, s: f64, mut puntos: Vec<motor.V3>) -> (motor.V3, motor.V3) fails { esqueleto.Falla } {
+    let _ = cubierta.mover(h.arbol.pose(s, h.plan)?, mut puntos)?
+    let (lo, hi) = (puntos[0], puntos[0])
+    for p in puntos { lo = lo.low(p); hi = hi.high(p) }
+    (lo, hi)
+}
+
+/// Lo que ocupa la piel en toda la toma. Mira a 30 por segundo y agranda cada tramo lo que un punto pudo salirse de la recta entre dos miradas:
+/// con aceleración `a` durante `d` segundos se aparta hasta `a * d² / 8`.
+priv fn Huesos.barrido(h: Huesos, piel: esqueleto.Cubierta, segundos: f64) -> (motor.V3, motor.V3) fails { esqueleto.Falla } {
+    let ahora: Vec<motor.V3> = []
+    let cubre = caja_de(h, piel, 0.0, mut ahora)?
+    // Las dos miradas de antes: su segundo, su caja y sus puntos.
+    let (s0, s1) = (0.0f64, 0.0f64)
+    let (c0, c1) = (cubre, cubre)
+    let antes: Vec<motor.V3> = []
+    let medio: Vec<motor.V3> = []
+    for s in h.instantes(30.0, segundos) {
+        let c = caja_de(h, piel, s, mut ahora)?
+        cubre = (cubre.0.low(c.0), cubre.1.high(c.1))
+        if antes.len() > 0 {
+            let (d0, d1) = (s1 - s0, s - s1)
+            let peor = O
+            for i in 0..ahora.len() {
+                let v = ahora[i].sub(medio[i]).mul(1.0 / d1).sub(medio[i].sub(antes[i]).mul(1.0 / d0))
+                peor = peor.high(motor.v3(std.f64.abs(v.x), std.f64.abs(v.y), std.f64.abs(v.z)))
+            }
+            let acelera = peor.mul(2.0 / (d0 + d1))
+            for (a, b, d) in [(c0, c1, d0), (c1, c, d1)] {
+                let sale = acelera.mul(d * d / 8.0)
+                cubre = (cubre.0.low(a.0.low(b.0).sub(sale)), cubre.1.high(a.1.high(b.1).add(sale)))
+            }
+        }
+        std.mem.swap<Vec<motor.V3>>(mut antes, mut medio)
+        std.mem.swap<Vec<motor.V3>>(mut medio, mut ahora)
+        s0 = s1
+        s1 = s
+        c0 = c1
+        c1 = c
+    }
+    cubre
+}
+
+/// Si la pose de ese segundo falla, lo que ocupa en toda la toma.
+fn Toma.caja_piel(t: Toma, i: u64, s: f64) -> Caja {
+    let .Some((e, k)) = t.movimientos[i].piel else { return t.cajas[i].clone() }
+    let puntos: Vec<motor.V3> = []
+    let (bajo, alto) = try { caja_de(t.huesos[e], t.huesos[e].pieles[k].caja, s, mut puntos)? } catch { _ => t.movimientos[i].cubre ?? (t.cajas[i].bajo, t.cajas[i].alto) }
+    Caja { nombre: t.cajas[i].nombre.clone(), bajo, alto }
+}
+
+fn Toma.vestir(mut t: Toma, mut h: Huesos, e: Esqueleto, donde: str) fails { Falla } {
+    if e.piel.len() > 64 { fail Falla { por: "$donde.piel lleva hasta 64 piezas" } }
+    for k in 0..e.piel.len() {
+        let p = e.piel[k]
+        let campo = "$donde.piel[$k]"
+        mira_piel(p, campo)?
+        for n in 0..k { if e.piel[n].pieza == p.pieza { fail Falla { por: "$campo: «${p.pieza}» está repetida" } } }
+        let i = sitio_de(t.cajas, p.pieza, "$campo.pieza")?
+        if t.movimientos[i].hueso.is_some() { fail Falla { por: "$campo: «${p.pieza}» ya lleva una junta" } }
+        if t.movimientos[i].papel.is_some() { fail Falla { por: "$campo: «${p.pieza}» ya es parte de un andar" } }
+        if t.movimientos[i].tiempos.len() > 0 { fail Falla { por: "$campo: «${p.pieza}» lleva claves propias" } }
+        if t.movimientos[i].piel.is_some() { fail Falla { por: "$campo: «${p.pieza}» ya lleva otra piel" } }
+        for id in p.juntas {
+            try { let _ = h.arbol.indice(id)? } catch { _ => fail Falla { por: "$campo: no existe la junta $id" } }
+        }
+        let caja = try { cubrir_caja(h.arbol, t.cajas[i], p)? } catch { f => fail Falla { por: "$campo: ${f.por}" } }
+        h.pieles.push(PielArmada { pieza: i, ajuste: fabrica(p), caja: caja.clone(), grabar: p.grabar ?? false })
+        t.movimientos[i].piel = .Some((t.huesos.len(), h.pieles.len() - 1))
+        t.movimientos[i].cubre = try { .Some(h.barrido(caja, t.segundos)?) } catch { f => fail Falla { por: "$campo: ${f.por}" } }
+        t.cajas[i].malla = .None
+    }
+}
+
+/// Cuántos tramos hay de una junta a su raíz.
+priv fn Esqueleto.antes(e: Esqueleto, id: u64) -> u64 {
+    let n: u64 = 0
+    let k = id
+    while n < e.juntas.len() {
+        let .Some(i) = e.cual(k) else { break }
+        let .Some(p) = e.juntas[i].padre else { break }
+        k = p
+        n += 1
+    }
+    n
+}
+
+/// Dónde van sus piezas. Al leer ya se probó en todos sus instantes; si aun así fallara, se quedan en reposo y `topes` lo dice.
+fn Huesos.lugares(h: Huesos, s: f64) -> Vec<Lugar> {
+    let out: Vec<Lugar> = []
+    let pose = try { h.arbol.pose(s, h.plan)? } catch { _ => { for _ in h.piezas { out.push(Lugar {}) }; return out } }
+    for (_, j, p) in h.piezas {
+        let m = pose.mundo[j]
+        let largo = m.giro.v.len()
+        let l = Lugar { mueve: m.lugar.sub(p), centro: p }
+        if largo > 1.0e-12 {
+            // Por el lado corto: de -180 a 180.
+            l.eje = m.giro.v.mul((if m.giro.w < 0.0 { -1.0 } else { 1.0 }) / largo)
+            l.gira = 2.0 * std.f64.atan2(largo, std.f64.abs(m.giro.w)) / RAD
+        }
+        out.push(l)
+    }
+    out
+}
+
+/// Los segundos que hay que mirar, en orden y sin repetir: antes de la primera clave y después de la última nada cambia.
+priv fn Huesos.instantes(h: Huesos, cps: f64, segundos: f64) -> Vec<f64> {
+    if h.tiempos.len() == 0 { return [0.0] }
+    let (desde, hasta) = (h.tiempos[0], h.tiempos[0])
+    for s in h.tiempos { desde = motor.least(desde, s); hasta = motor.most(hasta, s) }
+    // Los segundos no son negativos, así que sus bits van en el mismo orden.
+    let v: Vec<u64> = []
+    for s in h.tiempos { v.push((s + 0.0).to_bits()) }
+    for k in 0..std.f64.ceil(segundos * cps).to_u64() + 1 {
+        let s = k.to_f64() / cps
+        if s > desde && s < hasta { v.push(s.to_bits()) }
+    }
+    v.sort()
+    let out: Vec<f64> = []
+    for k in 0..v.len() { if k == 0 || v[k] != v[k - 1] { out.push(std.f64.from_bits(v[k])) } }
+    out
+}
+
+/// Si a esa pieza la mueve una junta o la dobla una piel.
+pub fn Toma.articulada(t: Toma, pieza: str) -> bool {
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].hueso.is_some() || t.movimientos[i].piel.is_some() } }
+    false
+}
+
+/// Si a esa pieza la dobla una piel.
+pub fn Toma.con_piel(t: Toma, pieza: str) -> bool {
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].piel.is_some() } }
+    false
+}
+
+/// Lo que el render necesita de cada piel: pieza, árbol, plan y ajuste.
+pub fn Toma.pieles(t: Toma) -> Vec<PielEn> {
+    let out: Vec<PielEn> = []
+    for e in 0..t.huesos.len() {
+        let h = t.huesos[e]
+        for p in h.pieles { out.push(PielEn { hueso: e, pieza: t.cajas[p.pieza].nombre.clone(), arbol: h.arbol.clone(), plan: h.plan.clone(), ajuste: p.ajuste.clone(), nombre: h.nombre.clone(), grabar: p.grabar }) }
+    }
+    out
+}
+
+/// Los segundos en que hay que mirar ese esqueleto de la toma, con todas sus claves.
+pub fn Toma.instantes_piel(t: Toma, hueso: u64, cps: f64) -> Vec<f64> { t.huesos[hueso].instantes(cps, t.segundos) }
+
+/// Dónde deja su junta a cada pieza en esos segundos, sin contar lo simulado. Cada esqueleto se resuelve una vez por segundo pedido.
+pub fn Toma.llevadas(t: Toma, tiempos: Vec<f64>) -> std.Map<str, Vec<Lugar>> {
+    let out: std.Map<str, Vec<Lugar>> = std.Map.new<str, Vec<Lugar>>()
+    for h in t.huesos {
+        let v: Vec<Vec<Lugar>> = []
+        for _ in h.piezas { v.push([]) }
+        for s in tiempos {
+            let ls = h.lugares(s)
+            for k in 0..ls.len() { v[k].push(ls[k]) }
+        }
+        for k in 0..v.len() { let _ = out.insert(t.cajas[h.piezas[k].0].nombre.clone(), v[k].clone()) }
+    }
+    out
+}
+
+/// Las piezas que una junta sostiene, cada una con la anterior de su esqueleto que sí lleva pieza.
+pub fn Toma.unidas(t: Toma) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for h in t.huesos { for (i, _, _) in h.piezas { if h.sostiene.lookup(i) is .Some(j) { out.push((i, j)) } } }
+    out
+}
+
+/// Lo que una junta no pudo cumplir: `grados` que su clave pide de más, o `mm` que faltan para su meta. Con `falla`, el esqueleto
+/// entero no se pudo poner en ese segundo y quedó en reposo.
+@derive(Eq, Show)
+pub struct Tope { pub esqueleto: str, pub junta: u64, pub grados: f64 = 0.0, pub mm: f64 = 0.0, pub segundo: f64 = 0.0, pub falla: str = "" }
+
+/// Lo peor de cada junta y de cada meta, mirado a 60 por segundo y en todas sus claves.
+pub fn Toma.topes(t: Toma) -> Vec<Tope> {
+    let out: Vec<Tope> = []
+    for h in t.huesos {
+        let peor: Vec<Tope> = []
+        let falla = false
+        for s in h.instantes(60.0, t.segundos) {
+            let mal = ""
+            let puede: Option<esqueleto.Pose> = try { .Some(h.arbol.pose(s, h.plan)?) } catch { f => { mal = f.por.clone(); .None } }
+            let .Some(pose) = puede else {
+                if !falla { falla = true; out.push(Tope { esqueleto: h.nombre.clone(), junta: 0, segundo: s, falla: mal }) }
+                continue
+            }
+            for k in 0..pose.faltas.len() {
+                let f = pose.faltas[k]
+                if k == peor.len() { peor.push(Tope { esqueleto: h.nombre.clone(), junta: f.id }) }
+                if f.grados > peor[k].grados || f.mm > peor[k].mm { peor[k].grados = f.grados; peor[k].mm = f.mm; peor[k].segundo = s }
+            }
+        }
+        for x in peor { if x.grados > 0.1 || x.mm > 0.1 { out.push(x.clone()) } }
+    }
+    out
+}
+
+/// Pone un esqueleto en una toma. Si ya estaba, lo cambia.
+pub fn Guion.articular(mut g: Guion, toma: u64, e: Esqueleto) fails { Falla } {
+    let i = g.toma(toma)?
+    for k in 0..g.datos.tomas[i].esqueletos.len() { if g.datos.tomas[i].esqueletos[k].nombre == e.nombre { g.datos.tomas[i].esqueletos[k] = e.clone(); return } }
+    if g.datos.tomas[i].esqueletos.len() >= 64 { fail Falla { por: "una toma lleva hasta 64 esqueletos" } }
+    g.datos.tomas[i].esqueletos.push(e.clone())
+}
+
+pub fn Guion.ver_esqueletos(g: Guion, toma: u64) -> Vec<Esqueleto> fails { Falla } { g.datos.tomas[g.toma(toma)?].esqueletos.clone() }
+
+pub fn Guion.desarticular(mut g: Guion, toma: u64, nombre: str) fails { Falla } {
+    let i = g.toma(toma)?
+    for k in 0..g.datos.tomas[i].esqueletos.len() { if g.datos.tomas[i].esqueletos[k].nombre == nombre { let _ = g.datos.tomas[i].esqueletos.try_remove(k); return } }
+    fail Falla { por: "esa toma no tiene el esqueleto «$nombre»" }
+}
+
+priv fn Guion.esqueleto_de(g: Guion, toma: u64, nombre: str) -> (u64, u64) fails { Falla } {
+    let i = g.toma(toma)?
+    for k in 0..g.datos.tomas[i].esqueletos.len() { if g.datos.tomas[i].esqueletos[k].nombre == nombre { return (i, k) } }
+    fail Falla { por: "esa toma no tiene el esqueleto «$nombre»" }
+}
+
+/// Pone una piel o, si ya estaba, cambia solo lo que se da.
+pub fn Guion.poner_piel(mut g: Guion, toma: u64, nombre: str, p: PielDe) fails { Falla } {
+    let (i, k) = g.esqueleto_de(toma, nombre)?
+    mira_piel(p, "piel")?
+    let e = g.datos.tomas[i].esqueletos[k].clone()
+    for n in 0..e.piel.len() {
+        if e.piel[n].pieza != p.pieza { continue }
+        let q = e.piel[n].clone()
+        if p.juntas.len() > 0 { q.juntas = p.juntas.clone() }
+        if p.suave is .Some(x) { q.suave = .Some(x) }
+        if p.volumen is .Some(x) { q.volumen = .Some(x) }
+        if p.detalle is .Some(x) { q.detalle = .Some(x) }
+        if p.grabar is .Some(x) { q.grabar = .Some(x) }
+        e.piel[n] = q
+        g.datos.tomas[i].esqueletos[k] = e
+        return
+    }
+    e.piel.push(p.clone())
+    g.datos.tomas[i].esqueletos[k] = e
+}
+
+pub fn Guion.quitar_piel(mut g: Guion, toma: u64, nombre: str, pieza: str) fails { Falla } {
+    let (i, k) = g.esqueleto_de(toma, nombre)?
+    let e = g.datos.tomas[i].esqueletos[k].clone()
+    for n in 0..e.piel.len() {
+        if e.piel[n].pieza != pieza { continue }
+        let _ = e.piel.try_remove(n)
+        g.datos.tomas[i].esqueletos[k] = e
+        return
+    }
+    fail Falla { por: "«$pieza» no lleva piel en «$nombre»" }
+}

@@ -15,6 +15,7 @@ pub struct Obra {
     tope: u64
     trabajo: Trabajo = Trabajo {}
     historia: Vec<Cambio> = []
+    vivas: Vivas = Vivas {}
 }
 
 priv fn volumen_malla(m: Malla) -> f64 {
@@ -43,7 +44,7 @@ priv fn aviso_base(sup: f64, inicio: u64, lado: f64, tope: u64) -> str {
     "la malla base pide unos $pedidos triángulos, tope $tope; cabe con detalle=$cabe"
 }
 
-priv fn desde_base(b: motor.Mesh, detalle: f64, tope: u64) -> Malla fails { Falla } {
+priv fn desde_base(b: motor.Mesh, detalle: f64, tope: u64, antes: Pintura) -> Malla fails { Falla } {
     if b.faces() == 0 { fail Falla { por: "la malla base está vacía" } }
     for p in b.pts {
         if !std.f64.is_finite(p.x + p.y + p.z) { fail Falla { por: "la malla base tiene puntos sin valor" } }
@@ -66,6 +67,7 @@ priv fn desde_base(b: motor.Mesh, detalle: f64, tope: u64) -> Malla fails { Fall
     }
     coser(mut m)?
     if !(volumen_malla(m) > 0.0) { fail Falla { por: "la malla base tiene las caras al revés" } }
+    heredar_pintura(mut m, antes, mapa)
     let caras: Vec<u64> = []
     let sup = 0.0f64
     for i in 0..m.zona.len() {
@@ -81,8 +83,9 @@ priv fn desde_base(b: motor.Mesh, detalle: f64, tope: u64) -> Malla fails { Fall
 }
 
 /// Parte de `base` si la hay, le suma las partes y repite los trazos. `detalle` es el lado de los triángulos antes de esculpir.
+/// `abajo` es hacia dónde cae lo que escurre y `antes`, lo que los puntos de `base` ya traían pintado.
 /// Cada cara sale con `op`, `kind` curvo y `part` = número de su parte + 1, o 0 si viene de `base`.
-pub fn Obra.abrir(base: Option<motor.Mesh>, e: Escrita, detalle: f64, op: u32) -> Obra fails { Falla } {
+pub fn Obra.abrir(base: Option<motor.Mesh>, e: Escrita, detalle: f64, op: u32, abajo: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: -1.0 }, antes: Pintura = Pintura {}) -> Obra fails { Falla } {
     let pega = e.pega()
     if pega.len > 0 { fail Falla { por: pega } }
     if !std.f64.is_finite(detalle) || !(detalle > 0.0) { fail Falla { por: "detalle debe ser mayor que 0" } }
@@ -93,20 +96,49 @@ pub fn Obra.abrir(base: Option<motor.Mesh>, e: Escrita, detalle: f64, op: u32) -
         desde_guardada(e.base, detalle, tope)?
     } else if base is .Some(b) {
         if hay_partes { fail Falla { por: "esculpe la pieza como está, o haz la escultura solo con partes" } }
-        desde_base(b, detalle, tope)?
+        desde_base(b, detalle, tope, antes)?
     } else {
         if !hay_partes { fail Falla { por: "la escultura no tiene de dónde salir: agrega una parte" } }
         fundir(e.partes, detalle, tope)?
     }
-    let trabajo = Trabajo {}
-    for t in e.trazos {
-        let sin_historia = Cambio {}
-        let _ = aplicar_trazo(mut m, mut sin_historia, mut trabajo, e, t, tope)?
+    let trabajo = Trabajo { abajo }
+    let vivas = vivas_vacias()
+    if e.reglas.len() == 0 {
+        for t in e.trazos {
+            let sin_historia = Cambio {}
+            try { let _ = aplicar_trazo(mut m, mut sin_historia, mut trabajo, e, t, tope, mut vivas)? } catch { f => fail Falla { por: "#${t.id}: ${f.por}" } }
+        }
+    } else {
+        let ir: u64 = 0
+        ir = reglas_listas(mut m, mut vivas, e, ir, 0)?
+        for i in 0..e.trazos.len() {
+            let t = e.trazos[i]
+            let sin_historia = Cambio {}
+            try { let _ = trazo_y_lineas(mut m, mut sin_historia, mut trabajo, e, t, tope, mut vivas)? } catch { f => fail Falla { por: "#${t.id}: ${f.por}" } }
+            ir = reglas_listas(mut m, mut vivas, e, ir, i + 1)?
+        }
+        let _ = reglas_listas(mut m, mut vivas, e, ir, e.trazos.len())?
     }
-    Obra { escrita: e.clone(), m: move m, op, tope, trabajo: move trabajo }
+    Obra { escrita: e.clone(), m: move m, op, tope, trabajo: move trabajo, vivas: move vivas }
 }
 
-/// Aplica un trazo y lo agrega al final. Si falla, la obra queda como estaba.
+priv fn regla_hecha(e: Escrita, r: Regla, hechos: u64) -> bool {
+    if r.tras == 0 { return true }
+    for i in 0..hechos { if e.trazos[i].id == r.tras { return true } }
+    false
+}
+
+priv fn reglas_listas(mut m: Malla, mut vivas: Vivas, e: Escrita, desde: u64, hechos: u64) -> u64 fails { Falla } {
+    let ir = desde
+    while ir < e.reglas.len() && regla_hecha(e, e.reglas[ir], hechos) {
+        let r = e.reglas[ir]
+        try { resolver_regla(mut m, mut vivas, e, r)? } catch { f => fail Falla { por: if std.text.contains(f.por, r.nombre) { f.por.clone() } else { "${r.nombre}: ${f.por}" } } }
+        ir += 1
+    }
+    ir
+}
+
+/// Aplica un trazo y lo agrega al final. Si falla, la obra queda como estaba. Unir sin nada que unir no se agrega.
 pub fn Obra.trazar(mut o: Obra, t: Trazo) -> Huella fails { Falla } {
     let pega = t.pega()
     if pega.len > 0 { fail Falla { por: pega } }
@@ -114,9 +146,14 @@ pub fn Obra.trazar(mut o: Obra, t: Trazo) -> Huella fails { Falla } {
     for antes in o.escrita.trazos {
         if antes.id == t.id { fail Falla { por: "se repite el trazo #${t.id}" } }
     }
-    if t.zona.len > 0 && o.escrita.zona(t.zona).is_none() { fail Falla { por: "no hay una zona «${t.zona}»" } }
+    if t.zona.len > 0 && o.escrita.zona(t.zona).is_none() && o.escrita.marca(t.zona).is_none() && o.escrita.junta(t.zona).is_none() { fail Falla { por: "no hay una zona «${t.zona}»" } }
+    if t.dentro.len > 0 && o.escrita.zona(t.dentro).is_none() && o.escrita.marca(t.dentro).is_none() && o.escrita.junta(t.dentro).is_none() { fail Falla { por: "no hay una zona «${t.dentro}»" } }
+    if t.por.len > 0 && linea_viva(o.vivas, t.por).is_none() { fail Falla { por: "no hay una línea «${t.por}»" } }
+    if t.abre.len > 0 && o.escrita.zona(t.abre).is_none() && o.escrita.marca(t.abre).is_none() { fail Falla { por: "no hay una zona «${t.abre}»" } }
+    if t.sigue.len > 0 && linea_viva(o.vivas, t.sigue).is_none() { fail Falla { por: "no hay una línea «${t.sigue}»" } }
     let h = Cambio { puntos: o.m.p.len(), caras: o.m.zona.len() }
-    let huella = aplicar_trazo(mut o.m, mut h, mut o.trabajo, o.escrita, t, o.tope)?
+    let huella = trazo_y_lineas(mut o.m, mut h, mut o.trabajo, o.escrita, t, o.tope, mut o.vivas)?
+    if (t.pincel == UNIR || t.pincel == TOCAR) && huella.movidos == 0 { return huella }
     o.escrita.trazos.push(t.clone())
     o.historia.push(move h)
     huella
@@ -126,7 +163,7 @@ pub fn Obra.trazar(mut o: Obra, t: Trazo) -> Huella fails { Falla } {
 pub fn Obra.deshacer(mut o: Obra) -> bool {
     if o.historia.len() == 0 { return false }
     let n = o.historia.len() - 1
-    restaurar(mut o.m, o.historia[n])
+    deshacer_cambio(mut o.m, mut o.vivas, mut o.historia[n])
     o.historia.truncate(n)
     o.escrita.trazos.truncate(o.escrita.trazos.len() - 1)
     true
@@ -134,6 +171,36 @@ pub fn Obra.deshacer(mut o: Obra) -> bool {
 
 pub fn Obra.escrita(o: Obra) -> Escrita { o.escrita.clone() }
 pub fn Obra.triangulos(o: Obra) -> u64 { o.m.zona.len() }
+
+pub fn Obra.medida(o: Obra, nombre: str) -> str fails { Falla } { texto_medida(o.m, o.vivas, o.escrita, nombre)? }
+
+pub fn Obra.linea_pts(o: Obra, nombre: str) -> Vec<motor.V3> fails { Falla } {
+    let .Some(i) = linea_viva(o.vivas, nombre) else { fail Falla { por: "no hay una línea «$nombre»" } }
+    o.vivas.lineas[i].pts.clone()
+}
+
+pub fn Obra.linea_cerrada(o: Obra, nombre: str) -> bool fails { Falla } {
+    let .Some(i) = linea_viva(o.vivas, nombre) else { fail Falla { por: "no hay una línea «$nombre»" } }
+    o.vivas.lineas[i].cerrada
+}
+
+pub fn Obra.cara_en(o: Obra, f: u64, nombre: str) -> bool {
+    en_zona_nombre(o.m, o.vivas, o.escrita, f, nombre)
+}
+
+pub fn Obra.centro_nombre(o: Obra, nombre: str) -> motor.V3 fails { Falla } {
+    if o.escrita.zona(nombre) is .Some(i) { return vector(o.escrita.partes[i].centro) }
+    if o.escrita.junta(nombre) is .Some(i) { return centro_junta(o.escrita.trazos[i]) }
+    centro_marca(o.m, o.vivas, o.escrita, nombre)?
+}
+
+pub fn Obra.poner_regla(mut o: Obra, r: Regla) fails { Falla } {
+    let e = o.escrita.clone()
+    if e.regla(r.nombre) is .Some(i) { e.reglas[i] = r.clone() } else { e.reglas.push(r.clone()) }
+    let pega = e.pega()
+    if pega.len > 0 { fail Falla { por: pega } }
+    o.escrita = e
+}
 
 pub fn Obra.malla(o: Obra) -> motor.Mesh {
     let out = motor.Mesh {}
@@ -146,7 +213,7 @@ pub fn Obra.malla(o: Obra) -> motor.Mesh {
     out.tags.reserve(n)
     for i in 0..n {
         out.ends.push(((i + 1) * 3).to_u32())
-        out.tags.push(motor.Tag { op: o.op, part: o.m.zona[i], kind: .Round })
+        out.tags.push(motor.Tag { op: o.op, part: o.m.zona[i], kind: .Round, zonas: (bits_cara(o.m, o.vivas, i) & 65535u64).to_u16() })
     }
     out
 }

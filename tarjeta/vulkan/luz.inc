@@ -69,15 +69,27 @@ static bool vk_guardar(Caja *ram, bool con_suma) {
 
 static bool vk_respaldo(bool con_suma) {
     if (K.perdido) return vk_descartar();
+    vk_cayo = true;
     fprintf(stderr, "Vulkan: %s. Se intenta " RESPALDO ".\n", motivo);
 #ifdef _WIN32
     size_t triangulos = K.triangulos;
 #endif
     Caja ram[LISTAS+1] = {0};
     bool bien = vk_guardar(ram, con_suma);
+#ifdef NORMALES_SUELTAS
+    if (bien && !L.hay_agua && ram[2].r && N.lugar) {
+        uint32_t *t = calloc(N.n, 48);
+        for (uint32_t g = 0; t && g < N.grupos; g++) n_abrir((uint32_t *)ram[2].r + N.lugar[g], n_del_grupo(g), t + (size_t)g * N_GRUPO * 12);
+        free(ram[2].r);
+        ram[2] = (Caja){t, t ? N.n * 48 : 0};
+        bien = t != NULL;
+    }
+#endif
     if (bien) {
         vk_olvidar();
         bien = abrir_normal();
+        // Lo que sigue ya no se mide: lo sumado hasta aquí no es todo.
+        if (reloj.medidos && !reloj.pedir) reloj.parcial = true;
     }
 #ifdef _WIN32
     if (bien && triangulos) bien = dxr_recibir(0, ram[1].r, triangulos, true);
@@ -99,6 +111,7 @@ static bool vk_respaldo(bool con_suma) {
 
 static bool vk_suma(size_t bytes) {
     VkCaja *s = &K.cajas[LISTAS];
+    K.al_dia = false;
     if (bytes == s->bytes) return vk_borrar(s);
     L.suma = (Caja){0};
     vk_soltar(s);
@@ -175,5 +188,6 @@ static bool vk_paso_luz(unsigned modo, uint32_t opciones) {
     if (!vk_preparar()) return false;
     K.modo = modo;
     K.tandas++;
+    K.reloj.sigue = false;
     return true;
 }

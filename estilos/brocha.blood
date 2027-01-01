@@ -1,0 +1,174 @@
+/// Pinceladas que nacen en puntos fijos de la superficie. Al mover la cámara van con el objeto; no nadan sobre la imagen.
+namespace estilos
+
+/// Dónde nace un trazo. `propio` está medido desde la pieza y no depende de la cámara; `firma` dice cuál es.
+@derive(Copy)
+pub struct Semilla { pub firma: u64, pub punto: u64, pub pieza: u64, pub propio: motor.V3, pub nivel: i64, pub capa: u64, pub x: f64, pub y: f64 }
+
+@derive(Copy)
+priv struct Cercana { punto: u64, dista: f64, mejor: motor.V3, nivel: i64 }
+
+/// Cuánto mide en la escena un punto de la imagen, en ese lugar.
+@inline
+fn mide_punto(p: pantalla.Campo, i: u64) -> f64 { p.lejos(i) * 2.0 * p.camara.pendiente() / p.alto.to_f64() }
+
+/// El espacio de cada pieza se parte en cubos y cada cubo lleva un punto al azar. El trazo nace donde ese punto toca la superficie.
+/// El cubo crece al doble con la distancia, así que hay más o menos los mismos trazos cerca y lejos. `cada` va en puntos.
+pub fn sembrar(p: pantalla.Campo, capa: u64, cada: f64, sirve: |u64| -> bool, semilla: u64) -> Vec<Semilla> {
+    let vistas = std.Map.new<u64, Cercana>()
+    for i in 0..p.ancho * p.alto {
+        if !sirve(i) || p.pieza(i) == 0 { continue }
+        let nivel = std.f64.round(std.f64.log2(std.f64.max(mide_punto(p, i) * cada, 0.0001)))
+        let lado = std.f64.exp2(nivel)
+        let q = p.propio(i).mul(1.0 / lado)
+        let firma = clave(celda(q.x), celda(q.y), celda(q.z), semilla.wrapping_add(capa * 977 + p.pieza(i) * 131 + (nivel + 64.0).to_u64() * 7919))
+        let f = motor.v3(std.f64.floor(q.x) + suerte(firma, 1), std.f64.floor(q.y) + suerte(firma, 2), std.f64.floor(q.z) + suerte(firma, 3))
+        let d = f.sub(q).dot(f.sub(q))
+        let gana = if vistas.lookup(firma) is .Some(v) { d < v.dista } else { true }
+        if gana { vistas.insert(firma, Cercana { punto: i, dista: d, mejor: f.mul(lado), nivel: nivel.to_i64() }) }
+    }
+    let out: Vec<Semilla> = []
+    let firmas = vistas.keys()
+    let cerca = vistas.values()
+    for k in 0..firmas.len() {
+        let v = cerca[k]
+        let i = v.punto
+        let pieza = p.pieza(i)
+        let q = p.propio(i)
+        let n = p.entra(pieza, p.cara(i))
+        // Si el lugar exacto se ve, el trazo nace ahí y no en el punto que lo encontró.
+        let justo = v.mejor.sub(n.mul(v.mejor.sub(q).dot(n)))
+        let donde = if justo.sub(q).len() < mide_punto(p, i) * 2.0 / std.f64.max(std.f64.abs(p.cara(i).dot(p.rayo(i))), 0.15) { justo } else { q }
+        let (x, y, _) = p.cae(p.sale(pieza, donde))
+        out.push(Semilla { firma: firmas[k], punto: i, pieza, propio: donde, nivel: v.nivel, capa, x, y })
+    }
+    // El orden depende de la firma: el mismo trazo queda siempre encima del mismo.
+    out.sort_unstable_by(|a: Semilla, b: Semilla| -> Ordering { a.firma.cmp(b.firma) })
+    out
+}
+
+/// El color que pondría la mano: lo oscuro y lo claro van a los tonos de la paleta y cada zona se desvía a su modo.
+priv fn sentir(c: motor.V3, m: Mesa, q: motor.V3, firma: u64, b: Brocha, semilla: u64) -> motor.V3 {
+    let v = claridad(c)
+    let siente = m.rampa(acotar(v * 1.15))
+    let propio = c.sub(motor.v3(v, v, v))
+    let out = mezcla(c, siente.add(propio.mul(0.9)), b.expresivo * 0.75)
+    // Girar el color alrededor del gris.
+    let zona = (nube(q.mul(0.03), semilla.wrapping_add(21)) - 0.5) * 3.2 + (suerte(firma, 11) - 0.5) * 1.5
+    let g = zona * b.expresivo
+    let s = std.f64.sin(g) * 0.57735
+    let k = std.f64.cos(g)
+    let a = (1.0 - k) * (out.x + out.y + out.z) / 3.0
+    out = motor.v3(out.x * k + (out.z - out.y) * s + a, out.y * k + (out.x - out.z) * s + a, out.z * k + (out.y - out.x) * s + a)
+    out.mul(1.0 + (suerte(firma, 12) - 0.5) * (0.12 + 0.35 * b.expresivo))
+}
+
+fn Lienzo.brochazos(mut l: Lienzo, p: pantalla.Campo, m: Mesa, e: Estilo) {
+    let b = e.brocha
+    let debajo = l.v.clone()
+    let origen = Lienzo { ancho: l.ancho, alto: l.alto, v: debajo }
+    let alto = std.Vec.filled<f32>(l.ancho * l.alto, 0.5f32)
+    let ancho = b.ancho * FINO.to_f64()
+    for capa in 0..b.capas {
+        let cada = std.f64.max(ancho * 0.62, 2.0)
+        let siembra = sembrar(p, capa, cada, |i: u64| -> bool { if m.actua(p, i) { b.personaje > 0.0 } else { b.fondo > 0.0 } }, e.semilla)
+        // El personaje se pinta al final de cada capa.
+        for actor in [false, true] {
+            for s in siembra {
+                if m.actua(p, s.punto) != actor { continue }
+                let fuerza = if actor { b.personaje } else { b.fondo }
+                let c = origen.cerca(s.punto, 1)
+                if capa > 0 {
+                    // Un trazo fino solo hace falta donde algo cambia.
+                    let otro = origen.cerca(s.punto, (ancho * 0.9).to_u64() + 1)
+                    let cambia = std.f64.abs(c.x - otro.x) + std.f64.abs(c.y - otro.y) + std.f64.abs(c.z - otro.z)
+                    if cambia < (if actor { 0.03 } else { 0.10 }) + suerte(s.firma, 5) * 0.08 { continue }
+                }
+                l.brochazo(p, s, sentir(c, m, s.propio, s.firma, b, e.semilla), ancho * (0.75 + suerte(s.firma, 6) * 0.5), fuerza, b, mut alto, e.semilla)
+            }
+        }
+        ancho *= 0.5
+    }
+    if b.relieve > 0.0 || b.lienzo > 0.0 {
+        for y in 1..l.alto - 1 { for x in 1..l.ancho - 1 {
+            let i = y * l.ancho + x
+            let quien = if m.actua(p, i) { b.personaje } else { b.fondo }
+            let sube = (alto[i + 1].to_f64() - alto[i - 1].to_f64()) * 0.5 + (alto[i + l.ancho].to_f64() - alto[i - l.ancho].to_f64())
+            // La tela: hilos que pasan uno arriba y otro abajo.
+            let hx = std.f64.sin(x.to_f64() * 1.1)
+            let hy = std.f64.sin(y.to_f64() * 1.1)
+            let tela = (if ((x.to_f64() * 0.35).to_u64() + (y.to_f64() * 0.35).to_u64()) % 2 == 0 { hx } else { hy }) * 0.05 * b.lienzo
+            let k = 1.0 + (std.f64.clamp(0.0 - sube, -0.5, 0.5) * b.relieve + tela) * quien
+            let c = l.en(i)
+            l.pon(i, c.mul(k))
+        } }
+    }
+}
+
+/// El promedio de un cuadro de `r` puntos a cada lado; con pasos para que uno grande cueste igual.
+priv fn Lienzo.cerca(l: Lienzo, i: u64, r: u64) -> motor.V3 {
+    let x = i % l.ancho
+    let y = i / l.ancho
+    let suma = motor.v3(0.0, 0.0, 0.0)
+    for dy in 0..3u64 { for dx in 0..3u64 {
+        let a = std.num.min(if x + dx * r >= r { x + dx * r - r } else { 0u64 }, l.ancho - 1)
+        let b = std.num.min(if y + dy * r >= r { y + dy * r - r } else { 0u64 }, l.alto - 1)
+        suma = suma.add(l.en(b * l.ancho + a))
+    } }
+    suma.mul(1.0 / 9.0)
+}
+
+/// Hacia dónde va el trazo sobre la imagen y cuánto se acorta por verse de lado.
+priv fn rumbo(p: pantalla.Campo, s: Semilla, b: Brocha, semilla: u64) -> (f64, f64, f64) {
+    let n = p.entra(s.pieza, p.cara(s.punto))
+    // Una corriente que cambia despacio a lo largo de la pieza.
+    let g = (nube(s.propio.mul(0.018), semilla.wrapping_add(31)) - 0.5) * 7.0 * b.desorden + (suerte(s.firma, 7) - 0.5) * 1.6 * b.desorden
+    let eje = if std.f64.abs(n.z) < 0.8 { motor.v3(0.0, 0.0, 1.0) } else { motor.v3(1.0, 0.0, 0.0) }
+    let u = n.cross(eje).unit()
+    let v = n.cross(u)
+    let t = u.mul(std.f64.cos(g)).add(v.mul(std.f64.sin(g)))
+    let mide = mide_punto(p, s.punto)
+    let (x1, y1, _) = p.cae(p.sale(s.pieza, s.propio.add(t.mul(mide * 4.0))))
+    let dx = x1 - s.x
+    let dy = y1 - s.y
+    let largo = std.f64.hypot(dx, dy)
+    if !(largo > 0.001) { return (1.0, 0.0, 0.4) }
+    (dx / largo, dy / largo, std.f64.clamp(largo / 4.0, 0.4, 1.0))
+}
+
+priv fn Lienzo.brochazo(mut l: Lienzo, p: pantalla.Campo, s: Semilla, c: motor.V3, ancho: f64, fuerza: f64, b: Brocha, mut alto: Vec<f32>, semilla: u64) {
+    let (dx, dy, corto) = rumbo(p, s, b, semilla)
+    let medio = ancho * 0.5
+    let largo = std.f64.max(medio * b.largo * corto * (0.7 + suerte(s.firma, 8) * 0.6), medio)
+    let ex = std.f64.abs(dx) * largo + std.f64.abs(dy) * medio + 1.0
+    let ey = std.f64.abs(dy) * largo + std.f64.abs(dx) * medio + 1.0
+    let x0 = std.f64.clamp(s.x - ex, 0.0, l.ancho.to_f64()).to_u64()
+    let x1 = std.f64.clamp(s.x + ex + 1.0, 0.0, l.ancho.to_f64()).to_u64()
+    let y0 = std.f64.clamp(s.y - ey, 0.0, l.alto.to_f64()).to_u64()
+    let y1 = std.f64.clamp(s.y + ey + 1.0, 0.0, l.alto.to_f64()).to_u64()
+    // Unos trazos respetan la orilla de su pieza y otros la pierden.
+    let respeta = suerte(s.firma, 9) >= b.perdidos
+    let curva = (suerte(s.firma, 10) - 0.5) * 0.5
+    let cerdas = [0.0f64; 14]
+    for k in 0..14u64 { cerdas[k] = suerte(s.firma, 20 + k) }
+    for y in y0..y1 { for x in x0..x1 {
+        let i = y * l.ancho + x
+        if respeta && p.pieza(i) != s.pieza { continue }
+        let a = x.to_f64() + 0.5 - s.x
+        let z = y.to_f64() + 0.5 - s.y
+        let u = (a * dx + z * dy) / largo
+        let w = (z * dx - a * dy) / medio + curva * (u * u - 0.3)
+        let orilla = std.f64.abs(w)
+        if orilla >= 1.0 || std.f64.abs(u) >= 1.0 { continue }
+        let j = (w + 1.0) * 6.0
+        let k = std.num.min(j.to_u64(), 12u64)
+        let f = j - k.to_f64()
+        let cerda = cerdas[k] * (1.0 - f) + cerdas[k + 1] * f
+        // La punta se deshace cerda por cerda; el arranque es más parejo.
+        let fin = 1.0 - (if u > 0.0 { 0.45 } else { 0.18 }) * cerda
+        let pone = (1.0 - paso(fin - 0.12, fin, std.f64.abs(u))) * (1.0 - paso(0.78, 1.0, orilla)) * fuerza
+        if pone <= 0.0 { continue }
+        l.pon(i, mezcla(l.en(i), c.mul(0.94 + cerda * 0.12), pone))
+        alto[i] = (alto[i].to_f64() * (1.0 - pone) + (0.25 + cerda * 0.6 + orilla * 0.2) * pone).to_f32()
+    } }
+}

@@ -1,0 +1,273 @@
+/// Convierte una línea de curvas con grosor en contornos cerrados de curvas. Todos giran hacia el mismo lado: se llenan juntos con la
+/// regla de no-cero y lo encimado no se resta.
+namespace trazo.grosor
+
+@derive(Copy, Eq) pub enum Union { Redonda, Pico, Chaflan }
+@derive(Copy, Eq) pub enum Punta { Redonda, Recta, Cuadrada }
+
+/// `tope` es hasta cuántas veces el grosor puede salir un pico; más allá queda en chaflán. `error` es lo más que se aparta el borde.
+@derive(Copy)
+pub struct Pluma { pub radio: f64, pub union: Union = .Redonda, pub punta: Punta = .Redonda, pub tope: f64 = 4.0, pub error: f64 = 0.001 }
+
+/// Un tramo ya listo. `apretado`: da la vuelta más cerrado que el grosor y se hace con una recta y dos discos. `sigue`: su inicio
+/// está a media curva y no es una esquina.
+priv struct Tramo { q: motor.Cuad, izq: motor.Cuad, der: motor.Cuad, d0: motor.P2, d1: motor.P2, apretado: bool, sigue: bool }
+
+@inline priv fn p2(x: f64, y: f64) -> motor.P2 { motor.P2 { x, y } }
+@inline priv fn mas(a: motor.P2, d: motor.P2, k: f64) -> motor.P2 { p2(a.x + d.x * k, a.y + d.y * k) }
+@inline priv fn cruz(a: motor.P2, b: motor.P2) -> f64 { a.x * b.y - a.y * b.x }
+@inline priv fn punto(a: motor.P2, b: motor.P2) -> f64 { a.x * b.x + a.y * b.y }
+@inline priv fn resta(a: motor.P2, b: motor.P2) -> motor.P2 { p2(a.x - b.x, a.y - b.y) }
+/// Un cuarto de vuelta a la izquierda.
+@inline priv fn normal(d: motor.P2) -> motor.P2 { p2(0.0 - d.y, d.x) }
+priv fn rumbo(d: motor.P2) -> Option<motor.P2> {
+    let l = std.f64.hypot(d.x, d.y)
+    if l > 1.0e-12 { .Some(p2(d.x / l, d.y / l)) } else { .None }
+}
+
+/// Lo agrega girando hacia el lado de todos.
+priv fn poner(mut out: Vec<Vec<motor.Cuad>>, move v: Vec<motor.Cuad>) {
+    if motor.area_curva(v) <= 0.0 { out.push(v); return }
+    let r: Vec<motor.Cuad> = []
+    let i = v.len()
+    while i > 0 { i -= 1; r.push(v[i].reves()) }
+    out.push(r)
+}
+
+priv fn poner_puntos(mut out: Vec<Vec<motor.Cuad>>, v: Vec<motor.P2>) {
+    let l: Vec<motor.Cuad> = []
+    for i in 0..v.len() { l.push(motor.Cuad.recta(v[i], v[(i + 1) % v.len()])) }
+    poner(mut out, move l)
+}
+
+priv fn girado(n: motor.P2, a: f64) -> motor.P2 { p2(n.x * std.f64.cos(a) - n.y * std.f64.sin(a), n.x * std.f64.sin(a) + n.y * std.f64.cos(a)) }
+
+/// El arco que sale de `c + r·n` y gira `g` radianes.
+priv fn arco(c: motor.P2, n: motor.P2, g: f64, m: Pluma) -> Vec<motor.Cuad> {
+    // Con tres puntos, un arco de `a` radianes se aparta r·a⁴/128.
+    let paso = std.f64.clamp(std.f64.sqrt(std.f64.sqrt(128.0 * m.error / m.radio)), 0.05, 0.8)
+    let k = std.f64.ceil(std.f64.abs(g) / paso - 1.0e-9)
+    let out: Vec<motor.Cuad> = []
+    let jala = m.radio / std.f64.cos(g / k * 0.5)
+    let a = mas(c, n, m.radio)
+    for i in 0..k.to_u64() {
+        let b = mas(c, girado(n, g * (i + 1).to_f64() / k), m.radio)
+        out.push(motor.Cuad { a, b: mas(c, girado(n, g * (i.to_f64() + 0.5) / k), jala), c: b })
+        a = b
+    }
+    out
+}
+
+priv fn disco(mut out: Vec<Vec<motor.Cuad>>, c: motor.P2, m: Pluma) {
+    let v = arco(c, p2(1.0, 0.0), 0.0 - 6.283185307179586, m)
+    // Que cierre justo donde empezó.
+    let n = v.len() - 1
+    v[n].c = v[0].a
+    poner(mut out, move v)
+}
+
+/// La curva corrida `r` hacia la izquierda, y si queda tan cerca como se pide.
+priv fn correr(q: motor.Cuad, d0: motor.P2, d1: motor.P2, r: f64, error: f64) -> (motor.Cuad, bool) {
+    let a = mas(q.a, normal(d0), r)
+    let c = mas(q.c, normal(d1), r)
+    let s = cruz(d0, d1)
+    if std.f64.abs(s) < 1.0e-9 { return (motor.Cuad.recta(a, c), true) }
+    let o = motor.Cuad { a, b: mas(a, d0, cruz(resta(c, a), d1) / s), c }
+    for t0 in [0.25f64, 0.5, 0.75] {
+        let p = o.en(t0)
+        let t: f64 = t0
+        let dd = p2(q.a.x - 2.0 * q.b.x + q.c.x, q.a.y - 2.0 * q.b.y + q.c.y)
+        // El punto más cercano de la curva original.
+        for _ in 0..3u64 {
+            let e = resta(q.en(t), p)
+            let v = p2(2.0 * (q.b.x - q.a.x + dd.x * t), 2.0 * (q.b.y - q.a.y + dd.y * t))
+            let baja = punto(v, v) + 2.0 * punto(e, dd)
+            if baja <= 0.0 { break }
+            t = std.f64.clamp(t - punto(e, v) / baja, 0.0, 1.0)
+        }
+        let e = resta(q.en(t), p)
+        if std.f64.abs(std.f64.hypot(e.x, e.y) - std.f64.abs(r)) > error { return (o, false) }
+    }
+    (o, true)
+}
+
+/// Parte una curva hasta que sus dos orillas se puedan escribir como curvas.
+priv fn tramos(q: motor.Cuad, sigue: bool, hondo: u64, m: Pluma, mut out: Vec<Tramo>) {
+    let .Some(d0) = rumbo(resta(q.b, q.a)) else { return }
+    let .Some(d1) = rumbo(resta(q.c, q.b)) else { return }
+    let dd = p2(q.a.x - 2.0 * q.b.x + q.c.x, q.a.y - 2.0 * q.b.y + q.c.y)
+    let d = resta(q.b, q.a)
+    // Donde va más despacio es donde más cierra.
+    let t = if punto(dd, dd) > 0.0 { std.f64.clamp(0.0 - punto(d, dd) / punto(dd, dd), 0.0, 1.0) } else { 0.0 }
+    let v = std.f64.hypot(d.x + dd.x * t, d.y + dd.y * t)
+    let s = std.f64.abs(cruz(d, dd))
+    // El radio de la curva ahí es 2·v³/s.
+    let doblada = 2.0 * v * v * v <= 1.001 * m.radio * s
+    if !doblada && punto(d0, d1) > 0.5 {
+        let (izq, bien) = correr(q, d0, d1, m.radio, m.error)
+        let (der, bien2) = correr(q, d0, d1, 0.0 - m.radio, m.error)
+        if (bien && bien2) || hondo == 0 { out.push(Tramo { q, izq, der, d0, d1, apretado: false, sigue }); return }
+    }
+    if hondo == 0 || (doblada && std.f64.hypot(dd.x, dd.y) * 0.25 < m.error) {
+        let .Some(r) = rumbo(resta(q.c, q.a)) else { return }
+        let l = motor.Cuad.recta(q.a, q.c)
+        out.push(Tramo { q: l, izq: correr(l, r, r, m.radio, m.error).0, der: correr(l, r, r, 0.0 - m.radio, m.error).0, d0, d1, apretado: true, sigue })
+        return
+    }
+    let (uno, dos) = q.partir(0.5)
+    tramos(uno, sigue, hondo - 1, m, mut out)
+    tramos(dos, true, hondo - 1, m, mut out)
+}
+
+/// La esquina entre dos tramos, por fuera.
+priv fn esquina(mut out: Vec<Vec<motor.Cuad>>, p: motor.P2, d0: motor.P2, d1: motor.P2, m: Pluma) {
+    let g = std.f64.atan2(cruz(d0, d1), punto(d0, d1))
+    if std.f64.abs(g) < 1.0e-7 { return }
+    let lado = if g > 0.0 { -1.0 } else { 1.0 }
+    let (n0, n1) = (normal(d0), normal(d1))
+    let a = mas(p, n0, lado * m.radio)
+    let c = mas(p, n1, lado * m.radio)
+    if m.union == .Redonda {
+        let v: Vec<motor.Cuad> = [motor.Cuad.recta(p, a)]
+        for q in arco(p, p2(n0.x * lado, n0.y * lado), g, m) { v.push(q) }
+        let n = v.len() - 1
+        v[n].c = c
+        v.push(motor.Cuad.recta(c, p))
+        poner(mut out, move v)
+        return
+    }
+    let mitad = std.f64.sqrt(std.f64.max((1.0 + punto(d0, d1)) * 0.5, 0.0))
+    if m.union == .Pico && mitad * m.tope >= 1.0 {
+        let k = lado * m.radio / (1.0 + punto(d0, d1))
+        poner_puntos(mut out, [p, a, p2(p.x + (n0.x + n1.x) * k, p.y + (n0.y + n1.y) * k), c])
+        return
+    }
+    poner_puntos(mut out, [p, a, c])
+}
+
+/// Remata la punta que mira hacia `d`.
+priv fn rematar(mut out: Vec<Vec<motor.Cuad>>, p: motor.P2, d: motor.P2, m: Pluma) {
+    let n = normal(d)
+    let a = mas(p, n, 0.0 - m.radio)
+    let c = mas(p, n, m.radio)
+    if m.punta == .Redonda {
+        let v = arco(p, p2(0.0 - n.x, 0.0 - n.y), 3.141592653589793, m)
+        let k = v.len() - 1
+        v[k].c = c
+        v.push(motor.Cuad.recta(c, a))
+        poner(mut out, move v)
+    }
+    if m.punta == .Cuadrada { poner_puntos(mut out, [a, mas(a, d, m.radio), mas(c, d, m.radio), c]) }
+}
+
+priv fn seguir(mut v: Vec<motor.Cuad>, q: motor.Cuad) {
+    if v.len() > 0 { let p = v[v.len() - 1].c; if p.x != q.a.x || p.y != q.a.y { v.push(motor.Cuad.recta(p, q.a)) } }
+    v.push(q)
+}
+
+/// Junta los tramos de `desde` a `hasta` en una sola tira: ida por la izquierda y regreso por la derecha.
+priv fn tira(mut out: Vec<Vec<motor.Cuad>>, t: Vec<Tramo>, desde: u64, hasta: u64) {
+    let v: Vec<motor.Cuad> = []
+    for i in desde..hasta { seguir(mut v, t[i].izq) }
+    let i = hasta
+    while i > desde { i -= 1; seguir(mut v, t[i].der.reves()) }
+    v.push(motor.Cuad.recta(v[v.len() - 1].c, v[0].a))
+    // Una tira muy enroscada puede sumar área de cualquier signo, pero siempre gira igual: no se voltea.
+    out.push(v)
+}
+
+/// Un giro tan chico que la recta entre las dos orillas no se aparta más que el error.
+priv fn liso(a: Tramo, b: Tramo, m: Pluma) -> bool { !a.apretado && !b.apretado && punto(a.d1, b.d0) > 0.99 && std.f64.pow(cruz(a.d1, b.d0), 2.0) * m.radio < 4.0 * m.error }
+
+/// Los contornos de una línea con grosor. Con `cerrada` no lleva puntas. Una línea sin largo deja un punto redondo o cuadrado.
+pub fn engrosar(linea: Vec<motor.Cuad>, cerrada: bool, m: Pluma) -> Vec<Vec<motor.Cuad>> {
+    let out: Vec<Vec<motor.Cuad>> = []
+    if linea.len() == 0 || !(m.radio > 0.0) || !(m.error > 0.0) { return out }
+    let t: Vec<Tramo> = []
+    let fin = linea[linea.len() - 1].c
+    let todas = linea.clone()
+    if cerrada && (fin.x != linea[0].a.x || fin.y != linea[0].a.y) { todas.push(motor.Cuad.recta(fin, linea[0].a)) }
+    for q in todas {
+        let (u, w) = (resta(q.b, q.a), resta(q.c, q.b))
+        let largo = std.f64.max(punto(u, u), punto(w, w))
+        if largo == 0.0 { continue }
+        if std.f64.abs(cruz(u, w)) > 1.0e-10 * largo { tramos(q, false, 12, m, mut t); continue }
+        // Los tres puntos en fila: es una recta, o dos si se pasa y regresa.
+        if punto(u, w) >= 0.0 { tramos(motor.Cuad.recta(q.a, q.c), false, 0, m, mut t); continue }
+        let dd = resta(w, u)
+        let p = q.en(std.f64.clamp(0.0 - punto(u, dd) / punto(dd, dd), 0.0, 1.0))
+        tramos(motor.Cuad.recta(q.a, p), false, 0, m, mut t)
+        tramos(motor.Cuad.recta(p, q.c), true, 0, m, mut t)
+    }
+    let n = t.len()
+    if n == 0 {
+        if m.punta == .Redonda { disco(mut out, linea[0].a, m) }
+        if m.punta == .Cuadrada { let (p, r) = (linea[0].a, m.radio); poner_puntos(mut out, [p2(p.x - r, p.y - r), p2(p.x + r, p.y - r), p2(p.x + r, p.y + r), p2(p.x - r, p.y + r)]) }
+        return out
+    }
+    let desde: u64 = 0
+    for i in 0..n {
+        let otro = (i + 1) % n
+        let sigue = i + 1 < n && liso(t[i], t[i + 1], m)
+        if !sigue { tira(mut out, t, desde, i + 1); desde = i + 1 }
+        if (i + 1 < n || cerrada) && !sigue {
+            // A media curva cerrada el borde es el de un disco, sea cual sea la unión pedida.
+            if t[otro].sigue { disco(mut out, t[i].q.c, m) } else { esquina(mut out, t[i].q.c, t[i].d1, t[otro].d0, m) }
+        }
+    }
+    if !cerrada {
+        rematar(mut out, t[0].q.a, p2(0.0 - t[0].d0.x, 0.0 - t[0].d0.y), m)
+        rematar(mut out, t[n - 1].q.c, t[n - 1].d1, m)
+    }
+    out
+}
+
+priv fn cacho(q: motor.Cuad, i: u64) -> f64 { let d = resta(q.en((i + 1).to_f64() / 16.0), q.en(i.to_f64() / 16.0)); std.f64.hypot(d.x, d.y) }
+
+/// La primera parte de una línea, por su largo.
+pub fn hasta(v: Vec<motor.Cuad>, parte: f64) -> Vec<motor.Cuad> {
+    if parte >= 1.0 || v.len() == 0 { return v.clone() }
+    let cachos: u64 = 16
+    let total: f64 = 0.0
+    for q in v { for i in 0..cachos { total += cacho(q, i) } }
+    let queda = total * std.f64.max(parte, 0.0)
+    let out: Vec<motor.Cuad> = []
+    for q in v {
+        for i in 0..cachos {
+            let d = cacho(q, i)
+            if d >= queda {
+                let t = (i.to_f64() + (if d > 0.0 { queda / d } else { 0.0 })) / 16.0
+                out.push(q.partir(t).0)
+                return out
+            }
+            queda -= d
+        }
+        out.push(q)
+    }
+    out
+}
+
+priv fn en_cubica(a: motor.P2, b: motor.P2, c: motor.P2, d: motor.P2, t: f64) -> motor.P2 {
+    let u = 1.0 - t
+    p2(u * u * u * a.x + 3.0 * u * u * t * b.x + 3.0 * u * t * t * c.x + t * t * t * d.x, u * u * u * a.y + 3.0 * u * u * t * b.y + 3.0 * u * t * t * c.y + t * t * t * d.y)
+}
+/// Hacia dónde y qué tan rápido va.
+priv fn va_cubica(a: motor.P2, b: motor.P2, c: motor.P2, d: motor.P2, t: f64) -> motor.P2 {
+    let u = 1.0 - t
+    p2(3.0 * (u * u * (b.x - a.x) + 2.0 * u * t * (c.x - b.x) + t * t * (d.x - c.x)), 3.0 * (u * u * (b.y - a.y) + 2.0 * u * t * (c.y - b.y) + t * t * (d.y - c.y)))
+}
+
+/// Una curva de cuatro puntos en las de tres que hagan falta para no apartarse más que `error`.
+pub fn cubica(a: motor.P2, b: motor.P2, c: motor.P2, d: motor.P2, error: f64, mut out: Vec<motor.Cuad>) {
+    let lejos = std.f64.hypot(d.x - 3.0 * c.x + 3.0 * b.x - a.x, d.y - 3.0 * c.y + 3.0 * b.y - a.y) * 0.04811252243246881
+    let n = std.f64.clamp(std.f64.ceil(std.f64.cbrt(lejos / error)), 1.0, 32.0)
+    let p = a
+    for i in 0..n.to_u64() {
+        let (t0, t1) = (i.to_f64() / n, (i + 1).to_f64() / n)
+        let q = if t1 >= 1.0 { d } else { en_cubica(a, b, c, d, t1) }
+        let (v0, v1) = (va_cubica(a, b, c, d, t0), va_cubica(a, b, c, d, t1))
+        let k = 0.25 / n
+        out.push(motor.Cuad { a: p, b: p2((p.x + q.x) * 0.5 + (v0.x - v1.x) * k, (p.y + q.y) * 0.5 + (v0.y - v1.y) * k), c: q })
+        p = q
+    }
+}

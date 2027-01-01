@@ -126,6 +126,8 @@ pub enum Msg {
     Valor { i: u64, texto: str }
     /// Lo de las notas pegadas.
     Nota { que: QueNota }
+    /// Enciende o apaga la vista trazada en vivo.
+    Vivo
     Tick
 }
 
@@ -165,6 +167,7 @@ pub struct App {
     pub vivo: Vivo = Vivo {}
     /// Lo último que se pidió en vivo, y cuántas veces la vista ha saltado sin pasar por en medio.
     en_vivo: EnVivo = EnVivo {}
+    pub viva: Viva = Viva {}
     pub salto: u64 = 0
     pub piezas: Vec<visor.vecinos.Pieza> = []
     pub copia: u64 = 0
@@ -200,6 +203,10 @@ pub struct App {
     pub doc: visor.edicion.Abierto = visor.edicion.Abierto.ninguno()
     /// El proyecto cambió y `main` todavía no lo construye.
     pub build: bool = false
+    /// Se construye en otro hilo: lo que se ve es lo de antes. La cámara y los campos responden; elegir espera.
+    pub ocupada: bool = false
+    /// El último cuadro llevó versiones lejanas: al quedarse quieta toca uno completo.
+    pub afinar: bool = false
     /// Hay que guardar el proyecto.
     pub keep: bool = false
     pub next: Next = Next.None
@@ -214,6 +221,7 @@ pub struct App {
     pub image: ui.ImageId = ui.ImageId { raw: 0u32 }
     /// La toma, el render y los módulos.
     pub com: Comodo = Comodo {}
+    pub estante: Estante = Estante {}
     /// Si la vista 3D lleva los colores del proyecto y las luces de la toma, y de qué datos salió lo que se ve.
     pub colores: bool = true
     pub luces: bool = false
@@ -261,6 +269,11 @@ pub struct Start {
     pub esculpir: bool = false
     /// Abre en las notas, con la primera elegida.
     pub notas: bool = false
+    /// Abre con la vista en vivo encendida, si se ofrece.
+    pub vivo: bool = false
+    /// Mide cada cuadro y al cerrar escribe este archivo. Con `segundos`, la cámara gira sola ese tiempo y la ventana se cierra.
+    pub cuadros: str = ""
+    pub segundos: u64 = 0
 }
 
 /// Lee los argumentos. Lo que no se entiende se ignora.
@@ -274,6 +287,7 @@ pub fn start(args: Vec<str>) -> Start {
         if args[i] == "--daltonismo" { out.daltonismo = true }
         if args[i] == "--esculpir" { out.esculpir = true }
         if args[i] == "--notas" { out.notas = true }
+        if args[i] == "--en-vivo" { out.vivo = true }
         let piece = args[i] == "--pieza"
         let side = args[i] == "--vista"
         let cut = args[i] == "--corte"
@@ -287,8 +301,10 @@ pub fn start(args: Vec<str>) -> Start {
         let efecto = args[i] == "--efecto"
         let tema = args[i] == "--tema"
         let menu = args[i] == "--menu"
+        let cuadros = args[i] == "--cuadros"
+        let segundos = args[i] == "--segundos"
         i += 1
-        if !(piece || side || cut || copies || alpha || open || step || borde || arrastre || panel || efecto || tema || menu) || i >= args.len() { continue }
+        if !(piece || side || cut || copies || alpha || open || step || borde || arrastre || panel || efecto || tema || menu || cuadros || segundos) || i >= args.len() { continue }
         // Lo que sigue es su valor, aunque parezca otra opción.
         if piece { for n in 1..NAMES.len + 1 { if args[i] == "$n" { out.piece = n } } }
         if side {
@@ -301,6 +317,8 @@ pub fn start(args: Vec<str>) -> Start {
         if open { out.open = args[i].clone() }
         if panel { for n in 0..PANELES.len { if args[i] == PANELES[n] { out.panel = n } } }
         if efecto { out.efecto = args[i].clone() }
+        if cuadros { out.cuadros = args[i].clone() }
+        if segundos { for n in 1..601u64 { if args[i] == "$n" { out.segundos = n } } }
         if tema { out.tema = args[i].clone() }
         if menu { for n in 1..MENUS.len { if args[i] == MENUS[n] { out.menu = n } } }
         if step { for n in 1..100u64 { if args[i] == "$n" { out.step = n } } }
@@ -344,7 +362,8 @@ priv fn mark(h: Option<visor.elegir.Hit>, ink: u32, part: f32) -> trazo.dibujo.M
 
 /// Tiñe las caras elegidas y la que está bajo el ratón. Solo se redibuja si alguna cambió.
 priv fn App.shine(mut s: App) {
-    let next = [mark(s.first, trazo.tema.YELLOW, 0.75), mark(s.second, trazo.tema.RED, 0.65), mark(s.over, trazo.tema.PAPER, 0.3)]
+    let t = s.tema()
+    let next = [mark(s.first, t.elegida, 0.75), mark(s.second, t.segunda, 0.65), mark(s.over, trazo.tema.PAPER, 0.3)]
     if next == s.solid.marks { return }
     s.solid.marks = next
     s.dirty = true
@@ -473,6 +492,20 @@ pub fn App.captura(mut s: App, pedido: Start) {
 }
 
 pub fn update(mut s: App, msg: Msg) {
+    responder(mut s, msg)
+    if s.com.quien.is_none() { return }
+    match msg { .Undo | .Redo | .Comodo { .. } | .Armar { .. } | .Remove | .Write { .. } => { if !(msg is .Comodo { que: .Latir }) && !(msg is .Comodo { que: .Leer }) { s.releer() } }, _ => {} }
+}
+
+priv fn responder(mut s: App, msg: Msg) {
+    // Estos leen la malla o la cambian, y la que hay ya no es la del proyecto.
+    if s.ocupada && s.ask is .None {
+        match msg {
+            .Hover { .. } | .Leave | .Tapada { .. } => return
+            .ModoTalla | .ModoSuelo | .Nota { .. } | .Armar { .. } | .Drill | .Letter | .Finish { .. } | .ToggleEdge | .Vivo => { s.note = "Espera: se está construyendo"; return }
+            _ => {}
+        }
+    }
     if !s.doc.video && s.ask is .None && (s.talla.activo || msg is .ModoTalla) {
         try { if s.gesto_talla(msg)? { return } } catch {
             escultura.Falla { por } => { s.fin_talla(false); s.note = "No se puede: $por"; return },
@@ -541,6 +574,7 @@ pub fn update(mut s: App, msg: Msg) {
         .Down { x, y, w, h, hand, pick, .. } => {
             s.tall = h
             s.drag = .On { hand, x, y }
+            let pick = pick && !s.ocupada
             if pick {
                 if visor.arrastre.guias(s.doc) is .Some(g) {
                     if s.vista(w, h).agarrar(s.solid, g, x, y) is .Some(m) {
@@ -661,11 +695,12 @@ pub fn update(mut s: App, msg: Msg) {
         .Right => { s.right = !s.right; s.dirty = true }
         .Menu { n } => { s.menu = if s.menu == n { NINGUNO } else { n } }
         .Theme => { s.oscuro = !s.oscuro; s.recuerda = true; s.dirty = true }
-        .Daltonismo => { s.daltonismo = !s.daltonismo; s.recuerda = true; s.dirty = true }
+        .Daltonismo => { s.daltonismo = !s.daltonismo; s.recuerda = true; s.dirty = true; s.shine() }
         .Comodo { que } => s.atender(que)
         .Armar { que } => s.armar(que)
         .ModoTalla | .Espejo { .. } | .ModoSuelo | .ElegirSuelo { .. } | .Pincel { .. } | .CapaSuelo { .. } | .Radio { .. } | .Fuerza { .. } => {}
         .Tiempo { .. } | .Tocar { .. } | .Valor { .. } | .Cifra { .. } | .Fijar | .Nota { .. } => {}
+        .Vivo => s.alternar_vivo()
         .Tick => { s.stale = false }
     }
 }
@@ -1164,7 +1199,7 @@ priv fn strips(s: App, mut v: ui.View<Msg>) {
             mini(mut v, t, "derecha", .Right, "Derecha (3)", false, .Face { side: .Right })
             mini(mut v, t, "arriba", .Top, "Arriba (7)", false, .Face { side: .Top })
             mini(mut v, t, "completa", .Whole, "Ver completa (Inicio)", false, .Fit)
-            chip(mut v, t, "daltonismo", "Daltonismo", "Ejes con colores que se distinguen con daltonismo", 88.0, s.daltonismo, .Daltonismo)
+            chip(mut v, t, "daltonismo", "Daltonismo", "Ejes, elección y avisos con colores y formas que se distinguen con daltonismo", 88.0, s.daltonismo, .Daltonismo)
         }
     }
     v.on_input { move e => shield(move e) }
@@ -1213,11 +1248,11 @@ priv fn view(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
 priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
     let t = s.tema()
     v.stack("escena", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h) }) { mut v =>
-        v.image("pieza", ui.Size { w: z.w, h: z.h }, if s.image.is_none() { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { s.image })
+        v.image("pieza", ui.Size { w: z.w, h: z.h }, if s.se_ve_vivo() { s.viva.imagen } else if s.image.is_none() { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { s.image })
         if s.first is .Some(a) {
             if !a.edge.is_none() { visor.iconos.borde(mut v, ui.Size { w: z.w, h: z.h }, s.picker.lineas(s.solid, s.cam, a, z.w, z.h)) }
             let b: Option<(f32, f32)> = if s.second is .Some(k) { s.cam.spot(s.solid, k.at, z.w, z.h) } else { .None }
-            visor.iconos.ruler(mut v, ui.Size { w: z.w, h: z.h }, [s.cam.spot(s.solid, a.at, z.w, z.h), b])
+            visor.iconos.ruler(mut v, ui.Size { w: z.w, h: z.h }, [s.cam.spot(s.solid, a.at, z.w, z.h), b], t.formas)
         }
         if s.suelo.activo {
             if s.suelo.cursor is .Some(q) { visor.iconos.borde(mut v, ui.Size { w: z.w, h: z.h }, aro(s.solid, s.cam, s.suelo.zona, q, s.suelo.radio, z.w, z.h)) }
@@ -1234,7 +1269,7 @@ priv fn scene(s: App, mut v: ui.View<Msg>, z: ui.Rect) {
             let pill = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.paper)), radius: 4.0 })
             let small = v.style(letter(13.0, visor.tinta.TEXT, t.muted))
             v.row("nota", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: .xy(9.0, 0.0), style: pill }) { mut v =>
-                let grid = if s.suelo.activo { "Radio ${proyecto.cifra(s.suelo.radio)} mm · Fuerza ${proyecto.cifra(s.suelo.fuerza)}" } else if s.talla.activo { "${NOMBRES_TALLA[s.talla.modo]} · Radio ${proyecto.cifra(s.talla.radio)} mm" } else { "Rejilla de ${step_text(trazo.tema.grid_step(s.solid.radius))}" }
+                let grid = if s.suelo.activo { "Radio ${proyecto.cifra(s.suelo.radio)} mm · Fuerza ${proyecto.cifra(s.suelo.fuerza)}" } else if s.talla.activo { "${NOMBRES_TALLA[s.talla.modo]} · Radio ${proyecto.cifra(s.talla.radio)} mm" } else if s.viva.activa { s.dice_vivo() } else { "Rejilla de ${step_text(trazo.tema.grid_step(s.solid.radius))}" }
                 v.text_box("texto", if !s.mano.is_none() { s.dice_mano() } else if std.text.starts_with(s.note, "No ") { s.note.clone() } else if s.note.len > 0 { "${s.note} · $grid" } else { grid }, .Hug, .Fixed(18.0), small)
             }
         }
@@ -1276,7 +1311,7 @@ priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
         return
     }
     if s.notas.activo {
-        v.col("propiedades", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: .all(PAD), gap: 4.0 }) { mut v => ficha_nota(s, mut v, t, w) }
+        v.col("propiedades", ui.Box { w: .Fixed(z.w), h: .Fixed(z.h), style: card, pad: .all(PAD), gap: 4.0 }) { mut v => ficha_nota(s, mut v, t, w, z.h) }
         return
     }
     let line = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.rule)) })
@@ -1288,8 +1323,10 @@ priv fn props(s: App, mut v: ui.View<Msg>, z: ui.Rect, card: ui.StyleId) {
             v.scroll("todo", ui.Box { w: .Fill, h: .Fixed(std.f32.max(z.h - 58.0, 0.0)) }) { mut v =>
                 if s.com.panel == 1 { imagen(s, mut v, w, line); return }
                 if s.com.panel == 2 { instalados(s, mut v, w); return }
+                if s.com.panel == 3 { guardado(s, mut v, w); return }
                 arista(s, mut v, w)
                 fields(s, mut v, w)
+                escultura_en_panel(s, mut v, w)
                 aspecto(s, mut v, w)
                 v.spacer("a4", .Fill, .Fixed(10.0))
                 v.rect("r4", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
@@ -1331,6 +1368,10 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             }
             v.text_box("nombre", if s.doc.hay() { "${s.doc.nombre()}${if s.doc.cambiado { " (sin guardar)" } else { "" }}" } else { NAMES[s.piece - 1].clone() }, .Hug, .Fixed(24.0), name)
             v.space()
+            if s.doc.hay() && s.viva.ofrece {
+                let (nombre, que, ancho) = s.boton_vivo()
+                chip(mut v, t, "envivo", nombre, que, ancho, s.viva.activa, .Vivo)
+            }
             if s.doc.hay() { chip(mut v, t, "notas", "Notas", "Señalar un cambio para la IA (A)", 60.0, s.notas.activo, .Nota { que: .Modo }) }
             if s.doc.hay() { chip(mut v, t, "esculpir", "Esculpir", "Esculpir la pieza elegida con el ratón", 80.0, s.talla.activo, .ModoTalla) }
             if s.doc.hay() { chip(mut v, t, "terreno", "Terreno", "Editar o crear un terreno", 80.0, s.suelo.activo, .ModoSuelo) }

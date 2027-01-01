@@ -1,0 +1,226 @@
+namespace estilos_tests
+
+priv fn proyecto_camara() -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Mesa\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":200,\"fondo\":200,\"alto\":4}}]},{\"nombre\":\"Robot\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":20,\"fondo\":20,\"alto\":30},\"z\":4}]},{\"nombre\":\"Caja\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":16,\"fondo\":16,\"alto\":16},\"x\":60,\"z\":4}]}]}")?
+    p.poner(pantalla.MODULO, "{\"colores\":{\"Mesa\":\"#606870\",\"Robot\":\"#3060c0\",\"Caja\":\"#e03020\"},\"imagen\":{\"va\":{\"muestras\":4,\"rebotes\":1}}}")?
+    p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":3,\"camara\":[{\"segundo\":0,\"desde\":[0,-150,70],\"hacia\":[0,0,16],\"abertura\":35}],\"luces\":[{\"tipo\":\"sol\",\"direccion\":[1,1,1],\"color\":\"#ffffff\",\"fuerza\":1.5}]}]}")?
+    p
+}
+
+test "la cámara solo propone tres encuadres con escala, lente, silueta, duración y motivo" {
+    let p = proyecto_camara()?
+    let esc = pantalla.Escena.de(p)?
+    let tomas = escena.leer(p, esc.cajas(), 16.0 / 9.0)?
+    let e = inventado("b")?
+    let lista = estilos.proponer_camara(esc, tomas[0], e, ["Robot"], 16.0 / 9.0)?
+    assert lista.len() == 3
+    for i in 0..3u64 {
+        let q = lista[i]
+        assert q.numero == i + 1
+        assert q.escala >= 0.05 && q.escala <= 0.95
+        assert q.lente >= 10.0 && q.lente <= 120.0
+        assert q.silueta >= 0.0 && q.silueta <= 1.0
+        assert q.duracion >= 0.5 && q.duracion <= 60.0
+        assert q.por_que.len() > 15
+    }
+    // Las tres propuestas son distintas entre sí.
+    assert lista[0].desde != lista[1].desde && lista[1].desde != lista[2].desde
+}
+
+test "aplicar una propuesta de cámara es una orden aparte que deja versión para volver y respeta lo hecho a mano" {
+    provide { std.sys.MemFs } {
+        let p = proyecto_camara()?
+        let antes = p.a_texto()
+        std.sys.Fs.write("escena.formir", std.bytes.of_str(antes))?
+        let e = inventado("a")?
+        let (elegida, vid) = estilos.aplicar_camara("escena.formir", "va", e, 2, ["Robot"], 16.0 / 9.0, 100)?
+        assert elegida.numero == 2 && vid > 0
+        let cambiado = proyecto.historia.abrir("escena.formir")?
+        assert cambiado.a_texto() != antes
+        // Se puede volver a la versión anterior guardada antes de editar.
+        let hist = proyecto.historia.listar("escena.formir")?
+        assert hist.versiones.len() >= 2
+        let vuelto = proyecto.historia.volver("escena.formir", hist.versiones[hist.versiones.len() - 1].id, 200)?
+        assert vuelto.a_texto() == antes
+
+        // Si el usuario tocó la toma a mano, aplicar otra propuesta se rechaza.
+        let editado = proyecto.historia.abrir("escena.formir")?
+        let g = escena.Guion.de(editado)?
+        let id = g.fichas()[0].id
+        let _ = g.poner_camara(id, 0.0, escena.Camara { desde: motor.v3(10.0, -120.0, 60.0), hacia: motor.v3(0.0, 0.0, 16.0), abertura: 40.0, derecha: motor.v3(1.0, 0.0, 0.0) })?
+        g.en(mut editado)?
+        proyecto.manos.anotar(vuelto, mut editado)
+        let _ = proyecto.historia.guardar("escena.formir", editado, "mano", 300)?
+        let fallo = try { let _ = estilos.aplicar_camara("escena.formir", "va", e, 3, ["Robot"], 16.0 / 9.0, 400)?; "" } catch { f => f.por }
+        assert fallo.contains("a mano") && fallo.contains("va")
+    }
+}
+
+test "revisar avisa solo con lo que escribió el autor, como un color con significado puesto en otra pieza" {
+    let p = proyecto_camara()?
+    let esc = pantalla.Escena.de(p)?
+    // Sin significados del autor no inventa avisos de gusto general.
+    let neutro = estilos.Estilo { nombre: "sin reglas", intencion: "Escena libre." }
+    let sin_avisos = estilos.revisar_proyecto(neutro, p, esc, "va")?
+    assert sin_avisos.len() == 0
+
+    // El autor dice que el rojo es peligro y corresponde al Robot, pero está en la Caja.
+    let con_regla = estilos.Estilo {
+        nombre: "peligro"
+        intencion: "El rojo solo señala peligro en el Robot."
+        paleta: estilos.Paleta { acento: "#e03020" }
+        significados: [estilos.Significado { color: "acento", significa: "peligro", piezas: ["Robot"] }]
+    }
+    let avisos = estilos.revisar_proyecto(con_regla, p, esc, "va")?
+    let texto = estilos.texto_revision(con_regla, avisos)
+    assert texto.contains("peligro") && texto.contains("Caja") && texto.contains("Robot")
+
+    // Si el autor da licencia para esa pieza, el aviso de pieza ajena se calla.
+    let con_licencia = con_regla.clone()
+    con_licencia.licencias = ["color:Caja", "falta:acento"]
+    assert estilos.revisar_proyecto(con_licencia, p, esc, "va")?.len() == 0
+}
+
+test "revisar y pintar enumeran los pasos sin personaje y las piezas disponibles" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_camara()?
+        std.sys.Fs.write("p.formir", std.bytes.of_str(p.a_texto()))?
+        let e = inventado("c")?
+        let _ = estilos.guardar_estilo("m.json", e, "inicio", 1)?
+        let rev = estilos.correr(["revisar", "m.json", "p.formir"], "")
+        let foto = estilos.correr(["pintar", "p.formir", "va", "m.json", "m.png", "--tamano", "18x18", "--piezas", "Caja"], "")
+        assert rev.codigo == 0u8 && foto.codigo == 0u8
+        for s in [rev.texto.clone(), foto.texto.clone()] {
+            assert s.contains("--personaje") && s.contains("cuadros grandes") && !s.contains("Sin avisos")
+            assert s.contains("Robot") && s.contains("Caja") && s.contains("Mesa")
+        }
+        let mal = estilos.correr(["revisar", "m.json", "p.formir", "--personaje", "Otro"], "")
+        assert mal.codigo != 0u8 && mal.texto.contains("Otro")
+        let bien = estilos.correr(["revisar", "m.json", "p.formir", "--personaje", "Robot"], "")
+        assert !bien.texto.contains("Sin --personaje")
+        let _ = estilos.guardar_estilo("a.json", inventado("a")?, "inicio", 2)?
+        let a = estilos.correr(["revisar", "a.json"], "")
+        assert a.texto.contains("pisos de luz") && a.texto.contains("destellos") && !a.texto.contains("cuadros grandes")
+    }
+}
+
+test "pintar rechaza luz en caché con NaN o bytes sobrantes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_camara()?
+        std.sys.Fs.write("p.formir", std.bytes.of_str(p.a_texto()))?
+        let _ = estilos.guardar_estilo("v.json", inventado("vacio")?, "inicio", 1)?
+        let b = std.Vec.filled<u8>(12 + 16 * 16 * 4 * 3 * 4, 0u8)
+        b[0] = 76u8
+        b[1] = 85u8
+        b[2] = 90u8
+        b[3] = 49u8
+        b[4] = 32u8
+        b[8] = 32u8
+        b[14] = 192u8
+        b[15] = 127u8
+        for motivo in ["no finitos", "incompleto"] {
+            std.sys.Fs.write("luz", b.clone())?
+            let s = estilos.correr(["pintar", "p.formir", "va", "v.json", "v.png", "--tamano", "16x16", "--luz", "luz"], "")
+            assert s.codigo != 0u8 && s.texto.contains(motivo)
+            b.push(0u8)
+        }
+    }
+}
+
+priv fn avisadas(e: estilos.Estilo, p: proyecto.Proyecto, esc: pantalla.Escena, toma: str) -> Vec<str> fails { estilos.Falla } {
+    let out: Vec<str> = []
+    for a in estilos.revisar_proyecto(e, p, esc, toma)? { if !a.informativo { out.push(a.regla.clone()) } }
+    out
+}
+
+test "revisar también compara las piezas y el mundo, y rechaza una toma que no existe" {
+    let p = proyecto_camara()?
+    let esc = pantalla.Escena.de(p)?
+    let e = estilos.Estilo { nombre: "x", forma: estilos.Forma { triangulos: 5 }, mundo: estilos.MundoEstilo { niebla: "si" } }
+    assert avisadas(e, p, esc, "va")? == ["triangulos", "triangulos", "triangulos", "mundo"]
+    assert avisadas(e, p, esc, "")?.len() == 4
+    e.licencias = ["triangulos", "mundo:va"]
+    assert avisadas(e, p, esc, "va")? == []
+    let holgado = estilos.Estilo { nombre: "x", forma: estilos.Forma { triangulos: 100000000 }, mundo: estilos.MundoEstilo { niebla: "no" } }
+    assert avisadas(holgado, p, esc, "va")? == []
+    let por = try { let _ = estilos.revisar_proyecto(e, p, esc, "otra")?; "" } catch { f => f.por }
+    assert por.contains("no hay una toma «otra»")
+    // Sin tomas, solo vale no pedir ninguna.
+    let vacio = proyecto.de_texto(BASE)?
+    let sola = pantalla.Escena.de(vacio)?
+    assert avisadas(holgado, vacio, sola, "")? == []
+    assert try { let _ = estilos.revisar_proyecto(holgado, vacio, sola, "va")?; false } catch { _ => true }
+}
+
+test "cada aviso de intención y de movimiento se calla con su regla o con regla y pieza" {
+    let p = proyecto_camara()?
+    let esc = pantalla.Escena.de(p)?
+    let e = estilos.Estilo { nombre: "x", significados: [estilos.Significado { color: "#e03020", significa: "peligro", piezas: ["Robot"] }] }
+    assert avisadas(e, p, esc, "va")?.len() == 2
+    for (l, quedan) in [("color", 1u64), ("color:Caja", 1), ("falta", 1), ("falta:Robot", 1), ("intencion", 0), ("color:Mesa", 2), ("", 2)] {
+        e.licencias = [l.clone()]
+        assert avisadas(e, p, esc, "va")?.len() == quedan
+    }
+    // Una pieza que no está en el proyecto.
+    e.significados[0].piezas = ["Nadie"]
+    for (l, quedan) in [("falta", 1u64), ("falta:Nadie", 1), ("intencion", 0), ("falta:Otro", 2)] {
+        e.licencias = [l.clone()]
+        assert avisadas(e, p, esc, "va")?.len() == quedan
+    }
+    let m = estilos.Estilo { nombre: "x", movimiento: estilos.Movimiento { grupos: [estilos.RitmoGrupo { nombre: "g", piezas: ["Nadie"], cada: 2 }] } }
+    assert avisadas(m, p, esc, "va")? == ["movimiento"]
+    for l in ["movimiento", "movimiento:Nadie"] {
+        m.licencias = [l.clone()]
+        assert avisadas(m, p, esc, "va")? == []
+    }
+    m.licencias = ["movimiento:Otro"]
+    assert avisadas(m, p, esc, "va")? == ["movimiento"]
+}
+
+test "sostener dibujos sin personaje también avisa" {
+    let e = estilos.Estilo { nombre: "x" }
+    assert estilos.aviso_personaje(e, ["Robot"]) == ""
+    e.movimiento.cada = 3
+    let aviso = estilos.aviso_personaje(e, ["Robot"])
+    assert aviso.contains("dibujos sostenidos") && aviso.contains("Robot")
+    e.movimiento.cada = 24
+    assert estilos.aviso_personaje(e, []).contains("dibujos sostenidos")
+    let p = proyecto_camara()?
+    let esc = pantalla.Escena.de(p)?
+    assert estilos.texto_revision(e, estilos.revisar_proyecto(e, p, esc, "va")?).contains("dibujos sostenidos")
+    assert !estilos.texto_revision(e, estilos.revisar_proyecto(e, p, esc, "va", ["Robot"])?).contains("dibujos sostenidos")
+}
+
+test "por MCP un aviso de revisar no corta el lote" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("p.formir", std.bytes.of_str(proyecto_camara()?.a_texto()))?
+        let _ = estilos.guardar_estilo("e.json", estilos.Estilo { nombre: "x", forma: estilos.Forma { triangulos: 5 } }, "inicio", 1)?
+        assert estilos.correr(["revisar", "e.json", "p.formir"], "", 2).codigo == 1u8
+        let (ok, txt) = estilos.cumplir_mcp(["revisar e.json p.formir", "nuevo luego.json"], ".", "", 3)
+        assert ok && txt.contains("triangulos") && std.sys.Fs.exists("luego.json")?
+        // Un fallo de verdad sigue cortando.
+        let (mal, por) = estilos.cumplir_mcp(["revisar e.json p.formir --toma otra", "nuevo nunca.json"], ".", "", 4)
+        assert !mal && por.contains("otra") && !std.sys.Fs.exists("nunca.json")?
+    }
+}
+
+test "sin preferencia la cámara conserva la duración y el plano cercano no se aleja" {
+    let p = proyecto_camara()?
+    let esc = pantalla.Escena.de(p)?
+    let t = escena.leer(p, esc.cajas(), 1.5)?[0].clone()
+    let e = estilos.Estilo { nombre: "x" }
+    for s in [120.0f64, 0.25, 60.0] {
+        t.segundos = s
+        let l = estilos.proponer_camara(esc, t, e, ["Robot"])?
+        assert l[0].duracion == s && l[1].duracion >= s && l[2].duracion <= s
+    }
+    t.segundos = 120.0
+    e.camara.duracion = 60.0
+    assert estilos.proponer_camara(esc, t, e, ["Robot"])?[0].duracion == 60.0
+    for s in [0.0f64, 0.05, 0.5, 0.72, 0.9, 0.95] {
+        e.camara.escala = s
+        let l = estilos.proponer_camara(esc, t, e, ["Robot"])?
+        assert l[2].escala >= l[0].escala && l[2].escala <= 0.95
+    }
+    assert estilos.proponer_camara(esc, t, e, [])?[2].escala == 0.95
+}

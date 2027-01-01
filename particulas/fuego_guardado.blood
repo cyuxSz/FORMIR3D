@@ -1,0 +1,298 @@
+/// Un fuego guardado: cada cuadro con su humo y su calor, y el estado completo del último para seguir desde ahí.
+namespace particulas
+
+const FIRMA_FUEGO: str = "FORMIRFG"
+const VERSION_FUEGO: u32 = 1u32
+/// Nada razonable pasa de esto por cuadro ya sin comprimir.
+const CUADRO_MAX: u64 = 4294967296
+
+priv fn pon32(mut b: Vec<u8>, x: u32) { for i in 0..4u32 { b.push((x >> (8u32 * i) & 255u32).to_u8()) } }
+priv fn pon64(mut b: Vec<u8>, x: u64) { pon32(mut b, (x & 0xffffffffu64).to_u32()); pon32(mut b, (x >> 32u64).to_u32()) }
+
+/// Lee en orden y se queja si se acaba antes.
+priv struct Lector { en: u64 = 0 }
+priv fn danado() -> Falla { Falla { por: "el archivo del fuego está dañado" } }
+priv fn Lector.n32(mut l: Lector, b: Vec<u8>) -> u32 fails { Falla } {
+    if b.len() < 4 || l.en > b.len() - 4 { fail danado() }
+    let x: u32 = 0u32
+    for i in 0..4u64 { x = x | b[l.en + i].to_u32() << (8 * i).to_u32() }
+    l.en += 4
+    x
+}
+priv fn Lector.n64(mut l: Lector, b: Vec<u8>) -> u64 fails { Falla } {
+    let bajo = l.n32(b)?.to_u64()
+    bajo | l.n32(b)?.to_u64() << 32u64
+}
+priv fn Lector.trozo(mut l: Lector, b: Vec<u8>, n: u64) -> Vec<u8> fails { Falla } {
+    if l.en > b.len() || n > b.len() - l.en { fail danado() }
+    l.en += n
+    b.view_of()[l.en - n..l.en].to_vec()
+}
+priv fn Lector.real(mut l: Lector, b: Vec<u8>) -> f64 fails { Falla } {
+    let x = std.f64.from_bits(l.n64(b)?)
+    if !std.f64.is_finite(x) { fail danado() }
+    x
+}
+
+priv fn apretar(b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    pon64(mut out, b.len())
+    for x in std.compress.deflate.deflate_zlib_level(b.view_of(), 3u8) { out.push(x) }
+    out
+}
+priv fn abrir_trozo(b: Vec<u8>) -> Vec<u8> fails { Falla } {
+    let l = Lector {}
+    let n = l.n64(b)?
+    if n > CUADRO_MAX { fail danado() }
+    let out = try { std.compress.deflate.inflate_zlib(b.view_of()[8..b.len()], std.compress.deflate.Options { max_out: n, size_hint: n })? } catch { _ => fail danado() }
+    if out.len() != n { fail danado() }
+    out
+}
+
+/// Todo lo necesario para seguir: los siete campos con todos sus bits.
+pub fn Hoguera.guardar(r: Hoguera) -> Vec<u8> {
+    let b: Vec<u8> = []
+    pon64(mut b, r.cuadro)
+    pon32(mut b, (if r.llena { 1u32 } else { 0u32 }) | (if r.orilla { 2u32 } else { 0u32 }) | (if r.topada { 4u32 } else { 0u32 }))
+    pon64(mut b, r.claves.len())
+    for k in r.claves { pon32(mut b, k) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.u[q])) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.v[q])) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.w[q])) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.d[q])) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.t[q])) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.c[q])) }
+    for q in 0..r.d.len() { pon32(mut b, std.f32.to_bits(r.p[q])) }
+    apretar(b)
+}
+
+priv fn leer_claves(mut l: Lector, b: Vec<u8>, n: u64) -> Vec<u32> fails { Falla } {
+    if n > LADO * LADO * LADO { fail danado() }
+    let out: Vec<u32> = []
+    for i in 0..n {
+        let k = l.n32(b)?
+        if k.to_u64() >= LADO * LADO * LADO || (i > 0 && k <= out[i - 1]) { fail danado() }
+        out.push(k)
+    }
+    out
+}
+
+priv fn leer_campo(mut l: Lector, b: Vec<u8>, n: u64) -> Vec<f32> fails { Falla } {
+    let out = std.Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let x = std.f32.from_bits(l.n32(b)?)
+        if !std.f32.is_finite(x) { fail danado() }
+        out.push(x)
+    }
+    out
+}
+
+pub fn Fuego.seguir(f: Fuego, guardado: Vec<u8>, viento: Option<motor.Viento> = .None) -> Hoguera fails { Falla } {
+    let r = f.nueva(viento)?
+    let b = abrir_trozo(guardado)?
+    let l = Lector {}
+    r.cuadro = l.n64(b)?
+    let marcas = l.n32(b)?
+    if marcas > 7u32 { fail danado() }
+    r.llena = marcas & 1u32 != 0u32
+    r.orilla = marcas & 2u32 != 0u32
+    r.topada = marcas & 4u32 != 0u32
+    let n = l.n64(b)?
+    let claves = leer_claves(mut l, b, n)?
+    if claves.len() > r.tope() || (b.len() - l.en) != claves.len() * CELDAS * 28 { fail danado() }
+    let m = claves.len() * CELDAS
+    r.u = leer_campo(mut l, b, m)?
+    r.v = leer_campo(mut l, b, m)?
+    r.w = leer_campo(mut l, b, m)?
+    r.d = leer_campo(mut l, b, m)?
+    r.t = leer_campo(mut l, b, m)?
+    r.c = leer_campo(mut l, b, m)?
+    r.p = leer_campo(mut l, b, m)?
+    r.sitio = std.Vec.filled<u32>(LADO * LADO * LADO, NADA)
+    for i in 0..claves.len() { r.sitio[claves[i].to_u64()] = i.to_u32() }
+    r.claves = move claves
+    r.enlazar()
+    r
+}
+
+/// Lo que ve el render de un cuadro: humo y calor con 16 bits cada uno, solo en los bloques que tienen algo.
+pub fn Hoguera.foto(r: Hoguera) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let mas_d: f32 = 0.0f32
+    let mas_t: f32 = 0.0f32
+    for q in 0..r.d.len() { mas_d = std.f32.max(mas_d, r.d[q]); mas_t = std.f32.max(mas_t, r.t[q]) }
+    for x in [r.h, r.origen.x, r.origen.y, r.origen.z, mas_d.to_f64(), mas_t.to_f64()] { pon64(mut b, x.to_bits()) }
+    let hay: Vec<u64> = []
+    for k in 0..r.claves.len() {
+        for q in k * CELDAS..(k + 1) * CELDAS { if r.d[q] > POCO || r.t[q] > POCO_CALOR { hay.push(k); break } }
+    }
+    pon64(mut b, hay.len())
+    for k in hay { pon32(mut b, r.claves[k]) }
+    for k in hay { for q in k * CELDAS..(k + 1) * CELDAS {
+        pon32(mut b, a_16(r.d[q], mas_d) | a_16(r.t[q], mas_t) << 16u32)
+    } }
+    apretar(b)
+}
+@inline
+priv fn a_16(x: f32, tope: f32) -> u32 { if tope > 0.0f32 { (x.to_f64() / tope.to_f64() * 65535.0 + 0.5).to_u32() } else { 0u32 } }
+
+/// Humo y calor de la simulación en un lugar, sin pasar por el archivo.
+pub fn Hoguera.mirar(r: Hoguera, p: motor.V3) -> (f64, f64) {
+    let q = p.sub(r.origen).mul(1.0 / r.h)
+    (mezcla_ocho(r.sitio, r.d, q.x - 0.5, q.y - 0.5, q.z - 0.5, 0.0), mezcla_ocho(r.sitio, r.t, q.x - 0.5, q.y - 0.5, q.z - 0.5, 0.0))
+}
+
+/// Un cuadro listo para el render. `lo` y `hi` son la caja que lo encierra.
+pub struct CuadroFuego {
+    pub h: f64, pub origen: motor.V3, pub mas_humo: f64, pub mas_calor: f64
+    pub lo: motor.V3, pub hi: motor.V3
+    sitio: Vec<u32>, claves: Vec<u32>, humo: Vec<f32> = [], calor: Vec<f32> = []
+    /// El mayor humo y el mayor calor que se puede leer dentro de cada bloque, contando a sus vecinos.
+    pub topes: Vec<(f64, f64)> = []
+}
+
+pub fn CuadroFuego.de(guardado: Vec<u8>) -> CuadroFuego fails { Falla } {
+    let b = abrir_trozo(guardado)?
+    let l = Lector {}
+    let h = l.real(b)?
+    if !(h > 0.0) { fail danado() }
+    let origen = motor.v3(l.real(b)?, l.real(b)?, l.real(b)?)
+    let mas_humo = l.real(b)?
+    let mas_calor = l.real(b)?
+    let n = l.n64(b)?
+    let claves = leer_claves(mut l, b, n)?
+    if b.len() - l.en != claves.len() * CELDAS * 4 || mas_humo < 0.0 || mas_calor < 0.0 { fail danado() }
+    let c = CuadroFuego { h, origen, mas_humo, mas_calor, lo: origen, hi: origen, sitio: std.Vec.filled<u32>(LADO * LADO * LADO, NADA), claves: [] }
+    let propios: Vec<(f64, f64)> = []
+    for i in 0..claves.len() {
+        c.sitio[claves[i].to_u64()] = i.to_u32()
+        let (a, t): (f64, f64) = (0.0, 0.0)
+        for q in 0..CELDAS {
+            let x = l.n32(b)?
+            let hd = (x & 65535u32).to_f64() / 65535.0 * mas_humo
+            let ht = (x >> 16u32).to_f64() / 65535.0 * mas_calor
+            c.humo.push(hd.to_f32())
+            c.calor.push(ht.to_f32())
+            a = std.f64.max(a, hd)
+            t = std.f64.max(t, ht)
+        }
+        propios.push((a, t))
+        let (x, y, z) = casa_de(claves[i])
+        let p = motor.v3(x.to_f64(), y.to_f64(), z.to_f64()).mul(h * 8.0).add(origen)
+        let q = p.add(motor.v3(h * 8.0, h * 8.0, h * 8.0))
+        if i == 0 { c.lo = p; c.hi = q } else { c.lo = c.lo.low(p); c.hi = c.hi.high(q) }
+    }
+    for i in 0..claves.len() {
+        let (x, y, z) = casa_de(claves[i])
+        let (a, t) = propios[i]
+        for dz in 0..3u64 { for dy in 0..3u64 { for dx in 0..3u64 {
+            if x + dx < 1 || y + dy < 1 || z + dz < 1 || x + dx > LADO || y + dy > LADO || z + dz > LADO { continue }
+            let k = c.sitio[((z + dz - 1) * LADO + y + dy - 1) * LADO + x + dx - 1]
+            if k == NADA { continue }
+            let (a1, t1) = propios[k.to_u64()]
+            a = std.f64.max(a, a1)
+            t = std.f64.max(t, t1)
+        } } }
+        c.topes.push((a, t))
+    }
+    c.claves = move claves
+    c
+}
+
+/// Humo y calor en un lugar, en mm.
+pub fn CuadroFuego.en(c: CuadroFuego, p: motor.V3) -> (f64, f64) {
+    let q = p.sub(c.origen).mul(1.0 / c.h)
+    if !(q.x >= 0.5 && q.y >= 0.5 && q.z >= 0.5 && q.x < 511.0 && q.y < 511.0 && q.z < 511.0) { return (0.0, 0.0) }
+    (mezcla_ocho(c.sitio, c.humo, q.x - 0.5, q.y - 0.5, q.z - 0.5, 0.0), mezcla_ocho(c.sitio, c.calor, q.x - 0.5, q.y - 0.5, q.z - 0.5, 0.0))
+}
+
+/// Lo mayor que puede haber en el bloque que tiene ese lugar.
+pub fn CuadroFuego.tope_en(c: CuadroFuego, p: motor.V3) -> (f64, f64) {
+    let q = p.sub(c.origen).mul(0.125 / c.h)
+    if !(q.x >= 0.0 && q.y >= 0.0 && q.z >= 0.0 && q.x < 64.0 && q.y < 64.0 && q.z < 64.0) { return (0.0, 0.0) }
+    let k = c.sitio[(q.z.to_u64() * LADO + q.y.to_u64()) * LADO + q.x.to_u64()]
+    if k == NADA { (0.0, 0.0) } else { c.topes[k.to_u64()] }
+}
+
+/// Polvo en un lugar, en mm. 0.0 si el cuadro no lleva.
+pub fn CuadroFuego.polvo_en(c: CuadroFuego, p: motor.V3) -> f64 { 0.0 }
+
+/// El mayor polvo que puede haber en el bloque que tiene ese lugar, contando a sus vecinos.
+pub fn CuadroFuego.tope_polvo(c: CuadroFuego, p: motor.V3) -> f64 { 0.0 }
+
+/// La toma entera. Se simula una vez; `hasta` sigue desde el último cuadro.
+pub struct Grabacion { huella: Vec<u8>, pub cuadros: Vec<Vec<u8>> = [], hoguera: Hoguera, pub avisos: Vec<str> = [] }
+
+/// Lo que decide la simulación. Cómo se ve no cuenta: cambiarlo no obliga a repetirla.
+priv fn huella_de(f: Fuego, viento: Option<motor.Viento>) -> Vec<u8> {
+    let g = f.clone()
+    g.densidad = 0.0
+    g.brillo = 0.0
+    g.aspecto = AspectoFuego {}
+    g.encendido = 1
+    let s = std.json.encode<Fuego>(g)
+    if viento is .Some(w) { s = "$s ${w.va.x.to_bits()} ${w.va.y.to_bits()} ${w.va.z.to_bits()} ${w.rafagas.to_bits()} ${w.semilla}" }
+    let out: Vec<u8> = []
+    for x in std.crypto.sha256(std.bytes.of_str(s).view_of()) { out.push(x) }
+    out
+}
+
+pub fn Grabacion.nueva(f: Fuego, viento: Option<motor.Viento> = .None) -> Grabacion fails { Falla } {
+    let g = Grabacion { huella: huella_de(f, viento), hoguera: f.nueva(viento)? }
+    g.cuadros.push(g.hoguera.foto())
+    g
+}
+
+/// Simula hasta tener `n` cuadros. El primero es el segundo 0.
+pub fn Grabacion.hasta(mut g: Grabacion, n: u64) needs { std.tasks.Tasks } fails { Falla } {
+    if n > 100000 { fail Falla { por: "un fuego lleva hasta 100000 cuadros" } }
+    while g.cuadros.len() < n {
+        g.hoguera.avanzar()
+        g.cuadros.push(g.hoguera.foto())
+    }
+    g.avisos = []
+    if g.hoguera.llena { g.avisos.push("El fuego llegó a su tope de memoria y ya no crece; sube memoria o baja detalle") }
+    if g.hoguera.orilla { g.avisos.push("El fuego llegó a la orilla de su espacio; baja detalle") }
+    if g.hoguera.topada { g.avisos.push("El fuego va más rápido de lo que se puede seguir y se frenó; baja detalle, calor o expande") }
+}
+
+pub fn Grabacion.ver(g: Grabacion, k: u64) -> Option<CuadroFuego> fails { Falla } {
+    if k >= g.cuadros.len() { return .None }
+    .Some(CuadroFuego.de(g.cuadros[k])?)
+}
+
+/// Firma, versión, huella del fuego, cuadros, último estado y suma de todo.
+pub fn Grabacion.a_bytes(g: Grabacion) -> Vec<u8> {
+    let b = std.bytes.of_str(FIRMA_FUEGO).clone()
+    pon32(mut b, VERSION_FUEGO)
+    for x in g.huella { b.push(x) }
+    pon64(mut b, g.cuadros.len())
+    for c in g.cuadros { pon64(mut b, c.len()); for x in c { b.push(x) } }
+    let e = g.hoguera.guardar()
+    pon64(mut b, e.len())
+    for x in e { b.push(x) }
+    let suma = std.crypto.sha256(b.view_of())
+    for x in suma { b.push(x) }
+    b
+}
+
+pub fn Grabacion.abrir(b: Vec<u8>, f: Fuego, viento: Option<motor.Viento> = .None) -> Grabacion fails { Falla } {
+    if b.len() < 84 || b.view_of()[0..8].to_vec() != std.bytes.of_str(FIRMA_FUEGO) { fail danado() }
+    let l = Lector { en: 8 }
+    if l.n32(b)? != VERSION_FUEGO { fail Falla { por: "el archivo del fuego es de otra versión; vuelve a simularlo" } }
+    let fin = b.len() - 32
+    let suma: Vec<u8> = []
+    for x in std.crypto.sha256(b.view_of()[0..fin]) { suma.push(x) }
+    if b.view_of()[fin..b.len()].to_vec() != suma { fail danado() }
+    let huella = l.trozo(b, 32)?
+    if huella != huella_de(f, viento) { fail Falla { por: "el archivo es de otro fuego; vuelve a simularlo" } }
+    let n = l.n64(b)?
+    let cuadros: Vec<Vec<u8>> = []
+    for i in 0..n { let m = l.n64(b)?; cuadros.push(l.trozo(b, m)?) }
+    let m = l.n64(b)?
+    let e = l.trozo(b, m)?
+    if l.en != fin { fail danado() }
+    let hoguera = f.seguir(e, viento)?
+    if n == 0 || hoguera.cuadro + 1 != n { fail danado() }
+    Grabacion { huella: move huella, cuadros: move cuadros, hoguera: move hoguera }
+}

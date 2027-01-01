@@ -29,6 +29,8 @@ static int32_t (*p_puntos)(void *, int32_t, double *, uint32_t);
 static void (*p_viento)(void *, int32_t, const double *, uint32_t, double);
 static int32_t (*p_roces)(void *, int32_t, double *, uint32_t);
 static int32_t (*p_cruces)(void *, int32_t);
+static int32_t (*p_chocar)(void *, int32_t, double, double, double);
+static int32_t (*p_nudos)(void *, int32_t, double *, uint32_t);
 static double (*p_hondo)(void *, int32_t, int32_t *);
 static int32_t (*p_paso)(void *);
 static int32_t (*p_estado)(void *, int32_t, double *);
@@ -75,6 +77,9 @@ int32_t bf_jolt(const uint8_t *path, size_t n, uint8_t *err, size_t errn) {
     GET(p_paso, "jf_paso") GET(p_estado, "jf_estado") GET(p_poner, "jf_poner") GET(p_toques, "jf_toques")
     GET(p_prestar, "jf_prestar") GET(p_miga, "jf_miga") GET(p_quitar, "jf_quitar") GET(p_empujar, "jf_empujar") GET(p_dt, "jf_dt") GET(p_guardar, "jf_guardar") GET(p_volver, "jf_volver")
 #undef GET
+    // Una biblioteca de antes sirve para todo lo demás.
+    *(void **)&p_chocar = SYM(lib, "jf_chocar");
+    *(void **)&p_nudos = SYM(lib, "jf_nudos");
     if (strcmp(p_version(), JOLT_VERSION)) { DROP(lib); lib = NULL; return di(err, errn, "se esperaba Jolt " JOLT_VERSION); }
     return 0;
 }
@@ -116,6 +121,9 @@ int32_t bf_j_puntos(uint64_t h, int32_t i, double *out, size_t n) { return p_pun
 void bf_j_viento(uint64_t h, int32_t i, const double *v, size_t n, double aire) { if (n >= 6) p_viento(H(h), i, v, (uint32_t)n, aire); }
 int32_t bf_j_roces(uint64_t h, int32_t i, double *out, size_t n) { return p_roces(H(h), i, out, (uint32_t)(n / 11)); }
 int32_t bf_j_cruces(uint64_t h, int32_t i) { return p_cruces(H(h), i); }
+// -1 si la biblioteca es de antes de que los cables chocaran.
+int32_t bf_j_chocar(uint64_t h, int32_t i, double radio, double roce, double curva) { return p_chocar && p_nudos ? p_chocar(H(h), i, radio, roce, curva) : -1; }
+int32_t bf_j_nudos(uint64_t h, int32_t i, double *out, size_t n) { return p_nudos ? p_nudos(H(h), i, out, (uint32_t)(n / 5)) : 0; }
 double bf_j_hondo(uint64_t h, int32_t i, int32_t *cual) { *cual = -1; return p_hondo(H(h), i, cual); }
 int32_t bf_j_paso(uint64_t h) { return p_paso(H(h)); }
 int32_t bf_j_estado(uint64_t h, int32_t i, double *e, size_t n) { return n < 13 ? 0 : p_estado(H(h), i, e); }

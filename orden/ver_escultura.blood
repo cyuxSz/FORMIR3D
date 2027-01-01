@@ -4,12 +4,14 @@ namespace orden
 priv fn malla_final(a: proyecto.Pieza, letra: motor.Letter, j: u64, obra: escultura.Obra) -> motor.Mesh fails { proyecto.Falla } {
     if j + 1 < a.pasos.len() { return a.malla(letra)? }
     let m = obra.malla()
+    a.moldear(mut m, a.lineas_de(obra))?
     orientar(mut m, a)
     m
 }
 
-priv fn validar_tomas(p: proyecto.Proyecto, letra: motor.Letter, taller: Taller) fails { escena.Falla } {
+fn validar_tomas(p: proyecto.Proyecto, letra: motor.Letter, taller: Taller) fails { escena.Falla } {
     let pisos = escena.suelos(p)
+    let pieles = escena.vestidas(p)
     if taller.obras.len() == 0 || (p.modulo(pantalla.MODULO).is_some() && pisos.len() > 0) {
         let _ = tomas_para_editar(p, letra)?
         return
@@ -17,7 +19,7 @@ priv fn validar_tomas(p: proyecto.Proyecto, letra: motor.Letter, taller: Taller)
     let cajas: Vec<escena.Caja> = []
     for a in p.piezas {
         let m = try { taller.malla(a, letra)? } catch { f => fail escena.Falla { por: f.texto() } }
-        cajas.push(escena.Caja.de(a.nombre, m, motor.v3(a.x, a.y, a.z), pisos))
+        cajas.push(escena.Caja.de(a.nombre, m, motor.v3(a.x, a.y, a.z), pisos, pieles))
     }
     for b in escena.terrenos_de(p)? {
         if !b.activo { continue }
@@ -61,45 +63,106 @@ priv fn zonas_de(m: motor.Mesh, op: u32, e: escultura.Escrita) -> str {
     out
 }
 
-priv fn ver_talla(a: proyecto.Pieza, letra: motor.Letter, l: Lamina, foto: bool) -> (str, Vec<u8>) needs { std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+priv fn reglas_de(obra: escultura.Obra, e: escultura.Escrita) -> str {
+    let out = ""
+    for r in e.reglas {
+        let t = try { obra.medida(r.nombre)? } catch { f => "${r.clase} ${r.nombre} · ${f.por}" }
+        out.push("$t\n")
+    }
+    out
+}
+
+priv fn ver_talla(a: proyecto.Pieza, p: proyecto.Proyecto, letra: motor.Letter, l: Lamina, foto: bool) -> (str, Vec<u8>) needs { std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
     let (j, obra) = a.obra(letra)?
     let e = obra.escrita()
     let m = obra.malla()
     let zonas = zonas_de(m, a.pasos[j].id.to_u32(), e)
+    let reglas = reglas_de(obra, e)
     orientar(mut m, a)
     let (lo, hi) = m.bounds()
     let t = hi.sub(lo)
     let tope = if e.tope == 0 { escultura.TOPE } else { e.tope }
-    let out = "${a.nombre} · ${fmt(t.x)} × ${fmt(t.y)} × ${fmt(t.z)} mm · ${obra.triangulos()} triángulos · tope $tope · detalle=${proyecto.cifra(a.pasos[j].medidas[0].valor)}\n$zonas"
+    let out = "${a.nombre} · ${fmt(t.x)} × ${fmt(t.y)} × ${fmt(t.z)} mm · ${obra.triangulos()} triángulos · tope $tope · detalle=${proyecto.cifra(a.pasos[j].medidas[0].valor)}\n$zonas$reglas"
     if j + 1 < a.pasos.len() { out.push("Vista del paso de escultura, antes de los pasos posteriores.\n") }
     let n = e.trazos.len()
     for i in n - std.num.min(n, 8u64)..n {
         let tr = e.trazos[i]
+        if tr.pincel == escultura.JUNTAR { out.push("#${tr.id} juntar ${receta_juntar(tr)}\n"); continue }
         let sitio = tr.zona.clone()
         if tr.puntos.len() > 0 {
             let v = tr.puntos[0]
             let q = motor.v3(v[0], v[1], v[2])
-            if e.zona(tr.zona) is .Some(k) { q = q.add(escultura.senalar.centro_de(e.partes[k])); sitio.push(" ") }
+            if tr.zona.len > 0 { q = q.add(try { obra.centro_nombre(tr.zona)? } catch { _ => motor.v3(0.0, 0.0, 0.0) }); sitio.push(" ") }
             sitio.push(escultura.senalar.coordenada(q))
         }
-        out.push("#${tr.id} ${tr.pincel} en $sitio radio=${proyecto.cifra(tr.radio)} fuerza=${proyecto.cifra(tr.fuerza)}\n")
+        if tr.por.len > 0 { sitio = tr.por.clone() }
+        if tr.contra.len > 0 { sitio = tr.contra.clone() }
+        if tr.sigue.len > 0 { sitio.push(" sigue=${tr.sigue}") }
+        if tr.dentro.len > 0 { sitio.push(" dentro=${tr.dentro}") }
+        if tr.domo != 0.0 { out.push("#${tr.id} inflar en $sitio domo=${proyecto.cifra(tr.domo)}\n"); continue }
+        if tr.contra.len > 0 { out.push("#${tr.id} contacto contra=$sitio aplasta=${proyecto.cifra(tr.fuerza)}\n"); continue }
+        out.push("#${tr.id} ${tr.pincel} en $sitio radio=${proyecto.cifra(tr.radio)} fuerza=${proyecto.cifra(tr.fuerza)}${if tr.mano ?? false { " · a mano" } else { "" }}\n")
     }
     for aviso in obra.revisar() { out.push("$aviso\n") }
     if !foto { return (out, []) }
-    let (png, dice) = lamina_talla(m, l)?
+    let (png, dice) = lamina_talla(m, l, p)?
     out.push(dice)
+    out.push(l.senalar())
     (out, png)
 }
 
+priv fn ver_un_trazo(a: proyecto.Pieza, nombre: str) -> str fails { Sintaxis, proyecto.Falla } {
+    let .Some(j) = paso_talla(a) else { fail Sintaxis { por: "usa ayuda escultura" } }
+    let .Some(e) = a.pasos[j].escultura else { fail Sintaxis { por: "usa ayuda escultura" } }
+    let id = con_id(nombre)?
+    let .Some(n) = indice_trazo(e, id) else { fail Sintaxis { por: "no existe $nombre, usa un id de ver" } }
+    let t = e.trazos[n]
+    let out = ""
+    if t.pincel == escultura.UNIR { out.push("hasta=${proyecto.cifra(t.radio)}") }
+    else if t.pincel == escultura.JUNTAR { out.push(receta_juntar(t)) }
+    else if t.pincel == escultura.TOCAR {
+        out.push("contra=${t.contra} aplasta=${proyecto.cifra(t.fuerza)}")
+        if t.detalle > 0.0 { out.push(" detalle=${proyecto.cifra(t.detalle)}") }
+        if t.dentro.len > 0 { out.push(" dentro=${t.dentro}") }
+        if t.salvo.len() > 0 { out.push(" salvo=${std.text.join(t.salvo, ",")}") }
+    }
+    else if t.pincel != escultura.LIMPIAR {
+        out.push(if t.domo != 0.0 { "domo=${proyecto.cifra(t.domo)}" } else { "radio=${proyecto.cifra(t.radio)} fuerza=${proyecto.cifra(t.fuerza)} caida=${t.caida}" })
+        if t.radio_fin > 0.0 { out.push(" radio_fin=${proyecto.cifra(t.radio_fin)}") }
+        if t.simetria.len > 0 { out.push(" simetria=${t.simetria}") }
+        if t.detalle > 0.0 { out.push(" detalle=${proyecto.cifra(t.detalle)}") }
+        if t.semilla != 0 { out.push(" semilla=${t.semilla}") }
+        if t.escala > 0.0 { out.push(" escala=${proyecto.cifra(t.escala)}${if t.ancho > 0.0 { ",${proyecto.cifra(t.ancho)}" } else { "" }}") }
+        if t.sigue.len > 0 { out.push(" sigue=${t.sigue}") }
+        if t.rodea is .Some(si) { out.push(" rodea=${if si { "si" } else { "no" }}") }
+        if t.irregular > 0.0 { out.push(" irregular=${proyecto.cifra(t.irregular)}") }
+        if t.puntas > 0.0 { out.push(" puntas=${proyecto.cifra(t.puntas)}") }
+        if t.dibujo.len > 0 { out.push(" dibujo=${t.dibujo}") }
+        if t.color.len > 0 { out.push(" color=${t.color}") }
+        for (k, v) in [("aspereza", t.aspereza), ("grueso", t.grueso), ("largo", t.largo), ("encima", t.encima)] { if v is .Some(x) { out.push(" $k=${proyecto.cifra(x)}") } }
+        if t.cuantos is .Some(x) { out.push(" cuantos=$x") }
+        if t.por.len > 0 { out.push(" por=${t.por}") }
+        if t.dentro.len > 0 { out.push(" dentro=${t.dentro}") }
+        if t.salvo.len() > 0 { out.push(" salvo=${std.text.join(t.salvo, ",")}") }
+        if t.domo == 0.0 { if t.atraviesa is .Some(si) { out.push(" atraviesa=${if si { "si" } else { "no" }}") } }
+    }
+    "$out\n"
+}
+
 priv fn consulta(a: Abierta, que: Vec<str>, l: Lamina, foto: bool) -> (str, Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    if que.len() > 0 && que[0] == "etapas" && !hay_pieza(a.p, "etapas") { return ver_etapas(a.p, que, foto)? }
     if que.len() == 1 {
+        let ruta = std.text.split(que[0], "/")
+        if ruta.len() == 2 && ruta[1].starts_with("#") {
+            for x in a.p.piezas { if x.nombre == ruta[0] && paso_talla(x).is_some() { return (ver_un_trazo(x, ruta[1])?, []) } }
+        }
         for x in a.p.piezas {
-            if x.nombre == que[0] && paso_talla(x).is_some() { return ver_talla(x, a.letra, l, foto)? }
+            if x.nombre == que[0] && paso_talla(x).is_some() { return ver_talla(x, a.p, a.letra, l, foto)? }
             // Una superficie lisa se juzga en barro, sin líneas.
             if x.nombre == que[0] && foto && paso_jaula(x).is_some() {
                 let sin = motor.Mesh.new()
                 let (texto, _) = mirar(a, que, false, mut sin)?
-                let (png, dice) = lamina_talla(x.malla(a.letra)?, l)?
+                let (png, dice) = lamina_talla(x.malla(a.letra)?, l, a.p)?
                 texto.push(dice)
                 return (texto, png)
             }
@@ -108,15 +171,19 @@ priv fn consulta(a: Abierta, que: Vec<str>, l: Lamina, foto: bool) -> (str, Vec<
     if que.len() == 2 && que[0] == "nota" && foto {
         let sin = motor.Mesh.new()
         let (texto, _) = mirar(a, que, false, mut sin)?
-        return (texto, foto_de_nota(a.p, con_id(que[1])?, a.letra, l)?)
+        let png = foto_de_nota(a.p, con_id(que[1])?, a.letra, l, mut texto)?
+        return (texto, png)
     }
     if que.len() > 0 && que[0] == "notas" { return (ver_notas(a.p, que, a.letra)?, []) }
     let todo = motor.Mesh.new()
-    let juntar = foto && que.len() == 0
+    let varias = que.len() > 1
+    if varias { for q in que { let hay = false; for x in a.p.piezas { if x.nombre == q { hay = true } }; if !hay { varias = false } } }
+    let juntar = foto && (que.len() == 0 || varias)
     let (texto, sola) = mirar(a, que, juntar, mut todo)?
     if !foto { return (texto, []) }
     if juntar {
         let s = trazo.dibujo.Solid.of(todo)
+        if l.colores { tenir(a.p, todo, mut s)? }
         if !l.hay() { return (texto, pintar_foto(s)?) }
         let (png, dice) = l.dibujar(a.p, a.letra, "", .Some(move s))?
         texto.push(dice)

@@ -29,7 +29,7 @@ static struct {
 #define MAX_MARCAS 4096u
 #define PASO_MARCA 256u
 static struct {
-    bool pedir;
+    bool pedir, parcial; // Parcial: algún envío quedó sin medir y el total no vale.
     unsigned n;
     double activo, huecos;
     uint64_t medidos;
@@ -37,7 +37,7 @@ static struct {
 static void sumar_marcas(const uint64_t *p, double us) {
     uint64_t fin = 0;
     for (unsigned i = 0; i < reloj.n; i++, p += PASO_MARCA / 8) {
-        if (p[1] < p[0] || p[0] < fin) break;
+        if (p[1] < p[0] || p[0] < fin) { reloj.parcial = true; break; }
         if (i) reloj.huecos += (p[0] - fin) * us;
         reloj.activo += (p[1] - p[0]) * us;
         reloj.medidos++;
@@ -195,6 +195,8 @@ static size_t elegir_modo(char *s, size_t n) {
         else if (!strncmp(s + i, "@medio ", 7)) { va = dibujo; i += 7; }
         else if (!strncmp(s + i, "@base ", 6)) { va = !completo && !dibujo; i += 6; }
         else if (!strncmp(s + i, "@amplio ", 8)) { usar = amplio; i += 8; }
+        // @normal@group conserva exactamente la separación de los enlaces originales.
+        else if (!strncmp(s + i, "@normal@", 8)) { usar = !amplio; i += 7; }
         else if (!strncmp(s + i, "@normal ", 8)) { usar = !amplio; i += 8; }
         else if (!strncmp(s + i, "@finA", 5)) { usar = true; i += 5; }
         else if (!strncmp(s + i, "@fin", 4)) { va = true; i += 4; }
@@ -335,6 +337,7 @@ uint64_t ft_medida(uint64_t h, uint32_t cual) {
 static void soltar_video(void);
 static bool ceder_vecino(void);
 static void soltar_revelar(void);
+static void soltar_curvas(void);
 static void nuevo_revelado(uint32_t w, uint32_t h, bool video);
 static uint64_t bytes_revelado(void);
 #include "luz.inc"
@@ -358,6 +361,7 @@ static void soltar_video(void);
 #include "variantes.inc"
 #endif
 static void soltar_revelar(void);
+static void soltar_curvas(void);
 static void nuevo_revelado(uint32_t w, uint32_t h, bool video);
 static uint64_t bytes_revelado(void);
 #include "luz.inc"
@@ -368,5 +372,6 @@ void ft_etapas(uint32_t empezar) { (void)empezar; }
 #endif
 #include "limpiar.inc"
 #include "revelar.inc"
+#include "curvas.inc"
 #include "interrupcion.inc"
 #include "ajeno.inc"

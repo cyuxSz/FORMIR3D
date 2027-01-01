@@ -1,0 +1,182 @@
+/// El fuego simulado dentro del render. La densidad sale del humo y de la llama; el color de la llama, de su temperatura.
+namespace pantalla
+
+/// La toma simulada y el cuadro que se está viendo.
+struct Lumbre {
+    datos: particulas.Fuego, cuadros: Vec<Vec<u8>>
+    cual: Option<u64> = .None, cuadro: Vec<particulas.CuadroFuego> = []
+}
+
+const HOLLIN: f64 = 0.35
+/// La llama empieza a verse a estos grados sobre el aire y ya no crece con otros tantos.
+const LLAMA: f64 = 500.0
+const ESPESA_LLAMA: f64 = 0.3
+
+@inline
+priv fn llama_de(calor: f64) -> f64 { std.f64.clamp((calor - LLAMA) / LLAMA, 0.0, 1.0) }
+
+/// La luz de un cuerpo caliente en rojo, verde y azul por la ley de Planck. A 1800 K el verde vale 1.
+pub fn luz_de_calor(kelvin: f64) -> motor.V3 {
+    if kelvin < 500.0 { return parejo(0.0) }
+    let base = 1.0 / (std.f64.exp(14387769.0 / (550.0 * 1800.0)) - 1.0)
+    let canal: [f64; 3] = [610.0, 550.0, 465.0]
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 { v[i] = std.f64.pow(550.0 / canal[i], 5.0) / (std.f64.exp(14387769.0 / (canal[i] * kelvin)) - 1.0) / base }
+    motor.v3(v[0], v[1], v[2])
+}
+
+/// El lugar que ocupa entre los medios: lo que no cambia de un punto a otro.
+fn medio_de_fuego(f: particulas.Fuego) -> Medio fails { Falla } {
+    let v = Volumen { nombre: "fuego", tamano: [1.0, 1.0, 1.0], densidad: f.densidad, dispersion: HOLLIN, hacia: 0.3, detalle: 0, borde: 0.0 }
+    let m = v.hacer("fuego")?
+    m.rejilla = true
+    m
+}
+
+fn Lumbre.poner(mut l: Lumbre, segundo: f64) {
+    if l.cuadros.len() == 0 { return }
+    let k = std.num.min((std.f64.max(segundo, 0.0) * particulas.CUADROS_FUEGO.to_f64() + 0.000001).to_u64(), l.cuadros.len() - 1)
+    if l.cual == .Some(k) { return }
+    l.cual = .Some(k)
+    l.cuadro = []
+    try { l.cuadro.push(particulas.CuadroFuego.de(l.cuadros[k])?) } catch { _ => {} }
+}
+
+@inline
+priv fn Lumbre.espesor(l: Lumbre, humo: f64, calor: f64) -> f64 { l.datos.densidad * (humo + ESPESA_LLAMA * llama_de(calor)) }
+
+fn Lumbre.densidad(l: Lumbre, p: motor.V3) -> f64 {
+    if l.cuadro.len() == 0 { return 0.0 }
+    let c = l.cuadro[0]
+    let (humo, calor) = c.en(p)
+    l.espesor(humo, calor)
+}
+
+/// Parte del rayo dentro de la caja que encierra el fuego.
+fn Lumbre.intervalo(l: Lumbre, o: motor.V3, d: motor.V3, hasta: f64) -> Option<(f64, f64)> {
+    if l.cuadro.len() == 0 { return .None }
+    let c = l.cuadro[0]
+    if c.topes.len() == 0 { return .None }
+    let (a, b): (f64, f64) = (0.0, hasta)
+    for (x, v, lo, hi) in [(o.x, d.x, c.lo.x, c.hi.x), (o.y, d.y, c.lo.y, c.hi.y), (o.z, d.z, c.lo.z, c.hi.z)] {
+        if v == 0.0 { if x < lo || x > hi { return .None }; continue }
+        let (s, t) = ((lo - x) / v, (hi - x) / v)
+        a = std.f64.max(a, std.f64.min(s, t))
+        b = std.f64.min(b, std.f64.max(s, t))
+    }
+    if b <= a { .None } else { .Some((a, b)) }
+}
+
+/// Distancia al primer choque. Cada bloque lleva su propio máximo: lo vacío se cruza de un salto.
+fn Lumbre.cruzar(l: Lumbre, o: motor.V3, dir: motor.V3, hasta: f64, azar: u64) -> Option<f64> {
+    let d = dir.unit()
+    let .Some((t, fin)) = l.intervalo(o, d, hasta) else { return .None }
+    if l.cuadro.len() == 0 { return .None }
+    let c = l.cuadro[0]
+    let az = Azar { h: azar }
+    let lado = c.h * 8.0
+    let poco = c.h * 0.0001
+    while t < fin {
+        let p = o.add(d.mul(t + poco))
+        let q = p.sub(c.origen).mul(1.0 / lado)
+        let sale = fin
+        for (x, v) in [(q.x, d.x), (q.y, d.y), (q.z, d.z)] {
+            if v == 0.0 { continue }
+            let orilla = if v > 0.0 { std.f64.floor(x) + 1.0 } else { std.f64.floor(x) }
+            sale = std.f64.min(sale, t + poco + (orilla - x) * lado / v)
+        }
+        sale = std.f64.max(sale, t + poco)
+        let (humo, calor) = c.tope_en(p)
+        let tope = l.espesor(humo, calor)
+        if tope > 0.0 {
+            while true {
+                t += vuelo(az.va()) / tope
+                if t >= sale { break }
+                if az.va() * tope < l.densidad(o.add(d.mul(t))) { return .Some(t) }
+            }
+        }
+        t = sale
+    }
+    .None
+}
+
+/// Lo que dispersa y la luz propia donde chocó un rayo.
+fn Lumbre.en_choque(l: Lumbre, p: motor.V3) -> (motor.V3, motor.V3) {
+    if l.cuadro.len() == 0 { return (parejo(0.0), parejo(0.0)) }
+    let c = l.cuadro[0]
+    let (humo, calor) = c.en(p)
+    let arde = ESPESA_LLAMA * llama_de(calor)
+    let todo = humo + arde
+    if todo <= 0.0 { return (parejo(0.0), parejo(0.0)) }
+    (parejo(HOLLIN * humo / todo), luz_de_calor(calor + 300.0).mul(l.datos.brillo * arde / todo))
+}
+
+/// Las mismas preguntas para el humo de siempre y para el fuego.
+@inline
+fn Efectos.cruza_medio(e: Efectos, i: u64, o: motor.V3, d: motor.V3, hasta: f64, azar: u64) -> Option<f64> {
+    if e.medios[i].rejilla { return if e.lumbre.len() > 0 { e.lumbre[0].cruzar(o, d, hasta, azar) } else { .None } }
+    e.medios[i].cruzar(o, d, hasta, e.segundo, azar)
+}
+
+fn Efectos.tramo(e: Efectos, i: u64, o: motor.V3, d: motor.V3, hasta: f64) -> Option<(f64, f64)> {
+    if e.medios[i].rejilla { return if e.lumbre.len() > 0 { e.lumbre[0].intervalo(o, d, hasta) } else { .None } }
+    e.medios[i].intervalo(o, d, hasta)
+}
+
+fn Efectos.densidad_en(e: Efectos, i: u64, p: motor.V3) -> f64 {
+    if e.medios[i].rejilla { return if e.lumbre.len() > 0 { e.lumbre[0].densidad(p) } else { 0.0 } }
+    e.medios[i].densidad(p, e.segundo)
+}
+
+fn Efectos.luz_en(e: Efectos, i: u64, p: motor.V3) -> (motor.V3, motor.V3) {
+    if e.medios[i].rejilla { return if e.lumbre.len() > 0 { e.lumbre[0].en_choque(p) } else { (parejo(0.0), parejo(0.0)) } }
+    e.medios[i].en_choque(p, e.segundo)
+}
+
+/// Simula la toma entera, o sigue desde lo guardado si es del mismo fuego. Devuelve los avisos y si hay algo nuevo que guardar.
+fn Plato.encender(mut s: Plato, m: Imagen, segundos: f64, guardado: Vec<u8>) -> (Vec<str>, Vec<u8>) needs { std.tasks.Tasks } fails { Falla } {
+    if m.fuego.encendido == 0 { return ([], []) }
+    let viento = m.viento.hacer("viento")?
+    let n = std.f64.ceil(segundos * particulas.CUADROS_FUEGO.to_f64()).to_u64() + 1
+    try {
+        let g = try { particulas.Grabacion.abrir(guardado, m.fuego, viento)? } catch { _ => particulas.Grabacion.nueva(m.fuego, viento)? }
+        let nuevo = g.cuadros.len() < n || guardado.len() == 0
+        g.hasta(n)?
+        s.efectos.medios.push(medio_de_fuego(m.fuego)?)
+        let l = Lumbre { datos: m.fuego.clone(), cuadros: g.cuadros.clone() }
+        l.poner(0.0)
+        s.efectos.lumbre.push(move l)
+        let bytes: Vec<u8> = if nuevo { g.a_bytes() } else { [] }
+        (g.avisos.clone(), bytes)
+    } catch { particulas.Falla { por } => fail Falla { por }, Falla { por } => fail Falla { por } }
+}
+
+/// El fuego de cada toma va junto al proyecto: `mi.formir` guarda en una carpeta `mi.fuego`. Si falta o no sirve, se simula otra vez.
+pub fn Escena.leer_fuego(mut e: Escena, entrada: str, toma: str) needs { std.sys.Fs } {
+    e.fuego_ruta = ""
+    e.fuego_guardado = []
+    for (n, m) in e.imagenes {
+        if n != toma || m.fuego.encendido == 0 { continue }
+        let base = if entrada.ends_with(".formir") { entrada[0..entrada.len() - 7].clone() } else { entrada.clone() }
+        let nombre = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(toma).view_of()))
+        e.fuego_ruta = "$base.fuego/${nombre[0..16]}.fuego"
+        e.fuego_guardado = try { std.sys.Fs.read(e.fuego_ruta)? } catch { _ => [] }
+        return
+    }
+}
+
+/// Guarda lo recién simulado. Si no se puede, el render sigue y lo dice en sus notas.
+pub fn Rodaje.guardar_fuego(mut r: Rodaje, e: Escena) needs { std.sys.Fs } {
+    if r.fuego_nuevo.len() > 0 { if e.escribir_fuego(r.fuego_nuevo) is .Some(por) { r.notas.push(por) } }
+    r.fuego_nuevo = []
+}
+
+priv fn Escena.escribir_fuego(e: Escena, bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    if e.fuego_ruta.len() == 0 { return .None }
+    let fin = e.fuego_ruta.len() - 23
+    try {
+        std.sys.Fs.make_dir_all(e.fuego_ruta[0..fin].clone())?
+        std.sys.Fs.write_atomic(e.fuego_ruta, bytes.view_of())?
+    } catch { f => return .Some("No se pudo guardar el fuego simulado: ${proyecto.reason(f.kind)}") }
+    .None
+}

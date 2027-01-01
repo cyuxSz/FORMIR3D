@@ -3,7 +3,10 @@ namespace visor.gpu
 
 pub extern service Puente {
     priv fn open(queue: u64) -> u64 = "fg_open";
-    priv fn mesh(h: u64, pts: [trazo.dibujo.F3], normals: [trazo.dibujo.F3], corners: [trazo.dibujo.Corner], lines: [u32], turns: [trazo.dibujo.Turn], cover: [u8], skin: [u32], flat: u32) -> u32 = "fg_mesh";
+    priv fn mesh(h: u64, pts: [trazo.dibujo.F3], normals: [trazo.dibujo.F3], corners: [trazo.dibujo.Corner], lines: [u32], turns: [trazo.dibujo.Turn], cover: [u8], skin: [u32], paint: [u32], flat: u32) -> u32 = "fg_mesh";
+    priv fn quiere(h: u64) -> u32 = "fg_quiere";
+    priv fn lejos(h: u64, pts: [trazo.dibujo.F3], corners: [trazo.dibujo.Corner], skin: [u32], paint: [u32]) -> u32 = "fg_lejos";
+    priv fn cuenta(h: u64, mut out: [u64]) = "fg_cuenta";
     priv fn draw(h: u64, queue: u64, w: u32, t: u32, sheet: [f32], seats: [f32], parts: u32) -> u64 = "fg_draw";
     priv fn read(h: u64, mut out: [u8]) -> u64 = "fg_read";
     priv fn bytes(h: u64) -> u64 = "fg_bytes";
@@ -37,7 +40,16 @@ pub struct Lienzo {
     /// Lo que tardó el último dibujo, hasta que la GPU terminó.
     pub micros: u64 = 0
     pub why: str = ""
+    /// Lo que costó y lo que quedó del último cuadro.
+    pub cuenta: Cuenta = Cuenta {}
+    /// Dónde estaba la cámara en el último dibujo.
+    priv antes: [f32; 20] = [0.0f32; 20]
 }
+
+/// Lo último que se subió, lo que tardó en descartarse lo que no se ve, y los triángulos, trazos y envíos que quedaron. `lejos` son los
+/// envíos con la versión lejana: si hay, al quedarse quieta la cámara toca un cuadro completo.
+@derive(Copy)
+pub struct Cuenta { pub subir_us: u64 = 0, pub subidos: u64 = 0, pub descartar_us: u64 = 0, pub triangulos: u64 = 0, pub trazos: u64 = 0, pub envios: u64 = 0, pub lejos: u64 = 0 }
 
 /// Nada abierto todavía: `show` abre lo que haga falta.
 pub fn Lienzo.new() -> Lienzo { Lienzo {} }
@@ -54,11 +66,12 @@ pub fn alive() -> u32 needs { Puente } { Puente.live() }
 /// Letras suavizadas en gris, que piden mucha menos memoria. Va antes de abrir la ventana.
 pub fn plain_letters() needs { Puente } { Puente.plain() }
 
-/// La pieza cambió: el siguiente dibujo la vuelve a subir.
+/// La pieza cambió: el siguiente dibujo sube lo que ya no sea igual.
 pub fn Lienzo.renew(mut c: Lienzo) { c.loaded = false }
 
 /// Dibuja con `w` por `t` píxeles si cambió el tamaño, si se perdió el dispositivo o si `again`, y se lo da a la ventana.
-pub fn Lienzo.show(mut c: Lienzo, mut win: ui.Window, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, w: u64, t: u64, again: bool, look: trazo.tema.Look = trazo.tema.Look {}, scale: f32 = 1.0) -> Shown needs { Puente, ui.WindowHost, ui.NativeWindowHost } {
+/// Con `rapido`, mientras la cámara se mueve, lo que mide mucho menos que un píxel va en su versión lejana.
+pub fn Lienzo.show(mut c: Lienzo, mut win: ui.Window, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, w: u64, t: u64, again: bool, look: trazo.tema.Look = trazo.tema.Look {}, scale: f32 = 1.0, rapido: bool = false) -> Shown needs { Puente, ui.WindowHost, ui.NativeWindowHost } {
     let queue = win.gpu_queue()
     if Puente.ready(queue) != 1u32 { c.why = reason(); c.close(); return .Lost }
     // Con otro dispositivo nada de lo anterior sirve: se empieza de cero.
@@ -66,21 +79,22 @@ pub fn Lienzo.show(mut c: Lienzo, mut win: ui.Window, s: trazo.dibujo.Solid, cam
     if c.h != 0 && c.loaded && !again && c.w == w && c.t == t { return .Same }
     if c.h == 0 { c.h = Puente.open(queue) }
     if c.h == 0 { c.why = reason(); return .Failed }
-    if !c.loaded {
-        // Detrás de la cara de cada triángulo va de qué está hecho.
-        let skin = s.skin.clone()
-        if s.painted() { for x in s.paint { skin.push(x) } }
+    let subio = !c.loaded
+    if subio {
         // Detrás de la sombra de lo quieto va la de lo que se arrastra; las dos miden lo mismo.
-        let cover = s.shade.cover.clone()
+        let cover: Vec<u8> = []
         if s.suelto.sombra.cover.len() > 0 {
+            cover = s.shade.cover.clone()
             if cover.len() == 0 { cover = std.Vec.filled<u8>(s.suelto.sombra.cover.len(), 0u8) }
             for x in s.suelto.sombra.cover { cover.push(x) }
         }
-        c.loaded = Puente.mesh(c.h, s.pts.view_of(), s.normals.view_of(), s.corners.view_of(), s.lines.view_of(), s.turns.view_of(), cover.view_of(), skin.view_of(), s.flat_from.to_u32()) == 1u32
+        c.loaded = Puente.mesh(c.h, s.pts.view_of(), s.normals.view_of(), s.corners.view_of(), s.lines.view_of(), s.turns.view_of(), (if cover.len() > 0 { cover.view_of() } else { s.shade.cover.view_of() }), s.skin.view_of(), pintura(s), s.flat_from.to_u32()) == 1u32
         if !c.loaded { c.why = reason(); return .Failed }
     }
     let sheet = s.sheet(cam, w, t, look, scale)
-    let tex = Puente.draw(c.h, queue, w.to_u32(), t.to_u32(), sheet[0..trazo.dibujo.SHEET], s.seats().view_of(), (if look.floor { 1u32 } else { 0u32 }) | (if s.capped(cam) { 2u32 } else { 0u32 }) | (if s.glass() { 4u32 } else { 0u32 }))
+    let mueve = false
+    for i in 0..20u64 { if sheet[i] != c.antes[i] { mueve = true }; c.antes[i] = sheet[i] }
+    let tex = Puente.draw(c.h, queue, w.to_u32(), t.to_u32(), sheet[0..trazo.dibujo.SHEET], s.seats().view_of(), (if look.floor { 1u32 } else { 0u32 }) | (if s.capped(cam) { 2u32 } else { 0u32 }) | (if s.glass() { 4u32 } else { 0u32 }) | (if rapido && mueve { 8u32 } else { 0u32 }))
     // Nada se entregó: el siguiente dibujo no puede dar por buena la imagen anterior.
     if tex == 1 { c.why = reason(); c.w = 0; return .Full }
     if tex == 0 { c.why = reason(); return .Failed }
@@ -89,8 +103,16 @@ pub fn Lienzo.show(mut c: Lienzo, mut win: ui.Window, s: trazo.dibujo.Solid, cam
     c.w = w
     c.t = t
     c.micros = Puente.micros(c.h)
+    let n: [u64; 7] = [0u64; 7]
+    Puente.cuenta(c.h, mut n)
+    c.cuenta = Cuenta { subir_us: if subio { n[0] } else { 0 }, subidos: if subio { n[1] } else { 0 }, descartar_us: n[2], triangulos: n[3], trazos: n[4], envios: n[5], lejos: n[6] }
+    // Queda lista para el siguiente cuadro.
+    if Puente.quiere(c.h) == 1u32 { let _ = Puente.lejos(c.h, s.pts.view_of(), s.corners.view_of(), s.skin.view_of(), pintura(s)) }
     .New
 }
+
+/// De qué está hecho cada triángulo, si cada uno lleva lo suyo.
+priv fn pintura(s: trazo.dibujo.Solid) -> [u32] { if s.painted() { s.paint.view_of() } else { s.paint.view_of()[0..0] } }
 
 /// Copia la última imagen, con azul, verde, rojo y opacidad por píxel. Solo para compararla: la ventana no la necesita.
 pub fn Lienzo.read(c: Lienzo) -> Vec<u8> needs { Puente } {

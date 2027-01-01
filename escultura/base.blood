@@ -5,10 +5,18 @@ namespace escultura
 pub struct Cruda { pub pts: Vec<motor.V3> = [], pub idx: Vec<u32> = [] }
 
 /// Lo que se hizo para dejarla sana.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Reparo {
     pub sueltos: u64 = 0, pub volteados: u64 = 0, pub rescatados: u64 = 0
     pub huecos: u64 = 0, pub nulos: u64 = 0, pub cosidas: u64 = 0
+    pub antes: u64 = 0, pub despues: u64 = 0, pub trozos: u64 = 0
+    pub puntos: u64 = 0, pub caras: u64 = 0, pub dobles: u64 = 0
+    /// Pieles dentro de otra: las que se quitaron y las que siguen.
+    pub cascaras: u64 = 0, pub dentro: u64 = 0
+    /// Pliegues que se alisaron, los que siguen y los pares de cuerpos metidos uno en otro.
+    pub pliegues: u64 = 0, pub cruces: u64 = 0, pub metidos: u64 = 0
+    pub cerrada: bool = false, pub polvo: f64 = 0.0
+    pub avisos: Vec<str> = []
 }
 
 const NADA: u32 = 4294967295u32
@@ -20,6 +28,15 @@ const ESPEJO: f64 = 0.005
 const HOLGURA_ESPEJO: f64 = 0.25
 const PARECIDO: f64 = 0.12
 const CUADROS: f64 = 262144.0
+/// Un trozo es polvo si además de tener poca piel y poco volumen mide menos que esta parte del cuerpo mayor.
+const POLVO: f64 = 0.08
+const POLVO_VOLUMEN: f64 = 0.001
+/// Menos volumen que esto para su piel es una lámina de dos caras.
+const LAMINA: f64 = 0.0000001
+/// Un hueco más ancho que esta parte del cuerpo mayor se nombra.
+const HUECO_GRANDE: f64 = 0.05
+/// Puntos de orilla a menos de esta parte del modelo son el mismo.
+const CASI: f64 = 0.00002
 
 priv fn otra_malla(por: str) -> Falla { Falla { por: "la malla importada $por" } }
 
@@ -78,15 +95,8 @@ priv fn angulo_cara(c: Cruda, e: u64, o: motor.V3, u: motor.V3, w: motor.V3) -> 
 }
 
 /// Empareja las dos caras de cada arista. Donde se tocan más de dos, junta las que encierran el mismo pedazo.
-priv fn parear(c: Cruda) -> (Vec<u32>, u64) {
+priv fn parear(c: Cruda, lista: Vec<motor.Ranked>) -> (Vec<u32>, u64) {
     let par = std.Vec.filled<u32>(c.idx.len(), NADA)
-    let lista: Vec<motor.Ranked> = []
-    for e in 0..c.idx.len() {
-        let a = c.idx[e].to_u64()
-        let b = c.idx[sig(e)].to_u64()
-        lista.push(motor.Ranked { key: (std.num.min(a, b) << 32u64) | std.num.max(a, b), id: e.to_u32() })
-    }
-    lista.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
     let cosidas: u64 = 0
     let i: u64 = 0
     while i < lista.len() {
@@ -126,9 +136,13 @@ priv fn parear(c: Cruda) -> (Vec<u32>, u64) {
     (move par, cosidas)
 }
 
+/// Un hueco ya tapado: su primera cara, cuántas lleva, lo que mide y su centro.
+@derive(Copy)
+priv struct Hueco { t: u64, n: u64, mide: f64, centro: motor.V3 }
+
 /// Cierra cada hueco con un abanico desde su centro.
-priv fn tapar(mut c: Cruda, mut par: Vec<u32>) -> u64 fails { Falla } {
-    let huecos: u64 = 0
+priv fn tapar(mut c: Cruda, mut par: Vec<u32>) -> Vec<Hueco> fails { Falla } {
+    let huecos: Vec<Hueco> = []
     for e0 in 0..par.len() {
         if par[e0] != NADA { continue }
         let orilla: Vec<u64> = []
@@ -148,7 +162,13 @@ priv fn tapar(mut c: Cruda, mut par: Vec<u32>) -> u64 fails { Falla } {
             if e == e0 { break }
         }
         let m = cero()
-        for x in orilla { m = m.add(c.pts[c.idx[x].to_u64()]) }
+        let caja = vacia()
+        for x in orilla {
+            let p = c.pts[c.idx[x].to_u64()]
+            m = m.add(p)
+            caja.lo = caja.lo.low(p)
+            caja.hi = caja.hi.high(p)
+        }
         let im = c.pts.len().to_u32()
         c.pts.push(m.mul(1.0 / orilla.len().to_f64()))
         let base = c.idx.len()
@@ -164,7 +184,7 @@ priv fn tapar(mut c: Cruda, mut par: Vec<u32>) -> u64 fails { Falla } {
             par.push((base + (k + n - 1) % n * 3 + 1).to_u32())
             par[x] = (base + k * 3).to_u32()
         }
-        huecos += 1
+        huecos.push(Hueco { t: base / 3, n, mide: lado_caja(caja), centro: m.mul(1.0 / n.to_f64()) })
     }
     huecos
 }
@@ -208,7 +228,7 @@ priv fn abanicos(par: Vec<u32>, vale: Vec<bool>) -> (Vec<u32>, Vec<u32>) {
 
 /// Donde la piel se toca a sí misma a lo largo de una arista, la misma arista queda dos veces entre los mismos dos puntos.
 /// A cada una se le pone un punto en medio, metido un poco hacia su lado de la materia.
-priv fn despegar_pieles(mut c: Cruda, mut par: Vec<u32>) fails { Falla } {
+priv fn despegar_pieles(mut c: Cruda, mut par: Vec<u32>, mut tapa: Vec<u32>) fails { Falla } {
     for _ in 0..8u64 {
         let (es, _) = abanicos(par, std.Vec.filled<bool>(par.len() / 3, true))
         let lista: Vec<motor.Ranked> = []
@@ -222,7 +242,7 @@ priv fn despegar_pieles(mut c: Cruda, mut par: Vec<u32>) fails { Falla } {
         let hubo = false
         for i in 0..lista.len() {
             let doble = (i > 0 && lista[i - 1].key == lista[i].key) || (i + 1 < lista.len() && lista[i + 1].key == lista[i].key)
-            if doble { hubo = true; partir_arista(mut c, mut par, lista[i].id.to_u64()) }
+            if doble { hubo = true; partir_arista(mut c, mut par, mut tapa, lista[i].id.to_u64()) }
         }
         if !hubo { return }
     }
@@ -232,7 +252,7 @@ priv fn despegar_pieles(mut c: Cruda, mut par: Vec<u32>) fails { Falla } {
 priv fn normal_de(c: Cruda, e: u64) -> motor.V3 { area(c.pts[c.idx[e].to_u64()], c.pts[c.idx[sig(e)].to_u64()], c.pts[c.idx[ant(e)].to_u64()]).unit() }
 
 /// Parte en dos la arista de la esquina `e` y sus dos caras.
-priv fn partir_arista(mut c: Cruda, mut par: Vec<u32>, e: u64) {
+priv fn partir_arista(mut c: Cruda, mut par: Vec<u32>, mut tapa: Vec<u32>, e: u64) {
     let f = par[e].to_u64()
     let a = c.pts[c.idx[e].to_u64()]
     let b = c.pts[c.idx[sig(e)].to_u64()]
@@ -247,6 +267,7 @@ priv fn partir_arista(mut c: Cruda, mut par: Vec<u32>, e: u64) {
         nuevas[k] = t
         for v in [m, c.idx[sig(x)], c.idx[ant(x)]] { c.idx.push(v) }
         for _ in 0..3u64 { par.push(NADA) }
+        if tapa.len() > 0 { let de = tapa[x / 3]; tapa.push(de) }
         let q = par[sig(x)]
         par[t + 1] = q
         par[q.to_u64()] = (t + 1).to_u32()
@@ -545,17 +566,26 @@ priv fn pegada(c: Cruda, chico: Pedazo, grande: Pedazo, mut g: RejillaBase, r: f
     false
 }
 
-priv fn rescatar(c: Cruda, ps: Vec<Pedazo>, limite: f64, g: RejillaBase, mut pieles: Vec<RejillaBase>, mut queda: Vec<bool>) {
+priv fn lado_caja(a: Caja) -> f64 { a.hi.sub(a.lo).len() }
+
+/// Lo que se decide de cada pedazo.
+priv struct Eleccion { queda: Vec<bool> = [], cascara: Vec<bool> = [], lamina: Vec<bool> = [], limite: f64 = 0.0 }
+
+priv fn es_lamina(p: Pedazo) -> bool { std.f64.abs(p.vol) <= LAMINA * p.sup * std.f64.sqrt(p.sup) }
+priv fn sin_cuerpo(p: Pedazo) -> bool { std.f64.abs(p.vol) < CUERPO * p.sup * std.f64.sqrt(p.sup) }
+
+/// Poca piel, poco volumen y chico de lado. Con un límite escrito solo cuenta el lado. El mayor nunca es polvo.
+priv fn es_polvo(ps: Vec<Pedazo>, k: u64, mayor: u64, limite: f64, escrito: bool) -> bool {
+    if k == mayor || lado_caja(ps[k].caja) > limite { return false }
+    escrito || (ps[k].sup < ps[mayor].sup * SUELTO && std.f64.abs(ps[k].vol) <= std.f64.abs(ps[mayor].vol) * POLVO_VOLUMEN)
+}
+
+priv fn rescatar(c: Cruda, ps: Vec<Pedazo>, chica: Vec<bool>, g: RejillaBase, mut pieles: Vec<RejillaBase>, mut queda: Vec<bool>) {
     let modelo = vacia()
     let chicas: Vec<u64> = []
     for k in 0..ps.len() {
         if !queda[k] { continue }
-        let sup = ps[k].sup
-        if sup < limite {
-            if std.f64.abs(ps[k].vol) < CUERPO * sup * std.f64.sqrt(sup) { queda[k] = false }
-            else { chicas.push(k) }
-            continue
-        }
+        if chica[k] { chicas.push(k); continue }
         modelo.lo = modelo.lo.low(ps[k].caja.lo)
         modelo.hi = modelo.hi.high(ps[k].caja.hi)
     }
@@ -569,7 +599,7 @@ priv fn rescatar(c: Cruda, ps: Vec<Pedazo>, limite: f64, g: RejillaBase, mut pie
         queda[k] = false
         buscar_cajas(g, caja_amplia(ps[k].caja, CONTACTO * mide), mut ids)
         for j in ids {
-            if queda[j] && ps[j].sup >= limite && pegada(c, ps[k], ps[j], mut pieles[j], CONTACTO * mide) {
+            if queda[j] && !chica[j] && pegada(c, ps[k], ps[j], mut pieles[j], CONTACTO * mide) {
                 queda[k] = true
                 break
             }
@@ -577,16 +607,23 @@ priv fn rescatar(c: Cruda, ps: Vec<Pedazo>, limite: f64, g: RejillaBase, mut pie
     }
 }
 
-priv fn elegir_pedazos(c: Cruda, ps: Vec<Pedazo>, mayor: u64) -> Vec<bool> {
+priv fn elegir_pedazos(c: Cruda, ps: Vec<Pedazo>, mayor: u64, aj: Ajustes) -> Eleccion {
     let orden: Vec<motor.Ranked> = []
+    let y = Eleccion { cascara: std.Vec.filled<bool>(ps.len(), false), lamina: std.Vec.filled<bool>(ps.len(), false), limite: lado_caja(ps[mayor].caja) * POLVO }
+    let escrito = false
+    if aj.polvo is .Some(x) { y.limite = x; escrito = true }
+    let chica: Vec<bool> = []
     for k in 0..ps.len() {
-        if ps[k].sup >= ps[mayor].sup * MIGA && ps[k].vol != 0.0 {
-            orden.push(motor.Ranked { key: motor.order_key(std.f64.abs(ps[k].vol)), id: k.to_u32() })
-        }
+        let chico = es_polvo(ps, k, mayor, y.limite, escrito)
+        chica.push(chico)
+        // Una hojuela no aguanta un pincel. Las que no son polvo se nombran al quitarlas.
+        if es_lamina(ps[k]) || (y.limite > 0.0 && sin_cuerpo(ps[k]) && ps[k].sup < ps[mayor].sup * SUELTO) { y.lamina[k] = true; continue }
+        if chico && (escrito || ps[k].sup < ps[mayor].sup * MIGA) { continue }
+        orden.push(motor.Ranked { key: motor.order_key(std.f64.abs(ps[k].vol)), id: k.to_u32() })
     }
     orden.sort_unstable_by({ a, b => b.key.cmp(a.key).then(a.id.cmp(b.id)) })
     let queda = std.Vec.filled<bool>(ps.len(), false)
-    if orden.len() == 1 { queda[mayor] = true; return queda }
+    if orden.len() == 1 { queda[mayor] = true; y.queda = move queda; return y }
     let cajas: Vec<Caja> = []
     for a in orden { cajas.push(ps[a.id.to_u64()].caja) }
     let g = RejillaBase {}
@@ -606,59 +643,137 @@ priv fn elegir_pedazos(c: Cruda, ps: Vec<Pedazo>, mayor: u64) -> Vec<bool> {
         queda[k] = true
         for h in ids {
             if !queda[h] || std.f64.abs(ps[h].vol) <= std.f64.abs(ps[k].vol) { continue }
-            if ps[h].vol * ps[k].vol < 0.0 && encerrado(c, ps[k], ps[h], mut pieles[h]) {
-                queda[k] = false
+            if encerrado(c, ps[k], ps[h], mut pieles[h]) {
+                y.cascara[k] = true
+                queda[k] = match aj.cascaras {
+                    .Avisar => ps[h].vol * ps[k].vol > 0.0,
+                    .Quitar => false,
+                    .Dejar => true,
+                }
                 break
             }
         }
     }
-    rescatar(c, ps, ps[mayor].sup * SUELTO, g, mut pieles, mut queda)
-    move queda
+    if !escrito { rescatar(c, ps, chica, g, mut pieles, mut queda) }
+    y.queda = move queda
+    move y
 }
 
 /// Une, cose, tapa huecos y orienta hacia fuera cada piel que se conserva.
-pub fn Cruda.reparar(mut c: Cruda) -> Reparo fails { Falla } {
+pub fn Cruda.reparar(mut c: Cruda) -> Reparo fails { Falla } { c.reparar_con(Ajustes {})? }
+
+/// Igual, con otros límites. Una malla sana vuelve sin tocar.
+pub fn Cruda.reparar_con(mut c: Cruda, aj: Ajustes) -> Reparo fails { Falla } {
     if c.idx.len() < 12 || c.idx.len() % 3 != 0 { fail otra_malla("está vacía") }
+    if c.idx.len() > TOPE_MAYOR * 3 || c.pts.len() > TOPE_MAYOR * 3 { fail otra_malla("tiene más de $TOPE_MAYOR triángulos") }
     for p in c.pts { if !std.f64.is_finite(p.x + p.y + p.z) { fail otra_malla("tiene puntos sin valor") } }
     for i in c.idx { if i.to_u64() >= c.pts.len() { fail otra_malla("nombra puntos que no tiene") } }
-    let nulos = unir(mut c)
+    for x in [aj.polvo, aj.huecos] { if x is .Some(v) { if !(v >= 0.0) { fail Falla { por: "polvo y huecos son milímetros desde 0" } } } }
+    let original = c.clone()
+    let r = Reparo { antes: c.idx.len() / 3 }
+    r.nulos = unir(mut c)
     if c.idx.len() < 12 { fail otra_malla("no tiene volumen") }
+    let lista = aristas_crudas(c)?
+    let todo = vacia()
+    for i in c.idx { let p = c.pts[i.to_u64()]; todo.lo = todo.lo.low(p); todo.hi = todo.hi.high(p) }
+    if soldar_orillas(mut c, lista, lado_caja(todo) * CASI) > 0 {
+        r.nulos += unir(mut c)
+        if c.idx.len() < 12 { fail otra_malla("no tiene volumen") }
+        lista = aristas_crudas(c)?
+    }
+    r.dobles = quitar_encimadas(mut c, lista)
+    if r.dobles > 0 { lista = aristas_crudas(c)? }
+    r.caras = orientar_caras(mut c, lista)
     // Para coser hay que saber de qué lado queda la materia: si vino al revés, primero se voltea.
     let total: f64 = 0.0
     for t in 0..c.idx.len() / 3 { total += c.pts[c.idx[t * 3].to_u64()].dot(c.pts[c.idx[t * 3 + 1].to_u64()].cross(c.pts[c.idx[t * 3 + 2].to_u64()])) }
     if total < 0.0 { for t in 0..c.idx.len() / 3 { let x = c.idx[t * 3 + 1]; c.idx[t * 3 + 1] = c.idx[t * 3 + 2]; c.idx[t * 3 + 2] = x } }
-    let (par, cosidas) = parear(c)
+    if r.caras > 0 || total < 0.0 { lista = aristas_crudas(c)? }
+    let (par, cosidas) = parear(c, lista)
+    r.cosidas = cosidas
     let huecos = tapar(mut c, mut par)?
-    despegar_pieles(mut c, mut par)?
+    // De qué hueco es cada cara, solo si alguno puede quedar abierto.
+    let tapa: Vec<u32> = []
+    if aj.huecos.is_some() {
+        tapa = std.Vec.filled<u32>(c.idx.len() / 3, NADA)
+        for i in 0..huecos.len() { for t in huecos[i].t..huecos[i].t + huecos[i].n { tapa[t] = i.to_u32() } }
+    }
+    despegar_pieles(mut c, mut par, mut tapa)?
     let (de, n) = pedazos(par)
     let ps = medir_pedazos(c, de, n)
     let mayor: u64 = 0
     for k in 0..n { if std.f64.abs(ps[k].vol) > std.f64.abs(ps[mayor].vol) { mayor = k } }
-    if ps[mayor].vol == 0.0 { fail otra_malla("no tiene volumen") }
-    let queda = elegir_pedazos(c, ps, mayor)
-    let r = Reparo { huecos, nulos, cosidas }
+    if es_lamina(ps[mayor]) { fail otra_malla("no tiene volumen") }
+    let y = elegir_pedazos(c, ps, mayor, aj)
+    let queda = y.queda.clone()
+    r.polvo = y.limite
+    let cavidad = std.Vec.filled<bool>(n, false)
+    let polvo: Vec<Senal> = []
+    let laminas: Vec<Senal> = []
+    let quitadas: Vec<Senal> = []
+    let dentro: Vec<Senal> = []
     for k in 0..n {
-        if !queda[k] { r.sueltos += 1; continue }
+        let s = Senal { mide: lado_caja(ps[k].caja), donde: centro_caja(ps[k].caja) }
+        if !queda[k] {
+            r.sueltos += 1
+            if y.cascara[k] { quitadas.push(s) } else if y.lamina[k] && s.mide > y.limite { laminas.push(s) } else { polvo.push(s) }
+            continue
+        }
+        r.trozos += 1
+        if y.cascara[k] { dentro.push(s); if aj.cascaras is .Dejar && ps[k].vol < 0.0 { cavidad[k] = true } }
         // Cuenta el cambio respecto al archivo, incluido el volteo previo a coser.
-        if (ps[k].vol < 0.0) != (total < 0.0) { r.volteados += 1 }
+        if (ps[k].vol < 0.0) != (total < 0.0) && !cavidad[k] { r.volteados += 1 }
         if ps[k].sup < ps[mayor].sup * SUELTO { r.rescatados += 1 }
     }
+    r.cascaras = quitadas.len()
+    r.dentro = dentro.len()
     // Cada abanico de caras se lleva su propio punto: así dos pedazos que solo se tocan quedan aparte.
     let out = Cruda {}
     let vale: Vec<bool> = []
     for k in de { vale.push(queda[k.to_u64()]) }
+    let abierto = std.Vec.filled<bool>(huecos.len(), false)
+    let grandes: Vec<Senal> = []
+    let abiertos: Vec<Senal> = []
+    for i in 0..huecos.len() {
+        let h = huecos[i]
+        if !queda[de[h.t].to_u64()] { continue }
+        if aj.huecos is .Some(x) { if h.mide > x { abierto[i] = true; abiertos.push(Senal { mide: h.mide, donde: h.centro }); continue } }
+        if h.mide > lado_caja(ps[mayor].caja) * HUECO_GRANDE { grandes.push(Senal { mide: h.mide, donde: h.centro }) }
+    }
+    if abiertos.len() > 0 { for t in 0..tapa.len() { if tapa[t] != NADA && abierto[tapa[t].to_u64()] { vale[t] = false } } }
+    r.huecos = huecos.len() - abiertos.len()
+    r.cerrada = abiertos.len() == 0
     let (nuevo, origen) = abanicos(par, vale)
-    for e in origen { out.pts.push(c.pts[c.idx[e.to_u64()].to_u64()]) }
+    let usado = std.Vec.filled<bool>(c.pts.len(), false)
+    for e in origen {
+        let i = c.idx[e.to_u64()].to_u64()
+        if usado[i] { r.puntos += 1 }
+        usado[i] = true
+        out.pts.push(c.pts[i])
+    }
     for t in 0..de.len() {
         let k = de[t].to_u64()
-        if !queda[k] { continue }
-        let lado = ps[k].vol
+        if !vale[t] { continue }
+        let bien = ps[k].vol > 0.0 || cavidad[k]
         out.idx.push(nuevo[t * 3])
-        out.idx.push(nuevo[t * 3 + (if lado > 0.0 { 1u64 } else { 2u64 })])
-        out.idx.push(nuevo[t * 3 + (if lado > 0.0 { 2u64 } else { 1u64 })])
+        out.idx.push(nuevo[t * 3 + (if bien { 1u64 } else { 2u64 })])
+        out.idx.push(nuevo[t * 3 + (if bien { 2u64 } else { 1u64 })])
     }
-    c = move out
+    r.despues = out.idx.len() / 3
+    if polvo.len() > 0 { r.avisos.push("polvo quitado, el mayor de ${nombrar_uno(mayor_de(polvo))}; el límite es ${cifra_mm(y.limite)} mm, cámbialo con polvo=") }
+    if laminas.len() > 0 { r.avisos.push("láminas sin cuerpo quitadas: ${nombrar_grandes(mut laminas)}") }
+    if quitadas.len() > 0 { r.avisos.push("cáscaras interiores quitadas: ${nombrar_grandes(mut quitadas)}") }
+    if dentro.len() > 0 { r.avisos.push("cáscaras interiores que siguen: ${nombrar_grandes(mut dentro)}; se quitan con cascaras=quitar") }
+    if grandes.len() > 0 { r.avisos.push("huecos grandes tapados: ${nombrar_grandes(mut grandes)}") }
+    c = if misma_cruda(original, out) { move original } else { move out }
+    if aj.cruces { alisar_cruces(mut c, mut r, VUELTAS_CRUCE) }
+    if abiertos.len() > 0 { r.avisos.push("huecos abiertos: ${nombrar_grandes(mut abiertos)}") }
     r
+}
+priv fn mayor_de(v: Vec<Senal>) -> Senal {
+    let m = v[0]
+    for x in v { if x.mide > m.mide { m = x } }
+    m
 }
 
 /// La gira de Y arriba a Z arriba, la lleva a `mide` milímetros en su lado mayor, la centra y la apoya en el suelo.
@@ -734,6 +849,12 @@ pub fn Cruda.a_texto(c: Cruda, mide: f64) -> str {
     "$mide:${std.enc.base64_str(std.compress.deflate.deflate_zlib_level(b.view_of(), 6u8).view_of(), .Standard)}"
 }
 priv fn entero_de(x: f64) -> i64 { let a = std.f64.floor(x + 0.5); if a < 0.0 { -(-a).to_i64() } else { a.to_i64() } }
+
+/// Los milímetros con que se guardó.
+pub fn medida_de(s: str) -> f64 fails { Falla } {
+    let v = std.text.split(s, ":")
+    try { std.json.decode<f64>(v[0])? } catch { _ => fail Falla { por: "la malla importada guardada está dañada" } }
+}
 
 pub fn Cruda.de_texto(s: str) -> Cruda fails { Falla } {
     let c = Cruda {}

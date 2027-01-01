@@ -1,0 +1,610 @@
+/// Fuego y humo grandes, simulados en bloques de 8 celdas por lado que solo existen donde hay humo, calor o combustible.
+/// Todo sale igual con uno o varios hilos: cada celda se calcula sola y las sumas se juntan siempre en el mismo orden.
+namespace particulas
+
+/// Lo que estorba al aire: `caja` con sus medidas completas o `bola` con su diámetro en la primera medida.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Estorbo { pub forma: str = "caja", pub centro: Vec<f64>, pub medidas: Vec<f64> }
+
+/// Un fuego. La fuente es una bola en `x`, `y`, `z`; las medidas van en mm y los tiempos en segundos.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fuego {
+    pub encendido: u64 = 0
+    pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 40.0, pub radio: f64 = 40.0
+    pub desde: f64 = 0.0, pub hasta: f64 = 100000.0
+    /// Humo y combustible por segundo; calor de la fuente, en grados sobre el aire.
+    pub humo: f64 = 1.0, pub calor: f64 = 900.0, pub combustible: f64 = 1.0
+    /// Parte del humo y del calor que se pierde cada segundo.
+    pub disipa: f64 = 0.1, pub enfria: f64 = 0.6
+    pub remolino: f64 = 0.3, pub azar: f64 = 0.2, pub semilla: u64 = 0
+    /// Veces el empuje del calor y cuánto se ensancha el aire al arder.
+    pub sube: f64 = 1.0, pub expande: f64 = 1.0
+    /// Celdas por radio de la fuente.
+    pub detalle: u64 = 6
+    /// 1 pone un piso a la altura `piso_z`.
+    pub piso: u64 = 0, pub piso_z: f64 = 0.0
+    /// Tope de memoria, en MB.
+    pub memoria: u64 = 512
+    /// Cómo se ve: densidad por mm y veces la luz de la llama.
+    pub densidad: f64 = 0.03, pub brillo: f64 = 1.0
+    pub estorbos: Vec<Estorbo> = []
+    /// Explosiones de la toma.
+    pub estallidos: Vec<Estallido> = []
+    /// Cómo se ven el humo, el polvo y la llama. No cambia la simulación.
+    pub aspecto: AspectoFuego = AspectoFuego {}
+}
+
+const LADO: u64 = 64
+const CELDAS: u64 = 512
+const ORILLA: u64 = 512
+const NADA: u32 = 0xffffffffu32
+const SIN: u64 = 0xffffffffffffffffu64
+/// Lo que ocupa un bloque mientras se calcula.
+const BYTES_BLOQUE: u64 = 60000
+pub const CUADROS_FUEGO: u64 = 24
+/// Pasos por cuadro y celdas que puede avanzar el aire en cada uno.
+const PASOS_FUEGO: u64 = 12
+const AVANCE: f64 = 4.0
+/// Error que se acepta en lo que entra y sale de una celda, como parte de la rapidez mayor.
+pub const ERROR_FUEGO: f64 = 0.002
+const VUELTAS_FUEGO: u64 = 400
+/// Desde cuánto se guarda un bloque.
+const POCO: f32 = 0.0001f32
+const POCO_CALOR: f32 = 0.5f32
+/// Arde a partir de estos grados sobre el aire.
+const PRENDE: f64 = 250.0
+const AIRE_K: f64 = 300.0
+
+fn entre(v: f64, a: f64, b: f64, que: str) fails { Falla } { if !(v >= a && v <= b) { fail Falla { por: "fuego.$que va de $a a $b" } } }
+
+pub fn Fuego.revisar(f: Fuego) fails { Falla } {
+    if f.encendido > 1 { fail Falla { por: "fuego.encendido es 0 o 1" } }
+    if f.piso > 1 { fail Falla { por: "fuego.piso es 0 o 1" } }
+    for (v, que) in [(f.x, "x"), (f.y, "y"), (f.z, "z"), (f.piso_z, "piso_z")] { entre(v, -10000000.0, 10000000.0, que)? }
+    entre(f.radio, 0.1, 1000000.0, "radio")?
+    entre(f.desde, 0.0, 100000.0, "desde")?
+    entre(f.hasta, 0.0, 100000.0, "hasta")?
+    entre(f.humo, 0.0, 1000.0, "humo")?
+    entre(f.calor, 0.0, 3000.0, "calor")?
+    entre(f.combustible, 0.0, 1000.0, "combustible")?
+    for (v, que) in [(f.disipa, "disipa"), (f.enfria, "enfria"), (f.expande, "expande"), (f.sube, "sube")] { entre(v, 0.0, 20.0, que)? }
+    entre(f.remolino, 0.0, 2.0, "remolino")?
+    entre(f.azar, 0.0, 1.0, "azar")?
+    entre(f.densidad, 0.0, 1000.0, "densidad")?
+    entre(f.brillo, 0.0, 100000.0, "brillo")?
+    entre(f.detalle.to_f64(), 2.0, 48.0, "detalle")?
+    entre(f.memoria.to_f64(), 16.0, 16384.0, "memoria")?
+    if f.estorbos.len() > 64 { fail Falla { por: "fuego lleva hasta 64 estorbos" } }
+    for e in f.estorbos {
+        if e.forma != "caja" && e.forma != "bola" { fail Falla { por: "un estorbo del fuego es caja o bola" } }
+        if e.centro.len() != 3 || e.medidas.len() != 3 { fail Falla { por: "un estorbo del fuego lleva centro y medidas de tres números" } }
+        for v in e.centro { entre(v, -10000000.0, 10000000.0, "estorbos.centro")? }
+        for v in e.medidas { entre(v, 0.0, 10000000.0, "estorbos.medidas")? }
+    }
+    if f.estallidos.len() > 32 { fail Falla { por: "fuego lleva hasta 32 estallidos" } }
+    for e in f.estallidos { e.revisar()? }
+    f.aspecto.revisar()?
+}
+
+/// La simulación en un cuadro. Las velocidades van en la cara baja de cada celda.
+pub struct Hoguera {
+    f: Fuego, viento: Option<motor.Viento>
+    h: f64, origen: motor.V3
+    claves: Vec<u32> = [], sitio: Vec<u32>, junto: Vec<u32> = [], duro: Vec<u8> = []
+    u: Vec<f32> = [], v: Vec<f32> = [], w: Vec<f32> = []
+    d: Vec<f32> = [], t: Vec<f32> = [], c: Vec<f32> = []
+    /// La presión del paso anterior: buscar desde ahí ahorra vueltas.
+    p: Vec<f32> = []
+    pub cuadro: u64 = 0
+    /// Se llegó al tope de memoria, a la orilla del espacio o a la rapidez mayor.
+    pub llena: bool = false, pub orilla: bool = false, pub topada: bool = false
+    /// Lo peor que quedó en el último cuadro: aire que entra y no sale, como parte de la rapidez mayor.
+    pub error: f64 = 0.0
+    /// Las vueltas que llevó la presión más difícil del último cuadro.
+    pub vueltas: u64 = 0
+    pub ns: Vec<u64> = [] //MIDE
+}
+
+pub fn Fuego.nueva(f: Fuego, viento: Option<motor.Viento> = .None) -> Hoguera fails { Falla } {
+    f.revisar()?
+    let h = f.radio / f.detalle.to_f64()
+    let lejos = h * 256.0
+    // La fuente queda abajo: casi todo el espacio es para lo que sube.
+    let origen = motor.v3(f.x - lejos, f.y - lejos, f.z - h * 96.0)
+    let r = Hoguera { f: f.clone(), viento, h, origen, sitio: std.Vec.filled<u32>(LADO * LADO * LADO, NADA) }
+    r.acomodar()
+    r
+}
+
+pub fn Hoguera.bloques(r: Hoguera) -> u64 { r.claves.len() }
+pub fn Hoguera.celda(r: Hoguera) -> f64 { r.h }
+pub fn Hoguera.tope(r: Hoguera) -> u64 { std.num.max(1, r.f.memoria * 1000000 / BYTES_BLOQUE) }
+
+priv fn suma_campo(x: Vec<f32>) -> f64 { let s: f64 = 0.0; for v in x { s += v.to_f64() }; s }
+/// Humo, calor y combustible que hay en total, en celdas.
+pub fn Hoguera.total(r: Hoguera) -> (f64, f64, f64) { (suma_campo(r.d), suma_campo(r.t), suma_campo(r.c)) }
+
+/// La altura media del calor sobre la fuente, y hacia dónde se corrió el humo.
+pub fn Hoguera.centro(r: Hoguera, calor: bool = true) -> motor.V3 {
+    let s = motor.v3(0.0, 0.0, 0.0)
+    let n: f64 = 0.0
+    for q in 0..r.d.len() {
+        let k = if calor { r.t[q].to_f64() } else { r.d[q].to_f64() }
+        s = s.add(r.lugar(q).mul(k))
+        n += k
+    }
+    if n > 0.0 { s.mul(1.0 / n) } else { motor.v3(r.f.x, r.f.y, r.f.z) }
+}
+
+@inline
+fn casa_de(clave: u32) -> (u64, u64, u64) { let k = clave.to_u64(); (k & 63u64, k >> 6u64 & 63u64, k >> 12u64) }
+
+priv fn Hoguera.lugar(r: Hoguera, q: u64) -> motor.V3 {
+    let (bx, by, bz) = casa_de(r.claves[q >> 9u64])
+    let i = q & 511u64
+    motor.v3(((bx * 8 + (i & 7u64)).to_f64() + 0.5) * r.h, ((by * 8 + (i >> 3u64 & 7u64)).to_f64() + 0.5) * r.h, ((bz * 8 + (i >> 6u64)).to_f64() + 0.5) * r.h).add(r.origen)
+}
+
+priv fn Hoguera.tapa(r: Hoguera, p: motor.V3) -> bool {
+    if r.f.piso == 1 && p.z < r.f.piso_z { return true }
+    for e in r.f.estorbos {
+        let x = p.x - e.centro[0]
+        let y = p.y - e.centro[1]
+        let z = p.z - e.centro[2]
+        let m = e.medidas[0] * 0.5
+        if e.forma == "bola" { if x * x + y * y + z * z < m * m { return true } }
+        else if std.f64.abs(x) < m && std.f64.abs(y) < e.medidas[1] * 0.5 && std.f64.abs(z) < e.medidas[2] * 0.5 { return true }
+    }
+    false
+}
+
+/// El índice de una celda, o `SIN` si ahí no hay bloque.
+@inline
+priv fn indice(sitio: Vec<u32>, x: u64, y: u64, z: u64) -> u64 {
+    if x >= ORILLA || y >= ORILLA || z >= ORILLA { return SIN }
+    let b = sitio[((z >> 3u64) * LADO + (y >> 3u64)) * LADO + (x >> 3u64)]
+    if b == NADA { return SIN }
+    b.to_u64() * CELDAS + ((z & 7u64) * 8 + (y & 7u64)) * 8 + (x & 7u64)
+}
+
+/// La celda de al lado por un eje (0, 1 o 2), hacia arriba o hacia abajo.
+@inline
+fn al_lado(junto: Vec<u32>, q: u64, eje: u64, mas: bool) -> u64 {
+    let salto = 1u64 << (3 * eje)
+    let en = q >> (3 * eje) & 7u64
+    if mas {
+        if en < 7 { return q + salto }
+        let b = junto[(q >> 9u64) * 6 + eje * 2 + 1]
+        return if b == NADA { SIN } else { b.to_u64() * CELDAS + (q & 511u64) - 7 * salto }
+    }
+    if en > 0 { return q - salto }
+    let b = junto[(q >> 9u64) * 6 + eje * 2]
+    if b == NADA { SIN } else { b.to_u64() * CELDAS + (q & 511u64) + 7 * salto }
+}
+
+/// Deja solo los bloques con algo dentro, los de la fuente y los que los rodean. Al llegar al tope ya no crece y el humo se queda en los que hay.
+priv fn Hoguera.acomodar(mut r: Hoguera) {
+    let tope = r.tope()
+    let marca = std.Vec.filled<u8>(LADO * LADO * LADO, 0u8)
+    let piden: Vec<u32> = []
+    for b in 0..r.claves.len() {
+        for q in b * CELDAS..(b + 1) * CELDAS {
+            if r.d[q] > POCO || r.t[q] > POCO_CALOR || r.c[q] > POCO { piden.push(r.claves[b]); marca[r.claves[b].to_u64()] = 1u8; break }
+        }
+    }
+    let segundo = r.cuadro.to_f64() / CUADROS_FUEGO.to_f64()
+    if segundo <= r.f.hasta && segundo + 1.0 / CUADROS_FUEGO.to_f64() >= r.f.desde {
+        let n = r.f.detalle + 1
+        for bz in (96 - n) / 8..(96 + n) / 8 + 1 { for by in (256 - n) / 8..(256 + n) / 8 + 1 { for bx in (256 - n) / 8..(256 + n) / 8 + 1 {
+            let k = (bz * LADO + by) * LADO + bx
+            if marca[k] != 0u8 { continue }
+            if piden.len() >= tope { r.llena = true; continue }
+            marca[k] = 1u8
+            piden.push(k.to_u32())
+        } } }
+    }
+    let claves = piden.clone()
+    for k in piden {
+        let (x, y, z) = casa_de(k)
+        for dz in 0..3u64 { for dy in 0..3u64 { for dx in 0..3u64 {
+            if x + dx < 1 || y + dy < 1 || z + dz < 1 || x + dx > LADO || y + dy > LADO || z + dz > LADO { r.orilla = true; continue }
+            let otro = ((z + dz - 1) * LADO + y + dy - 1) * LADO + x + dx - 1
+            if marca[otro] != 0u8 { continue }
+            if claves.len() >= tope { r.llena = true; continue }
+            marca[otro] = 1u8
+            claves.push(otro.to_u32())
+        } } }
+    }
+    claves.sort_unstable_by({ a, b => a.cmp(b) })
+    let sopla = if r.viento is .Some(w) { w.en(motor.v3(r.f.x, r.f.y, r.f.z), segundo) } else { motor.v3(0.0, 0.0, 0.0) }
+    let n = claves.len() * CELDAS
+    let u = std.Vec.filled<f32>(n, sopla.x.to_f32())
+    let v = std.Vec.filled<f32>(n, sopla.y.to_f32())
+    let w = std.Vec.filled<f32>(n, sopla.z.to_f32())
+    let d = std.Vec.filled<f32>(n, 0.0f32)
+    let t = std.Vec.filled<f32>(n, 0.0f32)
+    let c = std.Vec.filled<f32>(n, 0.0f32)
+    let p = std.Vec.filled<f32>(n, 0.0f32)
+    let sitio = std.Vec.filled<u32>(LADO * LADO * LADO, NADA)
+    for b in 0..claves.len() {
+        sitio[claves[b].to_u64()] = b.to_u32()
+        let antes = r.sitio[claves[b].to_u64()]
+        if antes == NADA { continue }
+        let de = antes.to_u64() * CELDAS
+        let a = b * CELDAS
+        for i in 0..CELDAS {
+            u[a + i] = r.u[de + i]
+            v[a + i] = r.v[de + i]
+            w[a + i] = r.w[de + i]
+            d[a + i] = r.d[de + i]
+            t[a + i] = r.t[de + i]
+            c[a + i] = r.c[de + i]
+            p[a + i] = r.p[de + i]
+        }
+    }
+    r.u = move u
+    r.v = move v
+    r.w = move w
+    r.d = move d
+    r.t = move t
+    r.c = move c
+    r.p = move p
+    r.claves = move claves
+    r.sitio = move sitio
+    r.enlazar()
+}
+
+/// Quién está junto a cada bloque y qué celdas tapa un estorbo.
+fn Hoguera.enlazar(mut r: Hoguera) {
+    let junto = std.Vec.filled<u32>(r.claves.len() * 6, NADA)
+    for b in 0..r.claves.len() {
+        let (x, y, z) = casa_de(r.claves[b])
+        let k = r.claves[b].to_u64()
+        if x > 0 { junto[b * 6] = r.sitio[k - 1] }
+        if x < 63 { junto[b * 6 + 1] = r.sitio[k + 1] }
+        if y > 0 { junto[b * 6 + 2] = r.sitio[k - 64] }
+        if y < 63 { junto[b * 6 + 3] = r.sitio[k + 64] }
+        if z > 0 { junto[b * 6 + 4] = r.sitio[k - 4096] }
+        if z < 63 { junto[b * 6 + 5] = r.sitio[k + 4096] }
+    }
+    r.junto = move junto
+    let duro = std.Vec.filled<u8>(r.claves.len() * CELDAS, 0u8)
+    if r.f.piso == 1 || r.f.estorbos.len() > 0 { for q in 0..duro.len() { if r.tapa(r.lugar(q)) { duro[q] = 1u8 } } }
+    r.duro = move duro
+}
+
+/// Un valor entre las ocho celdas que lo rodean. Donde no hay bloque vale `fondo`.
+fn mezcla_ocho(sitio: Vec<u32>, f: Vec<f32>, x0: f64, y0: f64, z0: f64, fondo: f64) -> f64 {
+    let x = std.f64.clamp(x0, 0.0, 510.999)
+    let y = std.f64.clamp(y0, 0.0, 510.999)
+    let z = std.f64.clamp(z0, 0.0, 510.999)
+    let (i, j, k) = (x.to_u64(), y.to_u64(), z.to_u64())
+    let (a, b, c) = (x - i.to_f64(), y - j.to_f64(), z - k.to_f64())
+    let suma: f64 = 0.0
+    if (i & 7u64) < 7 && (j & 7u64) < 7 && (k & 7u64) < 7 {
+        let q = indice(sitio, i, j, k)
+        if q == SIN { return fondo }
+        let e = f[q].to_f64() * (1.0 - a) + f[q + 1].to_f64() * a
+        let g = f[q + 8].to_f64() * (1.0 - a) + f[q + 9].to_f64() * a
+        let m = f[q + 64].to_f64() * (1.0 - a) + f[q + 65].to_f64() * a
+        let n = f[q + 72].to_f64() * (1.0 - a) + f[q + 73].to_f64() * a
+        return (e * (1.0 - b) + g * b) * (1.0 - c) + (m * (1.0 - b) + n * b) * c
+    }
+    for o in 0..8u64 {
+        let (p, s, l) = (o & 1u64, o >> 1u64 & 1u64, o >> 2u64)
+        let peso = (if p == 1 { a } else { 1.0 - a }) * (if s == 1 { b } else { 1.0 - b }) * (if l == 1 { c } else { 1.0 - c })
+        let q = indice(sitio, i + p, j + s, k + l)
+        suma += peso * (if q == SIN { fondo } else { f[q].to_f64() })
+    }
+    suma
+}
+
+/// La velocidad del aire en un lugar, en celdas.
+priv fn Hoguera.aire(r: Hoguera, x: f64, y: f64, z: f64, fondo: motor.V3) -> motor.V3 {
+    motor.v3(mezcla_ocho(r.sitio, r.u, x, y - 0.5, z - 0.5, fondo.x), mezcla_ocho(r.sitio, r.v, x - 0.5, y, z - 0.5, fondo.y), mezcla_ocho(r.sitio, r.w, x - 0.5, y - 0.5, z, fondo.z))
+}
+
+pub fn Hoguera.rapidez(r: Hoguera) -> f64 {
+    let m: f32 = 0.0f32
+    for q in 0..r.u.len() { m = std.f32.max(m, std.f32.max(std.f32.abs(r.u[q]), std.f32.max(std.f32.abs(r.v[q]), std.f32.abs(r.w[q])))) }
+    m.to_f64()
+}
+
+/// Un cuadro: varios pasos, según qué tan rápido va el aire.
+pub fn Hoguera.avanzar(mut r: Hoguera) needs { std.tasks.Tasks } {
+    let dura = 1.0 / CUADROS_FUEGO.to_f64()
+    let queda = dura
+    let hechos: u64 = 0
+    r.error = 0.0
+    r.vueltas = 0
+    while hechos < PASOS_FUEGO && queda > dura * 0.000001 {
+        // Con lo que ya va y lo que el calor lo acelera, no debe pasar de AVANCE celdas en un paso.
+        let va = r.rapidez()
+        let acelera = 9810.0 * r.f.sube * std.f64.max(r.mas_calor(), r.f.calor) / AIRE_K + 1.0
+        let cabe = 0.9 * (std.f64.sqrt(va * va + 4.0 * acelera * r.h * AVANCE) - va) / (2.0 * acelera)
+        let en = std.f64.clamp(std.f64.ceil(queda / cabe), 1.0, (PASOS_FUEGO - hechos).to_f64())
+        let dt = queda / en
+        r.paso(r.cuadro.to_f64() * dura + dura - queda, dt)
+        queda -= dt
+        hechos += 1
+    }
+    r.cuadro += 1
+}
+
+priv fn Hoguera.mas_calor(r: Hoguera) -> f64 { let m: f32 = 0.0f32; for x in r.t { m = std.f32.max(m, x) }; m.to_f64() }
+
+priv fn Hoguera.paso(mut r: Hoguera, segundo: f64, dt: f64) needs { std.tasks.Tasks } {
+    if r.ns.len() == 0 { r.ns = std.Vec.filled<u64>(16, 0) } //MIDE
+    let reloj = std.perf.now_ns() //MIDE
+    r.ns[15] = r.ns[15] + 1 //MIDE
+    r.acomodar()
+    { let ya = std.perf.now_ns(); r.ns[0] = r.ns[0] + ya - reloj; reloj = ya } //MIDE
+    r.echar(segundo, dt)
+    { let ya = std.perf.now_ns(); r.ns[1] = r.ns[1] + ya - reloj; reloj = ya } //MIDE
+    let abre = r.arder(dt)
+    { let ya = std.perf.now_ns(); r.ns[2] = r.ns[2] + ya - reloj; reloj = ya } //MIDE
+    let sopla = if r.viento is .Some(w) { w.en(motor.v3(r.f.x, r.f.y, r.f.z), segundo) } else { motor.v3(0.0, 0.0, 0.0) }
+    r.llevar_aire(dt, sopla)
+    { let ya = std.perf.now_ns(); r.ns[3] = r.ns[3] + ya - reloj; reloj = ya } //MIDE
+    r.empujar(dt, sopla)
+    { let ya = std.perf.now_ns(); r.ns[4] = r.ns[4] + ya - reloj; reloj = ya } //MIDE
+    r.frenar(dt)
+    { let ya = std.perf.now_ns(); r.ns[5] = r.ns[5] + ya - reloj; reloj = ya } //MIDE
+    r.presion(abre)
+    { let ya = std.perf.now_ns(); r.ns[6] = r.ns[6] + ya - reloj; reloj = ya } //MIDE
+    r.llevar_humo(dt)
+    { let ya = std.perf.now_ns(); r.ns[7] = r.ns[7] + ya - reloj; reloj = ya } //MIDE
+    let pierde = std.f64.exp(0.0 - r.f.disipa * dt).to_f32()
+    let enfria = std.f64.exp(0.0 - r.f.enfria * dt).to_f32()
+    for q in 0..r.d.len() { r.d[q] = r.d[q] * pierde; r.t[q] = r.t[q] * enfria }
+    { let ya = std.perf.now_ns(); r.ns[8] = r.ns[8] + ya - reloj; reloj = ya } //MIDE
+}
+
+priv fn azar_celda(a: u64, b: u64) -> f64 {
+    let x = (a ^ b.wrapping_mul(0x9e3779b97f4a7c15u64))
+    x = (x ^ (x >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    x = (x ^ (x >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    ((x ^ (x >> 31u64)) >> 11u64).to_f64() / 9007199254740992.0
+}
+
+/// La fuente echa humo, calor y combustible.
+priv fn Hoguera.echar(mut r: Hoguera, segundo: f64, dt: f64) {
+    if segundo < r.f.desde || segundo >= r.f.hasta { return }
+    let centro = motor.v3(r.f.x, r.f.y, r.f.z)
+    let alcanza = r.f.radio + r.h * 14.0
+    let prisa = 1.0 - std.f64.exp(0.0 - 12.0 * dt)
+    for b in 0..r.claves.len() {
+        if r.lugar(b * CELDAS + 292).sub(centro).len() > alcanza { continue }
+        for q in b * CELDAS..(b + 1) * CELDAS {
+            if r.duro[q] != 0u8 { continue }
+            let lejos = r.lugar(q).sub(centro).len() / r.f.radio
+            if lejos >= 1.0 { continue }
+            let clave = r.claves[b].to_u64() * CELDAS + (q & 511u64)
+            let al = 1.0 - r.f.azar * azar_celda(clave ^ (segundo * 12.0).to_u64() << 32u64, r.f.semilla + 1)
+            let peso = std.f64.min(1.0, (1.0 - lejos) * 3.0) * al
+            r.d[q] = r.d[q] + (r.f.humo * dt * peso).to_f32()
+            r.c[q] = r.c[q] + (r.f.combustible * dt * peso).to_f32()
+            let mas = r.f.calor * peso - r.t[q].to_f64()
+            if mas > 0.0 { r.t[q] = r.t[q] + (mas * prisa).to_f32() }
+        }
+    }
+}
+
+/// Lo que arde da calor y hollín, y ensancha el aire. Devuelve cuánto se abre cada celda por segundo.
+priv fn Hoguera.arder(mut r: Hoguera, dt: f64) -> Vec<f32> {
+    let abre = std.Vec.filled<f32>(r.d.len(), 0.0f32)
+    let parte = 1.0 - std.f64.exp(-4.0 * dt)
+    for q in 0..r.d.len() {
+        let hay = r.c[q].to_f64()
+        if hay <= 0.0 || r.t[q].to_f64() < PRENDE { continue }
+        let quema = hay * parte
+        r.c[q] = (hay - quema).to_f32()
+        // No pasa de lo que da una llama de verdad.
+        r.t[q] = std.f64.min(r.t[q].to_f64() + quema * 1800.0, std.f64.max(r.t[q].to_f64(), 2200.0)).to_f32()
+        r.d[q] = r.d[q] + (quema * 0.4).to_f32()
+        abre[q] = (quema / dt * r.f.expande * 0.5).to_f32()
+    }
+    abre
+}
+
+/// El aire se lleva a sí mismo: cada cara busca de dónde vino.
+priv fn Hoguera.llevar_aire(mut r: Hoguera, dt: f64, fondo: motor.V3) needs { std.tasks.Tasks } {
+    let n = r.d.len()
+    let k = dt / r.h
+    let sale = std.Vec.filled<f32>(n * 3, 0.0f32)
+    let de = r
+    std.tasks.par_for_chunks_mut<f32>(mut sale.view_of_mut(), CELDAS * 3, |b: u64, mut out: [f32]| -> () {
+        let (bx, by, bz) = casa_de(de.claves[b])
+        for i in 0..CELDAS {
+            let x = (bx * 8 + (i & 7u64)).to_f64()
+            let y = (by * 8 + (i >> 3u64 & 7u64)).to_f64()
+            let z = (bz * 8 + (i >> 6u64)).to_f64()
+            for eje in 0..3u64 {
+                let p = motor.v3(if eje == 0 { x } else { x + 0.5 }, if eje == 1 { y } else { y + 0.5 }, if eje == 2 { z } else { z + 0.5 })
+                let a = p.sub(de.aire(p.x, p.y, p.z, fondo).mul(k * 0.5))
+                let c = p.sub(de.aire(a.x, a.y, a.z, fondo).mul(k))
+                let s = if eje == 0 { mezcla_ocho(de.sitio, de.u, c.x, c.y - 0.5, c.z - 0.5, fondo.x) } else if eje == 1 { mezcla_ocho(de.sitio, de.v, c.x - 0.5, c.y, c.z - 0.5, fondo.y) } else { mezcla_ocho(de.sitio, de.w, c.x - 0.5, c.y - 0.5, c.z, fondo.z) }
+                out[i * 3 + eje] = s.to_f32()
+            }
+        }
+    })
+    r.repartir(sale)
+}
+
+priv fn Hoguera.repartir(mut r: Hoguera, sale: Vec<f32>) {
+    for q in 0..r.d.len() { r.u[q] = sale[q * 3]; r.v[q] = sale[q * 3 + 1]; r.w[q] = sale[q * 3 + 2] }
+}
+
+/// Lo que empuja en el centro de cada celda: el calor sube, el humo pesa un poco y los remolinos vuelven a girar.
+priv fn Hoguera.empujar(mut r: Hoguera, dt: f64, fondo: motor.V3) needs { std.tasks.Tasks } {
+    let n = r.d.len()
+    let giro = std.Vec.filled<f32>(n * 3, 0.0f32)
+    let de = r
+    let con_giro = r.f.remolino > 0.0
+    if con_giro {
+        std.tasks.par_for_chunks_mut<f32>(mut giro.view_of_mut(), CELDAS * 3, |b: u64, mut out: [f32]| -> () {
+            for i in 0..CELDAS {
+                let g = de.gira(b * CELDAS + i)
+                out[i * 3] = g.x.to_f32()
+                out[i * 3 + 1] = g.y.to_f32()
+                out[i * 3 + 2] = g.z.to_f32()
+            }
+        })
+    }
+    let fuerza = std.Vec.filled<f32>(n * 3, 0.0f32)
+    let sigue = if de.viento.is_some() { 1.0 - std.f64.exp(-1.5 * dt) } else { 0.0 }
+    std.tasks.par_for_chunks_mut<f32>(mut fuerza.view_of_mut(), CELDAS * 3, |b: u64, mut out: [f32]| -> () {
+        for i in 0..CELDAS {
+            let q = b * CELDAS + i
+            if de.duro[q] != 0u8 { continue }
+            let f = motor.v3(0.0, 0.0, 9810.0 * (de.f.sube * de.t[q].to_f64() / AIRE_K - 0.02 * de.d[q].to_f64()) * dt)
+            if con_giro {
+                let g: [f64; 3] = [0.0, 0.0, 0.0]
+                for eje in 0..3u64 { g[eje] = largo_giro(giro, al_lado(de.junto, q, eje, true)) - largo_giro(giro, al_lado(de.junto, q, eje, false)) }
+                let hacia = motor.v3(g[0], g[1], g[2])
+                let largo = hacia.len()
+                if largo > 0.0001 { f = f.add(hacia.mul(1.0 / largo).cross(motor.v3(giro[q * 3].to_f64(), giro[q * 3 + 1].to_f64(), giro[q * 3 + 2].to_f64())).mul(de.f.remolino * dt)) }
+            }
+            if sigue > 0.0 { f = f.add(fondo.sub(motor.v3(de.u[q].to_f64(), de.v[q].to_f64(), de.w[q].to_f64())).mul(sigue)) }
+            out[i * 3] = f.x.to_f32()
+            out[i * 3 + 1] = f.y.to_f32()
+            out[i * 3 + 2] = f.z.to_f32()
+        }
+    })
+    let sale = std.Vec.filled<f32>(n * 3, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut sale.view_of_mut(), CELDAS * 3, |b: u64, mut out: [f32]| -> () {
+        for i in 0..CELDAS {
+            let q = b * CELDAS + i
+            for eje in 0..3u64 {
+                let a = al_lado(de.junto, q, eje, false)
+                let suma = fuerza[q * 3 + eje] + (if a == SIN { fuerza[q * 3 + eje] } else { fuerza[a * 3 + eje] })
+                let va = if eje == 0 { de.u[q] } else if eje == 1 { de.v[q] } else { de.w[q] }
+                out[i * 3 + eje] = va + suma * 0.5f32
+            }
+        }
+    })
+    r.repartir(sale)
+}
+
+@inline
+priv fn largo_giro(g: Vec<f32>, q: u64) -> f64 {
+    if q == SIN { return 0.0 }
+    motor.v3(g[q * 3].to_f64(), g[q * 3 + 1].to_f64(), g[q * 3 + 2].to_f64()).len()
+}
+
+/// Cuánto gira el aire en el centro de una celda, en mm/s por celda.
+priv fn Hoguera.gira(r: Hoguera, q: u64) -> motor.V3 {
+    let m: [motor.V3; 6] = [motor.V3 { x: 0.0, y: 0.0, z: 0.0 }; 6]
+    for eje in 0..3u64 { for s in 0..2u64 {
+        let a = al_lado(r.junto, q, eje, s == 1)
+        let b = if a == SIN { q } else { a }
+        m[eje * 2 + s] = motor.v3(r.u[b].to_f64(), r.v[b].to_f64(), r.w[b].to_f64())
+    } }
+    motor.v3((m[3].z - m[2].z) - (m[5].y - m[4].y), (m[5].x - m[4].x) - (m[1].z - m[0].z), (m[1].y - m[0].y) - (m[3].x - m[2].x)).mul(0.5)
+}
+
+/// Nada pasa de la rapidez que se puede seguir sin fallar.
+priv fn Hoguera.frenar(mut r: Hoguera, dt: f64) {
+    let m = (r.h * AVANCE / dt).to_f32()
+    let pasa = false
+    for q in 0..r.u.len() {
+        if std.f32.abs(r.u[q]) > m || std.f32.abs(r.v[q]) > m || std.f32.abs(r.w[q]) > m { pasa = true }
+        r.u[q] = std.f32.clamp(r.u[q], 0.0f32 - m, m)
+        r.v[q] = std.f32.clamp(r.v[q], 0.0f32 - m, m)
+        r.w[q] = std.f32.clamp(r.w[q], 0.0f32 - m, m)
+    }
+    if pasa { r.topada = true }
+}
+
+@inline
+priv fn el_menor(a: f64, b: f64) -> f64 { if a * b <= 0.0 { 0.0 } else if std.f64.abs(a) < std.f64.abs(b) { a } else { b } }
+
+/// Los bloques con algo que mover y los que los tocan: en una vuelta nada pasa de la celda de al lado.
+priv fn con_algo(junto: Vec<u32>, s: Vec<f32>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let propios = std.Vec.filled<u8>(s.len() / (CELDAS * 3), 0u8)
+    std.tasks.par_for_chunks_mut<u8>(mut propios.view_of_mut(), 1, |b: u64, mut out: [u8]| -> () {
+        for q in b * CELDAS * 3..(b + 1) * CELDAS * 3 { if s[q] != 0.0f32 { out[0] = 1u8; break } }
+    })
+    let out = propios.clone()
+    for b in 0..propios.len() {
+        if propios[b] == 0u8 { continue }
+        for i in b * 6..b * 6 + 6 { if junto[i] != NADA { out[junto[i].to_u64()] = 1u8 } }
+    }
+    out
+}
+
+/// Una vuelta de humo, calor y combustible, que van juntos por bloque. Lo que cruza una cara se cuenta igual desde los dos lados: nada se
+/// pierde ni aparece. Donde no hay bloque no cruza nada.
+priv fn llevar_tres(r: Hoguera, s: Vec<f32>, k: f64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let vivos = con_algo(r.junto, s)
+    let sale = std.Vec.filled<f32>(s.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut sale.view_of_mut(), CELDAS * 3, |b: u64, mut out: [f32]| -> () {
+        if vivos[b] == 0u8 { return }
+        let suma: [f64; 1536] = [0.0; 1536]
+        for i in 0..CELDAS * 3 { suma[i] = s[b * CELDAS * 3 + i].to_f64() }
+        for eje in 0..3u64 {
+            let paso = 1u64 << (3 * eje)
+            let salto_a: u64 = if eje == 0 { 8 } else { 1 }
+            let salto_b: u64 = if eje == 2 { 8 } else { 64 }
+            let bajo = r.junto[b * 6 + eje * 2]
+            let alto = r.junto[b * 6 + eje * 2 + 1]
+            for l in 0..64u64 {
+                let fila = (l & 7u64) * salto_a + (l >> 3u64) * salto_b
+                let va: [f64; 9] = [0.0; 9]
+                let quieta = true
+                for n in 0..9u64 {
+                    if (n == 0 && bajo == NADA) || (n == 8 && alto == NADA) { continue }
+                    let q = if n < 8 { b * CELDAS + fila + n * paso } else { alto.to_u64() * CELDAS + fila }
+                    va[n] = (if eje == 0 { r.u[q] } else if eje == 1 { r.v[q] } else { r.w[q] }).to_f64() * k
+                    if va[n] != 0.0 { quieta = false }
+                }
+                if quieta { continue }
+                for c in 0..3u64 {
+                    // Dos celdas más de cada lado. Donde faltan se repite la de la orilla.
+                    let x: [f64; 12] = [0.0; 12]
+                    let en = (b * 3 + c) * CELDAS + fila
+                    for n in 0..8u64 { x[n + 2] = s[en + n * paso].to_f64() }
+                    for n in 0..2u64 {
+                        x[n] = if bajo == NADA { x[2] } else { s[(bajo.to_u64() * 3 + c) * CELDAS + fila + (n + 6) * paso].to_f64() }
+                        x[n + 10] = if alto == NADA { x[9] } else { s[(alto.to_u64() * 3 + c) * CELDAS + fila + n * paso].to_f64() }
+                    }
+                    for n in 0..9u64 {
+                        let v = va[n]
+                        if v == 0.0 { continue }
+                        let (de, hacia, atras) = if v > 0.0 { (x[n + 1], x[n + 2], x[n]) } else { (x[n + 2], x[n + 1], x[n + 3]) }
+                        let pasa = v * (de + 0.5 * (1.0 - std.f64.abs(v)) * el_menor(hacia - de, de - atras))
+                        if n < 8 { let i = c * CELDAS + fila + n * paso; suma[i] = suma[i] + pasa }
+                        if n > 0 { let i = c * CELDAS + fila + (n - 1) * paso; suma[i] = suma[i] - pasa }
+                    }
+                }
+            }
+        }
+        for i in 0..CELDAS * 3 { out[i] = std.f64.max(suma[i], 0.0).to_f32() }
+    })
+    sale
+}
+
+/// El aire se lleva el humo, el calor y el combustible sin perder nada en el camino.
+priv fn Hoguera.llevar_humo(mut r: Hoguera, dt: f64) needs { std.tasks.Tasks } {
+    let mas: f64 = 0.0
+    for q in 0..r.u.len() { mas = std.f64.max(mas, std.f64.abs(r.u[q].to_f64()) + std.f64.abs(r.v[q].to_f64()) + std.f64.abs(r.w[q].to_f64())) }
+    // Cada vuelta vacía cuando mucho media celda: así ninguna queda en menos de cero.
+    let n = std.f64.clamp(std.f64.ceil(mas * dt / r.h * 2.0), 1.0, 64.0)
+    let k = dt / r.h / n
+    let s = std.Vec.filled<f32>(r.d.len() * 3, 0.0f32)
+    for q in 0..r.d.len() {
+        let i = (q >> 9u64) * CELDAS * 3 + (q & 511u64)
+        s[i] = r.d[q]
+        s[i + CELDAS] = r.t[q]
+        s[i + CELDAS * 2] = r.c[q]
+    }
+    for i in 0..n.to_u64() { let otro = llevar_tres(r, s, k); s = move otro }
+    for q in 0..r.d.len() {
+        let i = (q >> 9u64) * CELDAS * 3 + (q & 511u64)
+        r.d[q] = s[i]
+        r.t[q] = s[i + CELDAS]
+        r.c[q] = s[i + CELDAS * 2]
+    }
+}

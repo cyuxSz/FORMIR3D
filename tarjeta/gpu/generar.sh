@@ -54,6 +54,11 @@ seis() { # salida modelo entrada
     [ "$1" != unidad.inc ] || echo "#define FORMIR_PAREJA_DXR 1"
     [ "$1" != programas.inc ] || echo "#define FORMIR_DIBUJO_GPU 1"
     [ "$1" != unidad.inc ] || echo "#define FORMIR_PESO_DXR 1"
+    [ "$1" != programas.inc ] || echo "#define FORMIR_ENTORNO_GPU 1"
+    [ "$1" != unidad.inc ] || echo "#define FORMIR_ENTORNO_DXR 1"
+    # `chocar` ya lee las normales juntas de `normales.inc`.
+    [ "$1" != programas.inc ] || echo "#define FORMIR_NORMALES_GPU 1"
+    [ "$1" != unidad.inc ] || echo "#define FORMIR_NORMALES_DXR 1"
     # `consulta.hlsl` ya suma el inicio de cada instancia: con esto `luz.inc` admite FORMIR_PIEZAS.
     [ "$1" != unidad.inc ] || echo "#define DXR_INDICE_POR_INSTANCIA 1"
     sed 1d "$obra/b.inc"
@@ -141,6 +146,8 @@ hacer programas-video.inc video.hlsl cs_6_0 limpiar_video
 echo '#define ESPACIAL_VIDEO 1' >> programas-video.inc
 "$PY" a_hlsl.py "$obra/revelar.hlsl" revelar_gpu.inc
 juntos hacer programas-revelar.inc revelar.hlsl cs_6_0 revelar_imagen
+"$PY" a_hlsl.py "$obra/curvas.hlsl" curvas_gpu.inc
+juntos hacer programas-curvas.inc curvas.hlsl cs_6_0 tapar_curvas
 esperar
 [ "$1" != luz ] || exit 0
 "$PY" a_hlsl.py "$obra/materia.hlsl" modo.inc:COMPLETO vuelta.inc materia.inc materia_rapida.inc ../../materiales/gpu.c:PRUEBA

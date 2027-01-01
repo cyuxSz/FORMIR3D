@@ -1,0 +1,154 @@
+namespace agua
+
+// Una burbuja ancha puede contener bloques enteros sin partículas.
+// Marca desde el exterior antes de numerar los bloques. La propia tabla
+// sirve de pila (0 libre, 1 ocupado, 2 fin, 3+t enlace al bloque t).
+fn Cuadros.huecos(mut g: Cuadros) {
+    if g.nx < 3 || g.ny < 3 || g.nz < 3 { return }
+    let plano = g.nx*g.ny
+    let cima = 2u32
+    for t in 0..g.tabla.len() {
+        if g.tabla[t] != 0u32 { continue }
+        let (i,j,k) = (t%g.nx,t/g.nx%g.ny,t/plano)
+        if i == 0 || i+1 == g.nx || j == 0 || j+1 == g.ny || k == 0 || k+1 == g.nz {
+            g.tabla[t] = cima; cima = t.to_u32()+3u32
+        }
+    }
+    while cima > 2u32 {
+        let t = cima.to_u64()-3
+        cima = g.tabla[t]
+        for paso in [1u64,g.nx,plano] {
+            let ancho = if paso == 1 { g.nx } else if paso == plano { g.nz } else { g.ny }
+            let x = t/paso%ancho
+            if x > 0 && g.tabla[t-paso] == 0u32 { g.tabla[t-paso] = cima; cima = (t-paso).to_u32()+3u32 }
+            if x+1 < ancho && g.tabla[t+paso] == 0u32 { g.tabla[t+paso] = cima; cima = (t+paso).to_u32()+3u32 }
+        }
+    }
+    for t in 0..g.tabla.len() { g.tabla[t] = if g.tabla[t] <= 1u32 { 1u32 } else { 0u32 } }
+}
+
+/// Presión uniforme sin inercia del gas. Eliminarla resta w wᵀ / suma(w)
+/// al bloque líquido. Queda la energía de las diferencias respecto a la media.
+struct BocaGas { fila: u64, cara: u64, celda: u64, signo: f64, w: f64 }
+struct Gas { celdas: Vec<u32> = [], meta: f64 = 0.0, ajuste: f64 = 0.0, bocas: Vec<BocaGas> = [], suma: f64 = 0.0, flujo: f64 = 0.0 }
+
+pub fn Liquido.atrapar_aire(mut l: Liquido, activo: bool) { l.atrapa = activo; if !activo { l.reservas.clear() } }
+
+fn Sistema.detectar(mut s: Sistema, g: Cuadros, ab: Vec<f32>, fi: Vec<f64>) {
+    let n = g.todos()
+    let visto = std.Vec.filled<bool>(n, false)
+    let cola: Vec<u64> = []
+    for i in 0..g.len() {
+        if visto[i] || s.cual[i] > 0u32 { continue }
+        let gas = Gas {}
+        let fuera = false
+        cola.clear(); cola.push(i); visto[i] = true
+        let k: u64 = 0
+        while k < cola.len() {
+            let c = cola[k]; k += 1
+            for e in 0..3u64 { for lado in 0..2u64 {
+                let v = if lado == 0 { g.previo(c,e) } else { g.sigue(c,e) }
+                let z = e*n + (if lado == 0 { c } else { v })
+                if ab[z] <= 0.0f32 { continue }
+                if v >= g.len() { fuera = true; continue }
+                if s.cual[v] == 0u32 {
+                    if !visto[v] { visto[v] = true; cola.push(v) }
+                } else if !fuera {
+                    let w = ab[z].to_f64() / asoma(fi[v],fi[c])
+                    gas.suma += w
+                    gas.bocas.push(BocaGas { fila: s.cual[v].to_u64()-1, cara: z, celda: c, signo: if lado == 0 { 1.0 } else { -1.0 }, w })
+                }
+            } }
+        }
+        if !fuera && gas.suma > 0.0 { for c in cola { gas.celdas.push(c.to_u32()) }; gas.meta = cola.len().to_f64(); s.gases.push(move gas) }
+    }
+    if s.gases.len() > 0 { s.cierres(g,ab) }
+}
+
+priv fn raiz_aire(padre: Vec<u32>, inicio: u32) -> u32 {
+    let i = inicio
+    while padre[i.to_u64()] != i { i = padre[i.to_u64()] }
+    i
+}
+
+// Una bolsa de gas comunica todas las columnas que la tocan. Si ninguna
+// llega a la atmósfera, el conjunto conserva un solo modo de presión constante.
+priv fn Sistema.cierres(mut s: Sistema, g: Cuadros, ab: Vec<f32>) {
+    let padre: Vec<u32> = []
+    for i in 0..s.bolsas { padre.push(i.to_u32()) }
+    let gas = std.Vec.filled<bool>(g.todos(),false)
+    for a in s.gases {
+        for c in a.celdas { gas[c.to_u64()] = true }
+        let r = raiz_aire(padre,s.bolsa[a.bocas[0].fila])
+        for f in a.bocas {
+            let t = raiz_aire(padre,s.bolsa[f.fila])
+            padre[t.to_u64()] = r
+        }
+    }
+    s.cerradas = std.Vec.filled<bool>(s.bolsas,true)
+    for i in 0..s.filas.len() {
+        let r = raiz_aire(padre,s.bolsa[i])
+        padre[s.bolsa[i].to_u64()] = r
+        s.bolsa[i] = r
+        if !s.cerradas[r.to_u64()] { continue }
+        let c = s.filas[i].to_u64()
+        for e in 0..3u64 { for lado in 0..2u64 {
+            let v = if lado == 0 { g.previo(c,e) } else { g.sigue(c,e) }
+            let z = e*g.todos() + (if lado == 0 { c } else { v })
+            if ab[z] > 0.0f32 && s.cual[v] == 0u32 && !gas[v] { s.cerradas[r.to_u64()] = false }
+        } }
+    }
+    for i in 0..s.bolsas { if padre[i].to_u64() != i { s.cerradas[i] = false } }
+}
+
+fn Gas.media(a: Gas, x: Vec<f64>) -> f64 {
+    let t: f64 = 0.0
+    for f in a.bocas { t += f.w*x[f.fila] }
+    t/a.suma
+}
+
+fn Sistema.flujos(mut s: Sistema, r: Red, salto: Vec<f64>, mut b: Vec<f64>) {
+    for i in 0..s.gases.len() {
+        let t: f64 = 0.0
+        for f in s.gases[i].bocas {
+            t += f.signo*r.ab[f.cara].to_f64()*r.u[f.cara]
+            if salto.len() > 0 { t -= f.w*salto[f.celda] }
+        }
+        let p = (t+s.gases[i].ajuste)/s.gases[i].suma
+        s.gases[i].flujo = p
+        for f in s.gases[i].bocas { b[f.fila] += f.w*p }
+    }
+}
+
+@derive(std.Json)
+pub struct ReservaGas { pub puntos: Vec<motor.V3>, pub meta: f64 }
+
+/// Al dividirse una burbuja reparte su volumen según el solapamiento.
+/// Al unirse varias, suma sus metas. Las nuevas nacen a volumen actual.
+fn Sistema.seguir(mut s: Sistema, g: Cuadros, mut reservas: Vec<ReservaGas>, dt: f64) {
+    let indice = std.Vec.filled<u64>(g.todos(),s.gases.len())
+    for i in 0..s.gases.len() {
+        for c in s.gases[i].celdas { indice[c.to_u64()] = i }
+    }
+    let meta = std.Vec.filled<f64>(s.gases.len(),0.0)
+    for a in reservas {
+        let total: f64 = 0.0
+        for p in a.puntos { if indice[g.de(p)] < s.gases.len() { total += 1.0 } }
+        if total > 0.0 {
+            for p in a.puntos {
+                let i = indice[g.de(p)]
+                if i < s.gases.len() { meta[i] += a.meta/total }
+            }
+        }
+    }
+    reservas.clear()
+    for i in 0..s.gases.len() {
+        let actual = s.gases[i].celdas.len().to_f64()
+        if meta[i] > 0.0 { s.gases[i].meta = meta[i] }
+        let puntos: Vec<motor.V3> = []
+        for c in s.gases[i].celdas { puntos.push(g.esquina(c.to_u64()).add(motor.v3(0.5,0.5,0.5).mul(g.h))) }
+        reservas.push(ReservaGas { puntos, meta: s.gases[i].meta })
+        let limite = 0.1*s.gases[i].bocas.len().to_f64()
+        s.gases[i].ajuste = std.f64.clamp(0.3*(s.gases[i].meta-actual),0.0-limite,limite)*g.h/dt
+    }
+}

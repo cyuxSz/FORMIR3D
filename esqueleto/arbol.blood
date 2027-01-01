@@ -59,8 +59,16 @@ fn grados(d: motor.V3) -> Giro {
     t.por(r).por(q)
 }
 
-/// Eje y medio ángulo para ir de a hasta b por el lado corto.
-priv fn tramo(a: Giro, b: Giro) -> (motor.V3, f64) {
+/// Eje y medio ángulo para ir de a hasta b. Si solo cambia uno de los tres ángulos, va por donde dicen los números y puede dar vueltas
+/// completas. Si cambian varios, va por el lado corto.
+priv fn tramo(u: motor.V3, v: motor.V3, a: Giro, b: Giro) -> (motor.V3, f64) {
+    let c = v.sub(u)
+    let x = grados(motor.v3(u.x, 0.0, 0.0)).inverso()
+    let (eje, cuanto) = if c.y == 0.0 && c.z == 0.0 { (X, c.x) }
+        else if c.x == 0.0 && c.z == 0.0 { (x.girar(Y), c.y) }
+        else if c.x == 0.0 && c.y == 0.0 { (x.girar(grados(motor.v3(0.0, u.y, 0.0)).inverso().girar(motor.v3(0.0, 0.0, 1.0))), c.z) }
+        else { (O, 0.0f64) }
+    if eje != O { return (eje.mul(if cuanto < 0.0 { -1.0 } else { 1.0 }), std.f64.abs(cuanto) * RAD * 0.5) }
     let d = a.inverso().por(b)
     (d.v.unit().mul(if d.w < 0.0 { -1.0 } else { 1.0 }), std.f64.atan2(d.v.len(), std.f64.abs(d.w)))
 }
@@ -93,17 +101,34 @@ fn Ejes.topes(e: Ejes, d: motor.V3) -> motor.V3 {
     motor.v3(tope(d.x, e.min.x, e.max.x), tope(d.y, e.min.y, e.max.y), tope(d.z, e.min.z, e.max.z))
 }
 
-/// Un mismo giro se escribe de varias formas. Devuelve los ángulos permitidos que menos se apartan.
-fn Ejes.angulos(e: Ejes, q: Giro) -> motor.V3 {
+/// Los ángulos de un giro, y si Y cayó en ±90, donde X y Z se confunden.
+priv fn escrito(q: Giro) -> (motor.V3, bool) {
     let (x, y, z) = (q.girar(X), q.girar(Y), q.girar(motor.v3(0.0, 0.0, 1.0)))
     let h = std.f64.sqrt(x.x * x.x + x.y * x.y)
     let polo = h < 1.0e-7
     let a = if polo { 0.0f64 } else { std.f64.atan2(y.z, z.z) }
     let c = if polo { std.f64.atan2(-y.x, y.y) } else { std.f64.atan2(x.y, x.x) }
-    let d = motor.v3(a, std.f64.atan2(-x.z, h), c).mul(1.0 / RAD)
+    (motor.v3(a, std.f64.atan2(-x.z, h), c).mul(1.0 / RAD), polo)
+}
+
+priv fn otra(d: motor.V3) -> motor.V3 { motor.v3(opuesto(d.x), opuesto(-d.y), opuesto(d.z)) }
+
+/// Si el giro ya cabe en los topes. Mucho más barato que limitarlo.
+fn Ejes.permite(e: Ejes, q: Giro) -> bool {
+    if e == (Ejes {}) { return true }
+    let (d, polo) = escrito(q)
+    if polo { return e.limitar(q) == q }
+    for f in [d, otra(d)] { if e.topes(f).sub(f).len() < 1.0e-6 { return true } }
+    false
+}
+
+/// Un mismo giro se escribe de varias formas. Devuelve los ángulos permitidos que menos se apartan.
+/// Lejos de los topes puede quedarse en uno que no es el mejor; con `esquinas` también parte de cada rincón permitido.
+fn Ejes.angulos(e: Ejes, q: Giro, esquinas: bool = false) -> motor.V3 {
+    let (d, polo) = escrito(q)
     let mejor = e.topes(d)
     if mejor == d { return d }
-    let formas: Vec<motor.V3> = [motor.v3(opuesto(d.x), opuesto(-d.y), opuesto(d.z))]
+    let formas: Vec<motor.V3> = [d, otra(d)]
     if polo {
         // Con Y en ±90 solo cuenta la suma o la resta de X y Z. Si algo cabe, cabe en un tope.
         let s = if d.y > 0.0 { 1.0 } else { -1.0 }
@@ -111,25 +136,56 @@ fn Ejes.angulos(e: Ejes, q: Giro) -> motor.V3 {
             formas.push(motor.v3(corta(t), d.y, corta(d.z + t * s)))
         }
     }
-    let parecido = grados(mejor).igual(q)
+    if esquinas {
+        for x in 0..2u64 { for y in 0..2u64 { for z in 0..2u64 {
+            if (x > 0 && e.min.x == e.max.x) || (y > 0 && e.min.y == e.max.y) || (z > 0 && e.min.z == e.max.z) { continue }
+            formas.push(motor.v3(if x > 0 { e.max.x } else { e.min.x }, if y > 0 { e.max.y } else { e.min.y }, if z > 0 { e.max.z } else { e.min.z }))
+        } } }
+    }
+    let parecido = 0.0
     for f in formas {
-        let r = e.topes(f)
+        let r = e.afinar(q, e.topes(f))
         let k = grados(r).igual(q)
         if k > parecido + 1.0e-15 { mejor = r; parecido = k }
     }
     mejor
 }
 
+/// Recortar cada ángulo por su cuenta no da el giro más próximo. Esto acerca uno por uno hasta que ya no mejora.
+priv fn Ejes.afinar(e: Ejes, q: Giro, inicio: motor.V3) -> motor.V3 {
+    let d = inicio
+    let antes = grados(d).igual(q)
+    for _ in 0..32u64 {
+        if antes > 1.0 - 1.0e-15 { break }
+        d.z = gana(q, motor.v3(d.x, d.y, 0.0), motor.v3(d.x, d.y, 180.0), e.min.z, e.max.z, d.z)
+        d.y = gana(q, motor.v3(d.x, 0.0, d.z), motor.v3(d.x, 180.0, d.z), e.min.y, e.max.y, d.y)
+        d.x = gana(q, motor.v3(0.0, d.y, d.z), motor.v3(180.0, d.y, d.z), e.min.x, e.max.x, d.x)
+        let ahora = grados(d).igual(q)
+        if ahora <= antes + 1.0e-13 { break }
+        antes = ahora
+    }
+    d
+}
+
+/// Con los otros dos quietos, el parecido es una onda: basta verla en 0 y en 180 grados.
+priv fn gana(q: Giro, cero: motor.V3, media: motor.V3, min: f64, max: f64, actual: f64) -> f64 {
+    let (a, b) = (grados(cero), grados(media))
+    let c = q.w * a.w + q.v.dot(a.v)
+    let s = q.w * b.w + q.v.dot(b.v)
+    if c * c + s * s < 1.0e-24 { return actual }
+    tope(corta(2.0 * std.f64.atan2(s, c) / RAD), min, max)
+}
+
 fn Ejes.limitar(e: Ejes, q: Giro) -> Giro {
     if e == (Ejes {}) { return q }
-    let r = grados(e.angulos(q))
+    let r = grados(e.angulos(q, true))
     if r.igual(q) > 1.0 - 1.0e-15 { q } else { r }
 }
 
 /// 1 si son el mismo giro.
-priv fn Giro.igual(q: Giro, r: Giro) -> f64 { std.f64.abs(q.w * r.w + q.v.dot(r.v)) }
+fn Giro.igual(q: Giro, r: Giro) -> f64 { std.f64.abs(q.w * r.w + q.v.dot(r.v)) }
 
-priv fn corta(x: f64) -> f64 { if x > 180.0 { x - 360.0 } else if x < -180.0 { x + 360.0 } else { x } }
+fn corta(x: f64) -> f64 { if x > 180.0 { x - 360.0 } else if x < -180.0 { x + 360.0 } else { x } }
 priv fn opuesto(x: f64) -> f64 { if x > 0.0 { x - 180.0 } else { x + 180.0 } }
 
 /// Deslizamiento de 0 a 1 sobre el vector corre.
@@ -137,23 +193,38 @@ priv fn opuesto(x: f64) -> f64 { if x > 0.0 { x - 180.0 } else { x + 180.0 } }
 pub struct Clave { pub segundo: f64, pub giro: motor.V3 = O, pub avance: f64 = 0.0 }
 
 @derive(Copy)
-struct Muestra { segundo: f64, giro: Giro, avance: f64, eje: motor.V3 = O, medio: f64 = 0.0 }
+struct Muestra { segundo: f64, giro: Giro, avance: f64, eje: motor.V3 = O, medio: f64 = 0.0, sale: f64 = 1.0, llega: f64 = 1.0
+    // Con topes se va de ángulo en ángulo: entre dos claves permitidas nunca se sale.
+    angulos: motor.V3 = O, porangulos: bool = false, corre: f64 = 1.0, frena: f64 = 1.0
+}
+
+/// Un control que gira una junta: ese giro por el número que lleve en cada segundo. Se suma a sus claves y respeta sus topes.
+pub struct Guia { pub giro: motor.V3, pub pista: Vec<Cita> }
 
 pub struct Junta {
     pub id: u64, pub padre: Option<u64> = .None
     pub lugar: motor.V3 = O, pub giro: motor.V3 = O, pub ejes: Ejes = Ejes {}
     pub corre: motor.V3 = O, pub claves: Vec<Clave> = []
+    /// Sustituye lugar (en el marco del padre), antes del deslizamiento.
+    pub lugares: Vec<Cita> = []
+    /// Arranca y termina despacio, y pasa por las claves de en medio sin frenar. Si no, va parejo de una a otra.
+    pub suave: bool = false
+    pub guias: Vec<Guia> = []
 }
 
 @derive(Copy)
-struct Nodo { id: u64, lugar: motor.V3, corre: motor.V3, ejes: Ejes }
+struct Nodo { id: u64, lugar: motor.V3, corre: motor.V3, ejes: Ejes, suave: bool }
 
 pub struct Arbol {
-    juntas: Vec<Nodo> = [], padres: Vec<u64> = []
+    juntas: Vec<Nodo> = [], pub padres: Vec<u64> = []
     // Cada rama ocupa un trozo seguido de orden: empieza en puesto y mide rama.
     orden: Vec<u64> = [], puesto: Vec<u64> = [], rama: Vec<u64> = []
-    locales: Vec<Marco> = [], reposo: Vec<Marco> = []
+    locales: Vec<Marco> = [], pub reposo: Vec<Marco> = []
     pistas: Vec<Vec<Muestra>> = []
+    lugares: Vec<Vec<Cita>> = []
+    guias: Vec<Vec<Guia>> = []
+    /// La junta cuyas pistas van en el mundo: su padre puede moverse sin llevársela.
+    suelta: Option<u64> = .None
 }
 
 pub fn Arbol.indice(a: Arbol, id: u64) -> u64 fails { Falla } {
@@ -164,7 +235,11 @@ pub fn Arbol.indice(a: Arbol, id: u64) -> u64 fails { Falla } {
 /// Los índices conservan el orden de entrada. La raíz se señala a sí misma.
 pub fn armar(juntas: Vec<Junta>) -> Arbol fails { Falla } {
     let a = Arbol {}
-    for j in juntas { a.juntas.push(Nodo { id: j.id, lugar: j.lugar, corre: j.corre, ejes: j.ejes }) }
+    for j in juntas {
+        a.lugares.push(j.lugares.clone())
+        a.guias.push(j.guias.clone())
+        a.juntas.push(Nodo { id: j.id, lugar: j.lugar, corre: j.corre, ejes: j.ejes, suave: j.suave })
+    }
     for i in 0..juntas.len() {
         let j = juntas[i]
         let id = j.id
@@ -178,6 +253,8 @@ pub fn armar(juntas: Vec<Junta>) -> Arbol fails { Falla } {
         if !finito(j.lugar) || !finito(j.giro) || !finito(j.corre) || !finito(e.min) || !finito(e.max) {
             fail Falla { por: "dato no finito en $id" }
         }
+        revisar(id, j.lugar, j.lugares)?
+        for g in j.guias { revisar(id, g.giro, g.pista)? }
         if e.min.high(e.max) != e.max { fail Falla { por: "límites invertidos en $id" } }
         if e.min.low(motor.v3(-180.0, -180.0, -180.0)) != motor.v3(-180.0, -180.0, -180.0) || e.max.high(motor.v3(180.0, 180.0, 180.0)) != motor.v3(180.0, 180.0, 180.0) {
             fail Falla { por: "límites fuera de -180 a 180 en $id" }
@@ -190,12 +267,14 @@ pub fn armar(juntas: Vec<Junta>) -> Arbol fails { Falla } {
             }
             if k > 0 && c.segundo <= j.claves[k - 1].segundo { fail Falla { por: "claves repetidas o desordenadas en $id" } }
             if k > 0 {
-                let (eje, medio) = tramo(pista[k - 1].giro, grados(c.giro))
+                let d = c.giro.sub(j.claves[k - 1].giro)
+                let (eje, medio) = if e == (Ejes {}) { tramo(j.claves[k - 1].giro, c.giro, pista[k - 1].giro, grados(c.giro)) } else { (d.unit(), d.len() * RAD * 0.5) }
                 pista[k - 1].eje = eje
                 pista[k - 1].medio = medio
             }
-            pista.push(Muestra { segundo: c.segundo, giro: grados(c.giro), avance: c.avance })
+            pista.push(Muestra { segundo: c.segundo, giro: grados(c.giro), avance: c.avance, angulos: c.giro, porangulos: e != (Ejes {}) })
         }
+        if j.suave { suavizar(mut pista) }
         a.pistas.push(pista)
         a.padres.push(p)
         a.locales.push(Marco { lugar: j.lugar, giro: grados(j.giro) })
@@ -216,6 +295,35 @@ pub fn armar(juntas: Vec<Junta>) -> Arbol fails { Falla } {
     }
     a.ramificar()
     a
+}
+
+/// La velocidad al pasar por b, entre a y c. Nunca hace que se rebase una clave; si ahí cambia de sentido, es cero.
+fn cuesta(a: f64, b: f64, c: f64, antes: f64, luego: f64) -> f64 {
+    let (d, e) = ((b - a) / antes, (c - b) / luego)
+    if d * e <= 0.0 { return 0.0 }
+    let (u, v) = (2.0 * luego + antes, luego + 2.0 * antes)
+    (u + v) / (u / d + v / e)
+}
+
+/// Cúbica de 0 a 1 que sale con pendiente m y llega con n.
+@inline fn pasa(u: f64, m: f64, n: f64) -> f64 {
+    let v = 1.0 - u
+    u * u * (3.0 - 2.0 * u) + m * u * v * v - n * u * u * v
+}
+
+priv fn suavizar(mut v: Vec<Muestra>) {
+    for k in 0..v.len() { v[k].sale = 0.0; v[k].llega = 0.0; v[k].corre = 0.0; v[k].frena = 0.0 }
+    for k in 1..v.len() {
+        if k + 1 == v.len() { break }
+        let (a, b) = (v[k - 1], v[k])
+        let (antes, luego) = (b.segundo - a.segundo, v[k + 1].segundo - b.segundo)
+        // Si el eje cambia, frena lo que cambió.
+        let w = cuesta(0.0, a.medio, a.medio + b.medio, antes, luego) * motor.most(0.0, a.eje.dot(b.eje))
+        if w > 0.0 { v[k - 1].llega = w * antes / a.medio; v[k].sale = w * luego / b.medio }
+        let c = v[k + 1].avance
+        let m = cuesta(a.avance, b.avance, c, antes, luego)
+        if m != 0.0 { v[k - 1].frena = m * antes / (b.avance - a.avance); v[k].corre = m * luego / (c - b.avance) }
+    }
 }
 
 /// Pasa de cualquier orden con el padre antes a uno con cada rama seguida.
@@ -253,7 +361,10 @@ fn Arbol.parte(a: Arbol, usa: Vec<bool>) -> (Arbol, Vec<u64>) {
         b.locales.push(a.locales[i])
         b.reposo.push(a.reposo[i])
         b.pistas.push(a.pistas[i].clone())
+        b.lugares.push(a.lugares[i].clone())
+        b.guias.push(a.guias[i].clone())
     }
+    if a.suelta is .Some(i) && usa[i] { b.suelta = .Some(nuevo[i]) }
     b.ramificar()
     (b, nuevo)
 }
@@ -280,7 +391,7 @@ priv fn Arbol.desde(a: Arbol, mut p: Pose, desde: u64, hasta: u64) {
     }
 }
 
-priv fn valor(v: Vec<Muestra>, s: f64) -> (Giro, f64) {
+fn valor(v: Vec<Muestra>, s: f64) -> (Giro, f64) {
     if v.len() == 0 { return (Giro {}, 0.0) }
     let i: u64 = 0
     let j = v.len() - 1
@@ -292,11 +403,15 @@ priv fn valor(v: Vec<Muestra>, s: f64) -> (Giro, f64) {
     }
     let (a, b) = (v[i], v[j])
     let u = (s - a.segundo) / (b.segundo - a.segundo)
+    let t = if a.corre != 1.0 || a.frena != 1.0 { pasa(u, a.corre, a.frena) } else { u }
+    if a.sale != 1.0 || a.llega != 1.0 { u = pasa(u, a.sale, a.llega) }
+    let avance = a.avance * (1.0 - t) + b.avance * t
+    if a.porangulos { return (grados(a.angulos.mul(1.0 - u).add(b.angulos.mul(u))), avance) }
     let g = Giro { w: std.f64.cos(a.medio * u), v: a.eje.mul(std.f64.sin(a.medio * u)) }
-    (a.giro.tras(g), a.avance * (1.0 - u) + b.avance * u)
+    (a.giro.tras(g), avance)
 }
 
-fn Arbol.quieta(a: Arbol) -> Pose { Pose { mundo: a.reposo.clone(), local: a.locales.clone() } }
+pub fn Arbol.quieta(a: Arbol) -> Pose { Pose { mundo: a.reposo.clone(), local: a.locales.clone() } }
 
 /// Pone todas las juntas en su clave, sin mirar lo que la pose traía.
 fn Arbol.directo(a: Arbol, mut p: Pose, s: f64, avisa: bool) {
@@ -304,12 +419,25 @@ fn Arbol.directo(a: Arbol, mut p: Pose, s: f64, avisa: bool) {
     for i in 0..a.juntas.len() {
         let j = a.juntas[i]
         let (q, t) = valor(a.pistas[i], s)
-        let r = j.ejes.limitar(q)
+        for g in a.guias[i] {
+            let w = interpolar(g.pista, s, O, true).x
+            if w != 0.0 { q = q.por(grados(g.giro.mul(w))) }
+        }
+        let libre = a.suelta == .Some(i)
+        let r = if libre { q } else { j.ejes.limitar(q) }
         let u = std.f64.clamp(t, 0.0, 1.0)
-        p.local[i] = Marco { lugar: j.lugar.add(j.corre.mul(u)), giro: a.locales[i].giro.tras(r) }
+        let lugar = interpolar(a.lugares[i], s, j.lugar, j.suave)
+        p.local[i] = Marco { lugar: lugar.add(j.corre.mul(u)), giro: a.locales[i].giro.tras(r) }
         if !avisa { continue }
         let d = q.inverso().por(r)
         p.faltas.push(Falta { paso: .Directo, id: j.id, mm: std.f64.abs(t - u) * j.corre.len(), grados: 2.0 * std.f64.atan2(d.v.len(), std.f64.abs(d.w)) / RAD })
     }
     a.actualizar(mut p)
+    let .Some(i) = a.suelta else { return }
+    let (w, carga) = (p.local[i], p.mundo[a.padres[i]])
+    let q = a.base(p, i).inverso().por(w.giro)
+    let r = a.juntas[i].ejes.limitar(q)
+    p.local[i] = Marco { lugar: carga.giro.inverso().girar(w.lugar.sub(carga.lugar)), giro: a.locales[i].giro.por(r) }
+    a.mover(mut p, i)
+    if avisa { let d = q.inverso().por(r); p.faltas[i].grados = 2.0 * std.f64.atan2(d.v.len(), std.f64.abs(d.w)) / RAD }
 }

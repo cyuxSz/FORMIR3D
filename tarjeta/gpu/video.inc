@@ -235,13 +235,15 @@ fn vecina(i: u32, x: u32, y: u32, m: u32) {
   if (v[i+9u] > 0.0) {
     let pieza = u32(v[i+13u]);
     let reflejada = u32(v[i+14u]);
-    if (pieza == 0u || pieza > aj.piezas || reflejada > aj.piezas) { return; }
+    let agua = reflejada == 16777215u;
+    if (pieza == 0u || pieza > aj.piezas || (!agua && reflejada > aj.piezas)) { return; }
     let k = 13u + 12u * (pieza - 1u);
     normal = girar(tres(i+6u), k);
     let origen = eje(0u) + rayo / v[i+9u];
-    let punto = mover(origen, k);
+    var punto = mover(origen, k);
+    if (agua) { punto = origen + tres(i+15u) * (poses[b+k+9u] - poses[k+9u]); }
     rumbo = punto - eje(b);
-    if (reflejada > 0u) {
+    if (!agua && reflejada > 0u) {
       // Compensa el desplazamiento del primer rayo y sigue la imagen virtual.
       if (length(normal) == 0.0) { return; }
       let antes = normalize(tres(i+6u));

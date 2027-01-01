@@ -23,15 +23,25 @@ pub struct PedidoVivo {
     /// La imagen salta: lo que se recuerda de los cuadros anteriores ya no sirve. Es aparte de abrir: girar y soltar abre sin saltar.
     pub reinicia: bool
     pub fase: Fase
+    /// Lo que mide el cuadro que se quiere.
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// No pide un cuadro: hay que soltar la escena.
+    pub suelta: bool = false
 }
 
 /// Lo último que se pidió, para saber si la imagen salta y qué tiene abierto el trazador.
 pub struct EnVivo {
+    /// El trazador no tiene nada abierto.
+    cerrada: bool = true
+    cam: trazo.dibujo.Orbit = trazo.dibujo.Orbit {}
     n: u64 = 0
     revision: u64 = 0
     p: proyecto.Proyecto = proyecto.Proyecto { formato: 1 }
     ruta: str = ""
     toma: str = ""
+    /// Con qué elección salió esa toma.
+    elegida: str = ""
     w: u64 = 0
     h: u64 = 0
     salto: u64 = 0
@@ -47,7 +57,7 @@ pub fn App.puede_en_vivo(s: App) -> bool {
     s.mano.is_none() || s.vivo.modo == .Tarjeta
 }
 
-priv fn pose(a: proyecto.Pieza) -> Pose { let e = a.ejes(); Pose { id: a.id, x: e[0], y: e[1], z: e[2], o: motor.v3(a.x, a.y, a.z), escala: a.escala } }
+fn pose(a: proyecto.Pieza) -> Pose { let e = a.ejes(); Pose { id: a.id, x: e[0], y: e[1], z: e[2], o: motor.v3(a.x, a.y, a.z), escala: a.escala } }
 
 /// Dónde van ahora las piezas que se arrastran, con su grupo. Vacía si no se arrastra una pieza entera.
 pub fn App.poses(s: App) -> Vec<Pose> {
@@ -55,7 +65,9 @@ pub fn App.poses(s: App) -> Vec<Pose> {
     let .Some(m) = s.mano else { return out }
     if s.vivo.modo != .Tarjeta || s.doc.pieza >= s.doc.p.piezas.len() { return out }
     let q = try { s.doc.como_queda(m)? } catch { _ => return out }
-    for a in q.piezas { if s.vivo.ids.contains(a.id) { out.push(pose(a)) } }
+    // Con su única figura elegida se mueve el paso y no la pieza, pero en la imagen va igual de lejos.
+    let corre = if m.gesto == .Mover && s.doc.paso.is_some() { m.corrido() } else { motor.v3(0.0, 0.0, 0.0) }
+    for a in q.piezas { if s.vivo.ids.contains(a.id) { let k = pose(a); k.o = k.o.add(corre); out.push(k) } }
     out
 }
 
@@ -73,7 +85,7 @@ priv fn App.donde_van(s: App) -> Vec<Pose> {
 
 priv fn mismo_giro(a: Pose, b: Pose) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.escala == b.escala }
 
-/// Si de `a` a `b` cambia algo que se ve, sin contar dónde está cada pieza ni los grupos. Con `luz` tampoco cuenta el módulo de la escena.
+/// Si de `a` a `b` cambia algo que se ve, sin contar dónde está cada pieza. Con `luz` tampoco cuenta el módulo de la escena.
 priv fn se_nota(a: proyecto.Proyecto, b: proyecto.Proyecto, luz: bool) -> bool {
     if a.piezas.len() != b.piezas.len() { return true }
     for i in 0..a.piezas.len() {
@@ -83,22 +95,48 @@ priv fn se_nota(a: proyecto.Proyecto, b: proyecto.Proyecto, luz: bool) -> bool {
     }
     otros_modulos(a, b, luz) || otros_modulos(b, a, luz)
 }
+/// Lo que se guarda con el proyecto y no cambia la imagen.
+const NO_SE_VEN: [str; 5] = [proyecto.etapas.MODULO, "grupos", proyecto.origen.MODULO, proyecto.manos.MODULO, proyecto.notas.MODULO]
 priv fn otros_modulos(a: proyecto.Proyecto, b: proyecto.Proyecto, luz: bool) -> bool {
     for m in a.modulos {
-        if m.nombre == "grupos" || (luz && m.nombre == "escena") { continue }
+        if NO_SE_VEN.to_vec().contains(m.nombre) || (luz && m.nombre == "escena") { continue }
         let .Some(datos) = b.modulo(m.nombre) else { return true }
         if datos != m.datos { return true }
     }
     false
 }
 
+/// Un cambio solo en datos que no se ven, como una nota, no pide otro cuadro.
+fn App.pasar_lo_que_no_se_ve(mut s: App) {
+    if s.en_vivo.cerrada || s.en_vivo.p == s.doc.p { return }
+    if s.en_vivo.p.piezas == s.doc.p.piezas && !se_nota(s.en_vivo.p, s.doc.p, false) { s.en_vivo.p = s.doc.p.clone() }
+}
+
+/// Compara sin copiar: la escena puede ser grande y esto se pregunta en cada pulso.
+priv fn misma_escena(a: proyecto.Proyecto, b: proyecto.Proyecto) -> bool {
+    for m in a.modulos {
+        if m.nombre != "escena" { continue }
+        for n in b.modulos { if n.nombre == "escena" { return n.datos == m.datos } }
+        return false
+    }
+    for n in b.modulos { if n.nombre == "escena" { return false } }
+    true
+}
+
+/// La toma que se ve. Leer la escena cuesta, así que se vuelve a buscar solo si cambió ella o la elección.
+priv fn App.toma_viva(s: App) -> str {
+    let v = s.en_vivo
+    if !v.cerrada && v.elegida == s.com.toma && misma_escena(v.p, s.doc.p) { return v.toma.clone() }
+    s.toma()
+}
+
 /// El siguiente pedido para una vista de `w` por `h`. Decide en un solo lugar si la imagen salta y si hay que abrir: lo que no se reconoce, salta y abre.
 pub fn App.pedir_en_vivo(mut s: App, w: u64, h: u64) -> PedidoVivo {
-    let toma = s.toma()
+    let toma = s.toma_viva()
     let van = s.donde_van()
     let v = s.en_vivo
     let otro = v.p != s.doc.p
-    let nuevo = v.n == 0 || v.ruta != s.doc.ruta || v.toma != toma
+    let nuevo = v.cerrada || v.ruta != s.doc.ruta || v.toma != toma
     let abrir = nuevo || (otro && se_nota(v.p, s.doc.p, false))
     let reinicia = nuevo || v.w != w || v.h != h || v.salto != s.salto || (otro && se_nota(v.p, s.doc.p, s.doc.deslizando("luz/")))
     if !abrir {
@@ -119,13 +157,32 @@ pub fn App.pedir_en_vivo(mut s: App, w: u64, h: u64) -> PedidoVivo {
     let mueve: Vec<Pose> = []
     for i in 0..van.len() { if van[i] != s.en_vivo.abierta[i] { mueve.push(van[i].clone()) } }
     s.en_vivo.n = n
+    s.en_vivo.cerrada = false
+    s.en_vivo.cam = s.cam
     s.en_vivo.revision = revision
     s.en_vivo.ruta = s.doc.ruta.clone()
     s.en_vivo.toma = toma.clone()
+    s.en_vivo.elegida = s.com.toma.clone()
     s.en_vivo.w = w
     s.en_vivo.h = h
     s.en_vivo.salto = s.salto
     s.en_vivo.visto = van
     let abre: Option<Abre> = if abrir { .Some(Abre { p: s.doc.p.clone(), ruta: s.doc.ruta.clone(), toma }) } else { .None }
-    PedidoVivo { n, camara: de_vista(s.cam), revision, abre, mueve, reinicia, fase: if s.mano.is_none() && s.drag is .None { .Asentar } else { .Mover } }
+    PedidoVivo { n, camara: de_vista(s.cam), revision, abre, mueve, reinicia, fase: if s.mano.is_none() && s.drag is .None { .Asentar } else { .Mover }, w, h }
+}
+
+priv fn misma_vista(a: trazo.dibujo.Orbit, b: trazo.dibujo.Orbit) -> bool { a.yaw == b.yaw && a.pitch == b.pitch && a.dist == b.dist && a.to == b.to && a.lens == b.lens }
+
+/// Si algo que ve el trazador cambió desde el último pedido.
+pub fn App.cambio_en_vivo(s: App, w: u64, h: u64) -> bool {
+    let v = s.en_vivo
+    v.cerrada || v.w != w || v.h != h || v.salto != s.salto || !misma_vista(v.cam, s.cam) || v.ruta != s.doc.ruta || v.toma != s.toma_viva() || v.p != s.doc.p || s.donde_van() != v.visto
+}
+
+/// Olvida lo que tenía abierto el trazador: el siguiente pedido abre. Los números siguen, para reconocer los cuadros viejos.
+fn App.cerrar_escena(mut s: App) { s.en_vivo = EnVivo { n: s.en_vivo.n, revision: s.en_vivo.revision } }
+
+fn App.soltar_escena(mut s: App) -> PedidoVivo {
+    s.en_vivo.n += 1
+    PedidoVivo { n: s.en_vivo.n, camara: de_vista(s.cam), revision: s.en_vivo.revision, reinicia: true, fase: .Mover, suelta: true }
 }
