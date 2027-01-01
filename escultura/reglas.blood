@@ -139,7 +139,7 @@ fn lejos_de_piel(m: Malla, p: motor.V3) -> bool {
 fn usos_de(e: Escrita, nombre: str) -> str {
     let u: Vec<str> = []
     for t in e.trazos {
-        if t.zona == nombre || t.dentro == nombre || t.por == nombre || t.sigue == nombre { u.push("#${t.id}") }
+        if t.zona == nombre || t.dentro == nombre || t.por == nombre || t.abre == nombre || t.sigue == nombre { u.push("#${t.id}") }
         for s in t.salvo { if cubre(s, nombre) { u.push("#${t.id}") } }
     }
     for r in e.reglas {
@@ -891,4 +891,127 @@ fn texto_medida(m: Malla, v: Vivas, e: Escrita, nombre: str) -> str fails { Fall
     let .Some(i) = linea_viva(v, nombre) else { fail Falla { por: "no hay «$nombre»" } }
     let l = v.lineas[i]
     "linea $nombre · ${if l.cerrada { "cerrada" } else { "abierta" }} · ${std.text.fmt_f64_fixed(largo_pts(l.pts), 1)} mm"
+}
+
+/// Aplica un trazo y lleva con la piel las líneas con nombre. Sin líneas no hace nada más.
+fn trazo_y_lineas(mut m: Malla, mut h: Cambio, mut w: Trabajo, e: Escrita, t: Trazo, tope: u64, mut v: Vivas) -> Huella fails { Falla } {
+    if v.lineas.len() == 0 || t.pincel == BORDE || t.pincel == GROSOR { return aplicar_trazo(mut m, mut h, mut w, e, t, tope, mut v)? }
+    // Al recortar la piel basta con proyectar la línea sobre las caras nuevas.
+    let exacto = t.pincel != UNIR && t.pincel != JUNTAR
+    let viejo: Vec<Sitio> = if exacto { m.p.clone() } else { [] }
+    h.sigue = exacto
+    let huella = aplicar_trazo(mut m, mut h, mut w, e, t, tope, mut v)?
+    if huella.movidos > 0 || huella.nuevos > 0 { llevar_lineas(mut m, mut h, mut v, move viejo, exacto) }
+    h.sigue = false
+    h.padres = []
+    huella
+}
+
+/// La cara y el lugar de la piel más próximos a un punto.
+struct PieLinea { f: u64, p: motor.V3, d: f64 }
+
+fn probar_pie(m: Malla, q: motor.V3, f: u64, mut r: PieLinea) {
+    let p = pegar_malla_cara(m, q, f)
+    let d = p.sub(q).len()
+    if d < r.d || (d == r.d && f < r.f) { r.f = f; r.p = p; r.d = d }
+}
+
+/// Busca caminando desde un punto vecino. Si queda despegado para el tamaño de esa cara, mira toda la piel.
+fn pie_linea(m: Malla, q: motor.V3, desde: u64, cerca: f64) -> PieLinea {
+    let c = caminar(m, desde, q)
+    let e0 = m.inicio[c].to_u64()
+    let r = PieLinea { f: e0 / 3, p: pos(m, c), d: 1.0e300 }
+    let e = e0
+    loop {
+        let k0 = m.inicio[vert(m, sig(e))].to_u64()
+        let k = k0
+        loop {
+            probar_pie(m, q, k / 3, mut r)
+            k = vuelta(m, k)
+            if k == k0 { break }
+        }
+        e = vuelta(m, e)
+        if e == e0 { break }
+    }
+    let g = r.f * 3
+    let lado = std.f64.max(largo_arista(m, g), std.f64.max(largo_arista(m, g + 1), largo_arista(m, g + 2)))
+    if r.d <= std.f64.max(cerca, 0.2 * lado) { return r }
+    for f in 0..m.zona.len() {
+        let a = en(m, f * 3)
+        let b = en(m, f * 3 + 1)
+        let d = en(m, f * 3 + 2)
+        if a.low(b).low(d).sub(q).high(q.sub(a.high(b).high(d))).high(cero()).len() <= r.d { probar_pie(m, q, f, mut r) }
+    }
+    r
+}
+
+/// Cada punto de una línea sigue el lugar de la cara donde estaba. `viejo` son los puntos de la malla antes del trazo.
+fn llevar_lineas(mut m: Malla, mut h: Cambio, mut v: Vivas, move viejo: Vec<Sitio>, exacto: bool) {
+    let lineas = v.lineas.clone()
+    let tam = tamano_de(m)
+    let cerca = 1.0e-4 * tam
+    let cambio = false
+    if exacto {
+        for k in 0..h.padres.len() / 2 {
+            let a = largo(viejo[h.padres[k * 2].to_u64()])
+            let b = largo(viejo[h.padres[k * 2 + 1].to_u64()])
+            viejo.push(corto(a.add(b).mul(0.5)))
+        }
+    }
+    if exacto && viejo.len() == m.p.len() {
+        // Se busca en la forma de antes con las caras de ahora, y se lee el lugar nuevo de esa misma cara.
+        let nuevo = m.p.clone()
+        m.p = move viejo
+        let lo = motor.v3(1.0e300, 1.0e300, 1.0e300)
+        let hi = lo.mul(-1.0)
+        for f in 0..m.zona.len() {
+            let va = vert(m, f * 3)
+            let vb = vert(m, f * 3 + 1)
+            let vc = vert(m, f * 3 + 2)
+            if nuevo[va] == m.p[va] && nuevo[vb] == m.p[vb] && nuevo[vc] == m.p[vc] { continue }
+            for i in [va, vb, vc] { lo = lo.low(pos(m, i)); hi = hi.high(pos(m, i)) }
+        }
+        let aire = motor.v3(0.01 * tam, 0.01 * tam, 0.01 * tam)
+        lo = lo.sub(aire)
+        hi = hi.add(aire)
+        for l in 0..lineas.len() {
+            let desde: Option<u64> = .None
+            for i in 0..lineas[l].pts.len() {
+                let q = lineas[l].pts[i]
+                if q.low(lo) != lo || q.high(hi) != hi { continue }
+                let r = pie_linea(m, q, desde ?? mas_cercano(m, q), cerca)
+                let va = vert(m, r.f * 3)
+                let vb = vert(m, r.f * 3 + 1)
+                let vc = vert(m, r.f * 3 + 2)
+                desde = .Some(va)
+                if nuevo[va] == m.p[va] && nuevo[vb] == m.p[vb] && nuevo[vc] == m.p[vc] { continue }
+                let n = area(pos(m, va), pos(m, vb), pos(m, vc))
+                let nn = n.dot(n)
+                let ka = 1.0 / 3.0
+                let kb = ka
+                if nn > 0.0 {
+                    ka = std.f64.clamp(area(r.p, pos(m, vb), pos(m, vc)).dot(n) / nn, 0.0, 1.0)
+                    kb = std.f64.clamp(area(r.p, pos(m, vc), pos(m, va)).dot(n) / nn, 0.0, 1.0 - ka)
+                }
+                lineas[l].pts[i] = largo(nuevo[va]).mul(ka).add(largo(nuevo[vb]).mul(kb)).add(largo(nuevo[vc]).mul(1.0 - ka - kb))
+                cambio = true
+            }
+        }
+        m.p = move nuevo
+    } else {
+        for l in 0..lineas.len() {
+            let desde: Option<u64> = .None
+            for i in 0..lineas[l].pts.len() {
+                let q = lineas[l].pts[i]
+                let r = pie_linea(m, q, desde ?? mas_cercano(m, q), cerca)
+                desde = .Some(vert(m, r.f * 3))
+                if r.d <= 1.0e-6 * tam { continue }
+                lineas[l].pts[i] = r.p
+                cambio = true
+            }
+        }
+    }
+    if !cambio { return }
+    let anteriores = std.mem.replace(mut v.lineas, move lineas)
+    if h.caras > 0 { h.lineas = move anteriores }
 }
