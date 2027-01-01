@@ -1,0 +1,92 @@
+/// Lo que llega al laminador, leído de vuelta con la precisión de cada archivo.
+namespace motor_tests
+
+@derive(Copy, Eq, Hash) priv struct Spot { x: u32, y: u32, z: u32 }
+priv fn spot(p: motor.V3) -> Spot { Spot { x: std.f32.to_bits(p.x.to_f32() + 0.0), y: std.f32.to_bits(p.y.to_f32() + 0.0), z: std.f32.to_bits(p.z.to_f32() + 0.0) } }
+
+/// Un STL leído con la regla de los laminadores: dos puntos son el mismo si sus tres números son iguales.
+priv struct Read { triangles: u64 = 0, repeated: u64 = 0, open: u64 = 0, turned: u64 = 0, volume: f64 = 0.0 }
+
+priv fn read_stl(d: [u8]) -> Read needs { std.r#test.Asserts } {
+    let out = Read { triangles: word(d, 80) }
+    assert d.len() == 84 + out.triangles * 50
+    let ids = std.Map.new<Spot, u64>()
+    let edges = std.Map.new<u64, i64>()
+    let first = vector(d, 96)
+    for t in 0..out.triangles {
+        let at = 84 + t * 50
+        let ps: Vec<motor.V3> = []
+        let vs: Vec<u64> = []
+        for i in 1..4u64 {
+            let p = vector(d, at + i * 12)
+            assert std.f64.is_finite(p.x + p.y + p.z)
+            let id = ids.len()
+            if ids.lookup(spot(p)) is .Some(x) { id = x } else { ids.insert(spot(p), id) }
+            ps.push(p)
+            vs.push(id)
+        }
+        if vs[0] == vs[1] || vs[1] == vs[2] || vs[0] == vs[2] { out.repeated += 1; continue }
+        let n = ps[1].sub(ps[0]).cross(ps[2].sub(ps[0]))
+        if n.dot(vector(d, at)) < 0.0 { out.turned += 1 }
+        out.volume += ps[0].sub(first).dot(n) / 6.0
+        for i in 0..3u64 {
+            let a = vs[i]
+            let b = vs[(i + 1) % 3]
+            let (key, way) = if a < b { ((a << 32u64) | b, 1i64) } else { ((b << 32u64) | a, -1i64) }
+            let old = if edges.lookup(key) is .Some(x) { x } else { 0i64 }
+            edges.insert(key, old + way)
+        }
+    }
+    for (_, n) in edges.entries() { if n != 0 { out.open += 1 } }
+    out
+}
+
+test "el STL de todas las piezas cierra al leerlo y conserva su volumen" {
+    for n in 1..motor.PIECES + motor.SAMPLES + 1 {
+        let m = if n > motor.PIECES { motor.sample(n - motor.PIECES)? } else { motor.piece(n)? }
+        // Como sale, en milésimas y en metros.
+        for k in [1.0f64, 0.001, 1000.0] {
+            let c = m.clone_flat()
+            for i in 0..c.pts.len() { c.pts[i] = c.pts[i].mul(k) }
+            let r = read_stl(c.to_stl()?.view_of())
+            assert r.open == 0 && r.repeated == 0 && r.turned == 0 && std.f64.abs(r.volume - c.volume()) < 0.0001 * c.volume()
+        }
+        assert m.to_stl()? == m.to_stl()? && m.to_3mf()? == m.to_3mf()?
+    }
+}
+
+test "lejos del origen el STL sigue cerrado y sin triángulos repetidos" {
+    let m = motor.piece(10)?
+    m.move_by(motor.v3(10000.0, 7000.0, 3000.0))
+    let r = read_stl(m.to_stl()?.view_of())
+    assert r.open == 0 && r.repeated == 0 && std.f64.abs(r.volume - m.volume()) < 0.0001 * m.volume()
+}
+
+test "una pieza que el formato deformaría no se guarda en STL ni en GLB" {
+    for far in [1000000.0f64, 1.0e42] {
+        let m = block(2.0, 2.0, 0.02, 0.0, 1u32)
+        m.move_by(motor.v3(far, 0.0, 0.0))
+        assert try { let _ = m.to_stl()?; false } catch { _ => true }
+        assert try { let _ = m.to_glb()?; false } catch { _ => true }
+        assert m.to_3mf()?.len() > 0
+    }
+    // Una pieza enorme sí cabe: el redondeo no se nota en su tamaño.
+    let big = block(1000000.0, 800000.0, 500000.0, 0.0, 1u32)
+    let r = read_stl(big.to_stl()?.view_of())
+    assert r.open == 0 && std.f64.abs(r.volume - big.volume()) < 0.000001 * big.volume() && big.to_glb()?.len() > 0
+}
+
+test "el formato sale del nombre, sin importar las mayúsculas, y uno desconocido se rechaza" {
+    let m = cube()
+    assert motor.encode(m, "a.stl")? == m.to_stl()? && motor.encode(m, "Año.STL")? == m.to_stl()?
+    assert motor.encode(m, "a.3MF")? == m.to_3mf()? && motor.encode(m, "a.Glb")? == m.to_glb()?
+    for bad in ["a.obj", "a", "stl", ""] { assert try { let _ = motor.encode(m, bad)?; false } catch { e => e == .NoFormat } }
+}
+
+test "un nombre raro no rompe el 3MF" {
+    let ctl: Vec<u8> = [65u8, 0, 9, 31, 239, 191, 191, 66]
+    let z = zip.Archive.from_bytes(motor.pack_3mf([motor.Part { name: std.text.from_utf8_lossy(ctl), m: cube() }, motor.Part { name: "", m: cube() }])?)?
+    let x = std.text.from_utf8_lossy(z.bytes("3D/3dmodel.model", zip.Options.default())?)
+    assert x.contains("<object id=\"1\" type=\"model\" name=\"A    B\">") && x.contains("<object id=\"2\" type=\"model\"><mesh>")
+    assert try { let _ = motor.pack_3mf([])?; false } catch { e => e == .NotClosed }
+}

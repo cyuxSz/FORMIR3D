@@ -1,0 +1,353 @@
+/// El hueco de una pieza con entrantes: lo que queda de ella al quitarle su pared. Cada superficie pone una losa, cada borde
+/// entrante el canto que las losas dejan sin cubrir y cada vértice entrante su esquina. Donde la pieza es más angosta que dos
+/// paredes no queda hueco, y puede salir en varias partes.
+namespace motor
+
+/// Un lado de la malla con sus dos caras; `a` a `b` va en el sentido de `f`.
+@derive(Copy)
+priv struct Orilla { a: u64, b: u64, f: u64, g: u64 }
+
+priv struct Pared {
+    m: Mesh
+    /// Hacia dónde mira cada cara y de qué superficie es.
+    n: Vec<V3> = []
+    de: Vec<u64> = []
+    clase: Vec<Kind> = []
+    abierta: Vec<bool> = []
+    /// Las caras y los lados que llegan a cada punto. De cada lado solo se guarda un sentido.
+    caras: Vec<Vec<u64>> = []
+    lados: Vec<Vec<u64>> = []
+    orillas: Vec<Orilla> = []
+    pared: f64
+    /// Tramos por vuelta de las esquinas; 0 las deja rectas.
+    vuelta: u64
+}
+
+/// Lo más corto que cumple `n·w = b` en todas las filas. Si no se puede en todas, lo que deja al menos la pared pedida.
+priv fn corrido(ns: Vec<V3>, bs: Vec<f64>, pared: f64) -> V3 {
+    let w = v3(0.0, 0.0, 0.0)
+    let ejes: Vec<V3> = []
+    for _ in 0..3u64 {
+        let mejor: f64 = 0.0000001
+        let cual = ns.len()
+        let hacia = w
+        for i in 0..ns.len() {
+            let r = ns[i]
+            for q in ejes { r = r.sub(q.mul(ns[i].dot(q))) }
+            if r.len() > mejor { mejor = r.len(); cual = i; hacia = r.mul(1.0 / r.len()) }
+        }
+        if cual == ns.len() { break }
+        w = w.add(hacia.mul((bs[cual] - ns[cual].dot(w)) / ns[cual].dot(hacia)))
+        ejes.push(hacia)
+    }
+    let peor: f64 = 0.0
+    for i in 0..ns.len() { peor = most(peor, std.f64.abs(ns[i].dot(w) - bs[i])) }
+    if peor <= 0.000000001 * pared { return w }
+    let suma = v3(0.0, 0.0, 0.0)
+    for i in 0..ns.len() { if bs[i] != 0.0 { suma = suma.add(ns[i]) } }
+    for i in 0..ns.len() { if bs[i] == 0.0 { suma = suma.sub(ns[i].mul(ns[i].dot(suma))) } }
+    suma = suma.unit()
+    let menos: f64 = 1.0
+    for i in 0..ns.len() { if bs[i] != 0.0 { menos = least(menos, ns[i].dot(suma)) } }
+    suma.mul(-pared / most(menos, 0.05))
+}
+
+/// Cuánto se corre el punto `v` para quedar a una pared de esos planos. Junto a una cara abierta se desliza sobre ella, para que el
+/// filo quede a ras.
+priv fn Pared.correr(p: Pared, v: u64, planos: Vec<V3>) -> V3 {
+    let ns = planos.clone()
+    let bs = std.Vec.filled<f64>(ns.len(), -p.pared)
+    for f in p.caras[v] {
+        if !p.abierta[f] { continue }
+        let choca = false
+        for n in planos { if std.f64.abs(n.dot(p.n[f])) > 0.999999 { choca = true } }
+        if choca { continue }
+        ns.push(p.n[f])
+        bs.push(0.0)
+    }
+    corrido(ns, bs, p.pared)
+}
+
+priv fn Pared.planos_en(p: Pared, v: u64, cara: u64, suelta: bool) -> Vec<V3> {
+    if suelta { return [p.n[cara]] }
+    let out: Vec<V3> = []
+    for f in p.caras[v] { if p.de[f] == p.de[cara] { out.push(p.n[f]) } }
+    out
+}
+
+priv fn Pared.marca(p: Pared, f: u64) -> Tag { Tag { op: 0u32, part: p.de[f].to_u32(), kind: p.clase[p.de[f]] } }
+
+priv fn Pared.entra(p: Pared, o: Orilla) -> bool {
+    p.n[o.f].cross(p.n[o.g]).dot(p.m.pts[o.b].sub(p.m.pts[o.a]).unit()) < -0.0000001
+}
+
+priv fn Pared.sale(p: Pared, o: Orilla) -> bool {
+    p.n[o.f].cross(p.n[o.g]).dot(p.m.pts[o.b].sub(p.m.pts[o.a]).unit()) > 0.0000001
+}
+
+/// Una cara del cuerpo; si no es plana va en triángulos.
+priv fn Mesh.poner(mut m: Mesh, r: Vec<u32>, t: Tag) {
+    let o = m.pts[r[0].to_u64()]
+    let n = v3(0.0, 0.0, 0.0)
+    let lejos: f64 = 0.0
+    for i in 2..r.len() { n = n.add(m.pts[r[i - 1].to_u64()].sub(o).cross(m.pts[r[i].to_u64()].sub(o))) }
+    n = n.unit()
+    for v in r { lejos = most(lejos, std.f64.abs(n.dot(m.pts[v.to_u64()].sub(o)))) }
+    if lejos <= 0.0000000000001 * (1.0 + mayor_abs(o)) {
+        for v in r { m.idx.push(v) }
+        m.ends.push(m.idx.len().to_u32())
+        m.tags.push(t)
+        return
+    }
+    for i in 2..r.len() {
+        for v in [r[0], r[i - 1], r[i]] { m.idx.push(v) }
+        m.ends.push(m.idx.len().to_u32())
+        m.tags.push(t)
+    }
+}
+
+/// La losa de esas caras, que son de una misma superficie. Nada si alguna se voltea al correrla.
+priv fn Pared.losa(p: Pared, caras: Vec<u64>, suelta: bool) -> Option<Mesh> {
+    let m = Mesh {}
+    let son: Set<u64> = Set.new()
+    for f in caras { son.insert(f) }
+    let lugar: Map<u64, u32> = Map.new()
+    for f in caras {
+        for i in p.m.from(f)..p.m.to(f) {
+            let v = p.m.idx[i].to_u64()
+            if lugar.contains(v) { continue }
+            lugar.insert(v, m.pts.len().to_u32())
+            m.pts.push(p.m.pts[v])
+            m.pts.push(p.m.pts[v].add(p.correr(v, p.planos_en(v, f, suelta))))
+        }
+    }
+    let vecina: Map<u64, u64> = Map.new()
+    for f in caras {
+        let a = p.m.idx[p.m.to(f) - 1]
+        for i in p.m.from(f)..p.m.to(f) { vecina.insert(edge(a, p.m.idx[i]), f); a = p.m.idx[i] }
+    }
+    for f in caras {
+        let t = p.marca(f)
+        let r: Vec<u32> = []
+        for i in p.m.from(f)..p.m.to(f) { r.push(lugar.get(p.m.idx[i].to_u64()) ?? 0u32) }
+        let k = r.len()
+        let abajo: Vec<u32> = []
+        let n = v3(0.0, 0.0, 0.0)
+        for i in 0..k {
+            let j = r[k - 1 - i] + 1u32
+            abajo.push(j)
+            if i >= 2 { n = n.sub(m.pts[abajo[i - 1].to_u64()].sub(m.pts[abajo[0].to_u64()]).cross(m.pts[j.to_u64()].sub(m.pts[abajo[0].to_u64()]))) }
+        }
+        for i in 0..k {
+            let (x, y) = (r[i].to_u64(), r[(i + 1) % k].to_u64())
+            if m.pts[y].sub(m.pts[x]).dot(m.pts[y + 1].sub(m.pts[x + 1])) <= 0.0 { return .None }
+        }
+        if n.dot(p.n[f]) <= 0.0 { return .None }
+        m.poner(r, t)
+        m.poner(abajo, t)
+        let base = p.m.from(f)
+        for i in 0..k {
+            let (a, b) = (r[i], r[(i + 1) % k])
+            if vecina.contains(edge(p.m.idx[base + (i + 1) % k], p.m.idx[base + i])) { continue }
+            m.poner([b, a, a + 1u32, b + 1u32], t)
+        }
+    }
+    .Some(m)
+}
+
+/// Normales de `a` a `b` en `k` pasos iguales.
+priv fn arco_de(a: V3, b: V3, k: u64) -> Vec<V3> {
+    let giro = std.f64.atan2(a.cross(b).len(), a.dot(b))
+    let lado = b.sub(a.mul(a.dot(b))).unit()
+    let out: Vec<V3> = [a]
+    for i in 1..k { let x = giro * i.to_f64() / k.to_f64(); out.push(a.mul(std.f64.cos(x)).add(lado.mul(std.f64.sin(x)))) }
+    out.push(b)
+    out
+}
+
+priv fn Pared.pasos(p: Pared, a: V3, b: V3) -> u64 {
+    if p.vuelta == 0 { return 1 }
+    let x = std.f64.atan2(a.cross(b).len(), a.dot(b)) / 6.283185307179586 * p.vuelta.to_f64()
+    most(1.0, std.f64.ceil(x - 0.000001)).to_u64()
+}
+
+/// El canto entre dos superficies a lo largo de esos lados. Sueltos, cada uno solo mira sus dos caras.
+priv fn Pared.canto(p: Pared, orillas: Vec<Orilla>, suelta: bool) -> Option<Mesh> {
+    let k: u64 = 1
+    for o in orillas { k = std.num.max(k, p.pasos(p.n[o.f], p.n[o.g])) }
+    let m = Mesh {}
+    let lugar: Map<u64, u32> = Map.new()
+    let usos: Map<u64, i64> = Map.new()
+    let alto = (k + 3).to_u32()
+    for o in orillas {
+        for v in [o.a, o.b] {
+            if lugar.contains(v) { continue }
+            lugar.insert(v, m.pts.len().to_u32())
+            let c = p.m.pts[v]
+            m.pts.push(c)
+            m.pts.push(c.add(p.correr(v, p.planos_en(v, o.f, suelta))))
+            let arcos: Vec<Vec<V3>> = []
+            for x in orillas { if x.a == v || x.b == v { arcos.push(arco_de(p.n[x.f], p.n[x.g], k)) } }
+            for j in 0..k {
+                let ns: Vec<V3> = []
+                for a in arcos { ns.push(a[j]); ns.push(a[j + 1]) }
+                m.pts.push(c.add(p.correr(v, ns)))
+            }
+            m.pts.push(c.add(p.correr(v, p.planos_en(v, o.g, suelta))))
+        }
+        usos.insert(o.a, (usos.get(o.a) ?? 0i64) + 1i64)
+        usos.insert(o.b, (usos.get(o.b) ?? 0i64) - 1i64)
+    }
+    for o in orillas {
+        let (a, b) = (lugar.get(o.a) ?? 0u32, lugar.get(o.b) ?? 0u32)
+        for i in 0u32..alto {
+            let j = (i + 1u32) % alto
+            if m.pts[(b + i).to_u64()].sub(m.pts[(a + i).to_u64()]).dot(p.m.pts[o.b].sub(p.m.pts[o.a])) <= 0.0 { return .None }
+            let t = p.marca(if i <= 1u32 { o.f } else { o.g })
+            // Lo redondo no es de ninguna de las dos: es una curva con su propio número.
+            if k > 1 && i > 1u32 && i < alto - 2u32 { t = Tag { op: 0u32, part: (p.clase.len() + o.f).to_u32(), kind: .Round } }
+            m.poner([a + i, b + i, b + j, a + j], t)
+        }
+        for (v, c, falta) in [(o.a, a, 1i64), (o.b, b, -1i64)] {
+            if (usos.get(v) ?? 0i64) != falta { continue }
+            let r: Vec<u32> = []
+            for i in 0u32..alto { r.push(if falta > 0i64 { c + i } else { c + alto - 1u32 - i }) }
+            m.poner(r, p.marca(o.f))
+        }
+    }
+    if volumen_sextuple(m) < 0.0 { m.voltear() }
+    .Some(m)
+}
+
+pub fn Mesh.voltear(mut m: Mesh) {
+    for f in 0..m.faces() {
+        let (i, j) = (m.from(f), m.to(f) - 1)
+        while i < j { m.idx.swap(i, j); i += 1; j -= 1 }
+    }
+}
+
+/// La esquina de un vértice donde todo entra. Nada si no hace falta.
+priv fn Pared.esquina(p: Pared, v: u64) -> Option<Mesh> fails { CutError } {
+    for f in p.caras[v] { if p.abierta[f] { return .None } }
+    let entran: u64 = 0
+    for i in p.lados[v] {
+        if p.sale(p.orillas[i]) { return .None }
+        if p.entra(p.orillas[i]) { entran += 1 }
+    }
+    if entran < 3 { return .None }
+    let lejos = 60.0 * p.pared
+    let b = block_around(v3(-lejos, -lejos, -lejos), v3(lejos, lejos, lejos))
+    let tol = 0.0000000001 * p.pared
+    let cortes: Vec<Wall> = []
+    let suma = v3(0.0, 0.0, 0.0)
+    for f in p.caras[v] { cortes.push(Wall { n: p.n[f].mul(-1.0), w: p.pared, part: p.de[f], kind: p.clase[p.de[f]] }); suma = suma.add(p.n[f]) }
+    for i in p.lados[v] {
+        let o = p.orillas[i]
+        if !p.entra(o) { continue }
+        cortes.push(Wall { n: p.m.pts[if o.a == v { o.b } else { o.a }].sub(p.m.pts[v]).unit(), w: 0.0, part: p.de[o.f], kind: .Flat })
+        let k = p.pasos(p.n[o.f], p.n[o.g])
+        let arco = arco_de(p.n[o.f], p.n[o.g], k)
+        // Lo redondo: del borde al centro, en triángulos cada vez más chicos.
+        let centro = suma.unit()
+        for x in 0..k {
+            let y = x.to_f64() / k.to_f64()
+            for j in 0..arco.len() {
+                if k == 1 { continue }
+                let n = arco[j].mul(1.0 - y).add(centro.mul(y)).unit()
+                cortes.push(Wall { n: n.mul(-1.0), w: p.pared, part: p.clase.len() + p.m.faces() + v, kind: .Round })
+            }
+        }
+        if k > 1 { cortes.push(Wall { n: centro.mul(-1.0), w: p.pared, part: p.clase.len() + p.m.faces() + v, kind: .Round }) }
+    }
+    for c in cortes { if !clip_block(mut b, c, tol) { fail CutError.NotClean } }
+    let s = Soup {}
+    for f in 0..b.faces.len() {
+        if b.from[f].n.len() == 0.0 { fail CutError.NotClean }
+        let ps: Vec<V3> = []
+        for i in b.faces[f] { ps.push(b.pts[i.to_u64()].add(p.m.pts[v])) }
+        s.face(ps, false)
+        s.surface(b.from[f].part, b.from[f].kind)
+    }
+    .Some(s.weld(0.0))
+}
+
+/// Quita `t`, o cada una de `partes` si entero no se puede.
+priv fn quitar_pared(m: Mesh, t: Option<Mesh>, partes: Vec<Mesh>) -> Mesh fails { CutError } {
+    if t is .Some(x) {
+        let r: Option<Mesh> = try { validar_entrada(x)?; .Some(operar(m, x, .Cut)?) } catch { _ => .None }
+        if r is .Some(y) { return y.clone_flat() }
+    }
+    let cur = m.clone_flat()
+    for x in partes { cur = operar(cur, x, .Cut)? }
+    cur
+}
+
+priv fn hueco_con_entrantes(t: Topo, pared: f64, bocas: Vec<u64>, vuelta: u64) -> Mesh fails { CutError } {
+    let m = t.m.clone_flat()
+    let p = Pared { m: m.clone_flat(), pared, vuelta }
+    for x in t.patches { p.clase.push(x.tag.kind) }
+    for pl in superficie(m)?.planos { p.n.push(pl.n) }
+    for _ in m.pts { p.caras.push([]); p.lados.push([]) }
+    let duenas = duenas_aristas(m)
+    let grupos: Vec<Vec<u64>> = []
+    for _ in t.patches { grupos.push([]) }
+    for f in 0..m.faces() {
+        let c = t.of[f].to_u64()
+        p.de.push(c)
+        p.abierta.push(bocas.contains(c))
+        grupos[c].push(f)
+        let a = m.idx[m.to(f) - 1]
+        for i in m.from(f)..m.to(f) {
+            let b = m.idx[i]
+            p.caras[b.to_u64()].push(f)
+            if a < b {
+                let g = duenas.get(llave_arista(b, a)) ?? f
+                p.lados[a.to_u64()].push(p.orillas.len())
+                p.lados[b.to_u64()].push(p.orillas.len())
+                // Siempre va en el sentido de la superficie de número menor.
+                p.orillas.push(if c <= t.of[g].to_u64() { Orilla { a: a.to_u64(), b: b.to_u64(), f, g } } else { Orilla { a: b.to_u64(), b: a.to_u64(), f: g, g: f } })
+            }
+            a = b
+        }
+    }
+    let cur = m
+    let pendientes: Set<u64> = Set.new()
+    for c in 0..grupos.len() {
+        if bocas.contains(c) { continue }
+        let sueltas: Vec<Mesh> = []
+        for f in grupos[c] { if p.losa([f], true) is .Some(x) { sueltas.push(x.clone_flat()) } }
+        for o in p.orillas {
+            if p.de[o.f] != c || p.de[o.g] != c || !p.entra(o) { continue }
+            if p.canto([o], true) is .Some(x) { sueltas.push(x.clone_flat()) }
+        }
+        cur = quitar_pared(cur, p.losa(grupos[c], false), sueltas)?
+    }
+    // Los lados seguidos entre las mismas dos superficies hacen un solo canto.
+    let cadenas: Map<u64, u64> = Map.new()
+    let cantos: Vec<Vec<Orilla>> = []
+    for w in t.wires {
+        let i = p.orillas.len()
+        for k in p.lados[w.a.to_u64()] { let o = p.orillas[k]; if o.a == w.b.to_u64() || o.b == w.b.to_u64() { i = k } }
+        if i == p.orillas.len() { continue }
+        let o = p.orillas[i]
+        if p.abierta[o.f] || p.abierta[o.g] || !p.entra(o) { continue }
+        let k = cadenas.get(w.edge) ?? cantos.len()
+        if k == cantos.len() { cantos.push([]); cadenas.insert(w.edge, k) }
+        cantos[k].push(o)
+    }
+    for c in cantos {
+        let sueltos: Vec<Mesh> = []
+        for o in c { if p.canto([o], true) is .Some(x) { sueltos.push(x.clone_flat()) } }
+        let junto = p.canto(c, false)
+        if junto.is_none() { for o in c { pendientes.insert(o.a); pendientes.insert(o.b) } }
+        cur = quitar_pared(cur, junto, sueltos)?
+    }
+    for v in 0..p.caras.len() {
+        let vistas: Vec<u64> = []
+        for f in p.caras[v] { if !vistas.contains(p.de[f]) { vistas.push(p.de[f]) } }
+        if vistas.len() < 3 && !pendientes.contains(v) { continue }
+        if p.esquina(v)? is .Some(x) { cur = operar(cur, x, .Cut)? }
+        if cur.faces() == 0 { break }
+    }
+    cur
+}

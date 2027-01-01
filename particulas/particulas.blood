@@ -1,0 +1,110 @@
+namespace particulas
+
+/// El número se conserva hasta que muere. Lugar y tamaño en mm, velocidad en mm/s,
+/// giro en grados y color en los tres bytes bajos, en orden RGB.
+@derive(Copy, Eq, Show)
+pub struct Particula {
+    pub numero: u64
+    pub lugar: motor.V3, pub velocidad: motor.V3
+    pub giro: f64, pub tamano: f64, pub color: u32, pub brillo: f64
+    /// De 0, al nacer, a 1, al morir.
+    pub edad: f64
+}
+
+pub const MAX_VIVAS: u64 = 200000
+
+/// Cada sorteo tiene su propio número dentro del nacimiento.
+priv fn azar(clave: u64, cual: u64) -> f64 {
+    let a = clave.wrapping_add(cual.wrapping_mul(0xd861e5a4b9173c6fu64))
+    a = (a ^ (a >> 27u64)).wrapping_mul(0xa7c95f31de6248bdu64)
+    a = (a ^ (a >> 33u64)).wrapping_mul(0xe39d478ba6f521c7u64)
+    a = a ^ (a >> 29u64)
+    (a >> 11u64).to_f64() / 9007199254740992.0
+}
+
+priv fn origen_de(e: Emision, clave: u64) -> motor.V3 {
+    if e.forma == .Punto { return e.lugar }
+    let u = azar(clave, 1)
+    if e.forma == .Linea { return e.lugar.add(e.fin.sub(e.lugar).mul(u)) }
+    let v = azar(clave, 2)
+    if e.forma == .Disco {
+        let r = e.radio * std.f64.sqrt(u)
+        let (x, y) = vuelta(360.0 * v)
+        return e.lugar.add(motor.v3(x * r, y * r, 0.0))
+    }
+    let m = e.medidas
+    e.lugar.add(motor.v3(m.x * (u - 0.5), m.y * (v - 0.5), m.z * (azar(clave, 3) - 0.5)))
+}
+
+/// El coseno se reparte parejo para cubrir todo el cono.
+priv fn impulso(e: Emision, clave: u64) -> motor.V3 {
+    let n = e.direccion
+    if e.abertura == 0.0 || e.velocidad == 0.0 { return n.mul(e.velocidad) }
+    let eje = if std.f64.abs(n.z) > 0.8 { motor.v3(1.0, 0.0, 0.0) } else { Z }
+    let a = n.cross(eje).unit()
+    let b = n.cross(a)
+    let (borde, _) = vuelta(e.abertura * 0.5)
+    let z = 1.0 - azar(clave, 4) * (1.0 - borde)
+    let r = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+    let (x, y) = vuelta(360.0 * azar(clave, 5))
+    n.mul(z).add(a.mul(r * x)).add(b.mul(r * y)).mul(e.velocidad)
+}
+
+priv fn canal(a: u32, b: u32, u: f64) -> u32 {
+    let x = (a & 255u32).to_f64()
+    let y = (b & 255u32).to_f64()
+    (x + (y - x) * u + 0.5).to_u64().to_u32()
+}
+
+priv fn mezcla(a: u32, b: u32, u: f64) -> u32 {
+    let rojo = canal(a >> 16u32, b >> 16u32, u)
+    let verde = canal(a >> 8u32, b >> 8u32, u)
+    rojo * 65536u32 + verde * 256u32 + canal(a, b, u)
+}
+
+/// Se redondea cada nacimiento una sola vez, sin acumular el error de un intervalo.
+priv fn nace(e: Emision, i: u64) -> f64 { e.desde + nanos(i.to_f64() / e.por_segundo) }
+
+/// Primer nacimiento posterior a la consulta o fuera de la emisión.
+priv fn cuenta(e: Emision, instante: f64) -> u64 {
+    let bajo = 0u64
+    let alto = ((e.hasta - e.desde) * e.por_segundo / 1000000000.0).to_u64() + 1
+    while bajo < alto {
+        let i = (bajo + alto) / 2
+        let t = nace(e, i)
+        if t <= instante && t < e.hasta { bajo = i + 1 } else { alto = i }
+    }
+    bajo
+}
+
+/// El centro del emisor.
+pub fn Emision.centro(e: Emision) -> motor.V3 { if e.forma == .Linea { e.lugar.add(e.fin).mul(0.5) } else { e.lugar } }
+
+/// Cuántas pueden estar vivas a la vez, sin pasar del máximo.
+pub fn Emision.cupo(e: Emision) -> u64 {
+    let nacen = std.f64.min(e.hasta - e.desde, e.vida) * e.por_segundo / 1000000000.0
+    std.num.min(MAX_VIVAS, std.f64.min(nacen, MAX_VIVAS.to_f64()).to_u64() + 2)
+}
+
+/// Nacen desde el inicio inclusive y hasta el final exclusivo. A la edad de su vida
+/// ya no aparecen. Las dos búsquedas acotan la salida antes de reservar memoria.
+pub fn Emision.en(e: Emision, segundo: f64) -> Vec<Particula> fails { Falla } {
+    if !(segundo >= 0.0 && segundo <= 172800.0) { fail Falla { por: "segundo va de 0 a 172800" } }
+    let ahora = nanos(segundo)
+    let primera = cuenta(e, ahora - e.vida)
+    let fin = cuenta(e, ahora)
+    let vivas = fin - primera
+    if vivas > MAX_VIVAS { fail Falla { por: "hay $vivas partículas vivas y el máximo es $MAX_VIVAS" } }
+    let out = std.Vec.with_capacity<Particula>(vivas)
+    for i in primera..fin {
+        let edad = ahora - nace(e, i)
+        let t = edad / 1000000000.0
+        let u = edad / e.vida
+        let clave = e.semilla ^ i.wrapping_mul(0xb79562d31f8ec40du64)
+        let (lugar, velocidad) = vuelo(e, origen_de(e, clave), impulso(e, clave), t)
+        out.push(Particula { numero: i, lugar, velocidad, giro: e.giro * t, brillo: e.brillo, edad: u,
+            tamano: e.tamano_inicial + (e.tamano_final - e.tamano_inicial) * u,
+            color: mezcla(e.color_inicial, e.color_final, u) })
+    }
+    out
+}

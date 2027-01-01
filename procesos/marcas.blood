@@ -1,0 +1,174 @@
+namespace procesos
+
+@derive(Copy, Eq)
+pub enum Tipo { Torneado, Fresado, Lijado, Fundido, Veta, Pintura, Anodizado, Orilla, Raya, Golpe, Roce, Oxido, Polvo, Grasa, Huella }
+
+@derive(Copy)
+pub struct Paso {
+    pub tipo: Tipo
+    pub fuerza: f64
+    /// Ancho del detalle y profundidad máxima, en mm.
+    pub ancho: f64
+    pub profundidad: f64
+    pub eje: motor.V3
+    pub tinta: motor.V3
+    pub sal: u64 = 0
+}
+
+fn curva(x: f64) -> f64 {
+    let t = unidad(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn filtro(ancho: f64, pixel: f64) -> f64 {
+    if ancho <= 0.0 { return 0.0 }
+    curva(2.0 - 4.0 * pixel / ancho)
+}
+
+fn indice(x: f64) -> u64 {
+    (std.f64.clamp(std.f64.floor(x), -1000000000.0, 1000000000.0) + 1000000000.0).to_u64()
+}
+
+fn suerte(x: f64, y: f64, z: f64, s: u64) -> f64 {
+    let a = indice(x).wrapping_mul(0xd6e8feb86659fd93u64) ^ s
+    let b = indice(y).wrapping_mul(0xa0761d6478bd642fu64) ^ (a >> 29u64) ^ a
+    let c = (indice(z) ^ b).wrapping_mul(0xe7037ed1a0b428dbu64)
+    let d = (c ^ (c >> 32u64)).wrapping_mul(0xd6e8feb86659fd93u64)
+    (d >> 11u64).to_f64() / 9007199254740992.0
+}
+
+fn peso(x: f64, lado: f64) -> f64 {
+    let t = curva(x - std.f64.floor(x))
+    if lado == 0.0 { 1.0 - t } else { t }
+}
+
+fn campo(q: motor.V3, s: u64) -> f64 {
+    let r: f64 = 0.0
+    for i in 0..8u64 {
+        let a = (i % 2).to_f64()
+        let b = (i / 2 % 2).to_f64()
+        let c = (i / 4).to_f64()
+        r += peso(q.x, a) * peso(q.y, b) * peso(q.z, c) * suerte(q.x + a, q.y + b, q.z + c, s)
+    }
+    r
+}
+
+/// Una marca por celda, con extremos dentro de ella.
+fn marca(q: motor.V3, s: u64, huella: bool) -> f64 {
+    let k = suerte(q.x, q.y, q.z, s)
+    let x = q.x - std.f64.floor(q.x) - 0.5 - (0.31 - 0.30 * k) * (2.0 * suerte(q.x, q.y, q.z, s ^ 57u64) - 1.0)
+    let y = q.y - std.f64.floor(q.y) - 0.25 - 0.5 * suerte(q.x, q.y, q.z, s ^ 31u64)
+    let z = q.z - std.f64.floor(q.z) - 0.5
+    let u = x / (0.18 + 0.30 * k)
+    let v = (y + (k - 0.5) * x * 0.32) / 0.16
+    let r = u * u + v * v + z * z * 4.0
+    let m = curva(1.0 - r) * (0.35 + 0.65 * k)
+    if huella { return m * (0.5 + 0.5 * std.f64.sin(67.0 * (v + 0.45 * u * u))) }
+    m
+}
+
+/// Una esquirla angulosa. La semilla fija el sitio, el giro y los dos radios.
+fn golpe(q: motor.V3, s: u64, banco: bool) -> f64 {
+    let limite: f64 = if banco { 0.09 } else { 0.16 }
+    if suerte(q.x, q.y, q.z, s ^ 91u64) >= limite { return 0.0 }
+    let k = suerte(q.x, q.y, q.z, s)
+    let a = 0.11 + 0.19 * k
+    let b = a * (0.23 + 0.34 * suerte(q.x, q.y, q.z, s ^ 17u64))
+    let giro = 3.14159265 * suerte(q.x, q.y, q.z, s ^ 23u64)
+    let margen = 0.49 - a
+    let x = q.x - std.f64.floor(q.x) - 0.5 - margen * (2.0 * suerte(q.x, q.y, q.z, s ^ 57u64) - 1.0)
+    let y = q.y - std.f64.floor(q.y) - 0.5 - margen * (2.0 * suerte(q.x, q.y, q.z, s ^ 31u64) - 1.0)
+    let z = q.z - std.f64.floor(q.z) - 0.5
+    let u = (x * std.f64.cos(giro) + y * std.f64.sin(giro)) / a
+    let v = (y * std.f64.cos(giro) - x * std.f64.sin(giro)) / b
+    let d = std.f64.max(std.f64.abs(u) + 0.45 * std.f64.abs(v), std.f64.abs(v) + 0.27 * u)
+    curva((1.0 - d - 4.0 * z * z) * 2.5) * (0.65 + 0.35 * k)
+}
+
+fn tangente(p: Punto, eje: motor.V3) -> motor.V3 {
+    let n = p.normal.unit()
+    let t = eje.sub(n.mul(eje.dot(n)))
+    if t.len() > 0.00001 { return t.unit() }
+    if std.f64.abs(n.z) < 0.9 { return n.cross(motor.v3(0.0, 0.0, 1.0)).unit() }
+    n.cross(motor.v3(0.0, 1.0, 0.0)).unit()
+}
+
+/// El centro de cada aro se desplaza a lo largo del tronco. Dos bordes consecutivos
+/// comparten el mismo desplazamiento, incluso al cambiar de celda.
+fn veta_banco(p: Punto, paso: Paso, s: u64) -> f64 {
+    let eje = paso.eje.unit()
+    let guia = if std.f64.abs(eje.z) < 0.9 { motor.v3(0.0, 0.0, 1.0) } else { motor.v3(0.0, 1.0, 0.0) }
+    let lado = guia.cross(eje).unit()
+    let u = p.posicion.dot(eje)
+    let v = p.posicion.dot(lado) + u * 0.014
+    let w = p.posicion.dot(eje.cross(lado)) - u * 0.021
+    let a = paso.ancho
+    let curva_eje = campo(motor.v3(u * 0.008, v * 0.04, w * 0.04), s) - 0.5
+    let y = v + a * (2.3 + 0.7 * curva_eje)
+    let z = w + a * (4.7 - 0.8 * curva_eje)
+    let fase = std.f64.sqrt(y * y + z * z) / a
+    let i = std.f64.floor(fase)
+    let x = fase - i
+    let izq = 0.32 * suerte(i, 1.0, 0.0, s)
+    let der = 0.32 * suerte(i + 1.0, 1.0, 0.0, s)
+    let aro = i
+    let t = (x - izq) / (1.0 + der - izq)
+    if x < izq {
+        aro -= 1.0
+        let previo = 0.32 * suerte(aro, 1.0, 0.0, s)
+        t = (x + 1.0 - previo) / (1.0 + izq - previo)
+    }
+    let tono = 0.48 + 0.52 * suerte(aro, 2.0, 0.0, s)
+    let veta = curva((t - 0.18) / 0.72) * curva((1.0 - t) / 0.075) * tono
+    let vf = 1.0 - curva((p.huella * 6.67 - 0.5) / 0.6)
+    let vp = 1.0 - curva((p.huella * 4.2 - 0.5) / 0.6)
+    let fibra = 0.0
+    let poro = 0.0
+    let vv = v + 0.45 * curva_eje
+    if vf > 0.0 { fibra = vf * (campo(motor.v3(u * 0.32, vv * 6.67, w * 6.67), s ^ 67u64) - 0.5) }
+    if vp > 0.0 { poro = vp * curva((campo(motor.v3(u * 0.12, vv * 4.2, w * 4.2), s ^ 73u64) - 0.68) / 0.2) }
+    unidad(0.2 + 0.62 * veta + 0.40 * fibra + 0.3 * poro)
+}
+
+fn intensidad(p: Punto, paso: Paso, s: u64) -> f64 {
+    let tipo = paso.tipo
+    if tipo == Tipo.Veta && p.dibujo == Dibujo.Banco { return veta_banco(p, paso, s) }
+    let q = p.posicion.mul(1.0 / paso.ancho)
+    let n = p.normal.unit()
+    let u = tangente(p, paso.eje)
+    let x = q.dot(u)
+    let y = q.dot(n.cross(u))
+    let z = q.dot(n)
+    if tipo == Tipo.Raya || tipo == Tipo.Golpe || tipo == Tipo.Huella {
+        let largo: f64 = if tipo == Tipo.Raya { 105.0 } else { 2.5 }
+        let escala: f64 = if tipo == Tipo.Huella { 45.0 } else { 1.0 }
+        let centro = motor.v3(x / largo, y / 4.0, z / 3.0).mul(1.0 / escala)
+        let fase = motor.v3(suerte(1.0, 0.0, 0.0, s), suerte(0.0, 1.0, 0.0, s), suerte(0.0, 0.0, 1.0, s))
+        let donde = centro.add(fase)
+        if tipo == Tipo.Golpe && p.dibujo != Dibujo.Normal {
+            let oblicua = motor.v3(centro.x + 0.23 * centro.y, centro.y - 0.17 * centro.x, centro.z + 0.07 * centro.x + 0.11 * centro.y)
+            return golpe(oblicua.add(fase), s, p.dibujo == Dibujo.Banco)
+        }
+        // Un rayón en cada celda se vería como renglones: solo algunas lo llevan.
+        let limite: f64 = if p.dibujo == Dibujo.Normal { 0.35 } else { 0.09 }
+        if tipo == Tipo.Raya && suerte(donde.x, donde.y, donde.z, s ^ 91u64) > limite { return 0.0 }
+        return marca(donde, s, tipo == Tipo.Huella)
+    }
+    if tipo == Tipo.Lijado { return campo(motor.v3(x * 0.035, y, z), s) }
+    let h = campo(q, s)
+    if tipo == Tipo.Fundido { return curva((h - 0.55) * 2.5) }
+    if tipo == Tipo.Orilla && p.dibujo == Dibujo.Pintura { return unidad(p.saliente) * (0.65 + 1.45 * h) }
+    if tipo == Tipo.Orilla { return unidad(p.saliente) * (0.3 + 0.7 * h) }
+    if tipo == Tipo.Polvo { return unidad(n.dot(p.arriba.unit())) * (0.25 + 0.75 * unidad(p.hundido)) * (0.6 + 0.4 * h) }
+    if tipo == Tipo.Roce { return (0.4 + 0.6 * unidad(p.saliente)) * h }
+    if tipo == Tipo.Torneado || tipo == Tipo.Fresado || tipo == Tipo.Veta {
+        let eje = paso.eje.unit()
+        let axial = q.dot(eje)
+        let radio = q.sub(eje.mul(axial)).len()
+        let fase = axial + radio
+        if tipo == Tipo.Fresado { fase = y + 0.85 * std.f64.sin(x * 0.62) }
+        if tipo == Tipo.Veta { fase = radio + 0.8 * campo(q.mul(0.13), s) }
+        return (0.65 + 0.35 * h) * (0.5 + 0.5 * std.f64.sin(6.28318530718 * (fase + 0.14 * h)))
+    }
+    h
+}

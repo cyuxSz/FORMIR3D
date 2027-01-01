@@ -1,0 +1,244 @@
+/// Contactos sin área en una pieza cerrada. Se revisa la malla sin cambiarla.
+namespace motor
+
+@derive(Copy, Eq, Show)
+pub enum UnionDebil {
+    Arista { a: V3, b: V3 }
+    Vertice { p: V3 }
+}
+
+@derive(Copy)
+priv struct TramoUnion { a: V3, b: V3 }
+
+/// Las caras con su plano y su caja.
+priv struct Apoyos { m: Mesh, n: Vec<V3> = [], w: Vec<f64> = [], cajas: Vec<Limites> = [], todo: Limites, ar: IndiceEspacial }
+
+priv fn apoyos(m: Mesh) -> Apoyos {
+    let s = Apoyos { m: m.clone_flat(), todo: limites_malla(m), ar: IndiceEspacial {} }
+    for f in 0..m.faces() {
+        let p = m.at(m.from(f))
+        let n = m.normal(f)
+        let caja = envolver(p, p)
+        for i in m.from(f)..m.to(f) { caja = ampliar(caja, envolver(m.at(i), m.at(i))) }
+        s.n.push(n)
+        s.w.push(n.dot(p))
+        s.cajas.push(caja)
+    }
+    s.ar = indexar_cajas(s.cajas)
+    s
+}
+
+/// Las caras cuya caja pasa a menos de `tol` de `p`.
+priv fn Apoyos.junto_a(s: Apoyos, p: V3, tol: f64, mut out: Vec<u64>) {
+    out.clear()
+    let caja = envolver(p, p)
+    let k: u64 = 0
+    while k < s.ar.ramas.len() {
+        let rama = s.ar.ramas[k]
+        k += 1
+        if !coinciden(caja, rama.caja, tol) { k = rama.salto; continue }
+        if k != rama.salto { continue }
+        for h in rama.desde..rama.hasta { if coinciden(caja, s.cajas[s.ar.orden[h]], tol) { out.push(s.ar.orden[h]) } }
+    }
+}
+
+/// a y b son las esquinas de la cara, en el orden de los puntos de la clave.
+@derive(Copy)
+priv struct LadoUnion { key: u64, a: u32, b: u32, f: u32, ida: bool }
+
+pub fn Mesh.uniones_debiles(m: Mesh) -> Vec<UnionDebil> {
+    let tol = m.topo_tol()
+    let red = Soldadura { paso: tol, cabeza: Map.new() }
+    let to: Vec<u32> = []
+    for p in m.pts { to.push(soldar(mut red, p).to_u32()) }
+    let ps = red.puntos.clone()
+    let lados = std.Vec.with_capacity<LadoUnion>(m.idx.len())
+    // Un grupo por esquina, no por cara: los abanicos se cuentan en cada punto.
+    let abanicos = loose(m.idx.len())
+    let cuerpos = loose(m.faces())
+    for f in 0..m.faces() {
+        let a = m.from(f)
+        let b = m.to(f)
+        for i in a..b {
+            let j = if i + 1 < b { i + 1 } else { a }
+            let x = to[m.idx[i].to_u64()]
+            let y = to[m.idx[j].to_u64()]
+            if x == y { tie(mut abanicos, i.to_u32(), j.to_u32()); continue }
+            let (p, q) = if x < y { (i, j) } else { (j, i) }
+            lados.push(LadoUnion { key: if x < y { edge(x, y) } else { edge(y, x) }, a: p.to_u32(), b: q.to_u32(), f: f.to_u32(), ida: x < y })
+        }
+    }
+    lados.sort_unstable_by({ a, b => a.key.cmp(b.key) })
+    let debil = std.Vec.filled<bool>(lados.len(), false)
+    let i: u64 = 0
+    while i < lados.len() {
+        let l = lados[i]
+        let j = i + 1
+        let idas: u64 = if l.ida { 1 } else { 0 }
+        while j < lados.len() && lados[j].key == l.key { if lados[j].ida { idas += 1 }; j += 1 }
+        if j == i + 2 && idas == 1 {
+            let r = lados[i + 1]
+            tie(mut abanicos, l.a, r.a)
+            tie(mut abanicos, l.b, r.b)
+            tie(mut cuerpos, l.f, r.f)
+        } else if idas >= 2 && j - i - idas >= 2 { debil[i] = true }
+        i = j
+    }
+    let cubierto = std.Vec.filled<bool>(ps.len(), false)
+    let varios = false
+    for f in 0..m.faces() {
+        let r = root(mut cuerpos, f.to_u32())
+        cuerpos[f] = r
+        if r != 0u32 { varios = true }
+    }
+    if varios { contactos_planos(m, lados, cuerpos, ps, tol, mut debil, mut cubierto) }
+
+    let tramos: Vec<u64> = []
+    for k in 0..lados.len() { if debil[k] { tramos.push(lados[k].key) } }
+    let out = juntar_tramos(ps, tramos, tol, mut cubierto)
+    let visto = std.Vec.filled<bool>(ps.len(), false)
+    for k in 0..m.idx.len() {
+        if abanicos[k] != k.to_u32() { continue }
+        let v = to[m.idx[k].to_u64()].to_u64()
+        if visto[v] && !cubierto[v] { out.push(UnionDebil.Vertice { p: ps[v] }); cubierto[v] = true }
+        visto[v] = true
+    }
+    out
+}
+
+/// Solo puede haber contacto donde llegan al menos dos superficies en cada eje.
+/// De sus cajas interesan el segundo mínimo y el segundo máximo por coordenada.
+priv fn zona_comun(s: Apoyos, cuerpos: Vec<u32>) -> (V3, V3) {
+    let bajos: Vec<V3> = []
+    let altos: Vec<V3> = []
+    for c in s.cajas { bajos.push(c.bajo); altos.push(c.alto) }
+    for f in 0..cuerpos.len() {
+        let r = cuerpos[f].to_u64()
+        bajos[r] = bajos[r].low(s.cajas[f].bajo)
+        altos[r] = altos[r].high(s.cajas[f].alto)
+    }
+    let lo = s.todo.alto
+    let hi = s.todo.bajo
+    let segundo_lo = lo
+    let segundo_hi = hi
+    for f in 0..cuerpos.len() {
+        if cuerpos[f].to_u64() != f { continue }
+        segundo_lo = segundo_lo.low(lo.high(bajos[f]))
+        segundo_hi = segundo_hi.high(hi.low(altos[f]))
+        lo = lo.low(bajos[f])
+        hi = hi.high(altos[f])
+    }
+    (segundo_lo, segundo_hi)
+}
+
+/// La generatriz de un cilindro puede caer dentro de una pared sin partirla.
+/// Solo entre superficies distintas, el árbol de cajas de los cortes busca la cara de apoyo.
+priv fn contactos_planos(m: Mesh, lados: Vec<LadoUnion>, cuerpos: Vec<u32>, ps: Vec<V3>, tol: f64, mut debil: Vec<bool>, mut cubierto: Vec<bool>) {
+    let s = apoyos(m)
+    let (lo, hi) = zona_comun(s, cuerpos)
+    if lo.x > hi.x + tol || lo.y > hi.y + tol || lo.z > hi.z + tol { return }
+    let cerca: Vec<u64> = []
+    let i: u64 = 0
+    while i < lados.len() {
+        let l = lados[i]
+        let j = i + 1
+        while j < lados.len() && lados[j].key == l.key { j += 1 }
+        let x = l.key >> 32u64
+        let y = l.key & 4294967295u64
+        let a = ps[x]
+        let b = ps[y]
+        let medio = a.add(b).mul(0.5)
+        if !coinciden(Limites { bajo: lo, alto: hi }, envolver(medio, medio), tol) { i = j; continue }
+        let d = b.sub(a).unit()
+        s.junto_a(medio, tol, mut cerca)
+        let area = false
+        for f in cerca {
+            if j == i + 2 && cuerpos[l.f.to_u64()] == cuerpos[f] { continue }
+            let n = s.n[f]
+            if std.f64.abs(n.dot(a) - s.w[f]) > tol || std.f64.abs(n.dot(b) - s.w[f]) > tol { continue }
+            let fuera: u64 = 0
+            for k in i..j {
+                let h = lados[k]
+                if cuerpos[h.f.to_u64()] == cuerpos[f] { continue }
+                let normal = s.n[h.f.to_u64()]
+                let dentro = if h.ida { normal.cross(d) } else { d.cross(normal) }
+                if dentro.dot(n) > 0.0000001 { fuera += 1 }
+                // Con append pueden quedar dos caras enfrentadas. Tienen que
+                // extenderse hacia el mismo lado del tramo para compartir área.
+                if normal.dot(n) < -0.99999999 && apoya(s, f, a, b, dentro, tol) {
+                    area = true
+                    cubierto[x] = true
+                    cubierto[y] = true
+                    break
+                }
+            }
+            if area { debil[i] = false; break }
+            if j == i + 2 && fuera == 2 && apoya(s, f, a, b, v3(0.0, 0.0, 0.0), tol) {
+                debil[i] = true
+            }
+        }
+        i = j
+    }
+}
+
+/// En una cara convexa basta probar los extremos. Si el tramo va por la orilla,
+/// debe entrar también la dirección hacia el interior de la otra cara.
+priv fn apoya(s: Apoyos, f: u64, a: V3, b: V3, dentro: V3, tol: f64) -> bool {
+    let inicio = s.m.from(f)
+    let fin = s.m.to(f)
+    for i in inicio..fin {
+        let p = s.m.at(i)
+        let q = s.m.at(if i + 1 < fin { i + 1 } else { inicio })
+        let n = s.n[f].cross(q.sub(p)).unit()
+        let x = n.dot(a.sub(p))
+        let y = n.dot(b.sub(p))
+        if x < -tol || y < -tol || (x <= tol && y <= tol && n.dot(dentro) <= 0.0) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct PuntaUnion { v: u64, tramo: u32, rumbo: u64 }
+
+priv fn juntar_tramos(ps: Vec<V3>, tramos: Vec<u64>, tol: f64, mut cubierto: Vec<bool>) -> Vec<UnionDebil> {
+    let puntas: Vec<PuntaUnion> = []
+    let todos: Vec<TramoUnion> = []
+    for t in tramos {
+        let x = t >> 32u64
+        let y = t & 4294967295u64
+        let a = ps[x]
+        let b = ps[y]
+        let d = b.sub(a).unit()
+        let rumbo = order_key(std.f64.abs(d.dot(v3(0.48735, 0.62193, 0.61296))))
+        for v in [x, y] { puntas.push(PuntaUnion { v, tramo: todos.len().to_u32(), rumbo }) }
+        todos.push(TramoUnion { a, b })
+    }
+    puntas.sort_unstable_by({ a, b => if a.v != b.v { a.v.cmp(b.v) } else { a.rumbo.cmp(b.rumbo) } })
+    let up = loose(todos.len())
+    for i in 0..puntas.len() {
+        let p = puntas[i]
+        cubierto[p.v] = true
+        if i == 0 || puntas[i - 1].v != p.v { continue }
+        let q = puntas[i - 1]
+        let a = todos[p.tramo.to_u64()]
+        let b = todos[q.tramo.to_u64()]
+        let u = a.b.sub(a.a)
+        let v = b.b.sub(b.a)
+        if u.cross(v).len() <= tol * least(u.len(), v.len()) { tie(mut up, p.tramo, q.tramo) }
+    }
+    let out: Vec<UnionDebil> = []
+    for i in 0..todos.len() {
+        let r = root(mut up, i.to_u32()).to_u64()
+        if i == r { continue }
+        let s = todos[r]
+        let d = s.b.sub(s.a)
+        for p in [todos[i].a, todos[i].b] {
+            if p.sub(s.a).dot(d) < 0.0 { todos[r].a = p }
+            if p.sub(s.b).dot(d) > 0.0 { todos[r].b = p }
+        }
+    }
+    for i in 0..todos.len() {
+        if up[i] == i.to_u32() { out.push(UnionDebil.Arista { a: todos[i].a, b: todos[i].b }) }
+    }
+    out
+}
