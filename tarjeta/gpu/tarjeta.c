@@ -29,7 +29,7 @@ static struct {
 #define MAX_MARCAS 4096u
 #define PASO_MARCA 256u
 static struct {
-    bool pedir;
+    bool pedir, parcial; // Parcial: algún envío quedó sin medir y el total no vale.
     unsigned n;
     double activo, huecos;
     uint64_t medidos;
@@ -37,7 +37,7 @@ static struct {
 static void sumar_marcas(const uint64_t *p, double us) {
     uint64_t fin = 0;
     for (unsigned i = 0; i < reloj.n; i++, p += PASO_MARCA / 8) {
-        if (p[1] < p[0] || p[0] < fin) break;
+        if (p[1] < p[0] || p[0] < fin) { reloj.parcial = true; break; }
         if (i) reloj.huecos += (p[0] - fin) * us;
         reloj.activo += (p[1] - p[0]) * us;
         reloj.medidos++;

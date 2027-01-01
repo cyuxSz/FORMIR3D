@@ -97,7 +97,7 @@ static void marcar(UINT indice) {
 static void g_tiempos(void) {
     D3D12_RANGE todo = {0, reloj.n * PASO_MARCA}, nada = {0, 0};
     void *p = NULL;
-    if (FAILED(ID3D12Resource_Map(G.marcas, 0, &todo, &p))) return;
+    if (FAILED(ID3D12Resource_Map(G.marcas, 0, &todo, &p))) { reloj.parcial = true; return; }
     sumar_marcas(p, 1.0e6 / G.frecuencia);
     ID3D12Resource_Unmap(G.marcas, 0, &nada);
 }

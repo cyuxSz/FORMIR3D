@@ -529,6 +529,40 @@ static int probar_tramos(void) {
     return 0;
 }
 
+// Con el costo pedido cada envío lleva sus dos marcas y la suma no cambia. Apagado no queda nada.
+static int probar_marcas(void) {
+    static float sumas[3][32*32*13];
+    struct { float bajo[3]; uint32_t desde; float alto[3]; uint32_t n; } rama = {{0,0,-1},0,{1,1,0},1};
+    float ceros[28] = {0}, normales[12] = {0,0,1,0, 0,0,1,0, 0,0,1,0};
+    TrianguloPlano t = {.u={1,0,0}, .v={0,1,0}};
+    uint32_t a[AJUSTES / 4] = {[16]=32, [17]=32, [19]=8};
+    float camara[7] = {0.25f,0.25f,1,0, 0,0,-1};
+    memcpy(a, camara, sizeof camara);
+    for (int vez = 0; vez < 3; vez++) {
+        ft_luz_marcas(vez == 1);
+        EXIGE(ft_luz_abrir(0) && K.d && ft_luz_empezar(32, 32));
+        EXIGE(ft_luz_ramas(&rama, 1) && ft_luz_triangulos(&t, 1) && ft_luz_normales(normales, 1));
+        EXIGE(ft_luz_pintadas(ceros, 1) && ft_luz_marcos(ceros, 1) && ft_luz_lamparas(NULL, 0) && ft_luz_claros(NULL, 0));
+        L.por_envio = 1024;
+        EXIGE(ft_luz_trazar(a, 1) && K.d && ft_luz_bajar(sumas[vez], 32*32*13));
+        EXIGE(!memcmp(sumas[vez], sumas[0], sizeof sumas[0]));
+        if (vez != 1) { EXIGE(!K.reloj.par && !ft_luz_medida(100) && !ft_luz_medida(101)); continue; }
+        if (!K.reloj.par) { puts("La cola no da marcas: el costo sigue con la pared."); EXIGE(!ft_luz_medida(100)); continue; }
+        EXIGE(ft_luz_medida(100) == 1 && L.envios > 1 && ft_luz_medida(38) == L.envios);
+        EXIGE(ft_luz_medida(101) > 0 && ft_luz_medida(101) <= ft_luz_medida(104));
+        printf("Marcas de Vulkan: %u envíos, tarjeta %u us, pared %u us\n", (unsigned)L.envios,
+               (unsigned)ft_luz_medida(101), (unsigned)ft_luz_medida(104));
+        // Un envío sin marcas invalida el total en vez de darlo corto.
+        VkQueryPool par = K.reloj.par;
+        K.reloj.par = VK_NULL_HANDLE;
+        EXIGE(ft_luz_trazar(a, 1) && !ft_luz_medida(100));
+        K.reloj.par = par;
+    }
+    ft_luz_cerrar();
+    EXIGE(ft_luz_abrir(0) && K.d);
+    return 0;
+}
+
 int main(void) {
 #ifdef _WIN32
     _putenv_s("FORMIR_VULKAN", "1");
@@ -538,7 +572,7 @@ int main(void) {
     setenv("FORMIR_RAYOS", "tarjeta", 1);
 #endif
     if (!ft_luz_abrir(0) || !K.d) { ft_luz_cerrar(); return 77; }
-    if (probar_perdida() || probar_asas() || probar_enlaces() || probar_abrir() || probar_tramos()) return 1;
+    if (probar_perdida() || probar_asas() || probar_enlaces() || probar_abrir() || probar_tramos() || probar_marcas()) return 1;
 #ifndef _WIN32
     if (probar_respaldo()) return 1;
 #endif

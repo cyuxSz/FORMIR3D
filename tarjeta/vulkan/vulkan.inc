@@ -51,6 +51,17 @@ static struct {
     VkPipeline programas[4];
     unsigned modo, tandas, franjas, ocio;
     uint32_t familia;
+    // Solo con el reloj pedido y si la cola sabe medir.
+    struct {
+        VkQueryPool par;
+        uint64_t mascara, fin;
+        bool sigue;
+        PFN_vkCreateQueryPool CreateQueryPool;
+        PFN_vkDestroyQueryPool DestroyQueryPool;
+        PFN_vkCmdResetQueryPool CmdResetQueryPool;
+        PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+        PFN_vkGetQueryPoolResults GetQueryPoolResults;
+    } reloj;
 } K;
 
 static struct {
@@ -107,6 +118,7 @@ static void vk_cerrar(void) {
     }
     if (K.ordenes) K.f.DestroyCommandPool(K.d, K.ordenes, NULL);
     if (K.valla) K.f.DestroyFence(K.d, K.valla, NULL);
+    if (K.reloj.par) K.reloj.DestroyQueryPool(K.d, K.reloj.par, NULL);
     for (unsigned i = 0; i < 4; i++)
         if (K.programas[i]) K.f.DestroyPipeline(K.d, K.programas[i], NULL);
     if (K.enlaces) K.f.DestroyDescriptorPool(K.d, K.enlaces, NULL);
@@ -138,6 +150,43 @@ static bool vk_ordenes(void) {
     VkFenceCreateInfo fence = {.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     return VK_BIEN(K.f.AllocateCommandBuffers(K.d, &cmd, &K.orden)) &&
            VK_CREAR(K.valla, K.f.CreateFence(K.d, &fence, NULL, &K.valla));
+}
+
+// Dos marcas del propio aparato por envío. Si no se puede, el informe sigue con la pared y lo dice.
+static void vk_abrir_reloj(PFN_vkGetDeviceProcAddr pide, uint32_t bits) {
+    if (!reloj.pedir || !bits || !(K.propiedades.limits.timestampPeriod > 0)) return;
+#define PIDE(n) K.reloj.n = (PFN_vk##n)pide(K.d, "vk" #n); if (!K.reloj.n) return
+    PIDE(CreateQueryPool);
+    PIDE(DestroyQueryPool);
+    PIDE(CmdResetQueryPool);
+    PIDE(CmdWriteTimestamp);
+    PIDE(GetQueryPoolResults);
+#undef PIDE
+    K.reloj.mascara = bits >= 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+    VkQueryPoolCreateInfo q = {.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType=VK_QUERY_TYPE_TIMESTAMP, .queryCount=2};
+    if (K.reloj.CreateQueryPool(K.d, &q, NULL, &K.reloj.par) != VK_SUCCESS) K.reloj.par = VK_NULL_HANDLE;
+}
+static void vk_marcar(unsigned i) {
+    if (!K.reloj.par || !envios.medir) return;
+    if (!i) K.reloj.CmdResetQueryPool(K.orden, K.reloj.par, 0, 2);
+    K.reloj.CmdWriteTimestamp(K.orden, i ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, K.reloj.par, i);
+}
+// Se lee tras la valla de ese envío. La máscara cubre los relojes que dan la vuelta.
+static void vk_sumar_marcas(void) {
+    if (!reloj.pedir || !envios.medir) return;
+    uint64_t p[2];
+    if (!K.reloj.par || K.reloj.GetQueryPoolResults(K.d, K.reloj.par, 0, 2, sizeof p, p, sizeof *p,
+                                                  VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        reloj.parcial = true;
+        return;
+    }
+    double us = K.propiedades.limits.timestampPeriod / 1000.0;
+    if (K.reloj.sigue) reloj.huecos += ((p[0] - K.reloj.fin) & K.reloj.mascara) * us;
+    reloj.activo += ((p[1] - p[0]) & K.reloj.mascara) * us;
+    reloj.medidos++;
+    K.reloj.fin = p[1];
+    K.reloj.sigue = true;
 }
 
 static bool vk_cargar(void) {
@@ -192,7 +241,7 @@ static bool vk_abrir(void) {
     if (!VK_CREAR(K.instancia, CreateInstance(&ici, NULL, &K.instancia))) return false;
     const char *ext[] = {VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME};
-    uint32_t n = 0, familia = 0;
+    uint32_t n = 0, familia = 0, bits = 0;
     if (!VK_BIEN(EnumeratePhysicalDevices(K.instancia, &n, NULL)) || !n)
         return vk_error("no hay tarjetas Vulkan");
     VkPhysicalDevice *lista = calloc(n, sizeof *lista);
@@ -239,10 +288,12 @@ static bool vk_abrir(void) {
         GetPhysicalDeviceQueueFamilyProperties(t, &nq, q);
         uint32_t j = 0;
         while (j < nq && !(q[j].queueFlags & VK_QUEUE_COMPUTE_BIT)) j++;
+        uint32_t sabe = j < nq ? q[j].timestampValidBits : 0;
         free(q);
         if (j == nq) { falta = "cola de cómputo"; continue; }
         mejor = prioridad;
         familia = j;
+        bits = sabe;
         K.tarjeta = t;
         K.propiedades = p.properties;
         K.limites = limites;
@@ -272,6 +323,7 @@ static bool vk_abrir(void) {
     if (!VK_CREAR(K.d, CreateDevice(K.tarjeta, &d, NULL, &K.d))) return false;
     if (!cargar_disp(GetDeviceProcAddr, K.d, &K.f)) return vk_error("faltan funciones del dispositivo");
     K.f.GetDeviceQueue(K.d, familia, 0, &K.cola);
+    vk_abrir_reloj(GetDeviceProcAddr, bits);
     return vk_ordenes();
 }
 

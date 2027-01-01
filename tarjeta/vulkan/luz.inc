@@ -88,6 +88,8 @@ static bool vk_respaldo(bool con_suma) {
     if (bien) {
         vk_olvidar();
         bien = abrir_normal();
+        // Lo que sigue ya no se mide: lo sumado hasta aquí no es todo.
+        if (reloj.medidos && !reloj.pedir) reloj.parcial = true;
     }
 #ifdef _WIN32
     if (bien && triangulos) bien = dxr_recibir(0, ram[1].r, triangulos, true);
@@ -186,5 +188,6 @@ static bool vk_paso_luz(unsigned modo, uint32_t opciones) {
     if (!vk_preparar()) return false;
     K.modo = modo;
     K.tandas++;
+    K.reloj.sigue = false;
     return true;
 }

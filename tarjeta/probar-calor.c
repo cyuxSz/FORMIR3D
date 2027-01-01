@@ -87,11 +87,16 @@ static const uint32_t AZUL_TABLA[AZUL_PALABRAS];
 static const float VUELTA_TABLA[2];
 static bool g_azul(const void *p, uint64_t n) { (void)p; (void)n; return true; }
 static struct { bool medir; uint64_t fin, hueco, pausas, pausa, entre, puntos, llamadas; } envios_gpu;
-static struct { bool pedir; unsigned n; double activo, huecos; uint64_t medidos; } reloj;
+static struct { bool pedir, parcial; unsigned n; double activo, huecos; uint64_t medidos; } reloj;
 #define MAX_MARCAS 4096u
 #define PASO_MARCA 256u
 static void g_reloj(void) {}
-static void g_tiempos(void) {}
+static bool marcas_rotas;
+static void g_tiempos(void) {
+    if (marcas_rotas) { reloj.parcial = true; return; }
+    reloj.medidos += reloj.n;
+    reloj.activo += 80000.0 * reloj.n;
+}
 static void soltar_video(void);
 static void soltar_revelar(void) {}
 static void nuevo_revelado(uint32_t w, uint32_t h, bool video) { (void)w; (void)h; (void)video; }
@@ -146,6 +151,7 @@ static bool g_correr(Paso *p, Caja **c, const void *datos, uint32_t n, uint32_t 
     }
     envios++;
     tiempo += 80000;
+    if (reloj.pedir && envios_gpu.medir && reloj.n < MAX_MARCAS) reloj.n++;
     return true;
 }
 #define envios envios_gpu
@@ -354,12 +360,33 @@ static void probar_programas(void) {
     ft_luz_cerrar();
 }
 
+// Más envíos que marcas en un bloque: se miden todos, o el total no se da por bueno.
+static void probar_marcas(void) {
+    caso = FRIA;
+    for (int rota = 0; rota < 2; rota++) {
+        tiempo = reposo = envios = 0;
+        marcas_rotas = rota;
+        ft_luz_marcas(1);
+        assert(ft_luz_abrir(0) && ft_luz_empezar(512, 16));
+        L.por_envio = 4096;
+        uint32_t a[AJUSTES / 4] = {[16] = 512, [17] = 16, [19] = 2100};
+        assert(ft_luz_trazar(a, 1) && envios > MAX_MARCAS);
+        assert(ft_luz_medida(100) == !rota);
+        if (!rota) assert(ft_luz_medida(38) == envios && ft_luz_medida(101) == 80000ull * envios);
+        ft_luz_marcas(0);
+        assert(!ft_luz_medida(100) && !ft_luz_medida(101));
+    }
+    marcas_rotas = false;
+    ft_luz_cerrar();
+}
+
 int main(void) {
     control(false);
     assert(!setenv("FORMIR_TIBIA", "80", 1));
     assert(!pthread_barrier_init(&pausa, NULL, 2));
     probar_espera();
     probar_programas();
+    probar_marcas();
     probar(FRIA, 1, 0, 0);
     probar(SIN_SENSOR, 1, 0, 0);
     probar(RAMPA, 1, 0, 80000);

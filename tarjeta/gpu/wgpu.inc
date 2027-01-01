@@ -147,8 +147,9 @@ static bool g_paso(Paso *p, const char *nombre, Codigo c) {
 static void g_tiempos(void) {
     size_t bytes = reloj.n * PASO_MARCA;
     uint64_t *p = malloc(bytes);
-    if (!p) return;
+    if (!p) { reloj.parcial = true; return; }
     if (g_leer(&marcas, p, bytes)) sumar_marcas(p, p_wgpuQueueGetTimestampPeriod(G->cola) / 1000.0);
+    else reloj.parcial = true;
     free(p);
 }
 // Una imagen cuadrada para los pasos con `mapa`.

@@ -240,6 +240,7 @@ static void empezar_cuentas(void) {
     memset(L.cuentas, 0, sizeof L.cuentas);
     reloj.activo = reloj.huecos = 0;
     reloj.medidos = 0;
+    reloj.parcial = false;
     L.con_ser = 0;
     L.faltan_ramas = false;
     L.muestra = L.fila = 0;
@@ -256,6 +257,15 @@ static void empezar_cuentas(void) {
     R.armar_us = P.subidos = 0;
     R.uso_unidad = false;
 #endif
+}
+// Con el bloque lleno suma lo medido y empieza otro. Cada envío ya se esperó antes del siguiente.
+static void vaciar_marcas(void) {
+    bool medir = envios.medir;
+    envios.medir = false;
+    g_tiempos();
+    envios.medir = medir;
+    envios.fin = 0;
+    reloj.n = 0;
 }
 static bool abrir_dispositivo(void) {
     uint64_t inicio = instante();
@@ -1055,6 +1065,7 @@ static uint32_t trazar_en(const void *ajustes, size_t n, Caja *destino, uint32_t
         else { uint64_t f = presupuesto / ancho / 8 * 8; if (f < 8) f = 8; filas = f < alto - fila ? (uint32_t)f : alto - fila; }
         a[18] = van + k; a[19] = muestras; a[20] = fila; a[21] = filas;
         unsigned antes_marca = en_vuelo ? atomic_load(&marca) : 0;
+        if (reloj.pedir && reloj.n >= MAX_MARCAS) vaciar_marcas();
         uint64_t t1 = ahora();
 #ifdef _WIN32
         unsigned marcas_previas = reloj.n;
@@ -1233,7 +1244,7 @@ uint32_t ft_luz_bajar(float *out, size_t n) {
 // En microsegundos: 0 abrir, 1 subir, 2 trazar, 3 bajar. 4 bytes en la tarjeta, 5 envíos, 6 descanso del cuadro. 7 los grados más altos, 8 cuántas veces se subió la escena completa.
 uint64_t ft_luz_medida(uint32_t cual) {
     if (cual >= 100 && cual <= 105 && !costo.activo) return 0;
-    if (cual == 100) return reloj.medidos != 0;
+    if (cual == 100) return reloj.medidos && !reloj.parcial;
     if (cual == 101) return (uint64_t)reloj.activo;
     if (cual == 102) return costo.limpieza_gpu;
     if (cual == 103) return costo.espera;
