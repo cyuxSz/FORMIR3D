@@ -39,6 +39,20 @@ salida/formir-pantalla ejemplos/foto-miel.formir --toma llenar fotos-miel --cuad
 salida/formir-pantalla ejemplos/foto-ola.formir --toma llenar fotos-ola --cuadro 1 --cps 30 --tamano 960x540 --muestras 24
 ```
 
-La miel usa 10 Pa·s y celdas de 0,9 mm. La ola parte de una columna en movimiento y golpea una barrera baja. El multiplicador de espuma se elevó para hacer visible la cresta en el primer cuadro. No representa una concentración medida.
+La miel usa 10 Pa·s y celdas de 0,9 mm. La ola parte de una columna en movimiento y golpea una barrera baja. El escalón desvía parte de la lámina y el multiplicador de espuma resalta las gotas del choque. No representa una concentración medida.
 
-Al activar líquidos se supone vidrio macizo de índice 1,5. La cámara sigue la refracción y la reflexión total. Las sombras acumulan transmisión y absorción sobre un segmento recto, sin enfocar cáusticas.
+Al activar líquidos se supone vidrio macizo de índice 1,5. La cámara sigue la refracción y la reflexión total. En el primer impacto difuso se mezcla al 50 % la sombra recta con un mapa de flujo refractado de las lámparas. La rejilla de 64 por lado cubre el entorno del líquido. Es una aproximación, puede desenfocar focos pequeños y mezclar receptores cercanos.
+
+## Medidas en CPU
+
+Desde la raíz del proyecto, después de las fotos y con NumPy y Pillow disponibles en la máquina de cálculo, se pueden reproducir las medidas.
+
+```sh
+python3 ejemplos/medir-miel.py
+salida/formir-pantalla ejemplos/foto-vaso.formir --toma llenar serie --cps 30 --tamano 960x540 --muestras 4
+python3 ejemplos/medir-vaso.py serie
+```
+
+En la miel se ajusta un círculo por sección y se sigue la fase de su centro a 14 mm de la mesa entre los cuadros 7 y 16. Se compara con la [escala gravitatoria de Ribe, ecuación 2](https://www.mdpi.com/2073-8994/14/4/772). El régimen estacionario supone un hilo delgado y una altura fija. Aquí la pila crece, el corte horizontal atraviesa el hilo oblicuo y el caudal se estima en la boca. La frecuencia es orientativa.
+
+Para el vaso se comparan los niveles RGB de cuadros consecutivos. Hay dos controles quietos, mesa y vidrio. La zona inferior del vaso incluye el avance del agua y sus reflejos. Su diferencia combina cambio físico y ruido. El muestreo de cámara y el de flujo comparten sus semillas entre cuadros.
