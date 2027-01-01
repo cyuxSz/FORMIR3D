@@ -1,0 +1,392 @@
+/// Notas pegadas: ponerlas, leerlas con pocas palabras, darlas por listas y deshacer solo lo que hizo una.
+namespace orden
+
+const GUIA_NOTA: str = "nota poner Pieza[/zona o paso][.arriba+frente] 'texto' [en=x,y,z] [hacia=abajo mm=40] [caja=a,b,c]; nota poner vacio 'texto' en=x,y,z caja=a,b,c; nota poner todo 'texto'; en una toma, toma=TOMA y tiempo=1-3 o cuadro=36 [cps=24]; de=ia si la deja una IA. nota 4 lista (al final del mismo grupo que la resuelve), nota 4 reabrir 'por qué', nota 4 responde 'texto', nota 4 deshacer. Quien la puso: nota 4 aprobada, nota 4 texto 'nuevo', nota 4 quitar. Se leen con ver notas y ver nota 4"
+
+const DE_QUIEN_LA_PUSO: [str; 3] = ["aprobada", "texto", "quitar"]
+
+/// Firma como IA lo que pide una IA conectada. Devuelve por qué no, si pide algo que decide la persona que puso la nota.
+priv fn firmar_notas(ruta: str, letras: str, mut ordenes: Vec<str>) -> str needs { std.sys.Fs } {
+    let leida: Option<proyecto.notas.Libreta> = .None
+    for i in 0..ordenes.len() {
+        let v = try { palabras(ordenes[i])? } catch { _ => continue }
+        if v[0] != "nota" || v.len() < 3 { continue }
+        let pone = v[1] == "poner"
+        let opciones: u64 = if pone { 4 } else { 3 }
+        for k in opciones..v.len() { if v[k].starts_with("de=") && v[k] != "de=ia" { return "por aquí las notas se firman solas como IA; quita ${v[k]}" } }
+        let reabre = v[2] == "otra" || v[2] == "reabrir"
+        if !pone && (reabre || DE_QUIEN_LA_PUSO.to_vec().contains(v[2])) {
+            if leida.is_none() { leida = .Some(try { proyecto.notas.de(abrir_en(ruta, letras)?.p)? } catch { _ => proyecto.notas.Libreta {} }) }
+            let cual = try { con_id(v[1])? } catch { _ => 0 }
+            // Una que todavía no está en el archivo la acaba de poner este mismo grupo.
+            if leida is .Some(l) { for n in l.notas {
+                if n.id != cual { continue }
+                if n.de != "ia" && !(reabre && n.estado == "lista") { return "«${v[2]}» lo decide la persona. Usa nota ${v[1]} lista o nota ${v[1]} responde" }
+            } }
+        }
+        if (pone && v.len() > 3) || reabre { if v[v.len() - 1] != "de=ia" { ordenes[i] = "${ordenes[i]} de=ia" } }
+    }
+    ""
+}
+
+/// El número si el grupo es solo «nota N deshacer».
+priv fn nota_por_deshacer(x: str) -> u64 {
+    let v = try { palabras(x)? } catch { _ => return 0 }
+    if v.len() != 3 || v[0] != "nota" || v[2] != "deshacer" { return 0 }
+    try { con_id(v[1])? } catch { _ => 0 }
+}
+
+priv fn tres(s: str) -> Vec<f64> fails { Sintaxis } {
+    let v = numeros(s)?
+    if v.len() != 3 { fail Sintaxis { por: "«$s» lleva tres números: x,y,z" } }
+    v
+}
+
+priv fn orden_nota(mut p: proyecto.Proyecto, v: Vec<str>, letra: motor.Letter, mut notas: str) fails { Sintaxis, proyecto.Falla } {
+    if v.len() < 3 { fail Sintaxis { por: "escribe $GUIA_NOTA" } }
+    let l = proyecto.notas.de(p)?
+    if v[1] == "poner" {
+        if v.len() < 4 { fail Sintaxis { por: "falta el texto. Escribe $GUIA_NOTA" } }
+        let n = nota_de(p, v, letra)?
+        let id = l.sumar(n)?
+        l.en(mut p)?
+        notas.push("nota #$id\n")
+        return
+    }
+    let id = con_id(v[1])?
+    let v = v.clone()
+    // De la terminal contesta la IA y reabre la persona, si no se dice otra cosa.
+    let firma = ""
+    if v.len() > 3 && (v[v.len() - 1] == "de=ia" || v[v.len() - 1] == "de=persona") { firma = v[v.len() - 1][3..v[v.len() - 1].len].clone(); v.truncate(v.len() - 1) }
+    let texto = if v.len() > 3 { v[3].clone() } else { "" }
+    let con = v[2] == "responde" || v[2] == "texto"
+    if v.len() > 4 || (con && texto.len == 0) || (!con && v[2] != "otra" && v[2] != "reabrir" && texto.len > 0) { fail Sintaxis { por: "un texto con espacios va entre comillas simples. Escribe $GUIA_NOTA" } }
+    if v[2] == "lista" || v[2] == "resuelta" { l.lista(id)? }
+    else if v[2] == "responde" { l.responder(id, if firma.len > 0 { firma.clone() } else { "ia" }, texto)? }
+    else if v[2] == "aprobada" { l.aprobar(id)? }
+    else if v[2] == "otra" || v[2] == "reabrir" { l.otra(id, texto, if firma.len > 0 { firma.clone() } else { "persona" })? }
+    else if v[2] == "texto" { l.escribir(id, texto)? }
+    else if v[2] == "quitar" { l.quitar(id)? }
+    else if v[2] == "deshacer" { fail Sintaxis { por: "nota $id deshacer va sola, sin otras órdenes" } }
+    else { fail Sintaxis { por: "no conozco «${v[2]}». Escribe $GUIA_NOTA" } }
+    l.en(mut p)?
+}
+
+priv fn nota_de(p: proyecto.Proyecto, v: Vec<str>, letra: motor.Letter) -> proyecto.notas.Nota fails { Sintaxis, proyecto.Falla } {
+    let n = proyecto.notas.Nota { id: 0, texto: v[3].clone() }
+    let hacia = ""
+    let mm: f64 = 0.0
+    let cps: u64 = 0
+    let tiempo = false
+    for (k, x) in campos(v, 4)? {
+        if k == "en" { n.punto = tres(x)? } else if k == "caja" { n.caja = tres(x)? } else if k == "camara" { n.camara = numeros(x)? }
+        else if k == "hacia" { hacia = x.clone() } else if k == "mm" { mm = real(x)? } else if k == "toma" { n.toma = x.clone() }
+        else if k == "de" {
+            if x != "ia" && x != "persona" { fail Sintaxis { por: "de= lleva ia o persona" } }
+            n.de = x.clone()
+        } else if k == "cuadro" { n.cuadro = .Some(entero(x)?) } else if k == "cps" { cps = entero(x)?; if cps == 0 || cps > 120 { fail Sintaxis { por: "cps va de 1 a 120" } } }
+        else if k == "tiempo" {
+            tiempo = true
+            let t = std.text.split(x, "-")
+            if t.len() > 2 { fail Sintaxis { por: "tiempo lleva un segundo o dos: tiempo=1-3" } }
+            n.desde = real(t[0])?
+            n.hasta = real(t[t.len() - 1])?
+        } else { fail Sintaxis { por: "no conozco «$k=». Escribe $GUIA_NOTA" } }
+    }
+    for x in n.caja { if x <= 0.0 { fail Sintaxis { por: "los lados de caja son mayores que cero" } } }
+    if n.desde < 0.0 || n.hasta < n.desde { fail Sintaxis { por: "tiempo va del segundo menor al mayor" } }
+    if n.cuadro is .Some(c) {
+        if n.toma.len == 0 || tiempo { fail Sintaxis { por: "cuadro= lleva toma=TOMA, sin tiempo=" } }
+        if cps > 0 { n.cps = cps }
+        n.desde = c.to_f64() / n.cps.to_f64()
+        n.hasta = n.desde
+        let .Some(dura) = dura_toma(p, n.toma) else { fail Sintaxis { por: "no hay una toma «${n.toma}»" } }
+        if n.desde > dura { fail Sintaxis { por: "«${n.toma}» acaba en el cuadro ${proyecto.cifra(std.f64.floor(dura * n.cps.to_f64()))}" } }
+    } else if cps > 0 { fail Sintaxis { por: "cps= va con cuadro=" } }
+    if (hacia.len > 0) != (mm > 0.0) { fail Sintaxis { por: "una dirección lleva hacia=abajo y mm=40" } }
+    if hacia.len > 0 { n.hacia = proyecto.notas.terna(lado_de(hacia)?.unit().mul(mm)) }
+    if v[2] == "todo" {
+        if n.punto.len() + n.caja.len() + n.hacia.len() > 0 { fail Sintaxis { por: "una nota de todo no lleva lugar; usa vacio o una pieza" } }
+        return n
+    }
+    if v[2] == "vacio" {
+        if n.punto.len() == 0 { fail Sintaxis { por: "un lugar vacío lleva en=x,y,z" } }
+        n.tipo = "vacio"
+        return n
+    }
+    let (nombre, resto) = partir(v[2], "/")
+    let (quien, lado) = if resto.len > 0 { partir(resto, ".") } else { ("", "") }
+    // Sin zona, el lado puede ir pegado a la pieza, si ninguna se llama así.
+    if resto.len == 0 && !piezas_de(p).contains(nombre) { let (a, b) = partir(nombre, "."); if piezas_de(p).contains(a) { nombre = a; lado = b } }
+    let a = p.piezas[pieza(p, nombre)?]
+    // Una zona o un paso también pueden llevar punto en su nombre, como pata.1.
+    if resto.len > 0 && es_lugar(a, resto) { quien = resto; lado = "" }
+    else if resto.len > 0 && !es_lugar(a, quien) {
+        let k = ultimo_punto(resto)
+        if k > 0 && es_lugar(a, resto[0..k].clone()) { quien = resto[0..k].clone(); lado = resto[k + 1..resto.len].clone() }
+        else { fail Sintaxis { por: "${a.nombre} no tiene «$quien»${los_que_hay(lugares_de(a))}" } }
+    }
+    n.pieza = a.id
+    for s in a.pasos {
+        if quien.len == 0 { break }
+        if s.escultura is .Some(e) { if e.zona(quien).is_some() { n.paso = s.id; n.zona = quien.clone() } }
+        if n.paso == 0 && (s.nombre == quien || "#${s.id}" == quien) { n.paso = s.id }
+    }
+    let m = proyecto.notas.caras_de(proyecto.notas.derecha(a, letra)?, a, n.paso, n.zona)?
+    let (lo, hi) = m.bounds()
+    let medio = lo.add(hi).mul(0.5)
+    let q = medio
+    if n.punto.len() > 0 {
+        if lado.len > 0 { fail Sintaxis { por: "usa el lado o en=, no los dos" } }
+        q = proyecto.notas.vector(n.punto)
+    } else {
+        // Sin lado: el que se ve de frente, o hacia donde se pide.
+        let d = if lado.len > 0 { lado_de(lado)? } else if hacia.len > 0 { lado_de(hacia)? } else { motor.v3(0.0, -1.0, 0.0) }
+        if lado.len > 0 { n.mira = proyecto.notas.terna(d.unit()) }
+        q = try { escultura.senalar.extremo(m, 0u32, 0u32, medio, d)? } catch { f => fail proyecto.Falla.NoSale { por: f.por } }
+    }
+    let s = proyecto.notas.posar(m, q)?
+    if proyecto.notas.muy_lejos(s, q) { fail proyecto.Falla.NoSale { por: "en= queda lejos de la superficie; lo más cercano es en=${escultura.senalar.coordenada(s.punto)}, o usa nota poner vacio" } }
+    n.punto = proyecto.notas.terna(s.punto)
+    n.bajo = proyecto.notas.terna(s.bajo)
+    n.alto = proyecto.notas.terna(s.alto)
+    n.tipo = if n.hacia.len() > 0 { "direccion" } else if n.caja.len() > 0 { "zona" } else { "punto" }
+    n
+}
+
+/// Los segundos de una toma; nada si no está.
+priv fn dura_toma(p: proyecto.Proyecto, nombre: str) -> Option<f64> {
+    try { for t in escena.Guion.de(p)?.fichas() { if t.nombre == nombre { return .Some(t.segundos) } } } catch { _ => {} }
+    .None
+}
+
+priv fn partir(s: str, con: str) -> (str, str) {
+    let v = std.text.split(s, con)
+    if v.len() < 2 { return (s.clone(), "") }
+    (v[0].clone(), s[v[0].len + con.len..s.len].clone())
+}
+priv fn ultimo_punto(s: str) -> u64 { let k: u64 = 0; for i in 0..s.len { if s.byte(i) == 46u8 { k = i } }; k }
+priv fn lado_de(s: str) -> motor.V3 fails { Sintaxis } { try { escultura.senalar.lado(s)? } catch { f => fail Sintaxis { por: f.por } } }
+
+priv fn lugares_de(a: proyecto.Pieza) -> Vec<str> {
+    let v = pasos_de(a)
+    for s in a.pasos { if s.escultura is .Some(e) { for x in e.partes { v.push(x.nombre.clone()) } } }
+    v
+}
+priv fn es_lugar(a: proyecto.Pieza, s: str) -> bool {
+    if lugares_de(a).contains(s) { return true }
+    for x in a.pasos { if "#${x.id}" == s { return true } }
+    false
+}
+
+/// Décimas de milímetro, o centésimas si mide menos de uno, sin ceros de más.
+priv fn corta(x: f64) -> str {
+    let k = if std.f64.abs(x) < 1.0 { 100.0 } else { 10.0 }
+    proyecto.cifra(std.f64.floor(x * k + 0.5) / k + 0.0)
+}
+priv fn lados_de_caja(t: motor.V3) -> str { "${corta(t.x)}×${corta(t.y)}×${corta(t.z)}" }
+
+/// Las mallas ya hechas en una misma lectura: varias notas suelen ir en la misma pieza.
+priv struct Hechas { ids: Vec<u64> = [], mallas: Vec<motor.Mesh> = [] }
+priv fn Hechas.de(mut h: Hechas, a: proyecto.Pieza, letra: motor.Letter) -> motor.Mesh fails { proyecto.Falla } {
+    for i in 0..h.ids.len() { if h.ids[i] == a.id { return h.mallas[i].clone() } }
+    let m = proyecto.notas.derecha(a, letra)?
+    h.ids.push(a.id)
+    h.mallas.push(m.clone())
+    m
+}
+
+/// Una nota en un renglón.
+priv fn en_un_renglon(p: proyecto.Proyecto, n: proyecto.notas.Nota, letra: motor.Letter, mut h: Hechas) -> str {
+    let out = "#${n.id} "
+    if n.tipo == "general" { out.push("todo") }
+    else if n.tipo == "vacio" {
+        out.push("lugar vacío · ")
+        if n.caja.len() == 3 { out.push("caja ${lados_de_caja(proyecto.notas.vector(n.caja))} ") }
+        out.push("en ${escultura.senalar.coordenada(proyecto.notas.vector(n.punto))}")
+    } else {
+        try {
+            let .Some(i) = p.buscar(n.pieza) else { fail proyecto.Falla.NoEsta { por: "se quitó su pieza" } }
+            let a = p.piezas[i]
+            let s = n.sitio(p, h.de(a, letra)?)?
+            out.push(a.nombre)
+            if n.zona.len > 0 { out.push("/${n.zona}") } else if n.paso > 0 { if a.buscar(n.paso) is .Some(j) { out.push("/${if a.pasos[j].nombre.len > 0 { a.pasos[j].nombre.clone() } else { "#${n.paso}" }}") } }
+            if n.hacia.len() == 3 { let d = proyecto.notas.vector(n.hacia); out.push(" · hacia ${proyecto.notas.lados(d.unit())} ${corta(d.len())} mm") }
+            else { out.push(" · ${proyecto.notas.lados(a.dirigir(if n.mira.len() == 3 { proyecto.notas.vector(n.mira) } else { s.normal }))}") }
+            out.push(" · ${coord(s.punto)} mm · mide ${lados_de_caja(s.alto.sub(s.bajo).mul(a.escala))}")
+            if n.caja.len() == 3 { out.push(" · zona ${lados_de_caja(proyecto.notas.vector(n.caja))}") }
+        } catch { f => out.push("SIN LUGAR: ${f.texto()}") }
+    }
+    if n.toma.len > 0 { out.push(" · toma ${n.toma}") }
+    if n.cuadro is .Some(c) { out.push(" cuadro $c (${corta(n.desde)} s)") }
+    else if n.hasta > 0.0 { out.push(if n.desde == n.hasta { " ${corta(n.desde)} s" } else { " ${corta(n.desde)}-${corta(n.hasta)} s" }) }
+    if n.toma.len > 0 && dura_toma(p, n.toma).is_none() { out.push(", que ya no está") }
+    out.push(" · «${n.texto}»")
+    if n.de == "ia" { out.push(" · de la IA") }
+    if n.estado != "pendiente" { out.push(" · ${n.estado}") }
+    if n.estado == "otra vez" && n.respuestas.len() > 0 { out.push(": «${n.respuestas[n.respuestas.len() - 1].texto}»") }
+    out
+}
+
+priv fn coord(q: motor.V3) -> str { "${corta(q.x)},${corta(q.y)},${corta(q.z)}" }
+
+/// `ver notas`, `ver notas todas` y `ver notas desde=N`: solo lo que falta, salvo que se pida todo.
+priv fn ver_notas(p: proyecto.Proyecto, que: Vec<str>, letra: motor.Letter) -> str fails { Sintaxis, proyecto.Falla } {
+    let l = proyecto.notas.de(p)?
+    let todas = false
+    let desde: u64 = 0
+    for i in 1..que.len() {
+        if que[i] == "todas" { todas = true } else if que[i].starts_with("desde=") { desde = entero(que[i][6..que[i].len].clone())? }
+        else { fail Sintaxis { por: "escribe notas, notas todas o notas desde=N" } }
+    }
+    let out = ""
+    let h = Hechas {}
+    for n in l.notas { if n.cambio > desde && (todas || n.espera()) { out.push("${en_un_renglon(p, n, letra, mut h)}\n") } }
+    if out.len == 0 { out.push(if desde > 0 { "nada nuevo\n" } else { "sin notas pendientes\n" }) }
+    out.push("cambio ${l.cambio}\n")
+    out
+}
+
+/// Una nota con lo que hace falta para resolverla: vecinos, medidas y órdenes.
+priv fn ver_nota(p: proyecto.Proyecto, id: u64, letra: motor.Letter) -> str fails { proyecto.Falla } {
+    let l = proyecto.notas.de(p)?
+    let n = l.notas[l.lugar(id)?]
+    let h = Hechas {}
+    let out = "${en_un_renglon(p, n, letra, mut h)}\n"
+    for r in n.respuestas { out.push("${r.de}: «${r.texto}»\n") }
+    let centro: Option<motor.V3> = if n.tipo == "vacio" { .Some(proyecto.notas.vector(n.punto)) } else { .None }
+    if p.buscar(n.pieza) is .Some(i) {
+        let a = p.piezas[i]
+        if n.paso > 0 && n.zona.len == 0 {
+            if a.buscar(n.paso) is .Some(j) {
+                let s = a.pasos[j]
+                let v: Vec<str> = []
+                for x in s.medidas { v.push("${x.nombre}=${corta(x.valor)}") }
+                out.push("${s.tipo} ${std.text.join(v, " ")}\n")
+                if v.len() > 0 { out.push("medir ${comillas("${a.nombre}/${if s.nombre.len > 0 { s.nombre.clone() } else { "#${s.id}" }}")} ${v[0]}\n") }
+            }
+        } else if n.zona.len > 0 {
+            for s in a.pasos { if s.escultura is .Some(e) { if e.zona(n.zona) is .Some(k) {
+                let x = e.partes[k]
+                out.push("${x.forma} centro=${escultura.senalar.coordenada(escultura.senalar.centro_de(x))}")
+                if x.forma == "capsula" { out.push(" hasta=${escultura.senalar.coordenada(proyecto.notas.vector(x.hasta))} radio=${corta(x.radio)}") } else { out.push(" radios=${escultura.senalar.coordenada(proyecto.notas.vector(x.radios))}") }
+                out.push("\n")
+            } } }
+            let s = try { n.sitio(p, h.de(a, letra)?)? } catch { _ => return out }
+            // La orden que alarga una cápsula o corre una parte lo que pide la nota.
+            for x in a.pasos { if x.escultura is .Some(e) { if e.zona(n.zona) is .Some(k) {
+                let b = e.partes[k]
+                if n.hacia.len() != 3 { continue }
+                let d = proyecto.notas.vector(n.hacia)
+                let uno = escultura.senalar.centro_de(b)
+                let otro = if b.forma == "capsula" { proyecto.notas.vector(b.hasta) } else { uno }
+                let punta = b.forma == "capsula" && otro.dot(d) > uno.dot(d)
+                out.push("escultura parte ${comillas(a.nombre)} nombre=${n.zona} ${if punta { "hasta" } else { "centro" }}=${escultura.senalar.coordenada((if punta { otro } else { uno }).add(d))}\n")
+            } } }
+            // Una parte nueva apoyada ahí, con campos que sí existen.
+            let r = motor.most(1.0, std.f64.floor(motor.least(s.alto.x - s.bajo.x, motor.least(s.alto.y - s.bajo.y, s.alto.z - s.bajo.z)) * 0.3))
+            out.push("parte nueva: escultura parte ${comillas(a.nombre)} nombre=Nueva forma=bola centro=${coord(s.punto).clone()} radios=${corta(r)},${corta(r)},${corta(r)}; se funde con lo que toca\n")
+            out.push("esculpir ${comillas(a.nombre)} inflar en=${escultura.senalar.coordenada(s.punto)} radio=${corta(motor.most(1.0, s.alto.sub(s.bajo).len() * 0.1))} fuerza=1; buscar «ayuda esculpir» y «ayuda escultura»\n")
+        } else if a.pasos.len() > 0 { out.push("pasos: ${lista_corta(pasos_de(a))}\n") }
+        try { centro = .Some(motor.v3(a.x, a.y, a.z).add(a.dirigir(n.sitio(p, h.de(a, letra)?)?.punto).mul(a.escala))) } catch { _ => {} }
+    }
+    if centro is .Some(c) {
+        // Los tres más cercanos, por la distancia a su caja.
+        let cerca: Vec<(f64, str)> = []
+        for a in p.piezas {
+            if a.id == n.pieza { continue }
+            let (lo, hi) = a.malla(letra)?.bounds()
+            let en = motor.v3(a.x, a.y, a.z)
+            let q = c.high(lo.add(en)).low(hi.add(en))
+            let d = q.sub(c).len()
+            let k: u64 = 0
+            while k < cerca.len() && cerca[k].0 <= d { k += 1 }
+            cerca.push((d, a.nombre.clone()))
+            let i = cerca.len() - 1
+            while i > k { cerca.swap(i, i - 1); i -= 1 }
+            if cerca.len() > 3 { cerca.truncate(3) }
+        }
+        let v: Vec<str> = []
+        for (d, x) in cerca { v.push("$x a ${corta(d)}") }
+        if v.len() > 0 { out.push("cerca: ${std.text.join(v, ", ")} mm\n") }
+        if n.tipo != "vacio" { out.push("en el proyecto: ${coord(c)}\n") }
+    }
+    if n.toma.len > 0 && dura_toma(p, n.toma).is_some() {
+        // La pieza se pudo mover en la toma: dónde queda lo señalado en ese segundo.
+        if centro is .Some(c) && p.buscar(n.pieza) is .Some(i) {
+            try { for t in escena.de(p, 16.0 / 9.0, letra)? { if t.nombre == n.toma { out.push("en ese segundo: ${coord(t.en(n.desde).piezas[i].punto(c))}\n") } } } catch { _ => {} }
+        }
+        out.push("se ve con: ver ${comillas(n.toma)} segundos=${proyecto.cifra(n.desde)} angulos=camara\n")
+    }
+    if n.ordenes.len() > 0 { out.push("se resolvió con: ${std.text.join(n.ordenes, "; ")}\n") }
+    if n.espera() { out.push("Al terminar agrega «nota $id lista» al mismo grupo.\n") }
+    out
+}
+
+priv fn comillas(s: str) -> str { if s.contains(" ") { "'$s'" } else { s.clone() } }
+
+/// La foto de una nota es de su pieza, recortada al lugar.
+priv fn foto_de_nota(p: proyecto.Proyecto, id: u64, letra: motor.Letter, l: Lamina, mut texto: str) -> Vec<u8> needs { std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    let libreta = proyecto.notas.de(p)?
+    let n = libreta.notas[libreta.lugar(id)?]
+    let .Some(i) = p.buscar(n.pieza) else { return [] }
+    let a = p.piezas[i]
+    let talla = paso_talla(a).is_some()
+    let m = if talla {
+        let (_, obra) = a.obra(letra)?
+        obra.malla()
+    } else { proyecto.notas.derecha(a, letra)? }
+    let s = n.sitio(p, m)?
+    if talla { orientar(mut m, a) } else { m = a.malla(letra)? }
+    let (lo, hi) = m.bounds()
+    let c = l
+    if c.centro.is_none() { c.centro = .Some(a.dirigir(s.punto).mul(a.escala)) }
+    if c.acercar == 1.0 { c.acercar = motor.least(8.0, motor.most(1.0, 0.7 * hi.sub(lo).len() / motor.most(1.0, s.alto.sub(s.bajo).len() * a.escala))) }
+    let (png, dice) = lamina_talla(m, c, p)?
+    if paso_talla(a).is_some() { texto.push(dice); texto.push(c.senalar()) }
+    png
+}
+
+/// Deshace solo lo que hizo la última vez una nota, aunque después se haya trabajado en otra cosa.
+priv fn deshacer_nota(ruta: str, id: u64, letras: str, ahora: i64) -> Salida needs { std.sys.Fs } {
+    let a = try { abrir_en(ruta, letras)? } catch { Sintaxis { por } => return uso(por), f => return mal(f.texto()) }
+    try {
+        let l = proyecto.notas.de(a.p)?
+        let n = l.notas[l.lugar(id)?]
+        if n.vuelta == 0 || n.ordenes.len() == 0 { return mal("la nota #$id no guarda órdenes que deshacer") }
+        let despues: Option<proyecto.Proyecto> = .None
+        let antes: Option<proyecto.Proyecto> = .None
+        for v in proyecto.historia.listar(ruta)?.versiones {
+            let p = try { proyecto.historia.version(ruta, v.id)? } catch { _ => continue }
+            if vuelta_de(p, id) >= n.vuelta { despues = .Some(p); continue }
+            if despues.is_some() { antes = .Some(p); break }
+        }
+        let .Some(d) = despues else { return mal("el historial ya no tiene la versión de esa nota") }
+        let .Some(b) = antes else { return mal("el historial ya no tiene lo que había antes de esa nota") }
+        let (p, que) = proyecto.notas.deshacer(a.p, b, d)?
+        let fijo = estilo_pisado(a.p, p)
+        if fijo.len > 0 { return mal(fijo) }
+        for x in p.piezas {
+            if a.p.buscar(x.id) is .Some(i) { if a.p.piezas[i] == x { continue } }
+            if x.malla(a.letra)?.open_edges().len() > 0 { return mal("${x.nombre} quedaría abierta; no se deshizo nada") }
+        }
+        let i = l.lugar(id)?
+        l.notas[i].ordenes = []
+        l.notas[i].estado = "pendiente"
+        l.responder(id, "formir", "se deshizo lo que la resolvió")?
+        l.en(mut p)?
+        if !proyecto.historia.editar(ruta, p, .Some(a.leido.clone()), ahora)? { return mal("$ruta: el archivo cambió mientras tanto; repite la orden") }
+        return Salida { codigo: 0, texto: "Nota #$id deshecha: ${lista_corta(que)}\n" }
+    } catch {
+        proyecto.Falla.NoSale { por } => return mal(por),
+        proyecto.Falla.NoEsta { por } => return mal(por),
+        std.sys.IoError { kind, .. } => return mal("$ruta: ${proyecto.reason(kind)}"),
+        _ => return mal("$ruta: no se pudo leer su historial"),
+    }
+}
+
+priv fn vuelta_de(p: proyecto.Proyecto, id: u64) -> u64 {
+    let l = try { proyecto.notas.de(p)? } catch { _ => return 0 }
+    for n in l.notas { if n.id == id { return n.vuelta } }
+    0
+}

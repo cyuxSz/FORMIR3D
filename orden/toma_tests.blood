@@ -1,0 +1,115 @@
+namespace orden_toma_tests
+
+const CAJA: str = "{\"formato\":1,\"piezas\":[{\"nombre\":\"Caja\",\"pasos\":[{\"nombre\":\"base\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}}]}],\"modulos\":[{\"nombre\":\"escena\",\"datos\":{\"tomas\":[{\"nombre\":\"abre\",\"segundos\":4,\"camara\":[{\"segundo\":0,\"desde\":[0,-200,80],\"hacia\":[0,0,0],\"abertura\":40}],\"piezas\":{\"Caja\":[{\"segundo\":0},{\"segundo\":2,\"mueve\":[10,0,0]}]},\"luces\":[{\"tipo\":\"punto\",\"lugar\":[0,0,90],\"fuerza\":2}]}]}}]}"
+
+priv fn va(args: Vec<str>) -> orden.Salida needs { std.sys.Fs, std.tasks.Tasks } { orden.correr(args, "letras") }
+priv fn toma() -> escena.Toma needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla, escena.Falla } { escena.de(proyecto.historia.abrir("a.formir")?, 1.5)?[0].clone() }
+
+test "las tomas se cambian sin ventana y cada clave conserva su id" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(CAJA))?
+        assert va(["toma", "a.formir"]).texto == "#1 abre · 4 s\n   cámara: #2 0 s\n   pieza Caja: #4 0 s, #5 2 s\n   luz #3 punto 2: sin claves\n"
+        // Mirar no cambia el archivo.
+        assert std.sys.Fs.read("a.formir")? == std.bytes.of_str(CAJA)
+        let s = va(["toma", "a.formir", "camara abre 3 desde=100,-200,80", "mover #5 1s", "pieza abre Caja 3 gira=90", "curva #4 recta", "fuerza #3 0 0", "fuerza #3 2 5", "cambiar #3 color=#ff0000"])
+        assert s.codigo == 0u8 && s.texto == "#1 abre · 4 s\n   cámara: #2 0 s, #6 3 s\n   pieza Caja: #4 0 s recta, #5 1 s, #7 3 s\n   luz #3 punto 2: #8 0 s, #9 2 s\n"
+        let t = toma()?
+        // Lo que no se escribió se quedó como iba: la mira, la abertura y el lugar de la pieza.
+        assert t.en(3.0).camara.desde == motor.v3(100.0, -200.0, 80.0) && t.en(3.0).camara.hacia == motor.v3(0.0, 0.0, 0.0) && t.en(3.0).camara.abertura == 40.0
+        assert t.en(3.0).piezas[0].mueve == motor.v3(10.0, 0.0, 0.0) && t.en(3.0).piezas[0].gira == 90.0 && t.en(0.25).piezas[0].mueve.x == 2.5
+        assert t.en(0.0).luces[0].fuerza == 0.0 && t.en(2.0).luces[0].fuerza == 5.0 && t.en(2.0).luces[0].color == 0xff0000u32
+        assert va(["toma", "a.formir", "duplicar abre otra", "durar otra 3", "quitar #3", "nueva quieta 2s"]).codigo == 0u8
+        assert va(["toma", "a.formir"]).texto.contains("#19 quieta · 2 s\n   cámara: sin claves\n")
+    }
+}
+
+test "un cambio que no sirve no guarda nada y dice cuál fue" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(CAJA))?
+        for mala in ["mover #5 9", "mover #5 0", "mover #77 1", "durar abre 1", "camara abre 1 desde=0,0,0", "pieza abre Nada 1 gira=2", "duplicar abre abre", "camara otra 1 abertura=30", "curva #4 rara"] {
+            let s = va(["toma", "a.formir", "nueva x 1", mala.clone()])
+            assert s.codigo == 1u8 && s.texto.starts_with("orden 2 «$mala»")
+        }
+        for mala in ["bailar", "camara abre 1 zoom=3", "cambiar #3 direccion=0,0,1", "cambiar #3 color=rojo"] { assert va(["toma", "a.formir", mala.clone()]).codigo == 2u8 }
+        assert std.sys.Fs.read("a.formir")? == std.bytes.of_str(CAJA) && va(["toma", "no.formir"]).codigo == 1u8 && va(["toma"]).codigo == 2u8
+    }
+}
+
+test "hacer acepta viva y la ayuda y MCP nombran las órdenes de toma" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(CAJA))?
+        assert va(["hacer", "a.formir", "camara abre 2 desde=200,-200,80", "viva abre peso=0.7 vibracion=0.1"]).codigo == 0u8
+        assert va(["toma", "a.formir"]).texto.contains("cámara viva: peso 0.7")
+        let lista = "nueva, duplicar, nombrar, durar, camara, pieza, luz, cambiar, fuerza, mover, curva, quitar, viva, andar, esqueleto"
+        assert va(["funcion", "hacer"]).texto.contains(lista) && orden.ayuda_hacer().contains(lista)
+    }
+}
+
+test "la cámara viva y el andar se ponen y se quitan sin ventana" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(CAJA))?
+        let s = va(["toma", "a.formir", "camara abre 2 desde=200,-200,80", "viva abre peso=0.7 vibracion=0.1"])
+        assert s.codigo == 0u8 && s.texto.contains("cámara viva: peso 0.7, vibración 0.1 mm")
+        let t = toma()?
+        assert t.vista(1.0) != t.en(1.0).camara
+        // Cambiar una clave parte de lo escrito y no de lo que llegó tarde.
+        assert va(["toma", "a.formir", "camara abre 1 abertura=40"]).codigo == 0u8
+        assert toma()?.vista(1.0).desde == t.vista(1.0).desde
+        assert va(["toma", "a.formir", "viva abre peso=0 vibracion=0"]).codigo == 0u8
+        assert !proyecto.historia.abrir("a.formir")?.a_texto().contains("viva")
+        assert va(["toma", "a.formir", "viva abre peso=3"]).codigo == 1u8
+        assert va(["toma", "a.formir", "andar abre Caja paso=10"]).texto.contains("2 a 64 patas")
+        assert va(["toma", "a.formir", "andar abre Caja quitar"]).codigo == 1u8
+        // Soportes, fuerza, escala, lente, pisada y ninguno desde formir toma.
+        let sup = va(["toma", "a.formir", "viva abre soporte=mano fuerza=0.8 escala=0.5 lente=35 pisada=0.4"])
+        assert sup.codigo == 0u8 && sup.texto.contains("soporte mano") && sup.texto.contains("fuerza 0.8") && sup.texto.contains("escala 0.5") && sup.texto.contains("lente 35 mm") && sup.texto.contains("pisada 0.4")
+        let quita_uno = va(["toma", "a.formir", "viva abre lente=ninguno pisada=ninguno"])
+        assert quita_uno.codigo == 0u8 && !quita_uno.texto.contains("lente") && !quita_uno.texto.contains("pisada") && quita_uno.texto.contains("soporte mano")
+        assert va(["toma", "a.formir", "viva abre ninguno"]).codigo == 0u8
+        assert !proyecto.historia.abrir("a.formir")?.a_texto().contains("viva")
+        for mala in ["viva abre soporte=dron", "viva abre soporte=nave", "viva abre escala=-1", "viva abre lente=-35", "viva abre lleva=Nada"] {
+            assert va(["toma", "a.formir", mala.clone()]).codigo == 1u8
+        }
+    }
+}
+
+test "proponer solo lee y distingue el paso del trote por la altura y la velocidad" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.formir", std.bytes.of_str(CAJA))?
+        for (n, v, h, que) in [(2u64, 100u64, 20u64, "[0, 0.5]"), (4, 400, 20, "trote [0, 0.5, 0.5, 0]"), (4, 400, 60, "paso [0, 0.5, 0.25, 0.75]"), (6, 100, 30, "onda"), (6, 500, 30, "trípode"), (8, 500, 30, "cuatro y cuatro")] {
+            let s = va(["toma", "a.formir", "proponer patas=$n velocidad=$v cadera=$h"])
+            assert s.codigo == 0u8 && s.texto.contains(que) && s.texto.contains("Solo es una propuesta") && s.texto.contains("pisa=")
+        }
+        for mala in ["proponer patas=3 velocidad=10 cadera=1", "proponer patas=4 velocidad=100", "proponer patas=6 cadera=10"] {
+            assert va(["toma", "a.formir", mala.clone()]).codigo == 2u8
+        }
+        assert std.sys.Fs.read("a.formir")? == std.bytes.of_str(CAJA)
+    }
+}
+
+test "andar recibe suelo, llegada, apoyo y una fase por pata" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.Proyecto.nuevo()
+        for nombre in ["Cuerpo", "A", "B", "C", "D"] {
+            let k = p.pieza(nombre)
+            p.paso(k, "caja", .Unir, [2.0, 2.0, 2.0], motor.v3(0.0, 0.0, 8.0))?
+        }
+        p.poner(pantalla.MODULO, "{\"terrenos\":[{\"nombre\":\"Loma\",\"desde\":[-40,-40],\"tamano\":[80,80],\"celda\":4}]}")?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let r = va(["toma", "a.formir", "nueva va 2", "andar va Cuerpo suave=si suelo=Loma pisa=0.7",
+            "andar va Cuerpo pata piezas=A,B cadera=0,1,12 rodilla=0,9,14 pie=0,14,0 fase=0",
+            "andar va Cuerpo pata piezas=C,D cadera=0,-1,12 rodilla=0,-9,14 pie=0,-14,0 fase=0.5"])
+        assert r.codigo == 0u8
+        let g = escena.Guion.de(proyecto.historia.abrir("a.formir")?)?
+        let a = g.ver_andares(g.fichas()[0].id)?[0].clone()
+        assert a.suave && a.suelo == "Loma" && a.pisa == 0.7
+        assert a.patas[0].fase == .Some(0.0) && a.patas[1].fase == .Some(0.5)
+        assert va(["toma", "a.formir", "andar va Cuerpo suave=talvez"]).texto.contains("suave")
+        // Repetir una pata cambia solo lo que se escribe.
+        assert va(["toma", "a.formir", "andar va Cuerpo pata piezas=C,D pie=0,-13,0"]).codigo == 0u8
+        let h = escena.Guion.de(proyecto.historia.abrir("a.formir")?)?
+        let b = h.ver_andares(h.fichas()[0].id)?[0].clone()
+        assert b.patas.len() == 2 && b.patas[0] == a.patas[0] && b.patas[1].pie == [0.0, -13.0, 0.0]
+        assert b.patas[1].cadera == a.patas[1].cadera && b.patas[1].fase == .Some(0.5)
+    }
+}

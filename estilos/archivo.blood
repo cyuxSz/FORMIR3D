@@ -1,0 +1,616 @@
+/// Guardado versionado de estilos, protección de campos hechos a mano (`a_mano`) y aplicación a proyectos y cortos.
+namespace estilos
+
+pub const MODULO: str = "estilos"
+const TOPE_ESTILO: u64 = 1048576
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Asignacion {
+    pub estilo: str
+    pub mezcla: f64 = 1.0
+    @std.Json(omit_empty: true) pub personaje: Vec<str> = []
+    @std.Json(omit_empty: true) pub piezas: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DatosProyecto {
+    /// El que guía a quien modela. Va entero, para que el proyecto no dependa de otro archivo.
+    @std.Json(omit_empty: true) pub activo: Option<Estilo> = .None
+    @std.Json(default: true) pub tomas: std.Map<str, Asignacion>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DatosCorto {
+    @std.Json(default: true) pub planos: std.Map<str, Asignacion>
+}
+
+priv fn carpeta_versiones(ruta: str) -> str { "$ruta.historial/versiones" }
+
+pub fn nombre_cuadro(k: u64) -> str {
+    let s = "$k"
+    while s.len() < 4 { s = "0$s" }
+    "cuadro-$s.png"
+}
+
+/// Abre un archivo de estilo validando tamaño, UTF-8 y límites de cada campo.
+pub fn abrir_estilo(ruta: str) -> Estilo needs { std.sys.Fs } fails { Falla } {
+    if es_proyecto(ruta) { return activo_en(ruta)? }
+    let datos = try {
+        if std.sys.Fs.stat(ruta)?.len > TOPE_ESTILO { fail Falla { por: "$ruta: es demasiado grande para ser un estilo" } }
+        std.sys.Fs.read(ruta)?
+    } catch {
+        Falla { por } => fail Falla { por },
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
+    }
+    let s = std.text.from_utf8_lossy(datos.view_of())
+    if std.bytes.of_str(s).view_of() != datos.view_of() { fail Falla { por: "$ruta: el archivo no es texto UTF-8" } }
+    de_texto(s)?
+}
+
+/// Guarda un estilo con versión en `<archivo>.historial/versiones`. Si falla la validación no escribe nada.
+pub fn guardar_estilo(ruta: str, e: Estilo, resumen: str, ahora: i64) -> u64 needs { std.sys.Fs } fails { Falla } {
+    e.revisar()?
+    if es_proyecto(ruta) { return guardar_activo(ruta, e, ahora)? }
+    let texto = e.a_texto()
+    if texto.len() > TOPE_ESTILO { fail Falla { por: "el estilo supera 1 MiB" } }
+    let _ = de_texto(texto)?
+    let datos = std.bytes.of_str(texto)
+    let dir = carpeta_versiones(ruta)
+    let padre = carpeta_de(ruta)
+    let v = try {
+        if padre.len() > 1 { std.sys.Fs.make_dir_all(padre[0..padre.len() - 1].clone())? }
+        if std.sys.Fs.exists(ruta)? {
+            let antes = std.sys.Fs.read(ruta)?
+            let lista = versiones.listar(dir)?
+            if lista.versiones.len() == 0 || lista.versiones[0].huella != versiones.huella(antes.view_of()) {
+                let _ = versiones.guardar(dir, antes.view_of(), "", "antes de editar", ahora, versiones.Topes {})?
+            }
+        }
+        let ver = versiones.guardar(dir, datos.view_of(), "", resumen, ahora, versiones.Topes {})?
+        std.sys.Fs.write_durable(ruta, datos.view_of(), .Stable)?
+        ver
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+        _ => fail Falla { por: "$ruta: no se pudo guardar el estilo con su historial" },
+    }
+    v.id
+}
+
+pub fn historial_estilo(ruta: str) -> versiones.Lista needs { std.sys.Fs } fails { Falla } {
+    sin_proyecto(ruta)?
+    try { versiones.listar(carpeta_versiones(ruta))? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" } }
+}
+
+pub fn volver_estilo(ruta: str, id: u64, ahora: i64, propuesta: bool = false) -> Estilo needs { std.sys.Fs } fails { Falla } {
+    sin_proyecto(ruta)?
+    let dir = carpeta_versiones(ruta)
+    let datos = try { versiones.leer(dir, id)? } catch { _ => fail Falla { por: "$ruta: no existe la versión #$id" } }
+    let s = std.text.from_utf8_lossy(datos.view_of())
+    let e = de_texto(s)?
+    if propuesta { e = aplicar_propuesta(abrir_estilo(ruta)?, e)? }
+    let _ = guardar_estilo(ruta, e.clone(), "volver a #$id", ahora)?
+    e
+}
+
+/// Recorre las hojas del JSON de un estilo (ignorando `a_mano`) para detectar exactamente qué campos cambiaron.
+fn hojas(v: std.json.Value, prefijo: str, mut out: Vec<(str, std.json.Value)>) {
+    match v {
+        .Object { .. } => {
+            for (k, x) in proyecto.nodo.miembros(v) {
+                if prefijo.len() == 0 && k == "a_mano" { continue }
+                let ruta = if prefijo.len() == 0 { k.clone() } else { "$prefijo.$k" }
+                if x is .Object { .. } { hojas(x, ruta, mut out) } else { out.push((ruta, x.clone())) }
+            }
+        }
+        _ => if prefijo.len() > 0 { out.push((prefijo.clone(), v.clone())) }
+    }
+}
+
+priv fn igual_json(a: std.json.Value, b: std.json.Value) -> bool { a == b }
+
+/// Los campos (como `linea.grosor` o `paleta.acento`) que difieren entre dos estilos.
+pub fn campos_distintos(antes: Estilo, despues: Estilo) -> Vec<str> {
+    let va = proyecto.nodo.leer(antes.a_texto())
+    let vb = proyecto.nodo.leer(despues.a_texto())
+    let ha: Vec<(str, std.json.Value)> = []
+    let hb: Vec<(str, std.json.Value)> = []
+    hojas(va, "", mut ha)
+    hojas(vb, "", mut hb)
+    let out: Vec<str> = []
+    for (k, x) in hb {
+        let igual = false
+        for (ka, xa) in ha { if ka == k { igual = igual_json(xa, x); break } }
+        if !igual && !out.contains(k) { out.push(k.clone()) }
+    }
+    for (k, _) in ha {
+        let esta = false
+        for (kb, _) in hb { if kb == k { esta = true; break } }
+        if !esta && !out.contains(k) { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Marca en `despues.a_mano` cada campo que cambió respecto a `antes`, conservando las marcas previas.
+pub fn marcar_a_mano(antes: Estilo, mut despues: Estilo) {
+    let marcas: Vec<str> = []
+    for m in antes.a_mano { let x = marca_de(m); if !marcas.contains(x) { marcas.push(x) } }
+    for m in despues.a_mano { let x = marca_de(m); if !marcas.contains(x) { marcas.push(x) } }
+    for c in campos_distintos(antes, despues) { if !marcas.contains(c) { marcas.push(c.clone()) } }
+    despues.a_mano = marcas
+}
+
+/// Qué campos fijados en `base.a_mano` intenta cambiar `propuesta`. Vacío si respeta todo lo hecho a mano.
+pub fn pisados_a_mano(base: Estilo, propuesta: Estilo) -> Vec<str> {
+    let out: Vec<str> = []
+    if base.a_mano.len() == 0 { return out }
+    let va = proyecto.nodo.leer(base.a_texto())
+    let vb = proyecto.nodo.leer(propuesta.a_texto())
+    for campo in base.a_mano {
+        let marca = marca_de(campo)
+        let camino = std.text.split(marca, ".")
+        let a = proyecto.nodo.en(va, camino)
+        let b = proyecto.nodo.en(vb, camino)
+        let igual = if a is .Some(xa) && b is .Some(xb) { igual_json(xa, xb) } else { a.is_none() && b.is_none() }
+        if !igual && !out.contains(campo) { out.push(campo.clone()) }
+    }
+    out
+}
+
+/// Aplica una propuesta de la IA sobre `base`. Si toca cualquier valor en `base.a_mano`, rechaza y dice qué campo es.
+pub fn aplicar_propuesta(base: Estilo, propuesta: Estilo) -> Estilo fails { Falla } {
+    propuesta.revisar()?
+    let pisa = pisados_a_mano(base, propuesta)
+    if pisa.len() > 0 {
+        fail Falla { por: "la propuesta toca campos fijados a mano por el usuario: ${std.text.join(pisa, ", ")}. No se cambió nada; solo el usuario los libera" }
+    }
+    let out = propuesta.clone()
+    out.a_mano = base.a_mano.clone()
+    out
+}
+
+/// El campo que protege una marca, también si se escribió con su nombre corto.
+fn marca_de(campo: str) -> str {
+    if campo == "grupo" { "movimiento.grupos" }
+    else if campo == "significado" { "significados" }
+    else if campo == "impacto.cuadros" { "movimiento.impacto.cuadros" }
+    else { campo.clone() }
+}
+
+/// Libera un campo de `a_mano` (o `"todo"`). Solo debe llamarse por orden directa del usuario.
+pub fn liberar_a_mano(mut e: Estilo, campo: str) -> bool {
+    if campo == "todo" {
+        let habia = e.a_mano.len() > 0
+        e.a_mano = []
+        return habia
+    }
+    let quedan: Vec<str> = []
+    let quito = false
+    let marca = marca_de(campo)
+    for m in e.a_mano { if marca_de(m) == marca { quito = true } else { quedan.push(m.clone()) } }
+    e.a_mano = quedan
+    quito
+}
+
+priv fn partir_lista(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.len() == 0 || v == "ninguno" || v == "ninguna" { return out }
+    for x in std.text.split(v, ",") { if x.len() > 0 { out.push(x.clone()) } }
+    out
+}
+
+/// Aplica cambios `campo=valor` a un estilo. Si `propuesta` es `false` (usuario), marca cada campo cambiado en `a_mano`.
+/// Si `propuesta` es `true` (IA), rechaza si toca cualquier campo en `a_mano`.
+pub fn editar_campos(base: Estilo, cambios: Vec<(str, str)>, propuesta: bool) -> Estilo fails { Falla } {
+    if cambios.len() == 0 { fail Falla { por: "indica al menos un cambio como campo=valor" } }
+    let e = base.clone()
+    for (campo, valor) in cambios {
+        if campo == "a_mano" { fail Falla { por: "a_mano no se edita a mano; usa liberar para soltar un campo" } }
+        if campo == "significado" {
+            let partes = std.text.split(valor, ":")
+            if partes.len() == 2 && partes[0] == "quitar" {
+                let quedan: Vec<Significado> = []
+                for s in e.significados { if s.color != partes[1] { quedan.push(s.clone()) } }
+                e.significados = quedan
+                continue
+            }
+            if partes.len() < 2 || partes.len() > 3 { fail Falla { por: "significado se escribe color:significa o color:significa:Pieza1,Pieza2 (o quitar:color)" } }
+            let piezas = if partes.len() == 3 { partir_lista(partes[2]) } else { [] }
+            let nuevo = Significado { color: partes[0].clone(), significa: partes[1].clone(), piezas }
+            let puesto = false
+            for i in 0..e.significados.len() { if e.significados[i].color == nuevo.color { e.significados[i] = nuevo.clone(); puesto = true } }
+            if !puesto { e.significados.push(nuevo) }
+            continue
+        }
+        if campo == "grupo" {
+            let partes = std.text.split(valor, ":")
+            if partes.len() == 2 && partes[0] == "quitar" {
+                let quedan: Vec<RitmoGrupo> = []
+                for g in e.movimiento.grupos { if g.nombre != partes[1] { quedan.push(g.clone()) } }
+                e.movimiento.grupos = quedan
+                continue
+            }
+            if partes.len() != 4 { fail Falla { por: "grupo se escribe nombre:cada:desfase:Pieza1,Pieza2 (o quitar:nombre)" } }
+            let cada = try { std.num.parse_u64(partes[1])? } catch { _ => fail Falla { por: "grupo: cada debe ser un entero" } }
+            let desfase = try { std.num.parse_u64(partes[2])? } catch { _ => fail Falla { por: "grupo: desfase debe ser un entero" } }
+            let piezas = partir_lista(partes[3])
+            let nuevo = RitmoGrupo { nombre: partes[0].clone(), piezas, cada, desfase }
+            let puesto = false
+            for i in 0..e.movimiento.grupos.len() { if e.movimiento.grupos[i].nombre == nuevo.nombre { e.movimiento.grupos[i] = nuevo.clone(); puesto = true } }
+            if !puesto { e.movimiento.grupos.push(nuevo) }
+            continue
+        }
+        if campo == "escalones.cortes" {
+            let cortes: Vec<f64> = []
+            for x in partir_lista(valor) { cortes.push(try { std.num.parse_f64(x)? } catch { _ => fail Falla { por: "escalones.cortes lleva números separados por comas" } }) }
+            e.escalones.cortes = cortes
+            continue
+        }
+        if campo == "movimiento.impacto.cuadros" || campo == "impacto.cuadros" {
+            let cuadros: Vec<u64> = []
+            for x in partir_lista(valor) { cuadros.push(try { std.num.parse_u64(x)? } catch { _ => fail Falla { por: "impacto.cuadros lleva enteros separados por comas" } }) }
+            e.movimiento.impacto.cuadros = cuadros
+            continue
+        }
+        if campo == "licencias" {
+            e.licencias = partir_lista(valor)
+            continue
+        }
+        if campo == "sin_control" {
+            e.sin_control = []
+            if valor != "ninguno" { for x in std.text.split(valor, ";") { let y = std.text.trim(x); if y.len() > 0 { e.sin_control.push(y.clone()) } } }
+            continue
+        }
+        let camino = std.text.split(campo, ".")
+        let nodo = proyecto.nodo.leer(e.a_texto())
+        let .Some(actual) = proyecto.nodo.en(nodo, camino) else { fail Falla { por: nadie_cubre(campo) } }
+        let nuevo_val = match actual {
+            .Str { .. } => {
+                let libre = valor == "ninguno" && (campo == "normales" || campo.starts_with("superficie.") || campo.starts_with("mundo."))
+                proyecto.nodo.leer(std.json.encode<str>(if libre { "" } else { valor.clone() }))
+            }
+            .Number { .. } => {
+                // Conserva enteros como enteros para campos u64 y acepta decimales para f64.
+                let es_entero = !valor.contains(".") && !valor.contains("e") && !valor.contains("E") && !valor.starts_with("-")
+                if es_entero {
+                    let n = try { std.num.parse_u64(valor)? } catch { _ => fail Falla { por: "$campo lleva un número" } }
+                    proyecto.nodo.leer("$n")
+                } else {
+                    let n = try { std.num.parse_f64(valor)? } catch { _ => fail Falla { por: "$campo lleva un número" } }
+                    proyecto.nodo.leer(std.json.encode(n))
+                }
+            }
+            _ => fail Falla { por: "«$campo» es una lista o sección; edita sus campos uno a uno" }
+        }
+        let editado = proyecto.nodo.con(nodo, camino, .Some(nuevo_val))
+        e = de_texto(proyecto.nodo.texto(editado))?
+    }
+    e.revisar()?
+    if propuesta { return aplicar_propuesta(base, e)? }
+    marcar_a_mano(base, mut e)
+    // Confirmar el valor actual también es una decisión manual.
+    for (campo, _) in cambios {
+        let marca = marca_de(campo)
+        if !e.a_mano.contains(marca) { e.a_mano.push(marca.clone()) }
+    }
+    e.revisar()?
+    e
+}
+
+/// Resumen legible del estilo para `ver`.
+pub fn resumen_estilo(e: Estilo) -> str {
+    let out = "Estilo: ${e.nombre} (versión ${e.version})\n"
+    if e.intencion.len() > 0 { out.push("Intención: ${e.intencion}\n") }
+    out.push("Paleta: luz=${e.paleta.luz} acento=${e.paleta.acento} sombra=${e.paleta.sombra} fondo=${e.paleta.fondo}\n")
+    for s in e.significados {
+        let donde = if s.piezas.len() > 0 { " (${std.text.join(s.piezas, ", ")})" } else { "" }
+        out.push("  Color ${s.color}: ${s.significa}$donde\n")
+    }
+    out.push("Movimiento: cada=${e.movimiento.cada}, grupos=${e.movimiento.grupos.len()}, estiron=${e.movimiento.estiron.fuerza}, impacto=${e.movimiento.impacto.fuerza} (${e.movimiento.impacto.cuadros.len()} cuadros), sacudida=${e.movimiento.sacudida.fuerza}\n")
+    out.push("Cámara: escala=${e.camara.escala}, lente=${e.camara.lente}°, altura=${e.camara.altura}, silueta=${e.camara.silueta}, duracion=${e.camara.duracion} s\n")
+    let pide = lo_que_pide(e)
+    if pide.len() > 0 { out.push("Al modelar: $pide\n") }
+    let resto = lo_demas(e)
+    if resto.len() > 0 { out.push(resto) }
+    let falta = lo_que_falta(e)
+    if falta.len() > 0 { out.push(falta) }
+    if e.a_mano.len() > 0 { out.push("Fijado a mano: ${std.text.join(e.a_mano, ", ")}\n") }
+    out
+}
+
+/// Guarda (o quita, con `asig = .None`) la asignación de estilo de una toma dentro del módulo `estilos` del proyecto.
+pub fn asignar_a_toma(ruta_proyecto: str, toma_nombre: str, asig: Option<Asignacion>, ahora: i64) -> str needs { std.sys.Fs } fails { Falla } {
+    let leido = try { std.sys.Fs.read(ruta_proyecto)? } catch { _ => fail Falla { por: "$ruta_proyecto: no se pudo leer" } }
+    let p = try { proyecto.historia.leer(leido)? } catch { f => fail Falla { por: "$ruta_proyecto: ${f.texto()}" } }
+    let fichas = try { escena.fichas(p)? } catch { f => fail Falla { por: f.por } }
+    let hay = false
+    for f in fichas { if f.nombre == toma_nombre { hay = true } }
+    if !hay { fail Falla { por: "no hay una toma «$toma_nombre» en $ruta_proyecto" } }
+    let datos = datos_de(p)?
+    let msg = ""
+    match asig {
+        .Some(a) => {
+            if !(a.mezcla >= 0.0 && a.mezcla <= 1.0) { fail Falla { por: "mezcla va de 0 a 1" } }
+            datos.tomas.insert_str_view(toma_nombre, a.clone())
+            msg = "Estilo «${a.estilo}» asignado a la toma «$toma_nombre» (mezcla ${a.mezcla})\n"
+        }
+        .None => {
+            let _ = datos.tomas.remove(toma_nombre)
+            msg = "Estilo quitado de la toma «$toma_nombre»\n"
+        }
+    }
+    try { p.poner(MODULO, std.json.encode<DatosProyecto>(datos))? } catch { f => fail Falla { por: f.texto() } }
+    let bien = try { proyecto.historia.editar(ruta_proyecto, p, .Some(leido), ahora)? } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta_proyecto: ${proyecto.reason(kind)}" },
+        proyecto.Falla.NoSale { por } => fail Falla { por: por },
+        _ => fail Falla { por: "$ruta_proyecto: no se pudo guardar el proyecto con su historial" },
+    }
+    if !bien { fail Falla { por: "$ruta_proyecto: el archivo cambió mientras tanto; repite la orden" } }
+    msg
+}
+
+priv fn plano_id_corto(c: corto.Corto, s: str) -> u64 fails { Falla } {
+    let hay: u64 = 0
+    for p in c.planos {
+        if "#${p.id}" == s { return p.id }
+        if p.nombre == s { if hay != 0 { fail Falla { por: "hay varios planos «$s»: usa su #id" } }; hay = p.id }
+    }
+    if hay == 0 { fail Falla { por: "no hay un plano «$s»" } }
+    hay
+}
+
+priv fn ruta_asignacion_corto(ruta_corto: str) -> str { "$ruta_corto.estilos.json" }
+
+/// Lo asignado a un corto. Si no se entiende se dice: tomarlo por vacío lo borraría al guardar.
+fn datos_corto(ruta_corto: str) -> DatosCorto needs { std.sys.Fs } fails { Falla } {
+    let archivo = ruta_asignacion_corto(ruta_corto)
+    let hay = try { std.sys.Fs.exists(archivo)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$archivo: ${proyecto.reason(kind)}" } }
+    if !hay { return DatosCorto { planos: std.Map.new() } }
+    let b = try { std.sys.Fs.read(archivo)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$archivo: ${proyecto.reason(kind)}" } }
+    try { std.json.decode<DatosCorto>(std.text.from_utf8_lossy(b.view_of()))? } catch { _ => fail Falla { por: "$archivo: los datos de estilos de este corto no se entienden" } }
+}
+
+/// La asignación guardada con ese nombre, ya revisada.
+fn asignada(v: std.Map<str, Asignacion>, clave: str) -> Option<Asignacion> fails { Falla } {
+    if v.lookup(clave) is .Some(a) {
+        if !(a.mezcla >= 0.0 && a.mezcla <= 1.0) { fail Falla { por: "$clave: mezcla va de 0 a 1" } }
+        return .Some(a.clone())
+    }
+    .None
+}
+
+/// El estilo de una asignación: siempre junto a `junto`, dentro de esa carpeta y sin seguir enlaces.
+fn estilo_asignado(a: Asignacion, junto: str) -> Estilo needs { std.sys.Fs } fails { Falla } {
+    abrir_estilo_junto(junto, a.estilo)?
+}
+
+/// Abre el estilo nombrado junto al proyecto o al corto. La ruta no sale de esa carpeta.
+fn abrir_estilo_junto(junto: str, estilo: str) -> Estilo needs { std.sys.Fs } fails { Falla } {
+    if !corto.ruta_sirve(estilo) { fail Falla { por: "«$estilo» debe estar dentro de la carpeta del proyecto, sin .. ni rutas absolutas" } }
+    let base = carpeta_de(junto)
+    for i in 0..estilo.len() { if estilo.byte(i) == 47u8 { sin_enlace("$base${estilo[0..i]}")? } }
+    let cerca = "$base$estilo"
+    sin_enlace(cerca)?
+    abrir_estilo(cerca)?
+}
+
+/// Guarda (o quita) la asignación de estilo para un plano de un `.corto` en `<corto>.estilos.json` con historial.
+pub fn asignar_a_corto(ruta_corto: str, plano: str, asig: Option<Asignacion>, ahora: i64) -> str needs { std.sys.Fs } fails { Falla } {
+    let c = try { corto.leer(std.sys.Fs.read(ruta_corto)?)? } catch {
+        corto.Falla { por } => fail Falla { por: "$ruta_corto: $por" },
+        _ => fail Falla { por: "$ruta_corto: no se pudo leer" },
+    }
+    let id = plano_id_corto(c, plano)?
+    let clave = "#$id"
+    let archivo = ruta_asignacion_corto(ruta_corto)
+    let datos = datos_corto(ruta_corto)?
+    let msg = ""
+    match asig {
+        .Some(a) => {
+            if !(a.mezcla >= 0.0 && a.mezcla <= 1.0) { fail Falla { por: "mezcla va de 0 a 1" } }
+            datos.planos.insert_str_view(clave, a.clone())
+            msg = "Estilo «${a.estilo}» asignado al plano $clave de $ruta_corto (mezcla ${a.mezcla})\n"
+        }
+        .None => {
+            let _ = datos.planos.remove(clave)
+            msg = "Estilo quitado del plano $clave de $ruta_corto\n"
+        }
+    }
+    let b = std.bytes.of_str(std.json.encode<DatosCorto>(datos))
+    let dir = carpeta_versiones(archivo)
+    try {
+        if std.sys.Fs.exists(archivo)? {
+            let antes = std.sys.Fs.read(archivo)?
+            let lista = versiones.listar(dir)?
+            if lista.versiones.len() == 0 || lista.versiones[0].huella != versiones.huella(antes.view_of()) {
+                let _ = versiones.guardar(dir, antes.view_of(), "", "antes de editar", ahora, versiones.Topes {})?
+            }
+        }
+        let _ = versiones.guardar(dir, b.view_of(), "", "estilo plano $clave", ahora, versiones.Topes {})?
+        std.sys.Fs.write_durable(archivo, b.view_of(), .Stable)?
+    } catch { _ => fail Falla { por: "$archivo: no se pudo guardar" } }
+    msg
+}
+
+fn carpeta_de(ruta: str) -> str {
+    let fin: u64 = 0
+    for i in 0..ruta.len() { if ruta.byte(i) == 47u8 || ruta.byte(i) == 92u8 { fin = i + 1 } }
+    ruta[0..fin].clone()
+}
+
+/// Si `caja` es la pieza `nombre` o uno de los trozos (`nombre#0`) en que se rompe.
+fn es_de(caja: str, nombre: str) -> bool {
+    if caja == nombre { return true }
+    if !caja.starts_with("$nombre#") || caja.len() == nombre.len() + 1 { return false }
+    for i in (nombre.len() + 1)..caja.len() { if caja.byte(i) < 48u8 || caja.byte(i) > 57u8 { return false } }
+    true
+}
+
+fn hay_pieza(cajas: Vec<escena.Caja>, nombre: str) -> bool {
+    for c in cajas { if es_de(c.nombre, nombre) { return true } }
+    false
+}
+
+/// Qué cajas son de esas piezas. Las que no están aquí no cuentan.
+fn marcadas(cajas: Vec<escena.Caja>, nombres: Vec<str>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for c in cajas {
+        let si = false
+        for n in nombres { if es_de(c.nombre, n) { si = true } }
+        out.push(si)
+    }
+    out
+}
+
+fn marcar_lista(cajas: Vec<escena.Caja>, nombres: Vec<str>) -> Vec<bool> fails { Falla } {
+    for n in nombres { if !hay_pieza(cajas, n) { fail Falla { por: "no hay una pieza «$n»" } } }
+    marcadas(cajas, nombres)
+}
+
+/// Con qué se dibuja una capa del corto. `grupo` junta las capas que comparten asignación.
+priv struct Vestida { capa: u64, grupo: u64, estilo: Estilo, mezcla: f64, personaje: Vec<str>, piezas: Vec<str> }
+
+/// Filma un `.corto` aplicando un estilo al plano elegido (o `"todos"`), con mezcla `0..1`, piezas y `--tarjeta`.
+/// Con mezcla en 0 o en los planos sin estilo produce el render normal de `pantalla`.
+pub fn filmar_corto_con_estilo(
+    ruta_corto: str, plano_pedido: str, estilo: Estilo, mezcla_v: f64, personaje: Vec<str>, piezas: Vec<str>,
+    carpeta: str, desde_opt: Option<u64>, hasta_opt: Option<u64>, tamano: Option<(u64, u64)>, en_tarjeta: bool, letras: str
+) -> str needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    estilo.revisar()?
+    if !(mezcla_v >= 0.0 && mezcla_v <= 1.0) { fail Falla { por: "mezcla va de 0 a 1" } }
+    filmar_vestido(ruta_corto, plano_pedido, .Some(estilo.clone()), .Some(mezcla_v), personaje, piezas, [], carpeta, desde_opt, hasta_opt, tamano, en_tarjeta, letras)?
+}
+
+/// Lo mismo con lo asignado a cada plano o, si no tiene, a su toma. `mezcla_v`, `personaje` y `piezas` mandan sobre lo guardado.
+pub fn filmar_corto_asignado(
+    ruta_corto: str, plano_pedido: str, mezcla_v: Option<f64>, personaje: Vec<str>, piezas: Vec<str>, apagar: Vec<str>,
+    carpeta: str, desde_opt: Option<u64>, hasta_opt: Option<u64>, tamano: Option<(u64, u64)>, en_tarjeta: bool, letras: str
+) -> str needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    if mezcla_v is .Some(m) { if !(m >= 0.0 && m <= 1.0) { fail Falla { por: "mezcla va de 0 a 1" } } }
+    filmar_vestido(ruta_corto, plano_pedido, .None, mezcla_v, personaje, piezas, apagar, carpeta, desde_opt, hasta_opt, tamano, en_tarjeta, letras)?
+}
+
+/// La asignación de la toma de una capa, dentro de su proyecto.
+priv fn asignada_en(ruta_p: str, a: corto.Capa) -> Option<Asignacion> needs { std.sys.Fs } fails { Falla } {
+    let p = try { proyecto.historia.abrir(ruta_p)? } catch { _ => fail Falla { por: "$ruta_p: no se pudo abrir" } }
+    let datos = datos_de(p)?
+    if datos.tomas.len() == 0 { return .None }
+    let fichas = try { escena.fichas(p)? } catch { f => fail Falla { por: f.por } }
+    let .Some(k) = escena.cual(fichas, a.toma_id, a.toma) else { return .None }
+    asignada(datos.tomas, fichas[k].nombre)?
+}
+
+priv fn filmar_vestido(
+    ruta_corto: str, plano_pedido: str, dado: Option<Estilo>, mezcla_v: Option<f64>, personaje: Vec<str>, piezas: Vec<str>, apagar: Vec<str>,
+    carpeta: str, desde_opt: Option<u64>, hasta_opt: Option<u64>, tamano: Option<(u64, u64)>, en_tarjeta: bool, letras: str
+) -> str needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let c = try { corto.leer(std.sys.Fs.read(ruta_corto)?)? } catch {
+        corto.Falla { por } => fail Falla { por: "$ruta_corto: $por" },
+        _ => fail Falla { por: "$ruta_corto: no se pudo leer" },
+    }
+    if tamano is .Some((w, h)) { c.ancho = w; c.alto = h }
+    let total = c.cuadros()
+    if total == 0 { fail Falla { por: "$ruta_corto: el corto no tiene planos" } }
+    let target_id: u64 = if plano_pedido == "todos" { 0u64 } else { plano_id_corto(c, plano_pedido)? }
+    let desde = desde_opt ?? 0u64
+    let hasta = hasta_opt ?? (total - 1)
+    if desde > hasta || hasta >= total { fail Falla { por: "rango de cuadros fuera de 0..${total - 1}" } }
+    let base = carpeta_de(ruta_corto)
+    let ancho = c.ancho
+    let alto = c.alto
+    let cps = c.cuadros_por_segundo
+    let copia_c = c.clone()
+    let film = try { pantalla.Filmacion.abrir(move copia_c, base, letras)? } catch { f => fail Falla { por: "$ruta_corto: ${f.por}" } }
+    film.usar_tarjeta(en_tarjeta)
+    let guardados = if dado.is_none() { datos_corto(ruta_corto)? } else { DatosCorto { planos: std.Map.new() } }
+    let vestidas: Vec<Vestida> = []
+    let sitios: Vec<(u64, u64)> = []
+    let alguna = false
+    for i in 0..c.planos.len() {
+        let pid = c.planos[i].id
+        if target_id != 0 && pid != target_id { continue }
+        let suya = asignada(guardados.planos, "#$pid")?
+        if suya.is_some() { alguna = true }
+        for j in film.tomas_de(i) {
+            let capa = c.planos[i].capas[j].clone()
+            let v = Vestida { capa: capa.id, grupo: 0, estilo: Estilo { nombre: "" }, mezcla: mezcla_v ?? 1.0, personaje: personaje.clone(), piezas: piezas.clone() }
+            if dado is .Some(e) { v.estilo = e.clone() } else {
+                let asig = suya.clone()
+                let junto = ruta_corto.clone()
+                v.grupo = pid
+                if asig.is_none() {
+                    junto = "$base${capa.archivo}"
+                    asig = asignada_en(junto, capa)?
+                    v.grupo = capa.id
+                }
+                let .Some(a) = asig else { continue }
+                alguna = true
+                v.estilo = estilo_asignado(a, junto)?
+                v.mezcla = mezcla_v ?? a.mezcla
+                if personaje.len() == 0 { v.personaje = a.personaje.clone() }
+                if piezas.len() == 0 { v.piezas = a.piezas.clone() }
+                for q in apagar {
+                    if q == "estilo" { v.mezcla = 0.0 }
+                    v.estilo.apagar(q)?
+                }
+            }
+            if v.mezcla == 0.0 { continue }
+            vestidas.push(v)
+            sitios.push((i, j))
+        }
+    }
+    if dado.is_none() && !alguna { fail Falla { por: "$ruta_corto: no hay un estilo asignado; dalo en la orden o guárdalo con aplicar-corto" } }
+    if vestidas.len() > 0 { cabe(ancho, alto)? }
+    // Cada pieza pedida debe estar en al menos un plano de su grupo. Se mira antes de dibujar.
+    let pedidas: Vec<(u64, str)> = []
+    let halladas: Vec<(u64, str)> = []
+    for k in 0..vestidas.len() {
+        let nombres = vestidas[k].personaje.clone()
+        for n in vestidas[k].piezas { nombres.push(n.clone()) }
+        if nombres.len() == 0 { continue }
+        let (i, j) = sitios[k]
+        let t = try { film.toma_de(i, j)? } catch { f => fail Falla { por: f.por } }
+        let cajas = t.sus_cajas()
+        for n in nombres {
+            let g = if personaje.contains(n) || piezas.contains(n) { 0u64 } else { vestidas[k].grupo }
+            pedidas.push((g, n.clone()))
+            if hay_pieza(cajas, n) { halladas.push((g, n.clone())) }
+        }
+    }
+    for (g, n) in pedidas {
+        let hay = false
+        for (h, m) in halladas { if h == g && m == n { hay = true } }
+        if !hay { fail Falla { por: "no hay una pieza «$n»" } }
+    }
+    try { std.sys.Fs.make_dir_all(carpeta)? } catch { _ => fail Falla { por: "$carpeta: no se pudo crear la carpeta" } }
+    let notas: Vec<str> = []
+    for k in desde..hasta + 1 {
+        if vestidas.len() > 0 {
+            for v in c.en(k) {
+                for j in film.tomas_de(v.plano) {
+                    let id = c.planos[v.plano].capas[j].id
+                    for x in 0..vestidas.len() {
+                        if vestidas[x].capa != id { continue }
+                        let r = try { film.prestar(v.plano, j)? } catch { f => fail Falla { por: f.por } }
+                        let cajas = r.toma.sus_cajas()
+                        let actores = marcadas(cajas, vestidas[x].personaje)
+                        let solo_p: Vec<bool> = if vestidas[x].piezas.len() > 0 { marcadas(cajas, vestidas[x].piezas) } else { [] }
+                        let res = rodar_cuadro(vestidas[x].estilo, mut r, cajas, actores, solo_p, vestidas[x].mezcla, v.cuadro, cps, ancho, alto)?
+                        film.devolver(id, move r, move res)
+                    }
+                }
+            }
+        }
+        let foto = try { film.cuadro(k)? } catch { f => fail Falla { por: f.por } }
+        let png = try { image.png_encode(image.Image { w: ancho.to_u32(), h: alto.to_u32(), pixels: move foto })? } catch { _ => fail Falla { por: "no se pudo crear ${nombre_cuadro(k)}" } }
+        try { std.sys.Fs.write_atomic("$carpeta/${nombre_cuadro(k)}", png.view_of())? } catch { _ => fail Falla { por: "no se pudo escribir $carpeta/${nombre_cuadro(k)}" } }
+    }
+    for n in film.avisos_tarjeta() { if !notas.contains(n) { notas.push(n.clone()) } }
+    let fuerza = mezcla_v ?? 1.0
+    let con = if dado is .Some(e) { "estilo «${e.nombre}» (mezcla $fuerza)" } else { "los estilos asignados" }
+    let out = "Guardados ${hasta - desde + 1} cuadros de $total en $carpeta con $con.\n"
+    for n in notas { out.push("$n\n") }
+    out
+}

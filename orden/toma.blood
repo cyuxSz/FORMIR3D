@@ -1,0 +1,293 @@
+/// `formir toma`: muestra y cambia las tomas de un proyecto. Los cambios son los del módulo `escena`.
+namespace orden
+
+priv fn segundo(s: str) -> f64 fails { Sintaxis } { real(if s.ends_with("s") { s[0..s.len - 1].clone() } else { s.clone() })? }
+
+priv fn toma_de(g: escena.Guion, s: str) -> u64 fails { Sintaxis, escena.Falla } {
+    if s.starts_with("#") { return con_id(s)? }
+    let nombres: Vec<str> = []
+    for t in g.fichas() { if t.nombre == s { return t.id }; nombres.push(t.nombre.clone()) }
+    fail escena.Falla { por: "no hay una toma «$s»${los_que_hay(nombres)}" }
+}
+
+/// `#aabbcc` como número.
+priv fn tinta(s: str) -> u32 fails { Sintaxis } {
+    if s.len != 7 || !s.starts_with("#") { fail Sintaxis { por: "un color se escribe como #ffcb2e" } }
+    let v = try { std.text.from_hex(s[1..7].clone())? } catch { _ => fail Sintaxis { por: "un color se escribe como #ffcb2e" } }
+    v[0].to_u32() << 16u32 | v[1].to_u32() << 8u32 | v[2].to_u32()
+}
+
+priv fn luz_con(l: escena.Luz, datos: Vec<(str, str)>) -> escena.Luz fails { Sintaxis } {
+    let out = l
+    let tabla = escena.campos_luz(l.tipo == .Sol)
+    for (n, valor) in datos {
+        if !proyecto.lleva(tabla, n) { fail Sintaxis { por: aviso_campo("esa luz", n, proyecto.nombres_de(tabla)) } }
+        if n == "color" { out.color = tinta(valor)? }
+        else if n == "fuerza" {
+            out.fuerza = real(valor)?
+            if !(out.fuerza >= 0.0 && out.fuerza <= 1000000.0) { fail Sintaxis { por: proyecto.aviso_rango(proyecto.campo_de(tabla, n) ?? proyecto.Campo { nombre: n.clone() }, valor) } }
+        } else if n == "tamano" {
+            out.tamano = real(valor)?
+            if !(out.tamano >= 0.0 && out.tamano <= 1000000.0) { fail Sintaxis { por: proyecto.aviso_rango(proyecto.campo_de(tabla, n) ?? proyecto.Campo { nombre: n.clone() }, valor) } }
+        } else if n == "cono" && l.tipo == .Punto {
+            out.cono = real(valor)?
+            if !(out.cono >= 0.0 && out.cono <= 179.0) { fail Sintaxis { por: proyecto.aviso_rango(proyecto.campo_de(tabla, n) ?? proyecto.Campo { nombre: n.clone() }, valor) } }
+        } else if n == "direccion" && (l.tipo == .Sol || out.cono > 0.0) { out.direccion = lugar(valor, false)? }
+        else if n == "lugar" && l.tipo == .Punto { out.lugar = lugar(valor, false)? }
+        else { fail Sintaxis { por: aviso_campo("esa luz", n, proyecto.nombres_de(tabla)) } }
+    }
+    // Un punto que empieza a tener cono alumbra hacia abajo mientras no se diga otra cosa.
+    if out.tipo == .Punto && l.cono == 0.0 && out.cono > 0.0 && out.direccion.len() == 0.0 { out.direccion = motor.v3(0.0, 0.0, -1.0) }
+    out
+}
+
+/// Una propuesta no necesita cambiar ni volver a guardar la toma.
+priv fn proponer(v: Vec<str>) -> str fails { Sintaxis } {
+    let patas = ""
+    let velocidad: f64 = -1.0
+    let cadera: f64 = 0.0
+    for (campo, valor) in campos(v, 1)? {
+        if campo == "patas" { patas = valor.clone() }
+        else if campo == "velocidad" { velocidad = real(valor)? }
+        else if campo == "cadera" { cadera = real(valor)? }
+        else { fail Sintaxis { por: "proponer no lleva «$campo»" } }
+    }
+    if velocidad < 0.0 { fail Sintaxis { por: "indica velocidad en mm/s, desde 0" } }
+    if cadera <= 0.0 { fail Sintaxis { por: "indica cadera en mm, mayor que 0" } }
+    let numero = velocidad * velocidad / (9810.0 * cadera)
+    if !std.f64.is_finite(numero) { fail Sintaxis { por: "revisa la velocidad y la altura de cadera" } }
+    let rapido = numero >= 0.5
+    let fases = if patas == "2" { "dos patas [0, 0.5]" }
+        else if patas == "4" { if rapido { "trote [0, 0.5, 0.5, 0]" } else { "paso [0, 0.5, 0.25, 0.75]" } }
+        else if patas == "6" { if rapido { "trípode [0, 0.5, 0.5, 0, 0, 0.5]" } else { "onda [0, 0.5, 0.166667, 0.666667, 0.333333, 0.833333]" } }
+        else if patas == "8" { "cuatro y cuatro [0, 0.5, 0.5, 0, 0, 0.5, 0.5, 0]" }
+        else { fail Sintaxis { por: "indica patas=2, 4, 6 u 8" } }
+    let pisa = if rapido { "0.5" } else if patas == "6" { "0.84" } else { "0.6" }
+    "Solo es una propuesta. Froude ${proyecto.cifra(numero)}, $fases, pisa=$pisa. El andar sigue igual.\n"
+}
+
+/// Las figuras y los terrenos se arman igual que al filmar.
+priv fn tomas_para_editar(p: proyecto.Proyecto, letra: motor.Letter) -> Vec<escena.Toma> fails { escena.Falla } {
+    if p.modulo(pantalla.MODULO).is_some() && escena.suelos(p).len() > 0 {
+        let e = try { pantalla.Escena.de(p, letra, false)? } catch { f => fail escena.Falla { por: f.por.clone() } }
+        return escena.leer(p, e.cajas(), 16.0 / 9.0)?
+    }
+    escena.de(p, 16.0 / 9.0, letra)?
+}
+
+/// Todas las órdenes de una toma. De aquí salen las que acepta `hacer` y las que dice la ayuda.
+const ORDENES_TOMA: [str; 15] = ["nueva", "duplicar", "nombrar", "durar", "camara", "pieza", "luz", "cambiar", "fuerza", "mover", "curva", "quitar", "viva", "andar", "esqueleto"]
+
+/// Lo que no se escriba se queda como está en ese segundo de la toma.
+priv fn aplicar_toma(mut g: escena.Guion, p: proyecto.Proyecto, letra: motor.Letter, texto: str) fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    let v = palabras(texto)?
+    let op = v[0]
+    let n = v.len()
+    if !ORDENES_TOMA.to_vec().contains(op) { fail Sintaxis { por: asi(op) } }
+    if op == "nueva" && n == 3 { let _ = g.agregar(v[1], segundo(v[2])?)?; return }
+    if op == "duplicar" && n == 3 { let _ = g.duplicar(toma_de(g, v[1])?, v[2])?; return }
+    if op == "nombrar" && n == 3 { g.nombrar(toma_de(g, v[1])?, v[2])?; return }
+    if op == "durar" && n == 3 { g.durar(toma_de(g, v[1])?, segundo(v[2])?)?; return }
+    if op == "mover" && n == 3 { g.mover(con_id(v[1])?, segundo(v[2])?)?; return }
+    if op == "curva" && n == 3 { g.curvar(con_id(v[1])?, v[2])?; return }
+    if op == "quitar" && n == 2 { g.quitar(con_id(v[1])?)?; return }
+    if op == "fuerza" && n == 4 { let _ = g.poner_fuerza(con_id(v[1])?, segundo(v[2])?, real(v[3])?)?; return }
+    if op == "luz" && n > 3 && (v[2] == "sol" || v[2] == "punto") {
+        let l = escena.Luz { tipo: if v[2] == "sol" { escena.Tipo.Sol } else { escena.Tipo.Punto }, fuerza: 1.0, direccion: motor.v3(0.0, 0.0, 1.0) }
+        let _ = g.alumbrar(toma_de(g, v[1])?, luz_con(l, campos(v, 3)?)?)?
+        return
+    }
+    if op == "cambiar" && n > 2 { let id = con_id(v[1])?; g.cambiar_luz(id, luz_con(g.ver_luz(id)?, campos(v, 2)?)?)?; return }
+    if op == "viva" && n > 2 {
+        let id = toma_de(g, v[1])?
+        if n == 3 && (v[2] == "ninguno" || v[2] == "ninguna") {
+            g.avivar(id, escena.Viva {})?
+            return
+        }
+        let c = g.ver_viva(id)?
+        for (campo, valor) in campos(v, 2)? {
+            let quita = valor == "ninguno" || valor == "ninguna"
+            if campo == "peso" { c.peso = if quita { 0.0 } else { real(valor)? } }
+            else if campo == "vibracion" { c.vibracion = if quita { 0.0 } else { real(valor)? } }
+            else if campo == "pieza" { c.pieza = if quita { "" } else { valor.clone() } }
+            else if campo == "soporte" { c.soporte = if quita { "" } else { valor.clone() } }
+            else if campo == "fuerza" { c.fuerza = if quita { .None } else { .Some(real(valor)?) } }
+            else if campo == "escala" { c.escala = if quita { .None } else { .Some(real(valor)?) } }
+            else if campo == "lente" { c.lente = if quita { .None } else { .Some(real(valor)?) } }
+            else if campo == "lleva" { c.lleva = if quita { "" } else { valor.clone() } }
+            else if campo == "pisada" { c.pisada = if quita { .None } else { .Some(real(valor)?) } }
+            else { fail Sintaxis { por: "la cámara viva no lleva «$campo»" } }
+        }
+        g.avivar(id, c)?
+        return
+    }
+    if op == "andar" && n > 3 {
+        let id = toma_de(g, v[1])?
+        let a = escena.Andar { cuerpo: v[2].clone() }
+        for x in g.ver_andares(id)? { if x.cuerpo == v[2] { a = x.clone() } }
+        if v[3] == "quitar" && n == 4 { g.dejar_de_andar(id, v[2])?; return }
+        if v[3] == "pata" || v[3] == "antena" {
+            let q = campos(v, 4)?
+            let piezas: Vec<str> = []
+            let puntos: Vec<Vec<f64>> = [[], [], []]
+            for (campo, valor) in q { if campo == "piezas" { piezas = std.text.split(valor, ",") } }
+            let nombres = if v[3] == "pata" { ["cadera", "rodilla", "pie"] } else { ["base", "codo", "punta"] }
+            let grupo: u64 = a.patas.len() % 2
+            let fase: Option<f64> = .None
+            // Con las mismas piezas es la misma: se cambia lo que se escriba.
+            let cual: Option<u64> = .None
+            if v[3] == "pata" {
+                for k in 0..a.patas.len() { if a.patas[k].tramos == piezas { let x = a.patas[k].clone(); cual = .Some(k); puntos = [x.cadera, x.rodilla, x.pie]; grupo = x.grupo; fase = x.fase } }
+            } else { for k in 0..a.antenas.len() { if a.antenas[k].tramos == piezas { let x = a.antenas[k].clone(); cual = .Some(k); puntos = [x.base, x.codo, x.punta] } } }
+            for (campo, valor) in q {
+                let ya = false
+                for k in 0..3u64 { if campo == nombres[k] { let p = lugar(valor, false)?; puntos[k] = [p.x, p.y, p.z]; ya = true } }
+                if campo == "fase" && v[3] == "pata" { fase = .Some(real(valor)?); continue }
+                if campo == "piezas" { continue }
+                if campo == "grupo" && v[3] == "pata" { grupo = if valor == "0" { 0 } else if valor == "1" { 1 } else { fail Sintaxis { por: "grupo es 0 o 1" } } } else if !ya { fail Sintaxis { por: "una ${v[3]} no lleva «$campo»" } }
+            }
+            if v[3] == "pata" {
+                let x = escena.Pata { tramos: piezas, cadera: puntos[0].clone(), rodilla: puntos[1].clone(), pie: puntos[2].clone(), grupo, fase }
+                if cual is .Some(k) { a.patas[k] = x } else { a.patas.push(x) }
+            } else {
+                let x = escena.Antena { tramos: piezas, base: puntos[0].clone(), codo: puntos[1].clone(), punta: puntos[2].clone() }
+                if cual is .Some(k) { a.antenas[k] = x } else { a.antenas.push(x) }
+            }
+        } else {
+            for (campo, valor) in campos(v, 3)? {
+                if campo == "suave" {
+                    if valor != "si" && valor != "no" { fail Sintaxis { por: "suave es si o no" } }
+                    a.suave = valor == "si"
+                } else if campo == "suelo" { a.suelo = if valor == "ninguno" { "" } else { valor.clone() } }
+                else if campo == "pisa" { a.pisa = real(valor)? }
+                else if campo == "paso" { a.paso = real(valor)? } else if campo == "alto" { a.alto = real(valor)? } else if campo == "vaiven" { a.vaiven = real(valor)? } else if campo == "busca" { a.busca = real(valor)? } else if campo == "lleva" { a.lleva = std.text.split(valor, ",") } else if campo == "patas" && (valor == "si" || valor == "no") { a.apagado = valor == "no" } else { fail Sintaxis { por: "un andar no lleva «$campo»" } }
+            }
+        }
+        g.andar(id, a)?
+        return
+    }
+    if op == "esqueleto" { articular(mut g, p, v)?; return }
+    if (op == "camara" && n > 3) || (op == "pieza" && n > 4) {
+        let id = toma_de(g, v[1])?
+        let k: u64 = if op == "camara" { 2 } else { 3 }
+        let s = segundo(v[k])?
+        let q = p.clone()
+        g.en(mut q)?
+        let ahora = false
+        let escritas: Vec<escena.Lugar> = []
+        // La cámara se cambia sobre sus claves, no sobre la que ya lleva peso.
+        let pedida = escena.Camara { desde: motor.v3(0.0, 0.0, 0.0), hacia: motor.v3(0.0, 1.0, 0.0), derecha: motor.v3(1.0, 0.0, 0.0), abertura: 40.0 }
+        let cual: Option<u64> = .None
+        for t in tomas_para_editar(q, letra)? { if t.id == id { ahora = true; pedida = t.vista(s); for j in 0..p.piezas.len() { escritas.push(t.escrito(j, s)) } } }
+        if !ahora { fail escena.Falla { por: "no hay una toma con ese id" } }
+        if op == "camara" {
+            let c = pedida
+            for (campo, valor) in campos(v, k + 1)? {
+                if !proyecto.lleva(escena.campos_camara(), campo) { fail Sintaxis { por: aviso_campo("la cámara", campo, proyecto.nombres_de(escena.campos_camara())) } }
+                if campo == "desde" { c.desde = lugar(valor, false)? } else if campo == "hacia" { c.hacia = lugar(valor, false)? } else if campo == "abertura" {
+                    c.abertura = real(valor)?
+                    if !(c.abertura >= 1.0 && c.abertura <= 175.0) { fail Sintaxis { por: proyecto.aviso_rango(proyecto.campo_de(escena.campos_camara(), campo) ?? proyecto.Campo { nombre: campo.clone() }, valor) } }
+                } else { fail Sintaxis { por: aviso_campo("la cámara", campo, proyecto.nombres_de(escena.campos_camara())) } }
+            }
+            let _ = g.poner_camara(id, s, c)?
+            return
+        }
+        for j in 0..p.piezas.len() { if p.piezas[j].nombre == v[2] { cual = .Some(j) } }
+        let .Some(j) = cual else { fail escena.Falla { por: "no hay una pieza «${v[2]}»${los_que_hay(piezas_de(p))}" } }
+        let l = escritas[j]
+        for (campo, valor) in campos(v, k + 1)? {
+            if !proyecto.lleva(escena.campos_pieza_toma(), campo) { fail Sintaxis { por: aviso_campo("una pieza", campo, proyecto.nombres_de(escena.campos_pieza_toma())) } }
+            if campo == "mueve" { l.mueve = lugar(valor, false)? } else if campo == "gira" { l.gira = real(valor)? } else if campo == "eje" { l.eje = lugar(valor, false)? } else if campo == "centro" { l.centro = lugar(valor, false)? } else { fail Sintaxis { por: aviso_campo("una pieza", campo, proyecto.nombres_de(escena.campos_pieza_toma())) } }
+        }
+        let _ = g.poner_pieza(id, v[2], s, l)?
+        return
+    }
+    fail Sintaxis { por: asi(op) }
+}
+
+/// Todas las tomas, o solo una si `sola` no es 0.
+priv fn ver_tomas(g: escena.Guion, sola: u64 = 0) -> str fails { escena.Falla } {
+    let out = ""
+    for t in g.fichas() {
+        if sola != 0 && t.id != sola { continue }
+        out.push("#${t.id} ${t.nombre} · ${proyecto.cifra(t.segundos)} s\n")
+        let v = g.ver_viva(t.id)?
+        if v != (escena.Viva {}) {
+            out.push("   cámara viva: peso ${proyecto.cifra(v.peso)}, vibración ${proyecto.cifra(v.vibracion)} mm")
+            if v.pieza.len > 0 { out.push(", montada en ${v.pieza}") }
+            if v.soporte.len > 0 { out.push(", soporte ${v.soporte}") }
+            if v.fuerza is .Some(x) { out.push(", fuerza ${proyecto.cifra(x)}") }
+            if v.escala is .Some(x) { out.push(", escala ${proyecto.cifra(x)}") }
+            if v.lente is .Some(x) { out.push(", lente ${proyecto.cifra(x)} mm") }
+            if v.lleva.len > 0 { out.push(", lleva ${v.lleva}") }
+            if v.pisada is .Some(x) { out.push(", pisada ${proyecto.cifra(x)}") }
+            out.push("\n")
+        }
+        for a in g.ver_andares(t.id)? { out.push("   camina ${a.cuerpo}: ${a.patas.len()} patas, paso ${proyecto.cifra(a.paso)} mm${if a.apagado { ", apagado" } else { "" }}\n") }
+        for e in g.ver_esqueletos(t.id)? { out.push(renglon_esqueleto(e)) }
+        for p in g.pistas(t.id)? {
+            let marcas = ""
+            for m in g.claves(t.id, p)? { marcas.push(" #${m.id} ${proyecto.cifra(m.segundo)} s${if m.curva == "suave" { "" } else { " ${m.curva}" }},") }
+            let quien = match p {
+                .Camara => "cámara",
+                .Pieza(n) => "pieza $n",
+                .Luz(id) => { let l = g.ver_luz(id)?; "luz #$id ${if l.tipo == .Sol { "sol" } else { "punto" }} ${proyecto.cifra(l.fuerza)}" },
+            }
+            out.push("   $quien:${if marcas.len > 0 { marcas[0..marcas.len - 1].clone() } else { " sin claves" }}\n")
+        }
+    }
+    if out.len == 0 { "El proyecto no tiene tomas\n" } else { out }
+}
+
+priv fn tomas(args: Vec<str>, letras: str, ahora: i64) -> Salida needs { std.sys.Fs } {
+    if args.len() < 2 || !std.text.ascii_lower_str(args[1]).ends_with(".formir") { return Salida { codigo: 2, texto: "Usa formir toma mi.formir [\"orden\" ...]. formir funcion toma dice cuáles hay." } }
+    let ruta = args[1]
+    let p = proyecto.Proyecto.nuevo()
+    let leido: Vec<u8> = []
+    try {
+        if std.sys.Fs.stat(ruta)?.len > TOPE { return mal("$ruta: proyecto demasiado grande") }
+        leido = std.sys.Fs.read(ruta)?
+        p = proyecto.historia.leer(leido)?
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
+        f => return mal("$ruta: ${f.texto()}"),
+    }
+    let g = try { escena.Guion.de(p)? } catch { f => return mal("$ruta: ${f.por}") }
+    if args.len() == 3 {
+        try {
+            let v = palabras(args[2])?
+            if v[0] == "proponer" { return Salida { codigo: 0, texto: proponer(v)? } }
+        } catch { f => return Salida { codigo: 2, texto: motivo(args, 2, f.por) } }
+    }
+    let sube = ""
+    let notas_agua = ""
+    let solo_lectura = true
+    if args.len() > 2 {
+        let letra = motor.Letter {}
+        if p.lleva_texto() { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+        for i in 2..args.len() {
+            try {
+                if !consulta_liquido(args[i]) { solo_lectura = false }
+                if args[i].starts_with("liquido ") {
+                    g.en(mut p)?
+                    orden_liquido(mut p, palabras(args[i])?, mut notas_agua)?
+                } else { aplicar_toma(mut g, p, letra, args[i])? }
+            } catch {
+                Sintaxis { por } => return Salida { codigo: 2, texto: motivo(args, i, por) },
+                escena.Falla { por } => return mal(motivo(args, i, por)),
+                f => return mal(motivo(args, i, f.texto())),
+            }
+        }
+        if solo_lectura { return Salida { codigo: 0, texto: notas_agua } }
+        // Se vuelve a leer completo: así no se guarda una toma que después no se pueda filmar.
+        try { g.en(mut p)?; let _ = tomas_para_editar(p, letra)? } catch { f => return mal(motivo(args, args.len() - 1, f.por)) }
+        if p.a_texto().len > TOPE { return mal("$ruta: proyecto demasiado grande") }
+        sube = proyecto.historia.aviso(leido, p)
+        try { if !proyecto.historia.editar(ruta, p, .Some(leido), ahora)? { return mal("$ruta: el archivo cambió mientras tanto; no se guardó nada, repite la orden") } } catch {
+            std.sys.IoError { kind, .. } => return mal("$ruta: ${proyecto.reason(kind)}"),
+            proyecto.Falla.NoSale { por } => return mal("$ruta: $por"),
+            _ => return mal("$ruta: no se pudo guardar el proyecto con su historial"),
+        }
+    }
+    try { Salida { codigo: 0, texto: "${if sube.len > 0 { "$sube\n" } else { "" }}$notas_agua${ver_tomas(g)?}" } } catch { f => mal(f.por) }
+}
