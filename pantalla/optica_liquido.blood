@@ -1,0 +1,189 @@
+namespace pantalla
+
+/// `limpio`: ahí no hay cara que refleje, solo se cruza.
+struct CruceLiquido { sale: motor.V3, rumbo: motor.V3, deja: f64, pasa: motor.V3, limpio: bool = false }
+
+/// Normal hacia el medio de partida. Sin solución hay reflexión total interna.
+fn snell(d: motor.V3, normal: motor.V3, razon: f64) -> Option<motor.V3> {
+    let c = std.f64.clamp(0.0 - d.dot(normal), 0.0, 1.0)
+    let k = 1.0 - razon * razon * (1.0 - c * c)
+    if k < 0.0 { return .None }
+    .Some(d.mul(razon).add(normal.mul(razon * c - std.f64.sqrt(k))).unit())
+}
+
+priv fn Plato.plano_gota(s: Plato, tri: u64) -> (motor.V3, motor.V3) {
+    let (a, b, c) = s.solido.triangle(tri)
+    let p = amplio(a)
+    (p, amplio(b).sub(p).cross(amplio(c).sub(p)).unit())
+}
+
+priv fn coeficiente(x: f64, mm: f64) -> f64 {
+    -1000.0 * std.f64.ln(std.f64.clamp(x, 1.0e-12, 1.0)) / mm
+}
+
+fn paso_liquido(color: motor.V3, mm: f64, distancia: f64, coseno: f64, n: f64) -> (f64, motor.V3) {
+    let a = agua.Vector { x: coeficiente(color.x, distancia), y: coeficiente(color.y, distancia), z: coeficiente(color.z, distancia) }
+    let c = std.f64.clamp(coseno, 0.0, 1.0)
+    if n == 1.333 {
+        let l = agua.luz(c, mm * 0.001, a)
+        return (l.transparencia, motor.v3(l.transmitida.x, l.transmitida.y, l.transmitida.z))
+    }
+    let t = 1.0f64
+    if n > 1.0 {
+        let b = std.f64.sqrt(1.0 - (1.0 - c * c) / (n * n))
+        let s = (c - n * b) / (c + n * b)
+        let p = (n * c - b) / (n * c + b)
+        t -= 0.5 * (s * s + p * p)
+    }
+    let z = -0.001 * mm
+    (t, motor.v3(std.f64.exp(z * a.x), std.f64.exp(z * a.y), std.f64.exp(z * a.z)).mul(t))
+}
+
+/// Reflexión sin polarizar al pasar de un medio de índice `n1` a otro `n2`. Vale 1 en la reflexión total.
+fn fresnel(coseno: f64, n1: f64, n2: f64) -> f64 {
+    let c = std.f64.clamp(coseno, 0.0, 1.0)
+    if n1 == n2 { return 0.0 }
+    let s2 = (n1 / n2) * (n1 / n2) * (1.0 - c * c)
+    if s2 >= 1.0 { return 1.0 }
+    let b = std.f64.sqrt(1.0 - s2)
+    let s = (n1 * c - n2 * b) / (n1 * c + n2 * b)
+    let p = (n1 * b - n2 * c) / (n1 * b + n2 * c)
+    0.5 * (s * s + p * p)
+}
+
+/// Normal interpolada en el punto del rayo. Las dos copias de la piel comparten normales.
+priv fn Plato.normal_piel(s: Plato, tri: u64, q: motor.V3) -> motor.V3 {
+    let (fa, fb, fc) = s.solido.triangle(tri)
+    let (a, b, c) = (amplio(fa), amplio(fb), amplio(fc))
+    let n = b.sub(a).cross(c.sub(a))
+    let area = n.dot(n)
+    if !(area > 0.0) { return n }
+    let u = c.sub(b).cross(q.sub(b)).dot(n) / area
+    let v = a.sub(c).cross(q.sub(c)).dot(n) / area
+    let na = amplio(s.solido.normals[s.solido.corners[tri * 3].n.to_u64()])
+    let nb = amplio(s.solido.normals[s.solido.corners[tri * 3 + 1].n.to_u64()])
+    let nc = amplio(s.solido.normals[s.solido.corners[tri * 3 + 2].n.to_u64()])
+    na.mul(u).add(nb.mul(v)).add(nc.mul(1.0 - u - v)).unit()
+}
+
+/// Los sólidos tienen una sola cara. Al recorrer vidrio se consulta también
+/// su dorso. La piel se solapa ligeramente con la pared y tiene dos caras.
+fn Plato.cruzar_gota(s: Plato, tri: u64, entrada: motor.V3, d: motor.V3, mut paso: trazo.arbol.Paso, sombra: bool = false) -> Option<CruceLiquido> {
+    if s.efectos.agua_viva.len() == 0 { return .None }
+    let (p, r, cara) = (entrada, d, tri)
+    let (medio, deja, filtro) = (1.0f64, 1.0f64, parejo(1.0))
+    let vidrio: Option<u32> = .None
+    let agua_en: Option<u64> = .None
+    let aire: Option<u32> = .None
+    let tinte = parejo(1.0)
+    for paso_n in 0..32u64 {
+        let pieza = s.pieza[cara]
+        let (_, plana) = s.plano_gota(cara)
+        let n = if plana.dot(r) > 0.0 { plana.mul(-1.0) } else { plana }
+        let piel: Option<u64> = .None
+        let burbuja = false
+        let interior = false
+        for b in s.efectos.vuelos {
+            if b.pieza != pieza.to_u64() { continue }
+            if b.piel { piel = b.serie; interior = (cara - b.cara0) % 2 == 1 }
+            burbuja = b.espuma && agua_en is .Some(_)
+            break
+        }
+        let destino = 1.0f64
+        let seguir = false
+        let entra = false
+        if piel is .Some(j) {
+            if paso_n == 0 && interior { return .Some(CruceLiquido { sale: p, rumbo: r, deja: 1.0, pasa: filtro, limpio: true }) }
+            let suave = s.normal_piel(cara, p)
+            if agua_en is .Some(_) {
+                if !interior { seguir = true }
+                if suave.dot(r) > 0.001 { n = suave.mul(-1.0) }
+            } else if vidrio is .Some(_) && suave.dot(r) >= 0.0 {
+                // Queda atrás el solapamiento al entrar al vidrio desde el agua.
+                seguir = true
+            } else {
+                entra = true
+                destino = s.efectos.agua_viva[j].datos.indice
+                if suave.dot(r) < -0.001 { n = suave }
+            }
+        } else if burbuja {
+            let suave = s.normal_piel(cara, p)
+            if aire is .Some(_) {
+                if agua_en is .Some(j) { destino = s.efectos.agua_viva[j].datos.indice }
+                if suave.dot(r) > 0.001 { n = suave.mul(-1.0) }
+            } else {
+                entra = true
+                if suave.dot(r) < -0.001 { n = suave }
+            }
+        } else if vidrio is .Some(id) {
+            if pieza != id { seguir = true }
+        } else {
+            if s.pintadas[s.tinta[cara].to_u64()].vidrio <= 0.0 { break }
+            destino = 1.5
+            entra = true
+        }
+        if !seguir && piel is .None && !burbuja {
+            // El plano de cada faceta de un cilindro produce escalones en
+            // la imagen refractada. Respetar las aristas duras de la malla.
+            let suave = s.normal_piel(cara, p)
+            let frente = if suave.dot(plana) < 0.0 { suave.mul(-1.0) } else { suave }
+            let orientada = if plana.dot(r) > 0.0 { frente.mul(-1.0) } else { frente }
+            if orientada.dot(n) > 0.95 && orientada.dot(r) < -0.001 { n = orientada }
+        }
+        if !seguir {
+            let c = 0.0 - r.dot(n)
+            let t = 1.0 - fresnel(c, medio, destino)
+            if paso_n == 0 { deja = t }
+            if snell(r, n, medio / destino) is .Some(nuevo) {
+                if !sombra { r = nuevo }
+                filtro = filtro.mul(t)
+                medio = destino
+                if burbuja {
+                    if entra { aire = .Some(pieza) } else { aire = .None }
+                } else {
+                    agua_en = .None
+                    vidrio = .None
+                    if !entra { return .Some(CruceLiquido { sale: p, rumbo: r, deja, pasa: filtro }) }
+                    let color = s.pintadas[s.tinta[cara].to_u64()].base.color
+                    filtro = filtro.mul(s.vidrio_deja(cara, p))
+                    if piel is .Some(j) {
+                        agua_en = .Some(j)
+                        tinte = color
+                    } else {
+                        vidrio = .Some(pieza)
+                        filtro = por_canal(filtro, sin_pasar(color))
+                    }
+                }
+            } else {
+                if sombra { return .Some(CruceLiquido { sale: p, rumbo: r, deja, pasa: parejo(0.0) }) }
+                r = r.sub(n.mul(2.0 * n.dot(r)))
+            }
+        }
+        let ray = trazo.arbol.Rayo { o: trazo.dibujo.narrow(p), d: trazo.dibujo.narrow(r), near: margen(p).to_f32() }
+        let golpe = s.arbol.elegir(ray, mut paso)
+        let dentro = if aire is .Some(_) { aire } else { vidrio }
+        if dentro is .Some(id) {
+            if golpe is .Some((_, t)) { ray.far = t }
+            if s.arbol.dorso(id.to_u64(), ray, s.solido, mut paso) is .Some(salida) { golpe = .Some(salida) }
+        }
+        let .Some((otro, distancia)) = golpe else {
+            if paso_n == 0 && vidrio is .Some(_) { return .None }
+            break
+        }
+        if agua_en is .Some(j) {
+            if aire is .None {
+                let (_, color) = paso_liquido(tinte, distancia.to_f64(), s.efectos.agua_viva[j].datos.distancia, 1.0, 1.0)
+                filtro = por_canal(filtro, color)
+            }
+        }
+        // El integrador debe volver a encontrar la superficie opaca.
+        if s.pintadas[s.tinta[otro].to_u64()].vidrio <= 0.0 {
+            let espuma = false
+            for b in s.efectos.vuelos { if b.espuma && b.pieza == s.pieza[otro].to_u64() { espuma = true; break } }
+            if !espuma { break }
+        }
+        p = p.add(r.mul(distancia.to_f64()))
+        cara = otro
+    }
+    .Some(CruceLiquido { sale: p, rumbo: r, deja, pasa: filtro })
+}

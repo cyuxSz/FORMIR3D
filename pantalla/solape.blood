@@ -1,0 +1,248 @@
+/// Solo el productor toca el plato y la tarjeta. La tarea recibe una exposición inmutable.
+namespace pantalla
+
+/// Por qué esta toma va cuadro por cuadro; vacío si dos pueden encimarse.
+priv fn Rodaje.sin_solape(r: Rodaje, k: u64, g: Giro, capas: u64) -> str needs { tarjeta.Luz } {
+    if !r.en_tarjeta || r.plato.len() == 0 { return "la toma no va en la tarjeta" }
+    if capas > 0 { return "se pidieron capas" }
+    if r.exr { return "se pidió --exr" }
+    // La limpieza de vídeo ya deja en la tarjeta los cuadros de al lado.
+    if r.plato[0].usa_video(r.toma, k, g.por_segundo) { return "la limpieza de vídeo ocupa la tarjeta con cinco cuadros" }
+    if r.plato[0].muestreo.mide() || r.plato[0].muestreo.limpia { return "FORMIR_ZONAS y FORMIR_CRUDO leen la luz de cada cuadro" }
+    if r.rapidez.png { return "se pidió --png-paralelo" }
+    if tarjeta.medida(58u32) == 1 { return "se pidió FORMIR_CONTINUA" }
+    if r.plato[0].falta_en_tarjeta(Capas {}).len() > 0 || r.toma.en(0.0).luces.len() > escena.tarjeta.LAMPARAS { return "la tarjeta no sabe hacer toda la toma" }
+    ""
+}
+
+/// Se detiene a pedido antes de empezar `k`.
+priv fn Rodaje.detener(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, desde: u64, k: u64, inicio: u64, g: Giro) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !proyecto.avance.debe_parar(carpeta) { return .None }
+    if r.vaciar(g) is .Some(por) { return .Some(por.clone()) }
+    r.contar(mut va, carpeta, desde, inicio)
+    va.estado = "parado"
+    va.falta = 0
+    va.dejar(carpeta)
+    .Some("Se detuvo a pedido: quedaron $k de ${g.cuadros} cuadros en $carpeta")
+}
+
+/// Guarda los cuadros de `desde` a `fin`, sin incluirlo. Con `parable` atiende el archivo que pide parar.
+fn Rodaje.serie(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, desde: u64, fin: u64, parable: bool, inicio: u64, g: Giro, capas: Vec<u64>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    defer cerrar_serie(r.en_tarjeta && r.revelar_tarjeta && r.suelta.ruta.len() == 0)
+    if r.costo_activo && r.en_tarjeta { tarjeta.marcas(true) }
+    defer terminar_costo(r.costo_activo && r.en_tarjeta)
+    let causa = if r.costo_activo { "se mide cada cuadro" } else { r.sin_solape(desde, g, capas.len()) }
+    if causa.len() > 0 {
+        if tarjeta.medida(54u32) == 1 { r.notas.push("solape: los cuadros no se enciman porque $causa") }
+    } else if fin > desde {
+        let puntos = g.ancho * g.alto
+        // Si no abre, cada cuadro lo dice y sale del procesador.
+        if tarjeta.vuelo(puntos, 0u32) != 0u32 && tarjeta.abrir(r.plato[0].medir) {
+            let empieza = tarjeta.iniciar_serie(puntos)
+            if empieza == 2u32 { return .Some("No hay RAM para un cuadro.") }
+            if empieza != 0u32 { return .Some("No se pudo instalar la cancelación.") }
+            defer tarjeta.fin_serie()
+            r.sembrar(carpeta, desde, g, 0)
+            if r.revelar_tarjeta { nota_revelado(mut r.notas, causa_revelado(true, false, r.plato[0].imagen, 0, r.plato[0].muestreo, false, true)) }
+            return r.rodar(mut va, carpeta, desde, fin, parable, inicio, g)
+        }
+    }
+    // El solape ya tiene su escritor. Solo se llega aquí cuando no lo tomó.
+    if !r.costo_activo && r.puede_guardar_en_hilo(r.guardar_hilo, g, capas.len(), fin - desde) {
+        let (fallo, cuenta) = r.escribir_serie(carpeta, desde, fin, g, capas, 0, mut va, parable, inicio)
+        r.notas.push("guardado: escritos=${cuenta.escritos} solapados=${cuenta.solapados} reutilizados=${cuenta.reutilizados}")
+        return fallo
+    }
+    for k in desde..fin {
+        if r.revelar_tarjeta && (std.tasks.scope_cancelled() || tarjeta.hay_corte()) {
+            if r.vaciar(g) is .Some(por) { return .Some(por.clone()) }
+            r.contar(mut va, carpeta, desde, inicio)
+            return .Some("Filmación interrumpida tras guardar ${r.publicados} cuadros.")
+        }
+        if parable { if r.detener(mut va, carpeta, desde, k, inicio, g) is .Some(por) { return .Some(por.clone()) } }
+        if r.avanzar(mut va, carpeta, desde, k, k + 1 == fin, inicio, g, capas) is .Some(por) { return .Some(por.clone()) }
+    }
+    if r.en_tarjeta { r.notas.push("guardado: escritos=${r.publicados} solapados=0 reutilizados=0") }
+    .None
+}
+
+priv struct FinCuadro { error: Option<str>, procesador: u64, png: u64, fin: u64 = 0, escrito: bool = false }
+
+priv fn suelta_queda(s: Suelta, escrito: bool) -> bool { s.ruta.len() > 0 && escrito }
+
+priv fn interrumpido() -> bool needs { tarjeta.Luz } {
+    if std.tasks.scope_cancelled() { let _ = tarjeta.parada(1u32) }
+    tarjeta.parada() != 0u32
+}
+
+fn motivo_parada() -> str needs { tarjeta.Luz } {
+    let causa = tarjeta.parada()
+    if causa == 1u32 { "Se canceló la toma." }
+    else if causa == 2u32 { "Falta memoria para continuar la toma." }
+    else if causa == 3u32 { "Se detuvo la toma porque la tarjeta alcanzó 85 °C o más." }
+    else if causa == 6u32 { "Tras 30 s de pausa no se pudo confirmar que la tarjeta bajara a 79 °C o menos." }
+    else { "Se detuvo la toma en la tarjeta: ${tarjeta.por_que()}" }
+}
+
+// El codificador usa la vía rápida por bloques para fotografías. Solo el escritor publica.
+priv fn escribir_png(ruta: str, foto: image.Image, suelta: Suelta) -> Option<str> needs { std.sys.Fs, tarjeta.Luz } {
+    if interrumpido() { return .Some("Toma interrumpida") }
+    let png = try { image.png_encode(foto)? } catch { _ => return .Some("$ruta: no se pudo crear la imagen") }
+    if interrumpido() { return .Some("Toma interrumpida") }
+    if suelta.ruta.len() > 0 { return suelta.escribir(png) }
+    try { std.sys.Fs.write_atomic(ruta, png.view_of())? } catch { f => return .Some("$ruta: ${proyecto.reason(f.kind)}") }
+    .None
+}
+
+priv fn terminar_cuadro(carpeta: str, k: u64, g: Giro, m: Imagen, x: Exposicion, suma: Vec<f32>, cruda: bool, tabla: Vec<u8>, mut b: Laboratorio, suelta: Suelta) -> FinCuadro needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    let inicio = std.perf.now_ns()
+    if interrumpido() { return FinCuadro { error: .None, procesador: 0, png: 0 } }
+    tarjeta.marca()
+    defer tarjeta.marca()
+    if !cruda { limpiar_sobre(suma, g.ancho, g.alto, x.muestras, m.limpiar, x.borroso, mut b.luz) }
+    if interrumpido() { return FinCuadro { error: .None, procesador: 0, png: 0 } }
+    revelar_en(mut b.luz, m, g.ancho, g.alto, x.semilla, tabla, mut b.bytes)
+    let listo = std.perf.now_ns()
+    let foto = image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: std.mem.take<Vec<u8>>(mut b.bytes) }
+    let ruta = if suelta.ruta.len() > 0 { suelta.ruta.clone() } else { "$carpeta/${nombre_de(k)}" }
+    let error = scope {
+        let escritor = fork { escribir_png(ruta, foto, suelta) }
+        escritor.join_ok()
+    }
+    b.bytes = std.mem.take<Vec<u8>>(mut foto.pixels)
+    if error is .Some(_) { let _ = tarjeta.parada(4u32) }
+    let fin = std.perf.now_ns()
+    let escrito = error is .None
+    FinCuadro { error, procesador: listo - inicio, png: fin - listo, fin, escrito }
+}
+
+priv fn Rodaje.negativo(mut r: Rodaje, k: u64, fin: u64, g: Giro, doble: bool, mut preparada: Option<Pose>) -> Option<Exposicion> needs { tarjeta.Luz, std.tasks.Tasks } {
+    if interrumpido() { return .None }
+    let segundo = k.to_f64() / g.por_segundo.to_f64()
+    let proximo: Option<f64> = if doble && k + 1 < fin { .Some((k + 1).to_f64() / g.por_segundo.to_f64()) } else { .None }
+    let x = r.plato[0].exponer_en_tarjeta(r.toma, segundo, g.ancho, g.alto, Capas {}, mut r.notas, mut preparada, doble, proximo)
+    if x is .None { let _ = tarjeta.parada(5u32) }
+    x
+}
+
+priv fn soltar_laboratorio(move caja: std.sync.Mutex<Laboratorio>) {
+    let _ = std.sync.Mutex.into_inner<Laboratorio>(move caja)
+}
+
+priv fn Rodaje.rodar(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, desde: u64, fin: u64, parable: bool, inicio: u64, g: Giro) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    let caja = std.sync.Mutex.new<Laboratorio>(Laboratorio {})
+    defer soltar_laboratorio(move caja)
+    let m = r.plato[0].imagen.clone()
+    let suelta = r.suelta.clone()
+    let tabla = tabla_bytes()
+    let puntos = g.ancho * g.alto
+    let paralela = fin - desde > 1 && std.tasks.Tasks.width() > 1
+    let adelantar = paralela && tarjeta.vuelo(puntos, 0u32) == 2u32
+    let reservar = marca(r.rapidez.etapas)
+    // Sin limpiar, la luz baja directo al laboratorio, que está libre tras unir la tarea anterior.
+    let cruda = basta_cruda(m)
+    let anterior = std.Vec.filled<f32>(if cruda { 0 } else { puntos * CAMPOS }, 0.0f32)
+    if r.rapidez.etapas { r.notas.push("etapas us reserva_cpu=${(marca(true) - reservar) / 1000}") }
+    let preparada: Option<Pose> = .None
+    let pendiente = r.negativo(desde, fin, g, adelantar, mut preparada)
+    let trazado = std.perf.now_ns()
+    let descarga: u64 = 0
+    let publicado: u64 = 0
+    let laboratorio = false
+    let tibia = tarjeta.tibia()
+    let cpu_prev: u64 = 0
+    let anterior_doble = false
+    let calor_freno = false
+    for k in desde..fin {
+        if parable { if r.detener(mut va, carpeta, desde, k, inicio, g) is .Some(por) { return .Some(por.clone()) } }
+        if pendiente is .Some(x) {
+            // Mientras se revela k, k+1 queda en la tarjeta. Solo se descarga tras
+            // la unión, cuando ya nadie lee la suma de k.
+            if interrumpido() { return .Some(motivo_parada()) }
+            let bajar = std.perf.now_ns()
+            let bien = if cruda { caja.with(|mut b: Laboratorio| -> bool { bajar_cruda(g.ancho, g.alto, x.muestras, x.borroso, mut b.luz) }) } else { tarjeta.bajar(mut anterior) }
+            if !bien {
+                let _ = tarjeta.parada(5u32)
+                return .Some(motivo_parada())
+            }
+            // Ciclo entre dos descargas. La tarjeta espera antes del arranque
+            // en serie o tras trazar si aún falta publicar el PNG anterior.
+            let listo = std.perf.now_ns()
+            let ciclo = listo - (if k == desde { x.inicio } else { descarga })
+            let espera_gpu = if k == desde { 0u64 } else { (x.inicio - descarga) + (bajar - trazado) }
+            let espera_cpu = listo - (if k == desde { x.inicio } else { publicado })
+            descarga = listo
+            // empezar() reinicia los contadores. Leerlos antes de lanzar k+1.
+            let trazar = tarjeta.medida(55u32)
+            let descanso = tarjeta.medida(6u32)
+            let grados = tarjeta.medida(7u32)
+            let envios = tarjeta.medida(5u32)
+            let simultaneos = tarjeta.medida(56u32)
+            let lectura = tarjeta.medida(3u32)
+            // Solo cuenta el último cuadro. Acotar los envíos que coincidieron
+            // con el revelado por lo que realmente duró el trabajo del procesador.
+            let ahorro = std.num.min(cpu_prev, tarjeta.medida(57u32))
+            let coste = if anterior_doble { descanso } else { 0u64 }
+            let paso_calor = tarjeta.calor_paso(grados.to_u32(), tibia, coste, ahorro, calor_freno)
+            // El máximo incluye pausas ya resueltas. Solo cambia el cuadro siguiente.
+            if !calor_freno && paso_calor != 2u32 {
+                r.notas.push("calor: cuadro=$k vuelve a una plaza (grados=$grados tibia=$tibia descanso_us=$descanso ahorro_us=$ahorro)")
+            }
+            calor_freno = paso_calor != 2u32
+            anotar_rayos(mut r.notas, x.directas)
+            let hay = k + 1 < fin
+            // Solo se descuentan las reservas que aún faltan. La presión puede
+            // cambiar en ambos sentidos sin invalidar la pose ya preparada.
+            let vuelo = tarjeta.vuelo(puntos, if laboratorio { 2u32 } else { 1u32 })
+            if vuelo == 3u32 {
+                let _ = tarjeta.parada(2u32)
+                return .Some(motivo_parada())
+            }
+            let doble = hay && paralela && vuelo == 2u32 && !calor_freno
+            let plazas: u64 = if doble { 2 } else { 1 }
+            // Con presión de memoria, la escena del siguiente cuadro puede
+            // aprovechar el espacio de las pasadas durante el trazado en serie.
+            let conservar = vuelo == 2u32
+            let siguiente: Option<Exposicion> = .None
+            let hecho = scope {
+                let tarea = fork {
+                    caja.with(|mut b: Laboratorio| -> FinCuadro {
+                        let resultado = terminar_cuadro(carpeta, k, g, m, x, anterior, cruda, tabla, mut b, suelta)
+                        if !conservar { b = Laboratorio {} }
+                        resultado
+                    })
+                }
+                if doble {
+                    siguiente = r.negativo(k + 1, fin, g, true, mut preparada)
+                    trazado = std.perf.now_ns()
+                }
+                tarea.join_ok()
+            }
+            if tarjeta.parada() != 4u32 && interrumpido() && !suelta_queda(suelta, hecho.escrito) { return .Some(motivo_parada()) }
+            if hecho.error is .Some(por) { return .Some(por.clone()) }
+            r.publicados += 1
+            let avance = marca(r.rapidez.etapas)
+            r.contar(mut va, carpeta, desde, inicio)
+            if r.rapidez.etapas {
+                r.notas.push("etapas us revelar=${hecho.procesador / 1000} png=${hecho.png / 1000} avance=${(marca(true) - avance) / 1000}")
+            }
+            laboratorio = conservar
+            publicado = hecho.fin
+            cpu_prev = (hecho.procesador + hecho.png) / 1000
+            anterior_doble = doble
+            r.notas.push("solape: cuadro=$k plazas=$plazas trazar_us=$trazar espera_tarjeta_us=${espera_gpu / 1000} espera_procesador_us=${espera_cpu / 1000} ciclo_us=${ciclo / 1000} armar_y_subir_us=${x.armar / 1000} bajar_us=$lectura descanso_us=$descanso grados=$grados envios=$envios simultaneos=$simultaneos procesador_us=${hecho.procesador / 1000} png_us=${hecho.png / 1000}")
+            if hay && !doble {
+                if tarjeta.vuelo(puntos, if laboratorio { 2u32 } else { 1u32 }) == 3u32 {
+                    let _ = tarjeta.parada(2u32)
+                    return .Some(motivo_parada())
+                }
+                siguiente = r.negativo(k + 1, fin, g, false, mut preparada)
+                trazado = std.perf.now_ns()
+            }
+            pendiente = move siguiente
+        } else { return .Some(motivo_parada()) }
+    }
+    .None
+}
+
+priv fn terminar_costo(activo: bool) needs { tarjeta.Luz } { if activo { tarjeta.marcas(false) } }

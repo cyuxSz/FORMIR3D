@@ -1,0 +1,154 @@
+/// Tablas en milímetros. En tarjeta n1 guarda también los nudos (9 bits) y el largo en 1/64 de ancho.
+namespace pantalla
+
+fn Hecha.interruptores(m: Hecha, modo: ModoMateria) -> u32 {
+    let bits = modo.mascara()
+    // En tela y madera el bit 3 de n1 pide el dibujo limpio.
+    if m.limpio { bits = bits | 8u32 }
+    if m.lados && m.mezcla_lados() { return bits | MODO_LADOS }
+    if m.clase == .Ladrillo && (bits & MODO_DIBUJO) != 0u32 { return bits | (m.nudos << 7u32) | (if m.esquinas { 65536u32 } else { 0u32 }) }
+    if m.clase != .Madera || (bits & MODO_DIBUJO) == 0u32 { return bits }
+    bits | (m.nudos << 7u32) | ((m.largo * 64.0).to_u32() << 16u32)
+}
+
+// Una clave por pieza. Los cuatro bytes eligen el centro, la inclinación y el tono.
+fn clave_tabla(x: f64, y: f64, z: f64, s: u64) -> u32 {
+    return pcg32((entera(x) + ORIGEN).to_u32() ^ pcg32((entera(y) + ORIGEN).to_u32() ^ pcg32((entera(z) + ORIGEN).to_u32() ^ pcg32((s & 0xffffffffu64).to_u32()))))
+}
+
+fn parte_tabla(h: u32, i: u32) -> f64 {
+    return ((h >> i) & 255u32).to_f64() / 255.0
+}
+
+fn cabe_tabla(ciclos: f64) -> f64 {
+    return 1.0 - escalar(0.5, 1.1, ciclos)
+}
+
+fn fibra_tabla(p: motor.V3, s: u64, peso: f64) -> f64 {
+    if peso <= 0.0 { return 0.0 }
+    return ruido32(p, s) * peso
+}
+
+fn perdida_tabla(peso: f64, pendiente: f64) -> f64 {
+    return 0.4415 * pendiente * pendiente * (1.0 - peso * peso)
+}
+
+fn tabla_nueva(m: Hecha, base: Toque, u: f64, v: f64, w: f64, axial: f64, lateral: f64, ancho: f64, lejano: bool, solo: bool) -> Toque {
+    let t = base
+    let s = m.semilla.wrapping_mul(101u64)
+    let e = m.escala
+    let nudos = m.nudos
+    let largo = m.largo
+    let testa = escalar(0.65, 0.95, std.f64.abs(axial))
+    let fila = entera(v / e)
+    let indice = 0.0
+    let ul = u
+    let junta = 1.0 - escalar(0.25, 1.1 + ancho * 0.5, orilla(v, e))
+    if m.limpio { junta *= 1.0 - escalar(0.8, 0.97, std.f64.abs(lateral)) }
+    if largo > 0.0 {
+        let tramo = e * largo
+        let uu = u + dado32(fila, 5.0, 1.0, s) * tramo
+        indice = entera(uu / tramo)
+        ul = uu - (indice + 0.5) * tramo
+        junta = std.f64.max(junta, (1.0 - testa) * (1.0 - escalar(0.25, 1.0 + ancho * 0.5, orilla(uu, tramo))))
+    }
+    junta *= 1.0 - 0.8 * testa
+    let h = clave_tabla(fila, indice, 7.0, s + 2)
+    let b = pcg32(h)
+    let tono = parte_tabla(h, 0u32)
+    let giro = parte_tabla(h, 16u32) - 0.5
+    let vc = v - (fila + 0.5) * e
+    let dv = vc - (parte_tabla(h, 8u32) - 0.5) * 1.5 * e - giro * 0.10 * ul
+    let dw = w + (0.35 + 1.5 * parte_tabla(h, 24u32)) * e - (parte_tabla(b, 16u32) - 0.5) * 0.16 * ul
+    let tu = nubes32(motor.v3(u * 0.007 + tono * 61.0, v * 0.03, w * 0.03), 2, s + 1)
+    let radio = std.f64.sqrt(dv * dv + dw * dw + 4.0) + tu * e * 0.14
+    let vv = v + u * giro * 0.03
+    let nudo = 0.0
+    let borde = 0.0
+    if nudos > 0u32 && testa < 1.0 {
+        let paso = 3.4 * e
+        let pos = u + parte_tabla(b, 24u32) * paso
+        let celda_n = entera(pos / paso)
+        let k = clave_tabla(celda_n, fila, 9.0, s + 3)
+        if (k & 255u32) < nudos {
+            let r = e * (0.045 + 0.075 * parte_tabla(k, 24u32))
+            let du = (pos - (celda_n + 0.5 + (parte_tabla(k, 8u32) - 0.5) * 0.35) * paso) / 1.45
+            let dn = vc - (parte_tabla(k, 16u32) - 0.5) * 0.5 * e
+            let d = std.f64.sqrt(du * du + dn * dn) / r
+            let empuje = std.f64.max(0.0, 1.0 - d * d / 17.64)
+            let curva = empuje * empuje * r * (1.0 - testa)
+            radio += curva * 2.6
+            vv += curva * 1.6 * std.f64.clamp(dn / r, -1.0, 1.0)
+            nudo = (1.0 - escalar(0.75, 1.02, d)) * (1.0 - testa)
+            borde = (1.0 - escalar(0.0, 0.22, std.f64.abs(d - 1.0))) * (1.0 - testa)
+        }
+    }
+    let periodo = 2.0 + 3.6 * parte_tabla(b, 0u32)
+    let va = cabe_tabla(ancho / periodo)
+    let veta = 0.33
+    if va > 0.0 {
+        let fase = radio / periodo
+        let aro = std.f64.floor(fase)
+        let x = fase - aro
+        let tinte = 0.45 + 0.75 * dado32(aro, fila, indice, s + 4)
+        veta = mezclado(0.33, escalar(0.25, 0.90, x) * (1.0 - escalar(0.93, 1.0, x)) * tinte, va)
+    }
+    let vf = cabe_tabla(ancho * 1.9)
+    let vm = cabe_tabla(ancho * 6.67)
+    let vp = cabe_tabla(ancho * 4.2)
+    let fibra = fibra_tabla(motor.v3(u * 0.05 + tono * 31.0, vv * 1.9, w * 1.9), s + 5, vf)
+    let fina = fibra_tabla(motor.v3(u * 0.32, vv * 6.67 + tono * 17.0, w * 6.67), s + 7, vm)
+    let poro = 0.0
+    if vp > 0.0 {
+        poro = vp * (1.0 - 0.45 * veta) * 0.55 * escalar(0.30, 0.86, ruido32(motor.v3(u * 0.12, vv * 4.2 + tono * 11.0, w * 4.2), s + 6))
+    }
+    let raya = 0.0
+    let vr = cabe_tabla(ancho * 3.0)
+    if vr > 0.0 && m.desgaste > 0.0 && testa < 1.0 {
+        let a = u / 32.0
+        let c = v / 14.0
+        let g = clave_tabla(a, c, fila, s + 17)
+        if (g & 255u32) < 40u32 {
+            let dx = a - std.f64.floor(a) - 0.35 - parte_tabla(g, 8u32) * 0.3
+            let dy = c - std.f64.floor(c) - 0.2 - parte_tabla(g, 16u32) * 0.6
+            let dist = std.f64.abs(dy + dx * (parte_tabla(g, 24u32) - 0.5)) * 14.0
+            raya = vr * m.desgaste * (1.0 - testa) * (1.0 - escalar(0.03, 0.18, dist)) * (1.0 - escalar(0.12, 0.3, std.f64.abs(dx)))
+        }
+    }
+    let grieta = 0.0
+    let vg = cabe_tabla(ancho * 0.5)
+    if vg > 0.0 && testa > 0.0 && dv * dv + dw * dw > 0.000001 {
+        let ang = std.f64.atan2(dv, dw) * 7.0 + 3.0
+        let sector = std.f64.floor(ang)
+        let corte = dado32(sector, fila, indice, s + 6)
+        if corte > 0.8 {
+            let dist = std.f64.abs(ang - sector - 0.5 - tu * 0.6) * radio / 7.0
+            grieta = vg * testa * (1.0 - escalar(0.0, 0.55 + ancho * 0.4, dist)) * escalar(0.35 * e, 0.8 * e, radio * (0.6 + corte))
+        }
+    }
+    t.alto = 0.035 * fibra + 0.012 * fina - 0.045 * veta - 0.055 * poro - 0.7 * junta - 0.08 * raya + 0.10 * nudo - 0.12 * borde - 0.3 * grieta
+    if solo { return t }
+    let hilo = 0.20 * fibra + 0.26 * fina
+    let gasto = 0.0
+    let mancha = 0.0
+    if m.desgaste > 0.0 {
+        gasto = escalar(0.02, 0.34, nubes32(motor.v3(u * 0.017, v * 0.02, w * 0.02), 3, s + 9) + hilo * 0.48) * m.desgaste
+        mancha = escalar(0.12, 0.4, nubes32(motor.v3(u * 0.023, v * 0.03, 4.0), 3, s + 14) - hilo * 0.6) * m.desgaste
+    }
+    let albura = escalar(0.75 * e, 1.1 * e, radio)
+    let calidez = parte_tabla(b, 8u32) - 0.5
+    let color = motor.v3(base.color.x * (1.0 + 0.05 * calidez), base.color.y * (1.0 - 0.1 * calidez), base.color.z * (1.0 - 0.3 * calidez))
+    let oscuro = motor.v3(base.color.x * 0.42, base.color.y * 0.3, base.color.z * 0.22)
+    t.color = color.mul((1.08 - 0.50 * veta) * (1.0 + hilo) * (0.78 + 0.42 * tono) * (1.0 - 0.55 * poro) * (1.0 + 0.16 * albura))
+    t.color = mixto(mixto(t.color, oscuro, 0.85 * nudo), oscuro.mul(0.45), 0.6 * borde)
+    t.color = mixto(t.color, m.otro, (0.38 * gasto + 0.35 * raya) * (1.0 - testa)).mul((1.0 - 0.4 * mancha) * (1.0 - 0.85 * junta) * (1.0 - 0.36 * testa) * (1.0 - 0.6 * grieta))
+    // Ninguna superficie devuelve más luz de la que recibe.
+    t.color = motor.v3(std.f64.min(t.color.x, 1.0), std.f64.min(t.color.y, 1.0), std.f64.min(t.color.z, 1.0))
+    t.aspereza = std.f64.clamp(base.aspereza + 0.16 * gasto - 0.12 * mancha + 0.16 * poro + 0.31 * hilo - 0.10 * veta + 0.2 * testa, 0.1, 1.0)
+    if !lejano {
+        let perdida = perdida_tabla(vf, 0.035 * 1.9) + perdida_tabla(vm, 0.012 * 6.67) + perdida_tabla(vp, 0.03 * 4.2) + perdida_tabla(va, 0.045 / periodo)
+        let alfa = t.aspereza * t.aspereza
+        t.aspereza = std.f64.sqrt(std.f64.sqrt(std.f64.min(1.0, alfa * alfa + 2.0 * std.f64.min(0.0225, perdida * m.relieve * m.relieve))))
+    }
+    return t
+}

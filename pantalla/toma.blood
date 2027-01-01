@@ -1,0 +1,182 @@
+/// Una toma del módulo `escena` en imágenes. Las piezas se construyen una vez; en cada cuadro solo se mueven sus puntos.
+namespace pantalla
+
+/// Un proyecto listo para filmarse. Guarda dónde empezó cada punto: así un cuadro no depende del anterior.
+pub struct Rodaje {
+    pub toma: escena.Toma
+    estudio: Estudio
+    puntos: Vec<trazo.dibujo.F3>
+    normales: Vec<trazo.dibujo.F3>
+    /// Hasta dónde llegan los puntos y las caras de cada pieza.
+    hasta_punto: Vec<u64> = []
+    hasta_cara: Vec<u64> = []
+    puestas: Vec<escena.Lugar> = []
+    suelo: f64 = 0.0
+    pieles: Vec<PielViva> = []
+    /// De qué segundo son los puntos de las pieles.
+    doblada: f64 = -1.0
+    /// Solo si el proyecto dice cómo se termina esta toma: entonces se traza con luz completa.
+    plato: Vec<Plato> = []
+    /// Trazar en la tarjeta gráfica lo que se pueda. Si algo falla, el cuadro sale completo del procesador.
+    en_tarjeta: bool = false
+    rapidez: Rapidez = Rapidez {}
+    /// Cuadros ya trazados que esperan su PNG, y cuántos están completos en el disco.
+    pendientes: Vec<PendientePNG> = []
+    publicados: u64 = 0
+    /// Revelar en la tarjeta y bajar solo 8 bits cuando sea posible.
+    revelar_tarjeta: bool = false
+    guardar_hilo: bool = false
+    /// Guarda también la luz lineal en un OpenEXR.
+    exr: bool = false
+    exr_error: str = ""
+    /// Medir el costo detallado de cada cuadro. Apagado no añade trabajo ni cambia la imagen.
+    costo_activo: bool = false
+    ultimo_costo: Option<InformeCosto> = .None
+    notas: Vec<str> = []
+    /// Una imagen pedida por MCP: solo se escribe ese archivo y la tarjeta sigue abierta.
+    suelta: Suelta = Suelta {}
+}
+
+fn Rodaje.activar_costo(mut r: Rodaje, activo: bool) {
+    r.costo_activo = activo
+    if r.plato.len() > 0 { r.plato[0].costo.activo = activo }
+}
+
+pub fn Escena.cajas(e: Escena) -> Vec<escena.Caja> {
+    let out: Vec<escena.Caja> = []
+    for c in e.cosas {
+        out.push(escena.Caja.de(c.nombre, c.malla, c.lugar, e.pisos))
+    }
+    out
+}
+
+/// El suelo queda donde se apoyan las piezas al empezar la toma.
+pub fn Rodaje.de(e: Escena, move toma: escena.Toma) -> Rodaje {
+    let estudio = Estudio.de(e)
+    let r = Rodaje { toma, puntos: estudio.solido.pts.clone(), normales: estudio.solido.normals.clone(), estudio }
+    for p in e.pieles { r.pieles.push(p.copia()) }
+    let p: u64 = 0
+    let f: u64 = 0
+    for c in e.cosas {
+        p += c.malla.pts.len()
+        f += c.malla.faces()
+        r.hasta_punto.push(p)
+        r.hasta_cara.push(f)
+    }
+    let primero = r.toma.en(0.0)
+    r.poner(primero.piezas, 0.0)
+    r.suelo = 1.0e30
+    for q in r.estudio.solido.pts { r.suelo = motor.least(r.suelo, q.z.to_f64()) }
+    r.asentar()
+    if r.toma.con_luces() { r.estudio.arbol = trazo.arbol.Arbol.nuevo(r.estudio.solido) }
+    r
+}
+
+/// Lo mismo, con la imagen que pide el proyecto para esta toma. `sin` lleva los efectos que se apagan y `muestras`, si no es 0, manda.
+pub fn Rodaje.final(e: Escena, move toma: escena.Toma, sin: Vec<str> = [], muestras: u64 = 0, solo: str = "", una_vez: bool = false, modo: ModoMateria = ModoMateria {}, lado_mapa: u64 = 0) -> Rodaje needs { std.tasks.Tasks } fails { Falla } {
+    let imagen: Option<Imagen> = .None
+    for (n, m) in e.imagenes { if n == toma.nombre { imagen = .Some(m.clone()) } }
+    for s in sin { toma.apagar(s) }
+    if imagen.is_none() {
+        // La vista sencilla abre color y relieve de todas las texturas.
+        if e.fotos.len() > 0 { e.comprobar_memoria(512)? }
+        return Rodaje.de(e, move toma)
+    }
+    let estudio = Estudio { solido: trazo.dibujo.Solid {}, luces: estudio_fijo() }
+    let r = Rodaje { toma, puntos: [], normales: [], estudio }
+    if imagen is .Some(m) {
+        let x = m.clone()
+        if muestras > 0 { x.muestras = muestras }
+        for s in sin { x.sin(s) }
+        let d = dictar(x, e, r.toma)
+        for a in d.avisos { if a.regla == "niebla" { fail Falla { por: "la toma «${r.toma.nombre}» es del espacio. ${a.que}: quita la niebla, o permítela con la licencia «niebla»" } } }
+        x.cumplir()
+        if solo.len() > 0 {
+            x.solo(solo)
+            d.cielos = []
+            for i in 0..e.cosas.len() { d.cielos.push(i) }
+        }
+        x.viento.semilla = r.toma.semilla_viento(x.viento.semilla)
+        let plato = Plato.de(e, x, !sin.contains("relieve"), d, r.toma, modo, sin.contains("planeta"), sin.contains("texturas") || solo.len() > 0, lado_mapa)?
+        plato.sin_tarjeta = e.falta_en_tarjeta(x, r.toma.en(0.0).luces.len(), modo)
+        plato.una_vez = una_vez
+        if una_vez { plato.tabla = tabla_bytes() }
+        plato.junto = sin.contains("arboles")
+        plato.suelto = sin.contains("reparto")
+        plato.sin_mezcla = sin.contains("reflejos")
+        if sin.contains("brillos") { for i in 0..plato.pintadas.len() { plato.pintadas[i].lustre = 0 } }
+        if sin.contains("procesos") { plato.sin_procesos() }
+        if sin.contains("tope") { plato.tope = 1.0e30 }
+        r.plato.push(move plato)
+    }
+    r
+}
+
+priv fn mover(l: escena.Lugar, p: trazo.dibujo.F3) -> trazo.dibujo.F3 { trazo.dibujo.narrow(l.punto(motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()))) }
+priv fn girado(l: escena.Lugar, p: trazo.dibujo.F3) -> trazo.dibujo.F3 { trazo.dibujo.narrow(l.girar(motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()))) }
+
+/// Lleva cada pieza a su lugar. Dice si algo cambió.
+fn Rodaje.poner(mut r: Rodaje, lugares: Vec<escena.Lugar>, segundo: f64 = 0.0) -> bool {
+    if r.puestas == lugares && (r.pieles.len() == 0 || r.doblada == segundo) { return false }
+    // Antes de las normales de las caras van las de los puntos.
+    let caras = r.puntos.len()
+    let p0: u64 = 0
+    let f0: u64 = 0
+    for i in 0..lugares.len() {
+        let l = lugares[i]
+        let p1 = r.hasta_punto[i]
+        let f1 = r.hasta_cara[i]
+        for k in p0..p1 {
+            let q = mover(l, r.puntos[k])
+            let n = girado(l, r.normales[k])
+            r.estudio.solido.pts[k] = q
+            r.estudio.solido.normals[k] = n
+        }
+        for k in caras + f0..caras + f1 {
+            let n = girado(l, r.normales[k])
+            r.estudio.solido.normals[k] = n
+        }
+        p0 = p1
+        f0 = f1
+    }
+    r.puestas = lugares.clone()
+    if r.pieles.len() > 0 { let _ = r.doblar(segundo); r.doblada = segundo }
+    true
+}
+
+fn Rodaje.asentar(mut r: Rodaje) {
+    let (lo, hi) = r.toma.limites()
+    r.estudio.solido.stage(lo, hi, r.suelo)
+}
+
+/// La cámara de la toma como la entiende el dibujo.
+pub fn orbita(c: escena.Camara) -> trazo.dibujo.Orbit {
+    let fuera = c.frente().mul(-1.0)
+    let yaw = std.f64.atan2(-c.derecha.x, c.derecha.y)
+    let plano = fuera.x * std.f64.cos(yaw) + fuera.y * std.f64.sin(yaw)
+    trazo.dibujo.Orbit { yaw: yaw.to_f32(), pitch: std.f64.atan2(fuera.z, plano).to_f32(), dist: c.hacia.sub(c.desde).len().to_f32(), to: trazo.dibujo.narrow(c.hacia), lens: (0.5 / c.pendiente()).to_f32() }
+}
+
+/// La imagen de un segundo de la toma, con rojo, verde, azul y opacidad por píxel.
+pub fn Rodaje.cuadro(mut r: Rodaje, segundo: f64, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let capas = Capas {}
+    r.con_capas(segundo, ancho, alto, mut capas)
+}
+
+fn Rodaje.con_capas(mut r: Rodaje, segundo: f64, ancho: u64, alto: u64, mut capas: Capas) -> Vec<u8> needs { std.tasks.Tasks } {
+    if r.plato.len() > 0 {
+        let destino: Vec<u8> = []
+        return r.plato[0].foto(r.toma.clone(), segundo, ancho, alto, mut capas, mut r.notas, mut destino)
+    }
+    let i = r.toma.en(segundo)
+    let luces = r.toma.con_luces()
+    if r.poner(i.piezas, segundo) {
+        r.asentar()
+        if luces { r.estudio.arbol = trazo.arbol.Arbol.nuevo(r.estudio.solido) }
+    }
+    if luces {
+        let (lo, hi) = r.toma.limites()
+        r.estudio.luces = luces_de(i.luces, lo.add(hi).mul(0.5))
+    }
+    r.estudio.foto(orbita(i.camara), ancho, alto)
+}
