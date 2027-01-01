@@ -22,7 +22,7 @@ formir-estilos corto mi.corto cerca mio.json carpeta
 
 ## Un estilo es solo datos
 
-FORMIR no conoce estilos por su nombre. Un estilo son valores de controles generales, en nueve partes: forma, normales, superficie, color, luz, mundo, imagen, camara y movimiento. `controles` los lista con sus rangos. En `ejemplos/estilos` hay cuatro archivos para empezar.
+FORMIR no conoce estilos por su nombre. Un estilo son valores de controles generales, en nueve partes: forma, normales, superficie, color, luz, mundo, imagen, camara y movimiento. `controles` los lista con sus rangos. En `ejemplos/estilos` hay ejemplos para empezar.
 
 ```text
 formir hacer escena.formir "estilo crear Niebla intencion='Todo se pierde a lo lejos' bruma.alcance=300 forma.rasgo=3"
@@ -55,3 +55,33 @@ JSON UTF-8 de hasta 1 MiB. El mínimo es `{"nombre":"Propio","version":1}`. Los 
 Los colores usan `#RRGGBB` y los cortes van de mayor a menor luz. `cada` indica cuántos cuadros dura un dibujo. La cámara propone encuadres. La intención es texto.
 
 `editar` marca los cambios en `a_mano`. Con `--propuesta` rechaza toda la edición si cambia un campo fijado. Usa `formir-estilos liberar mio.json pixel.lado` para soltarlo, `formir-estilos versiones mio.json` para ver el historial y `formir-estilos volver mio.json 1` para recuperar la primera versión.
+
+## Una ola y un vaso
+
+Desde `ejemplos/estilos`, con el programa en la ruta de búsqueda, ejecuta en el procesador
+
+```sh
+actores=Base,Bloque,Ola,Boca,Izquierda,Derecha,Atras,Frente
+for estilo in plano lavado saltos ascuas
+do
+    proyecto=choque
+    muestras=1
+    if [ "$estilo" = ascuas ]; then proyecto=ascuas; muestras=4; fi
+    formir-estilos "$estilo.json" --revisar "$proyecto.formir" --toma choque --personaje "$actores"
+    formir-estilos pintar "$proyecto.formir" choque "$estilo.json" "$estilo" --cuadro 0-11 --cps 24 --tamano 960x540 --muestras "$muestras" --personaje "$actores"
+done
+```
+
+Los dos proyectos tienen la misma geometría, cámara y simulación. En `ascuas.formir` cambian los colores, la emisión de las dos fuentes, el entorno, la limpieza y las muestras. El vaso tiene el frente bajo para ver subir el agua. Todos los ejemplos son datos editables.
+
+* `linea.interior=0` conserva solo el borde entre piezas o frente al fondo. En 1 recupera los pliegues, los saltos de profundidad y los cambios de tinta.
+* `linea.area=5` quita la línea de las manchas menores de cinco píxeles cuadrados. Se cuentan las muestras unidas por un lado de la misma pieza. Conserva el color de la mancha. En 0 se omite el recuento.
+* `escalones.directa=1` usa el coseno positivo entre la normal y la primera luz para elegir el tramo. En 0 usa la luz trazada. Con valores positivos también se aplican los tramos a geometría generada fuera de la lista de piezas, incluida la espuma. La refracción sigue presente en el trazado, pero en 1 no decide el color plano. Usa una luz fija y `luz=1` para evitar la exposición automática.
+* `movimiento.toma=2` sostiene todo el dibujo, incluidas cámara y simulación, dos cuadros. A 24 cuadros por segundo salen 12 dibujos por segundo. En 1 solo rigen los ritmos por pieza. Se apaga con `--sin ritmo`.
+
+Para editar y comprobar un archivo se pueden usar estas órdenes
+
+```sh
+formir-estilos editar mio.json linea.interior=0 linea.area=5 escalones.directa=1 movimiento.toma=2
+formir-estilos mio.json --revisar
+```
