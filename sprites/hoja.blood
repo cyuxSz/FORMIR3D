@@ -1,0 +1,340 @@
+/// Reducción por color dominante sin promediar orillas, ensamblado de la hoja PNG, mapa de relieve y metadatos JSON.
+namespace sprites
+
+/// Un cuadro reducido a `(w, h)` con fondo transparente real (alfa 0 o 255), pieza por punto y mapa de relieve alineado.
+pub struct CuadroBruto {
+    pub w: u64
+    pub h: u64
+    pub rgb: Vec<u8>
+    pub alfa: Vec<u8>
+    pub pieza: Vec<u32>
+    pub prof: Vec<f32>
+    pub relieve: Vec<u8>
+    pub direccion: str
+    pub angulo: f64
+    pub cuadro: u64
+    pub segundo: f64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CuadroMeta {
+    pub indice: u64
+    pub x: u64
+    pub y: u64
+    pub ancho: u64
+    pub alto: u64
+    pub direccion: str
+    pub angulo: f64
+    pub cuadro: u64
+    pub segundo: f64
+    pub duracion_ms: u64
+    pub apoyo: Vec<u64>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HojaMeta {
+    pub formato: u64 = 1
+    pub imagen: str
+    pub relieve: str = ""
+    pub ancho: u64
+    pub alto: u64
+    pub cuadro_ancho: u64
+    pub cuadro_alto: u64
+    pub separacion: u64
+    pub direcciones: u64
+    pub cps: u64
+    pub escala: f64
+    pub paleta: Vec<str> = []
+    pub cuadros: Vec<CuadroMeta> = []
+}
+
+pub struct ResultadoHoja {
+    pub png: Vec<u8>
+    pub json: str
+    pub relieve_png: Option<Vec<u8>>
+    pub meta: HojaMeta
+    pub notas: Vec<str>
+    pub ancho: u64
+    pub alto: u64
+}
+
+/// Normal en espacio de cámara (X derecha, Y arriba, Z hacia la cámara) codificada en `[0..255]`.
+priv fn codificar_normal(nx: f32, ny: f32, nz: f32, dir: VistaDir) -> [u8; 3] {
+    let n = motor.v3(nx.to_f64(), ny.to_f64(), nz.to_f64()).unit()
+    let cx = n.dot(dir.derecha)
+    let cy = n.dot(dir.arriba)
+    let cz = std.f64.max(0.0, n.dot(dir.frente.mul(-1.0)))
+    let v = motor.v3(cx, cy, cz).unit()
+    [
+        std.f64.clamp((v.x * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+        std.f64.clamp((v.y * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+        std.f64.clamp((v.z * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+    ]
+}
+
+/// Reduce un cuadro sobremuestreado `(w*sobre, h*sobre)` a `(w, h)`:
+/// cada punto toma el color que más se ve dentro de su pieza ganadora, sin promediar orillas;
+/// cualquier pieza marcada en `importantes` no se pierde aunque ocupe un solo subpunto.
+pub fn reducir_cuadro(m: MuestraCuadro, importantes: Vec<bool>, dir: VistaDir, w: u64, h: u64, sobre: u64, dir_nombre: str, cuadro_idx: u64, segundo: f64) -> CuadroBruto {
+    let total = w * h
+    let rgb = std.Vec.filled<u8>(total * 3, 0u8)
+    let alfa = std.Vec.filled<u8>(total, 0u8)
+    let pieza_out = std.Vec.filled<u32>(total, NADA_PIEZA)
+    let prof_out = std.Vec.filled<f32>(total, 0.0f32)
+    let relieve = std.Vec.filled<u8>(total * 3, 0u8)
+    let sw = m.vis.sw
+    let bloque = sobre * sobre
+    let centro_sub = (sobre.to_f64() - 1.0) * 0.5
+
+    // Listas chicas reutilizadas por bloque (`sobre <= 8` => a lo sumo 64 subpuntos).
+    let piezas_unicas: Vec<u32> = []
+    let piezas_cuenta: Vec<u64> = []
+    let piezas_cerca: Vec<f32> = []
+    let cubetas_clave: Vec<u32> = []
+    let cubetas_cuenta: Vec<u64> = []
+    let cubetas_rep: Vec<u64> = []
+    let cubetas_dist: Vec<f64> = []
+
+    for y in 0..h {
+        for x in 0..w {
+            piezas_unicas.truncate(0)
+            piezas_cuenta.truncate(0)
+            piezas_cerca.truncate(0)
+            let hits: u64 = 0
+            let hay_imp = false
+
+            for dy in 0..sobre {
+                let sy = y * sobre + dy
+                for dx in 0..sobre {
+                    let sx = x * sobre + dx
+                    let si = sy * sw + sx
+                    let pid = m.vis.pieza[si]
+                    if pid == NADA_PIEZA { continue }
+                    hits += 1
+                    let d = m.vis.prof[si]
+                    if pid.to_u64() < importantes.len() && importantes[pid.to_u64()] { hay_imp = true }
+                    let hallado = false
+                    for k in 0..piezas_unicas.len() {
+                        if piezas_unicas[k] == pid {
+                            piezas_cuenta[k] += 1
+                            if d < piezas_cerca[k] { piezas_cerca[k] = d }
+                            hallado = true
+                            break
+                        }
+                    }
+                    if !hallado {
+                        piezas_unicas.push(pid)
+                        piezas_cuenta.push(1)
+                        piezas_cerca.push(d)
+                    }
+                }
+            }
+
+            if hits == 0 { continue }
+            // Sin pieza importante, solo queda opaco si cubre al menos la mitad del punto.
+            if !hay_imp && hits * 2 < bloque { continue }
+
+            // Elegir pieza ganadora: si hay importantes, compiten solo las importantes.
+            let ganadora: u32 = NADA_PIEZA
+            let mejor_c: u64 = 0
+            let mejor_d: f32 = 3.0e38f32
+            for k in 0..piezas_unicas.len() {
+                let pid = piezas_unicas[k]
+                let es_imp = pid.to_u64() < importantes.len() && importantes[pid.to_u64()]
+                if hay_imp && !es_imp { continue }
+                let c = piezas_cuenta[k]
+                let d = piezas_cerca[k]
+                let gana = ganadora == NADA_PIEZA || c > mejor_c || (c == mejor_c && (d < mejor_d || (d == mejor_d && pid < ganadora)))
+                if gana {
+                    ganadora = pid
+                    mejor_c = c
+                    mejor_d = d
+                }
+            }
+            if ganadora == NADA_PIEZA { continue }
+
+            // Entre los subpuntos de la pieza ganadora, tomar el color más frecuente (cubeta de 5 bits) sin promediar.
+            cubetas_clave.truncate(0)
+            cubetas_cuenta.truncate(0)
+            cubetas_rep.truncate(0)
+            cubetas_dist.truncate(0)
+            // Profundidad y relieve dependen solo de la geometría. Un cambio
+            // de cubeta de color no debe cambiar la normal ni el contorno.
+            let geometria: u64 = 0
+            let menor_dist = 1.0e30
+            for dy in 0..sobre {
+                let sy = y * sobre + dy
+                let oy = dy.to_f64() - centro_sub
+                for dx in 0..sobre {
+                    let sx = x * sobre + dx
+                    let si = sy * sw + sx
+                    if m.vis.pieza[si] != ganadora { continue }
+                    let r = m.rgb[si * 3]
+                    let g = m.rgb[si * 3 + 1]
+                    let b = m.rgb[si * 3 + 2]
+                    let clave = ((r >> 3u8).to_u32() << 10u32) | ((g >> 3u8).to_u32() << 5u32) | (b >> 3u8).to_u32()
+                    let ox = dx.to_f64() - centro_sub
+                    let dc = ox * ox + oy * oy
+                    if dc < menor_dist { menor_dist = dc; geometria = si }
+                    let hallado = false
+                    for k in 0..cubetas_clave.len() {
+                        if cubetas_clave[k] == clave {
+                            cubetas_cuenta[k] += 1
+                            if dc < cubetas_dist[k] {
+                                cubetas_dist[k] = dc
+                                cubetas_rep[k] = si
+                            }
+                            hallado = true
+                            break
+                        }
+                    }
+                    if !hallado {
+                        cubetas_clave.push(clave)
+                        cubetas_cuenta.push(1)
+                        cubetas_rep.push(si)
+                        cubetas_dist.push(dc)
+                    }
+                }
+            }
+
+            let mejor_k: u64 = 0
+            for k in 1..cubetas_clave.len() {
+                if cubetas_cuenta[k] > cubetas_cuenta[mejor_k] || (cubetas_cuenta[k] == cubetas_cuenta[mejor_k] && cubetas_dist[k] < cubetas_dist[mejor_k]) {
+                    mejor_k = k
+                }
+            }
+            let rep = cubetas_rep[mejor_k]
+            let idx = y * w + x
+            alfa[idx] = 255u8
+            pieza_out[idx] = ganadora
+            prof_out[idx] = m.vis.prof[geometria]
+            rgb[idx * 3] = m.rgb[rep * 3]
+            rgb[idx * 3 + 1] = m.rgb[rep * 3 + 1]
+            rgb[idx * 3 + 2] = m.rgb[rep * 3 + 2]
+            let n3 = codificar_normal(m.vis.normales[geometria * 3], m.vis.normales[geometria * 3 + 1], m.vis.normales[geometria * 3 + 2], dir)
+            relieve[idx * 3] = n3[0]
+            relieve[idx * 3 + 1] = n3[1]
+            relieve[idx * 3 + 2] = n3[2]
+        }
+    }
+
+    CuadroBruto { w, h, rgb, alfa, pieza: pieza_out, prof: prof_out, relieve, direccion: dir_nombre.clone(), angulo: dir.angulo, cuadro: cuadro_idx, segundo }
+}
+
+/// Genera todos los cuadros brutos de la hoja junto con su encuadre común y notas de trazado.
+pub fn renderizar_cuadros(mut e: EscenaSprites, a: Ajustes, en_tarjeta: bool) -> (Vec<CuadroBruto>, Encuadre, Vec<f64>, Vec<VistaDir>, Vec<str>) needs { std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let instantes = instantes_de(a, e.toma)?
+    let dirs = direcciones_de(a)
+    let enc = e.encuadrar(a, instantes.clone(), dirs.clone())
+    let cuadros: Vec<CuadroBruto> = []
+    let notas: Vec<str> = []
+
+    for d_idx in 0..dirs.len() {
+        let dir = dirs[d_idx]
+        let dir_nombre = nombre_direccion(dirs.len(), d_idx)
+        for c_idx in 0..instantes.len() {
+            let s = instantes[c_idx]
+            let luces = e.posar(s)
+            // Semilla por dirección (sin variar con el cuadro): una pieza quieta da cuadros idénticos y dos corridas dan los mismos bytes.
+            let semilla = (d_idx + 1).wrapping_mul(0x9e3779b97f4a7c15u64)
+            let muestra = trazar_cuadro(e, a, enc, dir, luces, semilla, en_tarjeta, mut notas)
+            let bruto = reducir_cuadro(muestra, e.importantes.clone(), dir, a.ancho, a.alto, a.sobre, dir_nombre.clone(), c_idx, s)
+            cuadros.push(move bruto)
+        }
+    }
+    (cuadros, enc, instantes, dirs, notas)
+}
+
+/// Nombre base de un archivo sin la ruta de carpeta, para escribir referencias limpias en el JSON.
+priv fn nombre_archivo(ruta: str) -> str {
+    let fin: u64 = 0
+    for i in 0..ruta.len() { if ruta.byte(i) == 47u8 || ruta.byte(i) == 92u8 { fin = i + 1 } }
+    ruta[fin..ruta.len()].clone()
+}
+
+/// Genera la hoja completa: PNG con alfa 0/255, metadatos JSON y mapa de relieve opcional.
+pub fn generar_hoja(p: proyecto.Proyecto, a: Ajustes, nombre_png: str, nombre_relieve: str = "", letra: motor.Letter = motor.Letter {}, en_tarjeta: bool = false) -> ResultadoHoja needs { std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let e = EscenaSprites.de(p, a, letra)?
+    let instantes_hoja = instantes_de(a, e.toma)?
+    let (_, _, hoja_w0, hoja_h0) = medidas_hoja(a, instantes_hoja.len())
+    if hoja_w0 * hoja_h0 > TOPE_PUNTOS {
+        fail Falla { por: "la hoja mide ${hoja_w0}x${hoja_h0} y supera el máximo de $TOPE_PUNTOS puntos; reduce --tamano, --cps, --direcciones o --separacion" }
+    }
+    let (cuadros, enc, instantes, _, notas) = renderizar_cuadros(mut e, a, en_tarjeta)?
+    let paleta = construir_paleta(a, cuadros)?
+    aplicar_paleta(mut cuadros, paleta, a.paleta.tramado, enc.apoyo_x, enc.apoyo_y)
+    aplicar_contorno(mut cuadros, a.contorno, paleta, e.importantes.clone())?
+    let paleta_hex: Vec<str> = []
+    for c in paleta { paleta_hex.push(en_hex(c)) }
+
+    let (cols, _, hoja_w, hoja_h) = medidas_hoja(a, instantes.len())
+    // Fondo transparente real: todo en cero (R=0, G=0, B=0, A=0).
+    let pixels = std.Vec.filled<u8>(hoja_w * hoja_h * 4, 0u8)
+    let pixels_relieve = if a.relieve { std.Vec.filled<u8>(hoja_w * hoja_h * 4, 0u8) } else { [] }
+    let duracion_ms = std.f64.round(1000.0 / a.cps.to_f64()).to_u64()
+    let metas: Vec<CuadroMeta> = []
+
+    for idx in 0..cuadros.len() {
+        let c = cuadros[idx]
+        let col = idx % cols
+        let fila = idx / cols
+        let ox = col * (a.ancho + a.separacion)
+        let oy = fila * (a.alto + a.separacion)
+        for y in 0..c.h {
+            for x in 0..c.w {
+                let si = y * c.w + x
+                if c.alfa[si] == 0u8 { continue }
+                let di = ((oy + y) * hoja_w + (ox + x)) * 4
+                pixels[di] = c.rgb[si * 3]
+                pixels[di + 1] = c.rgb[si * 3 + 1]
+                pixels[di + 2] = c.rgb[si * 3 + 2]
+                pixels[di + 3] = 255u8
+                if a.relieve {
+                    pixels_relieve[di] = c.relieve[si * 3]
+                    pixels_relieve[di + 1] = c.relieve[si * 3 + 1]
+                    pixels_relieve[di + 2] = c.relieve[si * 3 + 2]
+                    pixels_relieve[di + 3] = 255u8
+                }
+            }
+        }
+        metas.push(CuadroMeta {
+            indice: idx,
+            x: ox,
+            y: oy,
+            ancho: a.ancho,
+            alto: a.alto,
+            direccion: c.direccion.clone(),
+            angulo: c.angulo,
+            cuadro: c.cuadro,
+            segundo: c.segundo,
+            duracion_ms,
+            apoyo: [enc.apoyo_x, enc.apoyo_y],
+        })
+    }
+
+    let png = try { image.png_encode(image.Image { w: hoja_w.to_u32(), h: hoja_h.to_u32(), pixels: move pixels })? } catch { _ => fail Falla { por: "no se pudo codificar la hoja PNG" } }
+    let relieve_png: Option<Vec<u8>> = if a.relieve {
+        let rp = try { image.png_encode(image.Image { w: hoja_w.to_u32(), h: hoja_h.to_u32(), pixels: move pixels_relieve })? } catch { _ => fail Falla { por: "no se pudo codificar la hoja de relieve PNG" } }
+        .Some(rp)
+    } else { .None }
+
+    let meta = HojaMeta {
+        formato: 1,
+        imagen: nombre_archivo(nombre_png),
+        relieve: if a.relieve { nombre_archivo(nombre_relieve) } else { "" },
+        ancho: hoja_w,
+        alto: hoja_h,
+        cuadro_ancho: a.ancho,
+        cuadro_alto: a.alto,
+        separacion: a.separacion,
+        direcciones: a.direcciones,
+        cps: a.cps,
+        escala: enc.escala,
+        paleta: paleta_hex,
+        cuadros: metas,
+    }
+    let json = std.json.encode<HojaMeta>(meta)
+    ResultadoHoja { png, json, relieve_png, meta, notas, ancho: hoja_w, alto: hoja_h }
+}

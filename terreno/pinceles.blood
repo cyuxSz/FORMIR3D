@@ -1,0 +1,275 @@
+namespace terreno
+
+@derive(Copy, Eq)
+pub enum Modo { Subir, Bajar, Alisar, Aplanar, Ruido, Terrazas, Pintar }
+pub struct Pincel {
+    pub modo: Modo
+    pub material: u64 = 0
+    pub radio: f64
+    // Milímetros para subir, bajar y ruido. Fracción para los demás.
+    pub fuerza: f64
+    pub objetivo: f64 = 0.0
+    pub semilla: u64 = 0
+    pub escala: f64 = 1.0
+    pub octavas: u64 = 4
+    pub persistencia: f64 = 0.5
+    pub escalon: f64 = 1.0
+    pub suavidad: f64 = 0.0
+}
+
+priv fn azar(x: u64, y: u64, s: u64) -> f64 {
+    let a = (x * 73856093 + y * 19349663 + s % 2147483647) % 2147483647
+    let b = (a * a + 31 * a + 17) % 2147483647
+    (b * b % 2147483647).to_f64() / 1073741823.5 - 1.0
+}
+
+priv fn ruido(x: f64, y: f64, s: u64) -> f64 {
+    let i = indice(x)
+    let j = indice(y)
+    let u = x - std.f64.floor(x)
+    let a = mezclar(azar(i, j, s), azar(i + 1, j, s), u)
+    let b = mezclar(azar(i, j + 1, s), azar(i + 1, j + 1, s), u)
+    mezclar(a, b, y - std.f64.floor(y))
+}
+
+priv fn ruido_octavas(p: Pincel, x: f64, y: f64) -> f64 {
+    let a = x
+    let b = y
+    let suma: f64 = 0.0
+    let peso: f64 = 1.0
+    let total: f64 = 0.0
+    for k in 0..p.octavas {
+        suma += peso * ruido(a, b, p.semilla % 2147483647 + k * 104729)
+        total += peso
+        peso *= p.persistencia
+        if peso == 0.0 { break }
+        // Doble frecuencia y giro con coseno 4/5.
+        let siguiente = 1.6 * a - 1.2 * b
+        b = 1.2 * a + 1.6 * b
+        a = siguiente
+    }
+    suma / total
+}
+
+priv fn variacion(t: Terreno, mut c: Consulta, p: Pincel, x: u64, y: u64) -> f64 {
+    if p.modo == .Subir { return p.fuerza }
+    if p.modo == .Bajar { return -p.fuerza }
+    if p.modo == .Ruido {
+        let a = (x.to_f64() - CENTRO) * t.celda / p.escala
+        let b = (y.to_f64() - CENTRO) * t.celda / p.escala
+        return p.fuerza * ruido_octavas(p, a, b)
+    }
+    let sitio = resolver(t, mut c, x, y)
+    let h = leer(t, c, sitio, x, y)
+    let meta = p.objetivo
+    if p.modo == .Terrazas {
+        let nivel = h / p.escalon
+        let piso = std.f64.floor(nivel)
+        let u = nivel - piso
+        let paso: f64 = if u < 0.5 { 0.0 } else { 1.0 }
+        if p.suavidad > 0.0 { paso = suave(std.f64.clamp((u - 0.5) / p.suavidad + 0.5, 0.0, 1.0)) }
+        meta = (piso + paso) * p.escalon
+    }
+    (meta - h) * std.f64.min(1.0, p.fuerza)
+}
+
+// Alturas de un bloque con una celda de borde. Cada una se lee una vez en vez de nueve.
+const LADO: u64 = 66
+
+priv fn vecindad(t: Terreno, mut c: Consulta, ox: u64, oy: u64, pesos: Vec<f64>) -> Vec<f64> {
+    let alturas = std.Vec.filled<f64>(LADO * LADO, 0.0)
+    let x0: u64 = 64
+    let y0: u64 = 64
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for k in 0..4096u64 {
+        if !(pesos[k] > 0.0) { continue }
+        x0 = std.num.min(x0, k % 64)
+        x1 = std.num.max(x1, k % 64)
+        y0 = std.num.min(y0, k / 64)
+        y1 = std.num.max(y1, k / 64)
+    }
+    if x0 > x1 { return alturas }
+    for j in y0..y1 + 3 {
+        for i in x0..x1 + 3 {
+            let x = ox + i - 1
+            let y = oy + j - 1
+            let sitio = resolver(t, mut c, x, y)
+            alturas[j * LADO + i] = leer(t, c, sitio, x, y)
+        }
+    }
+    alturas
+}
+
+priv fn alisada(alturas: Vec<f64>, k: u64, fuerza: f64) -> f64 {
+    let esquina = k / 64 * LADO + k % 64
+    let meta: f64 = 0.0
+    for j in 0..3u64 { for i in 0..3u64 { meta += alturas[esquina + j * LADO + i] } }
+    (meta / 9.0 - alturas[esquina + LADO + 1]) * std.f64.min(1.0, fuerza)
+}
+
+priv struct Toque { clave: u64, x: f64, y: f64 }
+
+// La vista previa conserva los máximos de cada bloque y siempre lee el original.
+struct Huella {
+    claves: Vec<u64> = []
+    maximos: Vec<Vec<f64>> = []
+    previa: bool = true
+}
+
+/// Si cambió algo; nada si las medidas no sirven o la pasada no cabe.
+pub fn intentar(mut t: Terreno, capa: u64, p: Pincel, puntos: Vec<Punto>) -> Option<bool> {
+    let cambio = Cambio {}
+    let h = Huella { previa: false }
+    if !calcular(t, capa, p, puntos, mut h, mut cambio) { return .None }
+    if cambio.despues.len() == 0 { return .Some(false) }
+    registrar(mut t, move cambio)
+    .Some(true)
+}
+
+pub fn trazar(mut t: Terreno, capa: u64, p: Pincel, puntos: Vec<Punto>) -> bool { intentar(mut t, capa, p, puntos) == .Some(true) }
+
+/// Los bloques que caben en un terreno.
+pub const CABEN: u64 = 1024
+
+priv fn anticipar(t: Terreno, mut vista: Terreno, capa: u64, p: Pincel, puntos: Vec<Punto>, mut h: Huella) -> bool {
+    let cambio = Cambio {}
+    if !calcular(t, capa, p, puntos, mut h, mut cambio) { return false }
+    let n = vista.bloques.len()
+    let total = n
+    for b in cambio.despues { if b.datos.len() > 0 && buscar(vista.bloques, b.clave, n) == n { total += 1 } }
+    if total > CABEN { return false }
+    aplicar(mut vista.bloques, cambio.despues)
+    true
+}
+
+priv fn calcular(t: Terreno, capa: u64, p: Pincel, puntos: Vec<Punto>, mut h: Huella, mut cambio: Cambio) -> bool {
+    if p.modo == .Pintar {
+        if capa != PINTURA || p.material >= 4 || p.fuerza > 1.0 { return false }
+    } else if capa >= 3 || !t.capas[capa].activa || t.capas[capa].fuerza == 0.0 { return false }
+    let r = p.radio / t.celda
+    if !(r > 0.0 && p.fuerza > 0.0 && p.escala > 0.0 && p.escalon > 0.0 && p.suavidad >= 0.0 && p.suavidad <= 1.0) { return false }
+    if !std.f64.is_finite(p.fuerza) || !std.f64.is_finite(p.escala) || !std.f64.is_finite(p.escalon) || !std.f64.is_finite(p.objetivo) { return false }
+    let factor: f64 = 1.0
+    if p.modo == .Ruido {
+        if p.octavas == 0 || p.octavas > 16 || !(p.persistencia >= 0.0 && p.persistencia <= 1.0) { return false }
+        if p.octavas > 1 && p.persistencia > 0.0 {
+            factor = std.f64.sqrt(2.0)
+            for k in 1..p.octavas { factor *= 2.0 }
+        }
+    }
+    let toques: Vec<Toque> = []
+    for q in puntos {
+        let a = q.x / t.celda
+        let b = q.y / t.celda
+        if !(std.f64.max(std.f64.abs(a), std.f64.abs(b)) + r < CENTRO - 2.0) { return false }
+        if p.modo == .Ruido && !((std.f64.max(std.f64.abs(q.x), std.f64.abs(q.y)) + p.radio) / p.escala * factor < CENTRO - 2.0) { return false }
+        let fin_x = indice(a + r) / 64 + 1
+        let fin_y = indice(b + r) / 64 + 1
+        let inicio_x = indice(a - r) / 64
+        let inicio_y = indice(b - r) / 64
+        if (fin_y - inicio_y) * (fin_x - inicio_x) + toques.len() > 65536 { return false }
+        for j in inicio_y..fin_y {
+            for i in inicio_x..fin_x {
+                toques.push(Toque { clave: capa * PLANO + j * FILA + i, x: a, y: b })
+            }
+        }
+    }
+    if toques.len() == 0 { return false }
+    toques.sort_unstable_by({ a, b => a.clave.cmp(b.clave) })
+    let c = consulta(4)
+    let inicio: u64 = 0
+    while inicio < toques.len() {
+        let clave = toques[inicio].clave
+        let fin = inicio + 1
+        while fin < toques.len() && toques[fin].clave == clave { fin += 1 }
+        if cambio.despues.len() >= CABEN { return false }
+        let pos = buscar(t.bloques, clave, t.bloques.len())
+        let nuevo_bloque = Bloque { clave, datos: std.Vec.filled<f32>(4096, 0.0) }
+        let ox = clave % FILA * 64
+        let oy = clave % PLANO / FILA * 64
+        let pesos = std.Vec.filled<f64>(4096, 0.0)
+        let sitio: u64 = 0
+        if h.previa {
+            while sitio < h.claves.len() && h.claves[sitio] != clave { sitio += 1 }
+            if sitio == h.claves.len() {
+                if sitio >= CABEN { return false }
+                h.claves.push(clave)
+                h.maximos.push(pesos.clone())
+            }
+            pesos = h.maximos[sitio].clone()
+        }
+        for m in inicio..fin {
+            let tx = toques[m].x - (ox.to_f64() - CENTRO)
+            let ty = toques[m].y - (oy.to_f64() - CENTRO)
+            let x0 = std.f64.clamp(std.f64.floor(tx - r), 0.0, 64.0).to_u64()
+            let y0 = std.f64.clamp(std.f64.floor(ty - r), 0.0, 64.0).to_u64()
+            let x1 = std.f64.clamp(std.f64.floor(tx + r) + 1.0, 0.0, 64.0).to_u64()
+            let y1 = std.f64.clamp(std.f64.floor(ty + r) + 1.0, 0.0, 64.0).to_u64()
+            for j in y0..y1 {
+                let dy = j.to_f64() - ty
+                for i in x0..x1 {
+                    let dx = i.to_f64() - tx
+                    let k = j * 64 + i
+                    let peso = 1.0 - std.f64.sqrt(dx * dx + dy * dy) / r
+                    if peso > pesos[k] { pesos[k] = peso }
+                }
+            }
+        }
+        if h.previa { h.maximos[sitio] = pesos.clone() }
+        let alturas: Vec<f64> = if p.modo == .Alisar { vecindad(t, mut c, ox, oy, pesos) } else { [] }
+        let distinto = false
+        let queda = capa != PINTURA
+        for k in 0..4096u64 {
+            let x = ox + k % 64
+            let y = oy + k / 64
+            let peso = pesos[k]
+            let antes: f32 = 0.0
+            if pos < t.bloques.len() { antes = t.bloques[pos].datos[k] }
+            let valor = antes
+            if peso > 0.0 {
+                valor = if capa == PINTURA { tenir_celda(antes, p.material, suave(peso) * p.fuerza) } else { (antes.to_f64() + suave(peso) * (if p.modo == .Alisar { alisada(alturas, k, p.fuerza) } else { variacion(t, mut c, p, x, y) })).to_f32() }
+                if !std.f32.is_finite(valor) { return false }
+                if valor != antes { distinto = true }
+            }
+            if valor != 0.0 { queda = true }
+            nuevo_bloque.datos[k] = valor
+        }
+        if distinto {
+            if pos < t.bloques.len() { cambio.antes.push(t.bloques[pos].clone()) } else { cambio.antes.push(Bloque { clave }) }
+            // Un bloque de puro pasto se quita: es lo mismo que no haber pintado.
+            if !queda { nuevo_bloque.datos = [] }
+            cambio.despues.push(move nuevo_bloque)
+        }
+        inicio = fin
+    }
+    true
+}
+
+pub struct Previa {
+    pub original: Terreno
+    pub vista: Terreno
+    huella: Huella = Huella {}
+}
+
+pub fn previa(t: Terreno) -> Previa { Previa { original: t.clone(), vista: t.clone() } }
+
+pub fn Previa.avanzar(mut a: Previa, capa: u64, p: Pincel, puntos: Vec<Punto>) -> bool {
+    anticipar(a.original, mut a.vista, capa, p, puntos, mut a.huella)
+}
+
+// Al soltar o cancelar se igualan solo los bloques de la pasada.
+pub fn Previa.terminar(mut a: Previa, aceptar: bool) {
+    let lista: Vec<Bloque> = []
+    for clave in a.huella.claves {
+        let i = buscar(a.original.bloques, clave, a.original.bloques.len())
+        let j = buscar(a.vista.bloques, clave, a.vista.bloques.len())
+        let esta = j < a.vista.bloques.len()
+        let estaba = i < a.original.bloques.len()
+        if !esta && !estaba { continue }
+        if aceptar { lista.push(if esta { a.vista.bloques[j].clone() } else { Bloque { clave } }) }
+        else { lista.push(if estaba { a.original.bloques[i].clone() } else { Bloque { clave } }) }
+    }
+    if aceptar { aplicar(mut a.original.bloques, lista) } else { aplicar(mut a.vista.bloques, lista) }
+    a.huella = Huella {}
+}

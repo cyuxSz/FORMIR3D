@@ -1,0 +1,258 @@
+/// `formir sonido`: hace sonidos, los propone para un corto y los mezcla.
+namespace sonido
+
+const USO: str = "Uso: formir sonido hacer \"receta\" salida.wav\n     formir sonido mezclar mi.corto carpeta [--pistas] [--perfil redes|juego|cine]\n     formir sonido revisar mi.corto [--perfil X] [--sin tapado,junto,...]\n     formir sonido proponer mi.corto contactos.json PLANO [--cuadro no] [--estilo industrial|pesado] [--cine 0..1] [--pisadas no|si|persona|maquina] [--suelo madera|piedra|metal|tierra]\n     formir sonido alinear mi.corto   (ningún golpe antes del cuadro que lo enseña)\n     formir sonido abrir \"choque ...\" sonido.capas\n     formir sonido ver ARCHIVO | cambiar ARCHIVO RENGLON campo=valor ... | agregar ARCHIVO TRAS \"renglón\" | quitar ARCHIVO RENGLON   (.capas o .musica)\n     formir sonido limpiar INSTRUMENTO|mio.sfz copia.sfz [--soplido 0..40]   (quita retumbo y ruido de fondo; no toca las originales)\n     formir sonido banco [texto] | paquete carpeta [--semilla N]\n     Para una IA, por MCP: formir-sonido --mcp CARPETA\nReceta: taller NOMBRE [a|b] [dura=] | paso [fuerza=] | pisada [suelo=madera|piedra|metal|tierra fuerza=0..1 sala=no] | articula [dura= gira= fuerza= cine=] | engrana [dura= cada= primero= fuerza= cine=] | fabrica [dura=] | clima [viento=m/s rafagas=0..1 silba=0..1 canto=mm hojas=0..1 hueco=0..1 lluvia=mm/h sobre=hoja|metal|vidrio|tierra|charco truenos=por-minuto lejos=metros rayos=2;7 de=X.formir toma=T dura=] (cambian: lluvia=0:2;8:40) | choque [velocidad= destruccion= tamano= espera=si fondo= con=codigo] | piedra golpe|rompe|caen|cae [tamano= fuerza= con=natural|cine|codigo] | armado ARCHIVO.capas [fondo=] | musica ARCHIVO.musica\n  golpe | roce | rodar MATERIAL LxAxG MATERIAL LxAxG [choca= impulso= parte=cabeza|punta|lado|diente|pata apoya= cine= resbala= gira= fuerza= dura=] · todas: [semilla=]\nCódigo 0 si sale bien, 1 si algo falla o hay avisos al revisar, 2 si está mal escrita.\nEjemplo: formir sonido hacer \"golpe acero 45x8x6 madera 1200x600x30 choca=2\" golpe.wav"
+
+priv fn guardar(carpeta: str, nombre: str, p: Pista, db: f64) -> str needs { std.sys.Fs } fails { audio.Error } {
+    let b = p.a_buffer(std.f64.pow(10.0, db / 20.0))
+    escribir_wav("$carpeta/$nombre.wav", b)?
+    informe(nombre, b)
+}
+
+/// Los efectos del taller en sus dos versiones y la mezcla. Las dos versiones quedan al mismo volumen.
+pub fn paquete(carpeta: str, semilla: u64) -> str needs { std.sys.Fs } fails { audio.Error } {
+    let out = ""
+    for e in efectos() {
+        let .Some(a) = hacer(e.nombre, false, semilla) else { continue }
+        let .Some(b) = hacer(e.nombre, true, semilla) else { continue }
+        let va = volumen(a)
+        let vb = volumen(b)
+        // Si una no llega sin pasar del techo, la otra baja con ella.
+        let meta = std.num.min(parejo_de(e.nombre), std.num.min(va + ganancia(a, 0.0), vb + ganancia(b, 0.0)))
+        out.push(guardar(carpeta, "${e.nombre}-a", a, meta - va)?)
+        out.push(guardar(carpeta, "${e.nombre}-b", b, meta - vb)?)
+    }
+    if mezcla(semilla) is .Some(m) { out.push(guardar(carpeta, "mezcla", m, ganancia(m, -20.0))?) }
+    out
+}
+
+/// Lo que se le dice a la persona y cómo termina: 0 bien, 1 algo falló, 2 no se entendió la orden.
+pub struct Salida { pub codigo: u8, pub texto: str }
+
+priv fn mal(por: str) -> Salida { Salida { codigo: 1, texto: por.clone() } }
+priv fn duda(por: str) -> Salida { Salida { codigo: 2, texto: "$por\n$USO" } }
+
+fn carpeta_de(ruta: str) -> str {
+    let fin: u64 = 0
+    for i in 0..ruta.len() { if ruta.byte(i) == 47u8 || ruta.byte(i) == 92u8 { fin = i + 1 } }
+    ruta[0..fin].clone()
+}
+
+priv fn abrir(ruta: str) -> (corto.Corto, Vec<u8>) needs { std.sys.Fs } fails { Falla } {
+    try {
+        if std.sys.Fs.stat(ruta)?.len > corto.TOPE { fail Falla { por: "$ruta: es demasiado grande para ser un corto" } }
+        let datos = std.sys.Fs.read(ruta)?
+        (corto.leer(datos)?, datos)
+    } catch {
+        std.sys.IoError { .. } => fail Falla { por: "$ruta: no se pudo leer" },
+        corto.Falla { por } => fail Falla { por: "$ruta: $por" },
+        Falla { por } => fail Falla { por },
+    }
+}
+
+priv fn plano_de(c: corto.Corto, s: str) -> u64 fails { Falla } {
+    let hay: u64 = 0
+    for p in c.planos {
+        if "#${p.id}" == s { return p.id }
+        if p.nombre == s { if hay != 0 { fail Falla { por: "hay varios planos «$s»: usa su #id" } }; hay = p.id }
+    }
+    if hay == 0 { fail Falla { por: "no hay un plano «$s»" } }
+    hay
+}
+
+priv fn a_proponer(ruta: str, registro: str, plano: str, cuadro: bool, cine: f64, estilo: bool, pesado: bool, pisadas: str, suelo: str, ahora: i64) -> str needs { std.sys.Fs } fails { Falla } {
+    let (c, leido) = abrir(ruta)?
+    let texto = try { if std.sys.Fs.stat(registro)?.len > 67108864 { fail Falla { por: "$registro: es demasiado grande" } }; std.text.from_utf8_lossy(std.sys.Fs.read(registro)?.view_of()) } catch { Falla { por } => fail Falla { por }, _ => fail Falla { por: "$registro: no se pudo leer" } }
+    let contactos = leer_contactos(texto)?
+    let id = plano_de(c, plano)?
+    let nota = ""
+    if pisadas != "no" && pisadas != "" {
+        let (huellas, maquina) = huellas_de(c, id, carpeta_de(ruta))?
+        if huellas.len() == 0 { nota = "«$plano» no tiene pasos de cámara: los da «viva TOMA soporte=mano pisada=0.5» o «lleva=» con un cuerpo que ande.\n" }
+        sumar_pisadas(mut contactos, de_pisadas(huellas, if pisadas == "si" { maquina } else { pisadas == "maquina" }, suelo))
+    }
+    let (sonidos, fuera) = proponer(contactos.clone(), c.cuadros_por_segundo, cuadro, cine)
+    if estilo { equilibrar(mut sonidos) }
+    if estilo { for p in c.planos { if p.id == id { for s in industrial(contactos.clone(), c.cuadros_por_segundo, p.sale - p.entra, cine) { sonidos.push(s.clone()) } } } }
+    if pesado {
+        for i in 0..sonidos.len() {
+            let h = sonidos[i].hecho.clone()
+            // Lo ligero ya trae su cuerpo: con soporte pierde el que da una laptop. El engrane suena mejor sin nada de esto.
+            if h.starts_with("golpe ") || h.starts_with("puerta ") { sonidos[i].hecho = "$h filo=si${if sin_soporte(h) { " soporte=si" } else { "" }}" }
+        }
+    }
+    if pisadas == "" { for s in ya_puestas(c, id, contactos) { sonidos.push(s.clone()) } }
+    let r = try { c.proponer(id, sonidos)? } catch { corto.Falla { por } => fail Falla { por } }
+    let out = "${sonidos.len()} sonidos para «$plano»: ${r.nuevos} nuevos, ${r.cambiados} cambiados, ${r.fuera} quitados, ${r.respetados} como los dejaste. $fuera contactos no se oirían.\n$nota"
+    if r.nuevos + r.cambiados + r.fuera == 0 { return out }
+    let bien = try { corto.guardar(ruta, c, .Some(leido), "sonidos de «$plano»", ahora)? } catch { _ => fail Falla { por: "$ruta: no se pudo guardar" } }
+    if !bien { fail Falla { por: "$ruta: el archivo cambió mientras tanto; repite la orden" } }
+    out
+}
+
+priv fn a_alinear(ruta: str, ahora: i64) -> str needs { std.sys.Fs } fails { Falla } {
+    let (c, leido) = abrir(ruta)?
+    let n = alinear(mut c)
+    if n == 0 { return "Ningún golpe suena antes de su cuadro.\n" }
+    let bien = try { corto.guardar(ruta, c, .Some(leido), "golpes en su cuadro", ahora)? } catch { _ => fail Falla { por: "$ruta: no se pudo guardar" } }
+    if !bien { fail Falla { por: "$ruta: el archivo cambió mientras tanto; repite la orden" } }
+    "$n golpes movidos a su cuadro.\n"
+}
+
+/// `--perfil X`, `--pistas` y `--sin a,b`, en cualquier orden.
+priv struct Pedido { separadas: bool = false, perfil: str = "", sin: Vec<str> = [] }
+
+priv fn pedido(args: Vec<str>, desde: u64) -> Option<Pedido> {
+    let p = Pedido {}
+    let i = desde
+    while i < args.len() {
+        if args[i] == "--pistas" { p.separadas = true; i += 1; continue }
+        if i + 1 >= args.len() { return .None }
+        if args[i] == "--perfil" { if perfil_de(args[i + 1]) is .None { return .None }; p.perfil = args[i + 1].clone() } else if args[i] == "--sin" { for x in std.text.split(args[i + 1], ",") { p.sin.push(x.clone()) } } else { return .None }
+        i += 2
+    }
+    .Some(p)
+}
+
+priv fn a_mezclar(ruta: str, carpeta: str, p: Pedido, banco: str) -> str needs { std.sys.Fs } fails { Falla, audio.Error, std.sys.IoError } {
+    let (c, _) = abrir(ruta)?
+    let m = mezclar(c, carpeta_de(ruta), p.separadas, banco, p.perfil)?
+    if m.hechos == 0 { fail Falla { por: "$ruta: no hay nada que suene${if m.avisos.len() > 0 { ". ${m.avisos[0]}" } else { "" }}" } }
+    std.sys.Fs.make_dir_all(carpeta)?
+    escribir_wav("$carpeta/sonido.wav", m.todo)?
+    let out = "${m.hechos} sonidos, ${std.text.fmt_f64_fixed(audio.measure_lufs(m.todo.samples.view_of(), audio.SR).integrated_lufs.to_f64(), 1)} LUFS en promedio. En lo más fuerte, ${informe("sonido", m.todo)}"
+    for (nombre, b) in m.pistas { escribir_wav("$carpeta/$nombre.wav", b)?; out.push(informe(nombre, b)) }
+    for x in m.avisos { out.push("Aviso: $x\n") }
+    for x in m.revision { out.push("Oído: $x\n") }
+    out
+}
+
+/// Un renglón con lo que hay y uno por aviso. No guarda nada.
+priv fn a_revisar(ruta: str, p: Pedido, banco: str) -> Salida needs { std.sys.Fs } fails { Falla } {
+    let (c, _) = abrir(ruta)?
+    let m = mezclar(c, carpeta_de(ruta), false, banco, p.perfil)?
+    let q = audio.measure_lufs(m.todo.samples.view_of(), audio.SR)
+    let avisos = m.avisos.clone()
+    let revision = m.revision.clone()
+    for x in mudas(c, carpeta_de(ruta)) { revision.push(x.clone()) }
+    for x in revision {
+        let calla = false
+        for s in p.sin { if x.starts_with("$s:") { calla = true } }
+        if !calla { avisos.push(x.clone()) }
+    }
+    let out = "${std.text.fmt_f64_fixed(m.todo.frames().to_f64() / HZ, 1)} s, ${m.hechos} sonidos, ${std.text.fmt_f64_fixed(q.integrated_lufs.to_f64(), 1)} LUFS, pico ${std.text.fmt_f64_fixed(q.true_peak_dbtp.to_f64(), 1)}, ${if avisos.len() == 0 { "sin avisos" } else if avisos.len() == 1 { "1 aviso" } else { "${avisos.len()} avisos" }}\n"
+    for x in avisos { out.push("- $x\n") }
+    Salida { codigo: if avisos.len() > 0 { 1 } else { 0 }, texto: out }
+}
+
+/// Lee, cambia y guarda un `.capas` o `.musica`. Si queda mal escrito no se guarda.
+priv fn a_editar(args: Vec<str>, ruta: str) -> str needs { std.sys.Fs } fails { Falla, std.sys.IoError } {
+    let texto = texto_de(ruta, 1048576)?
+    if args[0] == "ver" { revisar_texto(ruta, texto)?; return numerado(texto) }
+    let n = std.text.parse_u64(args[2]) ?? 0u64
+    if n == 0 && args[2] != "0" { fail Falla { por: "«${args[2]}» no es un renglón; velos con ver" } }
+    let nuevo = ""
+    if args[0] == "cambiar" {
+        let cambios: Vec<str> = []
+        for i in 3..args.len() { cambios.push(args[i].clone()) }
+        nuevo = cambiar_renglon(texto, n, cambios)?
+    } else if args[0] == "agregar" { nuevo = agregar_renglon(texto, n, args[3])? } else { nuevo = quitar_renglon(texto, n)? }
+    revisar_texto(ruta, nuevo)?
+    std.sys.Fs.write(ruta, std.bytes.of_str(nuevo))?
+    numerado(nuevo)
+}
+
+/// Con carpeta, solo rutas de adentro.
+priv fn en(carpeta: str, ruta: str) -> str fails { Falla } {
+    if carpeta.len() == 0 { return ruta.clone() }
+    if !corto.ruta_sirve(ruta) { fail Falla { por: "$ruta: debe estar dentro de la carpeta" } }
+    "$carpeta$ruta"
+}
+
+/// `banco` es la carpeta de grabaciones de esta PC; vacío, todo sale por código. `carpeta` termina en / y encierra las rutas; vacía, van
+/// como se escriban.
+pub fn correr(args: Vec<str>, ahora: i64 = 0, banco: str = "", carpeta: str = "") -> Salida needs { std.sys.Fs } {
+    if args.len() == 0 { return Salida { codigo: 2, texto: USO.clone() } }
+    let op = args[0]
+    try {
+        if op == "hacer" && args.len() == 3 {
+            if !std.text.ascii_lower_str(args[2]).ends_with(".wav") { return duda("La salida debe terminar en .wav.") }
+            let avisos: Vec<str> = []
+            let f = Fuentes.de(carpeta, banco)
+            let h = try { f.sonar(args[1], 0.0, mut avisos)? } catch { x => return duda("${x.por}.") }
+            let (sube, _, _) = h.nivelar()
+            let b = h.pista.a_buffer(std.f64.pow(10.0, sube / 20.0))
+            escribir_wav(en(carpeta, args[2])?, b)?
+            let out = informe(args[2], b)
+            for x in avisos { out.push("Aviso: $x\n") }
+            return Salida { codigo: 0, texto: out }
+        }
+        if op == "proponer" && args.len() >= 4 && args.len() % 2 == 0 {
+            let (pisadas, suelo) = ("", "madera")
+            let (cuadro, cine, estilo, pesado, bien) = (true, -1.0f64, false, false, true)
+            let i: u64 = 4
+            while i < args.len() {
+                if args[i] == "--cuadro" && (args[i + 1] == "si" || args[i + 1] == "no") { cuadro = args[i + 1] == "si" }
+                else if args[i] == "--estilo" && (args[i + 1] == "industrial" || args[i + 1] == "pesado") { estilo = true; pesado = args[i + 1] == "pesado" }
+                else if args[i] == "--pisadas" && (args[i + 1] == "no" || args[i + 1] == "si" || args[i + 1] == "persona" || args[i + 1] == "maquina") { pisadas = args[i + 1].clone() }
+                else if args[i] == "--suelo" && es_suelo(args[i + 1]) { suelo = args[i + 1].clone(); if pisadas == "" { pisadas = "si" } }
+                else if args[i] == "--cine" { cine = numero(args[i + 1], "--cine", 0.0, 1.0)? }
+                else { bien = false }
+                i += 2
+            }
+            if bien { return Salida { codigo: 0, texto: a_proponer(en(carpeta, args[1])?, en(carpeta, args[2])?, args[3], cuadro, if cine >= 0.0 { cine } else if estilo { 0.6 } else { 0.0 }, estilo, pesado, pisadas, suelo, ahora)? } }
+        }
+        if op == "alinear" && args.len() == 2 { return Salida { codigo: 0, texto: a_alinear(en(carpeta, args[1])?, ahora)? } }
+        if op == "mezclar" && args.len() >= 3 { if pedido(args, 3) is .Some(p) { return Salida { codigo: 0, texto: a_mezclar(en(carpeta, args[1])?, en(carpeta, args[2])?, p, banco)? } } }
+        if op == "revisar" && args.len() >= 2 { if pedido(args, 2) is .Some(p) { return a_revisar(en(carpeta, args[1])?, p, banco)? } }
+        if (op == "ver" && args.len() == 2) || (op == "cambiar" && args.len() >= 4) || (op == "agregar" && args.len() == 4) || (op == "quitar" && args.len() == 3) { return Salida { codigo: 0, texto: a_editar(args, en(carpeta, args[1])?)? } }
+        if op == "ayuda" && args.len() == 1 { return Salida { codigo: 0, texto: "$USO\n" } }
+        if op == "abrir" && args.len() == 3 {
+            if !args[2].ends_with(".capas") { return duda("La salida debe terminar en .capas.") }
+            let (v, d) = try { campos_de(args[1])? } catch { x => return duda("${x.por}.") }
+            let hay = try { grabado_de(v, d)? } catch { x => return duda("${x.por}.") }
+            if hay.is_some() && d.texto("con", "") == "codigo" { hay = try { .Some(codigo_de(v, d)?) } catch { x => return duda("${x.por}.") } }
+            let .Some(a) = hay else { return duda("En capas se abre un choque, una piedra o un golpe de piedra contra piedra.") }
+            if std.sys.Fs.exists(en(carpeta, args[2])?)? { return mal("${args[2]} ya existe y no lo toco.") }
+            std.sys.Fs.write(en(carpeta, args[2])?, std.bytes.of_str(a.a_texto()))?
+            return Salida { codigo: 0, texto: "${a.capas.len()} capas en ${args[2]}. Úsalo con la receta «armado ${args[2]}${if v[0] == "choque" { " fondo=${std.text.fmt_f64_fixed(fondo_de(args[1]), 0)}" } else { "" }}».\n" }
+        }
+        if op == "limpiar" && (args.len() == 3 || (args.len() == 5 && args[3] == "--soplido")) {
+            if !args[2].ends_with(".sfz") || args[2].len() < 5 { return duda("La copia debe terminar en .sfz.") }
+            let quita = if args.len() == 5 { numero(args[4], "--soplido", 0.0, 40.0)? } else { 30.0 }
+            let copia = en(carpeta, args[2])?
+            if args[1].ends_with(".sfz") { let de = en(carpeta, args[1])?; return Salida { codigo: 0, texto: limpiar_instrumento(carpeta_de(de), de[carpeta_de(de).len()..de.len()].clone(), copia, quita)? } }
+            let f = Fuentes.de("", banco)
+            return Salida { codigo: 0, texto: limpiar_instrumento(f.banco, f.donde(args[1])?, copia, quita)? }
+        }
+        if op == "banco" && args.len() <= 2 {
+            let f = Fuentes.de("", banco)
+            let out = ""
+            for n in f.nombres() { if args.len() == 1 || n.contains(args[1]) { out.push("$n\n") } }
+            if out.len() == 0 { return mal(if banco.len() == 0 { "No hay banco de grabaciones: pon su carpeta en FORMIR_BANCO." } else { "El banco no tiene sonidos así." }) }
+            return Salida { codigo: 0, texto: out }
+        }
+        if op == "paquete" && (args.len() == 2 || (args.len() == 4 && args[2] == "--semilla")) {
+            let semilla = if args.len() == 4 { std.text.parse_u64(args[3]) ?? 0u64 } else { 1u64 }
+            if semilla == 0 { return duda("--semilla lleva un número desde 1.") }
+            let donde = en(carpeta, args[1])?
+            std.sys.Fs.make_dir_all(donde)?
+            return Salida { codigo: 0, texto: paquete(donde, semilla)? }
+        }
+    } catch {
+        Falla { por } => return mal(por),
+        audio.Error { detail } => return mal(detail),
+        _ => return mal("No se pudo guardar."),
+    }
+    duda("No entendí la orden.")
+}
+
+/// Lo que hace el programa, sin elegir de dónde salen los servicios: eso lo decide `sonido.programa`.
+pub fn programa() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let args = std.os.args()
+    let banco = std.sys.Env.var("FORMIR_BANCO") ?? ""
+    if args.len() == 2 && args[0] == "--mcp" { return servir(if args[1].ends_with("/") || args[1].ends_with("\\") { args[1].clone() } else { "${args[1]}/" }, banco) }
+    let s = correr(args, std.sys.Clock.wall().ns, banco)
+    if s.codigo == 0 { let _ = try std.os.print(s.texto) } else { let _ = try std.os.eprint("${s.texto}\n") }
+    s.codigo
+}

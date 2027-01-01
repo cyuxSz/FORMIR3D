@@ -1,0 +1,100 @@
+namespace sonido_tests
+
+priv fn partitura_gong(campo: str, fuerza: u64, dura: u64) -> str {
+    "musica tempo=60 dura=$dura sala=0 semilla=3\nvoz a de=sinte-bateria $campo\ntoca a notas=gong:8 fuerza=$fuerza"
+}
+
+priv fn wav_gong(campo: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("g.musica", std.bytes.of_str(partitura_gong(campo, 64, 1)))?
+    let r = sonido.correr(["hacer", "musica g.musica", "g.wav"])
+    assert r.codigo == 0u8
+    std.sys.Fs.read("g.wav")?
+}
+
+test "el gong conserva sus bytes y florece siempre igual" {
+    provide { std.sys.MemFs } {
+        assert wav_gong("")? == wav_gong("florece=no")?
+        assert wav_gong("florece=si")? == wav_gong("florece=si")?
+        for voz in ["sinte-bateria florece=a", "sinte-bajo florece=si", "sinte-coro florece=no"] {
+            assert try { let _ = sonido.leer_musica("musica dura=2\nvoz a de=$voz\ntoca a notas=la3:1")?; false } catch { e => e.por.contains("florece") }
+        }
+    }
+}
+
+test "revisar aconseja florece con cualquier gong que no lo lleve y permite callarlo" {
+    provide { std.sys.MemFs } {
+        let c = corto.Corto {}
+        let id = c.agregar(corto.Plano { nombre: "uno", sale: 24 })?
+        let _ = c.sonar(corto.Sonido { hecho: "musica g.musica", plano: id })?
+        std.sys.Fs.write("g.corto", std.bytes.of_str(c.a_texto()))?
+        for (campo, u, avisa) in [("florece=no", 110u64, true), ("florece=si", 64u64, false), ("", 40u64, true)] {
+            std.sys.Fs.write("g.musica", std.bytes.of_str(partitura_gong(campo, u, 1)))?
+            let r = sonido.correr(["revisar", "g.corto"])
+            assert r.texto.contains("- gong:") == avisa
+            if avisa { assert r.texto.contains("florece=si") }
+        }
+        assert !sonido.correr(["revisar", "g.corto", "--sin", "gong"]).texto.contains("- gong:")
+    }
+}
+
+/// Energía de una banda en la suma de los dos canales.
+priv fn banda_gong(re: Vec<f32>, im: Vec<f32>, de: u64, hasta: u64) -> f64 {
+    let e = 0.0
+    for k in (de * re.len() + 47999) / 48000..(hasta * re.len() + 47999) / 48000 {
+        e += (re[k] * re[k] + im[k] * im[k]).to_f64()
+    }
+    e
+}
+
+test "el brillo del gong gana fuerza y se adelanta sin perder el grave" {
+    provide { std.sys.MemFs } {
+        let f = sonido.Fuentes.de("", "")
+        let avisos: Vec<str> = []
+        let (antes, db) = (2.0f64, -100.0f64)
+        let w = audio.hann_window(2400)
+        for u in [30u64, 64u64, 90u64, 127u64] {
+            let m = sonido.leer_musica(partitura_gong("florece=si", u, 7))?
+            let p = f.tocar(m, mut avisos)?
+            let (alto, medio, en) = (0.0f64, 0.0f64, 0.0f64)
+            let re: Vec<f32> = Vec.filled(4096, 0.0f32)
+            let im = re.clone()
+            for j in 0..156u64 {
+                for i in 0..4096u64 {
+                    let k = j * 600 + i
+                    re[i] = if i < 2400 { (p.izq[k] + p.der[k]).to_f32() * w[i] } else { 0.0f32 }
+                    im[i] = 0.0f32
+                }
+                audio.fft_radix2_inplace(mut re, mut im, 4096)
+                medio = std.num.max(medio, banda_gong(re, im, 200, 700))
+                let h = banda_gong(re, im, 2000, 5000)
+                if h > alto { alto = h; en = (j + 2).to_f64() / 80.0 }
+            }
+            let nivel = 10.0 * std.f64.log10(alto / medio)
+            assert en < antes && nivel > db
+            antes = en
+            db = nivel
+            if u != 64 && u != 127 { continue }
+            let x: Vec<f32> = Vec.filled(524288, 0.0f32)
+            let y = x.clone()
+            for i in 0..288000u64 { x[i] = (p.izq[i] + p.der[i]).to_f32() }
+            audio.fft_radix2_inplace(mut x, mut y, 524288)
+            let grave = 100.0 * banda_gong(x, y, 60, 91) / banda_gong(x, y, 30, 16000)
+            if u == 64 { assert (grave - 81.0).abs() <= 12.0 && (en - 0.8).abs() <= 0.25 && (db + 40.0).abs() <= 5.0 } else { assert (grave - 55.0).abs() <= 12.0 && (en - 0.5).abs() <= 0.20 && (db + 21.0).abs() <= 5.0 }
+        }
+    }
+}
+
+test "ni el gong más fuerte se llena de agudos de lámina" {
+    provide { std.sys.MemFs } {
+        let f = sonido.Fuentes.de("", "")
+        let avisos: Vec<str> = []
+        let w = audio.hann_window(4096)
+        let p = f.tocar(sonido.leer_musica(partitura_gong("florece=si", 125, 7))?, mut avisos)?
+        let re: Vec<f32> = Vec.filled(4096, 0.0f32)
+        let im = re.clone()
+        for i in 0..4096u64 { re[i] = (p.izq[24000 + i] + p.der[24000 + i]).to_f32() * w[i] }
+        audio.fft_radix2_inplace(mut re, mut im, 4096)
+        // Un gong grabado lleva ahí menos de una parte en diez mil.
+        assert banda_gong(re, im, 6000, 12000) < 0.0002 * banda_gong(re, im, 30, 12000)
+    }
+}

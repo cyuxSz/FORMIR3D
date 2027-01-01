@@ -1,0 +1,123 @@
+/// De dónde viene cada sonido. Uno con `punto` se coloca según la cámara de su toma: si la cámara se mueve, el sonido la sigue.
+/// Lo que la cámara mira de frente suena a su volumen de siempre; lo demás, según qué tan lejos queda contra eso.
+namespace sonido
+
+/// Cómo se oye un punto en un instante. `lado` va de -1, a la izquierda, a 1.
+@derive(Copy, Eq, Show)
+pub struct Rumbo { pub lado: f64 = 0.0, pub frente: f64 = 1.0, pub nivel: f64 = 1.0, pub brillo: f64 = 1.0, pub espera: f64 = 0.0 }
+
+/// Milímetros que recorre el sonido en un segundo.
+const VUELA: f64 = 343000.0
+
+/// Con `real`, la distancia manda como en la vida: baja 6 dB cada vez que se dobla, pierde agudos y llega tarde. Si no, como en el cine:
+/// baja la mitad, llega junto con la imagen y el lado se mide contra el cuadro: lo que está en la orilla de la pantalla se oye en la orilla.
+pub fn rumbo(c: escena.Camara, p: motor.V3, real: bool, aspecto: f64) -> Rumbo {
+    let va = p.sub(c.desde)
+    let lejos = std.num.max(va.len(), 100.0)
+    let frente = c.frente()
+    let veces = lejos / std.num.max(c.hacia.sub(c.desde).len(), 100.0)
+    let r = Rumbo { lado: std.num.clamp(va.dot(frente.cross(c.arriba())) / lejos, -1.0, 1.0), frente: va.dot(frente) / lejos }
+    if real {
+        r.nivel = std.f64.pow(10.0, std.num.clamp(-20.0 * std.f64.log10(veces), -36.0, 12.0) / 20.0)
+        r.brillo = std.f64.exp(-0.000012 * lejos)
+        r.espera = lejos / VUELA
+    } else {
+        r.nivel = std.f64.pow(10.0, std.num.clamp(-10.0 * std.f64.log10(veces), -12.0, 6.0) / 20.0)
+        r.brillo = std.f64.exp(-0.15 * std.num.max(veces - 1.0, 0.0))
+        // Hasta 0.7 dentro del cuadro; lo que queda fuera se reparte de ahí a 1.
+        let medio = c.pendiente() * aspecto
+        let orilla = medio / std.f64.sqrt(1.0 + medio * medio)
+        let x = r.lado.abs()
+        let y = if x <= orilla { 0.7 * x / orilla } else { 0.7 + 0.3 * (x - orilla) / (1.0 - orilla) }
+        r.lado = if r.lado < 0.0 { -y } else { y }
+    }
+    // La oreja tapa un poco lo que queda atrás.
+    r.brillo = r.brillo * (1.0 - 0.4 * std.num.max(-r.frente, 0.0))
+    r
+}
+
+priv fn entre(a: f64, b: f64, u: f64) -> f64 { a + (b - a) * u }
+
+/// Lo que se oyó `d` muestras antes, aunque no caiga en una entera.
+fn atras(v: Vec<f64>, i: u64, d: f64) -> f64 {
+    let k = d.to_u64()
+    let u = d - k.to_f64()
+    let x = if i >= k { v[i - k] } else { 0.0 }
+    let y = if i >= k + 1 { v[i - k - 1] } else { 0.0 }
+    x + (y - x) * u
+}
+
+/// Mueve la pista por `camino`, un rumbo cada décima de segundo desde la muestra `salta`. `ancho` es cuánto conserva de sus dos lados: algo
+/// enorme llena la pantalla y una piedra es casi un punto. Con audífonos cambia lo que tarda cada oído, no solo su volumen.
+pub fn Pista.colocar(mut p: Pista, camino: Vec<Rumbo>, salta: u64, ancho: f64, audifonos: bool) {
+    let n = p.largo()
+    if camino.len() == 0 || n <= salta { return }
+    let medio: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { medio[i] = 0.5 * (p.izq[i] + p.der[i]) }
+    let a = [0.0f64, 0.0]
+    let s = [0.0f64, 0.0]
+    for i in salta..n {
+        let k = (i - salta) / TRAMO
+        let u = ((i - salta) % TRAMO).to_f64() / TRAMO.to_f64()
+        let x = camino[std.num.min(k, camino.len() - 1)]
+        let y = camino[std.num.min(k + 1, camino.len() - 1)]
+        let lado = entre(x.lado, y.lado, u)
+        let nivel = entre(x.nivel, y.nivel, u)
+        let brillo = entre(x.brillo, y.brillo, u)
+        let abre = 0.5 * (p.izq[i] - p.der[i]) * ancho
+        for o in 0..2u64 {
+            let hacia = if o == 0 { -lado } else { lado }
+            let z = medio[i]
+            if audifonos {
+                // El oído de lejos oye hasta 0.65 ms después, un poco más bajo y sin agudos.
+                let sombra = std.num.max(-hacia, 0.0)
+                z = atras(medio, i, 31.0 * sombra) * (1.0 + 0.3 * hacia)
+                s[o] += 0.16 * (z - s[o])
+                z = s[o] + (z - s[o]) * (1.0 - 0.8 * sombra)
+            } else { z = z * std.f64.sin((1.0 + hacia) * std.f64.PI * 0.25) * 1.4142135623730951 }
+            z += if o == 0 { abre } else { -abre }
+            a[o] += 0.35 * (z - a[o])
+            z = (a[o] + (z - a[o]) * brillo) * nivel
+            if o == 0 { p.izq[i] = z } else { p.der[i] = z }
+        }
+    }
+}
+
+/// Las cámaras de los planos ya leídas; ninguna si su toma no se puede leer o no escribió cámara.
+struct Ojos { listas: Vec<(u64, Option<escena.Toma>)> = [], pub por: str = "su plano no tiene una toma con cámara" }
+
+priv fn abrir_camara(base: str, a: corto.Capa, aspecto: f64, mut por: str) -> Option<escena.Toma> needs { std.sys.Fs } {
+    let ruta = "$base${a.archivo}"
+    let datos = try { if std.sys.Fs.stat(ruta)?.len > 16777216 { por = "${a.archivo} es demasiado grande"; return .None }; std.sys.Fs.read(ruta)? } catch { _ => { por = "no se pudo leer ${a.archivo}"; return .None } }
+    let p = try { proyecto.historia.leer(datos)? } catch { f => { por = "no se pudo abrir ${a.archivo} (${f.texto()})"; return .None } }
+    try { escena.camara_de(p, a.toma_id, a.toma, aspecto)? } catch { f => { por = "no se entiende la toma de ${a.archivo} (${f.por})"; .None } }
+}
+
+priv fn Ojos.de(mut o: Ojos, c: corto.Corto, i: u64, base: str) -> Option<escena.Toma> needs { std.sys.Fs } {
+    let p = c.planos[i]
+    for (id, t) in o.listas { if id == p.id { return t.clone() } }
+    let sale: Option<escena.Toma> = .None
+    for a in p.capas { if sale is .None && a.tipo == "toma" { sale = abrir_camara(base, a, c.ancho.to_f64() / c.alto.to_f64(), mut o.por) } }
+    o.listas.push((p.id, sale.clone()))
+    sale
+}
+
+/// Por dónde pasa un sonido que empieza en la muestra `en` del corto y dura `n`. Vacío si no tiene punto o su plano no tiene cámara.
+fn Ojos.camino(mut o: Ojos, c: corto.Corto, s: corto.Sonido, base: str, en: u64, n: u64) -> Vec<Rumbo> needs { std.sys.Fs } {
+    let out: Vec<Rumbo> = []
+    if s.punto.len() != 3 { return out }
+    for i in 0..c.planos.len() {
+        let p = c.planos[i]
+        if p.id != s.plano { continue }
+        let .Some(t) = o.de(c, i, base) else { return out }
+        let punto = motor.v3(s.punto[0], s.punto[1], s.punto[2])
+        let cero = c.muestra(c.inicio(i))
+        for k in 0..n / TRAMO + 2 {
+            // Lo que sigue sonando en el plano que viene se queda donde estaba.
+            let va = std.num.min((en + k * TRAMO).to_f64() - cero.to_f64(), c.muestra(p.cuadros()).to_f64())
+            out.push(rumbo(t.en(p.entra.to_f64() / c.cuadros_por_segundo.to_f64() + std.num.max(va, 0.0) / HZ).camara, punto, c.oido == "real", c.ancho.to_f64() / c.alto.to_f64()))
+        }
+        return out
+    }
+    out
+}

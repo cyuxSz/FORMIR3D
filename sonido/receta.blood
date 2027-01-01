@@ -1,0 +1,669 @@
+/// Una receta es un renglón que siempre da el mismo sonido. Se guarda en el corto en lugar del audio:
+///   taller NOMBRE [a|b] [dura=]            paso [fuerza=]
+///   pisada [suelo=madera|piedra|metal|tierra fuerza=0..1], una persona con suela de goma
+///   choque [velocidad= destruccion= tamano= espera=si fondo= con=codigo], donde fondo son los decibeles que baja lo demás justo antes
+///   golpe MATERIA LxAxG MATERIA LxAxG [choca= impulso= con= parte=cabeza|punta|lado|diente apoya=]
+///   Con `parte` manda la pieza más ligera y la otra solo la apoya, corta y grave; `apoya` va de 0 a 1 y dice cuánto se oye
+///   piedra golpe|rompe|caen|cae [tamano= fuerza= con=natural|cine|codigo], donde tamano va en mm. `cae` es una sola piedra que pega y
+///   queda entera; desde un metro se acomoda después, y rebota=si|no lo decide
+///   roce  MATERIA LxAxG MATERIA LxAxG [resbala= fuerza= dura=]
+///   rodar MATERIA LxAxG MATERIA LxAxG [gira= resbala= fuerza= dura=]
+///   clima [viento= rafagas= silba= canto= hojas= hueco= lluvia= sobre= truenos= lejos= rayos= de= toma= dura=], en clima.blood
+///   filo=si baja solo la punta de un golpe para que lo demás llegue a su volumen. soporte=si suma el cuerpo grave de lo que lo apoya.
+///   sala=no lo deja seco, para que su cuarto lo ponga `corto lugar=`. Sin ellos nada cambia.
+/// Todas aceptan semilla=N. Medidas en mm; lo demás en segundos, m/s, N, N·s y vueltas en rad/s.
+namespace sonido
+
+@derive(Eq, Show)
+pub struct Falla { pub por: str }
+
+/// `ancla` es la muestra que debe caer en el momento del contacto. `meta` es su volumen en LUFS. `fondo` son los decibeles que baja lo
+/// demás justo antes.
+pub struct Hecho { pub pista: Pista, pub ancla: u64 = 0, pub meta: f64, pub fondo: f64 = 0.0, pub filo: bool = false }
+
+/// Lo que se le puede pedir a un golpe o a una máquina: que lo grave salga de donde se apoya, y si trae su propio cuarto.
+@derive(Copy)
+priv struct Pide { soporte: bool = false, sala: bool = true }
+
+/// Lo mismo que `Hecho.fondo`, sin hacer el sonido.
+fn fondo_de(texto: str) -> f64 {
+    let v = std.text.split(texto, " ")
+    if v.len() == 0 || (v[0] != "choque" && v[0] != "armado") { return 0.0 }
+    for x in v { if x.starts_with("fondo=") { return std.num.clamp(std.num.parse_f64(x[6..x.len()]) ?? 0.0, 0.0, 40.0) } }
+    if v[0] == "choque" { 9.0 } else { 0.0 }
+}
+
+/// Tope de fuerzas e impulsos: dos rocas de 20 m a 32 m/s ya pasan de mil millones de newtons.
+const ENORME: f64 = 1.0e15
+
+/// Aire antes del golpe, para que entre sin clic.
+const ANTES: f64 = 0.004
+const LARGO: f64 = 600.0
+
+/// Los nombres que se usan al hablar de un material. Lo que no se reconoce suena neutro: no se inventa un material.
+pub fn materia_de(nombre: str) -> Materia {
+    let n = std.text.ascii_lower_str(nombre)
+    let casos: Vec<(str, Materia)> = [
+        ("carton", Materia.Carton), ("cartón", Materia.Carton), ("papel", Materia.Carton),
+        ("madera", Materia.Madera), ("pino", Materia.Madera), ("roble", Materia.Madera), ("nogal", Materia.Madera), ("corcho", Materia.Madera),
+        ("laton", Materia.Laton), ("latón", Materia.Laton), ("bronce", Materia.Laton), ("cobre", Materia.Laton), ("oro", Materia.Laton),
+        ("acero", Materia.Acero), ("hierro", Materia.Acero), ("metal", Materia.Acero), ("alumin", Materia.Acero), ("cromo", Materia.Acero), ("titanio", Materia.Acero), ("inox", Materia.Acero),
+        ("vidrio", Materia.Vidrio), ("cristal", Materia.Vidrio), ("porcelana", Materia.Vidrio),
+        ("piedra", Materia.Piedra), ("roca", Materia.Piedra), ("concreto", Materia.Piedra), ("ceramica", Materia.Piedra), ("cerámica", Materia.Piedra), ("ladrillo", Materia.Piedra),
+        ("plast", Materia.Plastico), ("plást", Materia.Plastico), ("nylon", Materia.Plastico), ("acril", Materia.Plastico), ("acríl", Materia.Plastico), ("resina", Materia.Plastico),
+        ("tela", Materia.Tela), ("cuero", Materia.Tela), ("piel", Materia.Tela), ("cera", Materia.Tela), ("goma", Materia.Tela), ("hule", Materia.Tela),
+    ]
+    for (x, m) in casos { if n.contains(x) { return m } }
+    if n == "pla" || n == "abs" || n == "petg" || n == "tpu" { return Materia.Plastico }
+    Materia.Neutra
+}
+
+priv struct Pieza { m: Materia, largo: f64, ancho: f64, grueso: f64 }
+
+priv fn Pieza.kg(p: Pieza) -> f64 { p.largo * p.ancho * p.grueso * p.m.densidad() }
+
+/// Larga suena a barra; lo demás, a placa.
+priv fn Pieza.cuerpo(p: Pieza, sujeta: f64, mut a: Azar) -> Cuerpo {
+    // Una madera grande tiene tantos tonos que parece ruido; el oído la reconoce por los pocos y claros de una tabla.
+    if p.m == Materia.Madera && p.largo > 0.4 && p.ancho > 0.15 {
+        let una = barra(p.m, std.num.min(p.largo * 0.35, 0.45), 0.09, std.num.clamp(p.grueso * 0.67, 0.006, 0.04), 0.004, mut a)
+        return juntar(una, placa(p.m, p.largo, p.ancho, p.grueso, sujeta, mut a), 0.45)
+    }
+    if p.largo > 3.2 * p.ancho { barra(p.m, p.largo, p.ancho, p.grueso, sujeta, mut a) } else { placa(p.m, p.largo, p.ancho, p.grueso, sujeta, mut a) }
+}
+
+/// Cuánto empuja al aire contra lo que pesa: una mesa delgada suena más que un bloque.
+priv fn Pieza.suelta(p: Pieza) -> f64 { std.f64.sqrt(p.largo * p.ancho / p.kg()) }
+
+fn numero(s: str, campo: str, menor: f64, mayor: f64) -> f64 fails { Falla } {
+    let v = std.num.parse_f64(s) ?? (0.0 / 0.0)
+    if !(v >= menor && v <= mayor) { fail Falla { por: "$campo va de ${std.text.fmt_f64_fixed(menor, 0)} a ${std.text.fmt_f64_fixed(mayor, 0)}" } }
+    v
+}
+
+priv fn pieza_de(materia: str, medidas: str) -> Pieza fails { Falla } {
+    let v: Vec<f64> = []
+    for x in std.text.split(medidas, "x") { v.push(numero(x, "una medida", 0.0, 1000000.0)? / 1000.0) }
+    if v.len() != 3 { fail Falla { por: "las medidas van como 45x8x6, en mm" } }
+    v.sort_by(|x: f64, y: f64| -> Ordering { if x > y { .Less } else if x < y { .Greater } else { .Equal } })
+    if !(v[2] >= 0.0001) { fail Falla { por: "cada medida es de 0.1 mm o más" } }
+    Pieza { m: materia_de(materia), largo: v[0], ancho: v[1], grueso: v[2] }
+}
+
+/// Lo que dos piezas pasan tocándose, según Hertz: lo duro, chico y rápido se suelta antes y suena más brillante.
+priv fn tocan(una: Pieza, otra: Pieza, choca: f64) -> f64 {
+    // Casi nada cae plano: pega de esquina y gira, y ahí se siente un cuarto de su peso.
+    let m = 0.25 * una.kg() * otra.kg() / (una.kg() + otra.kg())
+    let e = 1.0 / (1.0 / una.m.dureza() + 1.0 / otra.m.dureza())
+    let r = std.num.min(std.num.min(una.grueso, otra.grueso) * 0.5, 0.006)
+    std.num.clamp(2.87 * std.f64.pow(m * m / (r * e * e * std.num.max(choca, 0.01)), 0.2), 0.00004, 0.008)
+}
+
+/// Un empujón de 0.05 N·s, un tornillo que cae de la mesa, queda al volumen parejo. Diez veces más sube 12 decibeles.
+priv fn nivel(impulso: f64) -> f64 { std.num.clamp(-23.0 + 12.0 * std.f64.log10(std.num.max(impulso, 0.000001) / 0.05), -60.0, -12.0) }
+
+struct Datos { campos: Vec<(str, str)> }
+
+fn Datos.real(d: Datos, campo: str, falta: f64, menor: f64, mayor: f64) -> f64 fails { Falla } {
+    for (n, v) in d.campos { if n == campo { return numero(v, campo, menor, mayor)? } }
+    falta
+}
+
+fn Datos.texto(d: Datos, campo: str, falta: str) -> str {
+    for (n, v) in d.campos { if n == campo { return v.clone() } }
+    falta.clone()
+}
+
+/// Separa un renglón en sus palabras y sus campo=valor.
+fn campos_de(texto: str) -> (Vec<str>, Datos) fails { Falla } {
+    let v: Vec<str> = []
+    let d = Datos { campos: [] }
+    for x in std.text.split(texto, " ") {
+        if x.len() == 0 { continue }
+        let k = try { std.text.find(x, "=")? } catch { _ => 0u64 }
+        if k == 0 { if d.campos.len() > 0 { fail Falla { por: "«$x» va antes de los campo=valor" } }; v.push(x.clone()); continue }
+        let n = x[0..k].clone()
+        for (otro, _) in d.campos { if otro == n { fail Falla { por: "se repite «$n»" } } }
+        d.campos.push((n, x[k + 1..x.len()].clone()))
+    }
+    (v, d)
+}
+
+/// El choque que pide una receta y su semilla.
+fn choque_de(d: Datos) -> (Choque, u64) fails { Falla } {
+    for (n, _) in d.campos { if !std.text.split("velocidad destruccion tamano espera fondo con semilla", " ").contains(n) { fail Falla { por: "choque no lleva «$n»" } } }
+    let espera = d.texto("espera", "no")
+    if espera != "si" && espera != "no" { fail Falla { por: "espera es si o no" } }
+    if d.texto("con", "codigo") != "codigo" { fail Falla { por: "con solo puede ser codigo" } }
+    (Choque { velocidad: d.real("velocidad", 0.5, 0.0, 1.0)?, destruccion: d.real("destruccion", 0.5, 0.0, 1.0)?, tamano: d.real("tamano", 0.5, 0.0, 1.0)?, espera: espera == "si" }, d.real("semilla", 1.0, 0.0, 1000000000.0)?.to_u64())
+}
+
+/// Revisa una receta `piedra` y da su tamaño, su fuerza y si va como en el cine. Una piedra grande lleva golpe sordo aunque no se pida.
+fn piedra_de(v: Vec<str>, d: Datos) -> (f64, f64, bool) fails { Falla } {
+    if v.len() != 2 || (v[1] != "golpe" && v[1] != "rompe" && v[1] != "caen" && v[1] != "cae") { fail Falla { por: "escribe piedra golpe, rompe, caen o cae" } }
+    for (n, _) in d.campos { if !std.text.split(if v[1] == "cae" { "tamano fuerza con semilla rebota" } else { "tamano fuerza con semilla" }, " ").contains(n) { fail Falla { por: "piedra no lleva «$n»" } } }
+    let rebota = d.texto("rebota", "si")
+    if rebota != "si" && rebota != "no" { fail Falla { por: "rebota es si o no" } }
+    let mm = d.real("tamano", 100.0, 5.0, 5000.0)?
+    (mm, d.real("fuerza", 1.0, 0.01, 4.0)?, de_cine(d, mm)?)
+}
+
+priv fn de_cine(d: Datos, mm: f64) -> bool fails { Falla } {
+    let con = d.texto("con", "")
+    if con != "" && con != "natural" && con != "cine" && con != "codigo" { fail Falla { por: "con es natural, cine o codigo" } }
+    con == "cine" || (con == "" && mm >= 250.0)
+}
+
+/// Si un golpe es de piedra contra piedra: el tamaño de la menor, su volumen y si va como en el cine.
+fn golpe_de_piedra(v: Vec<str>, d: Datos) -> Option<(f64, f64, bool)> fails { Falla } {
+    if v.len() != 5 || v[0] != "golpe" { return .None }
+    let una = pieza_de(v[1], v[2])?
+    let otra = pieza_de(v[3], v[4])?
+    if una.m != Materia.Piedra || otra.m != Materia.Piedra { return .None }
+    for (n, _) in d.campos { if !std.text.split("choca impulso con parte apoya cine soporte filo sala semilla", " ").contains(n) { fail Falla { por: "golpe no lleva «$n»" } } }
+    let m = una.kg() * otra.kg() / (una.kg() + otra.kg())
+    let impulso = d.real("impulso", 1.5 * m * d.real("choca", 1.0, 0.0, 10000.0)?, 0.0, ENORME)?
+    let mm = std.num.clamp(std.num.min(una.largo, otra.largo) * 1000.0, 5.0, 5000.0)
+    .Some((mm, nivel(impulso), de_cine(d, mm)?))
+}
+
+/// Piedra contra piedra: clac seco y arenilla que salta. La losa pesa tanto que casi no se oye; si no, parece madera.
+priv fn piedras(una: Pieza, otra: Pieza, choca: f64, impulso: f64, sala: bool, mut a: Azar) -> Hecho {
+    let menor = std.num.min(una.largo, otra.largo) * 1000.0
+    let x = clac(menor, mut a)
+    let grano = clac(menor * 0.2, mut a)
+    let y = otra.cuerpo(0.05, mut a)
+    let p = Pista.de(ANTES + 0.45)
+    p.chocar(x, 1.0, y, 0.10, Golpe { en: ANTES, fuerza: 1.0, dura: std.num.min(tocan(una, otra, choca), 0.00025), raspa: 0.25 }, mut a)
+    // Un bloque pega en dos esquinas casi seguidas.
+    p.golpear(x, Golpe { en: ANTES + a.entre(0.012, 0.022), fuerza: 0.35, dura: 0.0002, raspa: 0.2, lado: 0.15 * a.lado() }, mut a)
+    for _ in 0..14u64 {
+        let u = a.uno()
+        p.golpear(grano, Golpe { en: ANTES + 0.004 + 0.13 * u * u, fuerza: 0.20 * pedazo(mut a) * (1.0 - 0.6 * u), dura: 0.0001, raspa: 0.3, lado: 0.4 * a.lado() }, mut a)
+    }
+    if sala { p.sala(0.28, 0.12) }
+    p.cerrar(0.08)
+    Hecho { pista: move p, ancla: (ANTES * HZ).to_u64(), meta: nivel(impulso) }
+}
+
+/// Sin grabaciones: un golpe, varios que se separan cada vez más o una rotura con sus pedazos.
+priv fn piedra_por_codigo(que: str, mm: f64, fuerza: f64, mut a: Azar) -> Hecho {
+    let losa = Pieza { m: Materia.Piedra, largo: 1.2, ancho: 0.8, grueso: 0.1 }
+    let p = Pista.de(if que == "golpe" || que == "cae" { 0.5 } else { 2.0 })
+    let cuantas: u64 = if que == "golpe" || que == "cae" { 1 } else if que == "rompe" { 9 } else { 6 }
+    for i in 0..cuantas {
+        let u = i.to_f64() / cuantas.to_f64()
+        let l = mm / 1000.0 * (if i == 0 { 1.0 } else { a.entre(0.25, 0.7) })
+        let h = piedras(Pieza { m: Materia.Piedra, largo: l, ancho: l * 0.8, grueso: l * 0.6 }, losa, 1.0, 0.05, true, mut a)
+        p.sumar(h.pista, (if que == "rompe" { 0.5 } else { 1.2 }) * u * std.f64.sqrt(u), if i == 0 { 1.0 } else { a.entre(0.3, 0.8) * (1.0 - 0.5 * u) })
+    }
+    p.cerrar(0.1)
+    Hecho { pista: move p, ancla: (ANTES * HZ).to_u64(), meta: -18.0 + 20.0 * std.f64.log10(fuerza) }
+}
+
+/// El cuerpo de lo que apoya: una mesa sobre sus patas, un marco en su muro. Lo pesado es más hondo, y tiembla más cuanto más pesa lo que
+/// le pega. `cuanto` baja lo que casi no lo mueve.
+priv fn Pista.asentar(mut p: Pista, una: Pieza, otra: Pieza, choca: f64, cuanto: f64, mut a: Azar) {
+    let (menor, mayor) = (std.num.min(una.kg(), otra.kg()), std.num.max(una.kg(), otra.kg()))
+    let mueve = std.f64.pow(menor / mayor, 0.15)
+    // Algo ligero no llega a mover lo más hondo de la mesa.
+    let hz = std.num.clamp(95.0 * std.f64.pow(70.0 / mayor, 0.25) * (1.0 + 0.9 * (1.0 - mueve)), 44.0, 170.0) * a.entre(0.97, 1.03)
+    let calla = 0.14 + 0.31 * mueve * mueve
+    let alto = 0.0
+    for i in 0..p.largo() { alto = std.num.max(alto, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+    let g = alto * mueve * cuanto * std.num.clamp(std.f64.pow(std.num.max(choca, 0.03), 0.35), 0.35, 1.4)
+    let en = (ANTES * HZ).to_u64()
+    for k in 0..(calla * 1.4 * HZ).to_u64() {
+        if en + k >= p.largo() { break }
+        let t = k.to_f64() / HZ
+        let y = g * con_multiplos(std.f64.TAU * hz * t, hz) * suave(t / 0.002) * std.f64.exp(-6.9 * t / calla) * suave((calla * 1.4 - t) / 0.02)
+        p.izq[en + k] += y
+        p.der[en + k] += y
+    }
+}
+
+priv fn apagar(mut c: Cuerpo) { for i in 0..c.modos.len() { c.modos[i].calla = std.num.min(c.modos[i].calla, std.num.clamp(0.5 * std.f64.sqrt(200.0 / c.modos[i].hz), 0.12, 0.7)) } }
+
+priv fn golpe(una: Pieza, otra: Pieza, choca: f64, impulso: f64, pide: Pide, mut a: Azar) -> Hecho {
+    if una.m == Materia.Piedra && otra.m == Materia.Piedra { return piedras(una, otra, choca, impulso, pide.sala, mut a) }
+    let x = una.cuerpo(0.0015, mut a)
+    let y = otra.cuerpo(0.02, mut a)
+    // Lo que descansa en algo no se queda cantando como campana: una puerta en su marco se calla en medio segundo.
+    if pide.soporte { apagar(mut x); apagar(mut y) }
+    let mayor = std.num.max(una.suelta(), otra.suelta())
+    let largo = 0.12
+    for c in [x.modos.clone(), y.modos.clone()] { for m in c { largo = std.num.max(largo, std.num.min(m.calla, 2.5)) } }
+    let p = Pista.de(ANTES + largo + 0.1)
+    let g = Golpe { en: ANTES, fuerza: 1.0, dura: tocan(una, otra, choca), raspa: 0.06 }
+    p.chocar(x, std.num.max(0.12, una.suelta() / mayor), y, std.num.max(0.12, otra.suelta() / mayor), g, mut a)
+    if pide.soporte { p.asentar(una, otra, choca, 1.0, mut a) }
+    if pide.sala { p.sala(0.28, 0.12) }
+    p.cerrar(0.08)
+    Hecho { pista: move p, ancla: (ANTES * HZ).to_u64(), meta: nivel(impulso) }
+}
+
+fn es_parte(s: str) -> bool { s == "cabeza" || s == "punta" || s == "lado" || s == "diente" || s == "pata" }
+
+/// Una pieza chica que pega con una parte suya. Su material da el timbre. La otra pieza la apoya: si no canta, es un golpe grave que se
+/// acaba en centésimas; si es metal, contesta con sus tonos.
+priv fn golpe_con(una: Pieza, otra: Pieza, parte: str, choca: f64, impulso: f64, apoyo: f64, pide_cine: f64, pide: Pide, mut a: Azar) -> Hecho {
+    let v = std.num.max(choca, 0.03)
+    // Solo lo que pega fuerte mueve la estructura: si cada rebote trajera masa y cola, se taparían entre ellos.
+    let cine = pide_cine * (if parte == "diente" { 1.0 } else if parte == "pata" { 0.35 } else { std.f64.pow(std.num.min(v / 1.2, 1.0), 1.5) })
+    let mm = una.largo * 1000.0
+    // El tono más grave que se le reconoce, lo que lo apaga la superficie y lo que dura el toque a 1 m/s.
+    let (grave, sujeta, toque, raspa): (f64, f64, f64, f64) = match parte {
+        "cabeza" => (2150.0 * std.f64.sqrt(60.0 / mm), 0.0035, 0.00011, 0.10),
+        "punta" => (3300.0 * std.f64.sqrt(60.0 / mm), 0.006, 0.00006, 0.16),
+        "diente" => (640.0 * std.f64.sqrt(80.0 / mm), 0.016, 0.00016, 0.10),
+        "pata" => (1250.0 * std.f64.sqrt(24.0 / mm), 0.022, 0.0003, 0.12),
+        _ => (2600.0 * std.f64.sqrt(60.0 / mm), 0.009, 0.00016, 0.14),
+    }
+    let x = juntar(macizo(una.m, std.num.clamp(grave, if parte == "diente" { 350.0 } else { 900.0 }, 5200.0), sujeta, mut a), una.cuerpo(sujeta, mut a), if parte == "diente" { 0.25 } else { 0.5 })
+    let y = Cuerpo {}
+    let canta = otra.m.canta()
+    if canta { y = if parte == "diente" { macizo(otra.m, std.num.clamp(760.0 * std.f64.sqrt(80.0 / (otra.largo * 1000.0)), 350.0, 5200.0), sujeta, mut a) } else { otra.cuerpo(0.006, mut a) } } else {
+        for m in otra.cuerpo(0.02, mut a).modos { if m.hz < 420.0 { y.modos.push(Modo { hz: m.hz, calla: std.num.min(m.calla, 0.07), peso: m.peso * (if m.hz > 210.0 { 210.0 / m.hz } else { 1.0 }) }) } }
+        y.parejo()
+    }
+    // Entre más rápido, más se hunde y más empuja a la mesa; la punta casi no la mueve.
+    let base = (if canta { 0.5 } else { 0.2 }) * (if parte == "punta" { 0.45 } else if parte == "lado" { 0.5 } else if parte == "pata" { 1.7 } else { 1.0 }) * std.num.clamp(std.f64.pow(v, 0.35), 0.35, 1.4)
+    let apoya = if apoyo >= 0.0 { apoyo } else { base }
+    let dura = std.num.clamp(toque * std.f64.pow(v, -0.3), 0.00003, 0.0012)
+    let p = Pista.de(ANTES + 0.9 + 1.1 * cine)
+    p.golpear(x, Golpe { en: ANTES, fuerza: 1.0, dura, raspa }, mut a)
+    p.golpear(y, Golpe { en: ANTES, fuerza: apoya, dura: if canta { dura } else { 0.0011 } }, mut a)
+    // De lado no llega pareja: un extremo toca milésimas después. Un diente entra, resbala y asienta.
+    if parte == "lado" { p.golpear(x, Golpe { en: ANTES + a.entre(0.004, 0.009), fuerza: a.entre(0.4, 0.6), dura, raspa }, mut a) }
+    // La planta llega de punta y enseguida se acuesta con el peso.
+    if parte == "pata" {
+        let en = ANTES + a.entre(0.010, 0.017)
+        p.golpear(x, Golpe { en, fuerza: a.entre(0.45, 0.65), dura: dura * 1.5, raspa: 0.2 }, mut a)
+        p.golpear(y, Golpe { en, fuerza: apoya * 0.8, dura: 0.0014 }, mut a)
+    }
+    if parte == "diente" {
+        let en = ANTES
+        let f = 1.0
+        for hueco in [0.009f64, 0.016, 0.027] {
+            en += hueco * a.entre(0.85, 1.15)
+            f = f * a.entre(0.38, 0.55)
+            p.golpear(x, Golpe { en, fuerza: f, dura: dura * 1.2, raspa: 0.08 }, mut a)
+            p.golpear(y, Golpe { en, fuerza: f * apoya, dura: dura * 1.2 }, mut a)
+        }
+    }
+    if pide.soporte { p.asentar(una, otra, v, (if parte == "punta" { 0.45 } else if parte == "lado" { 0.7 } else { 1.0 }) * (1.0 + cine), mut a) }
+    // Lo industrial son tres capas: el ataque de arriba, una masa grave y la cola de una estructura de acero que contesta.
+    if cine > 0.0 {
+        let base = (if parte == "diente" { 96.0 } else if parte == "pata" { 118.0 } else { 150.0 }) * a.entre(0.96, 1.04)
+        let masa = Pista.de(p.largo().to_f64() / HZ)
+        masa.golpear(macizo(Materia.Acero, base, if parte == "pata" { 0.06 } else { 0.04 }, mut a, 0.5), Golpe { en: ANTES, fuerza: 1.0, dura: 0.0016 }, mut a)
+        masa.hundir(Hundido { en: ANTES, fuerza: 0.35, de: base * 2.2, a: base * 0.8, cae: 0.03, calla: 0.22 })
+        // Con sus múltiplos, una bocina chica también la da.
+        masa.calentar(1.6)
+        let alto = 0.0
+        for i in 0..p.largo() { alto = std.num.max(alto, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+        // El soporte ya trae su masa: dos graves distintos se estorban.
+        if !pide.soporte { p.sumar(masa, 0.0, alto * 0.6 * cine) }
+        let cola = macizo(Materia.Acero, base * a.entre(4.1, 4.6), 0.0035, mut a, 0.2)
+        p.golpear(cola, Golpe { en: ANTES, fuerza: 0.3 * cine, dura: 0.0003 }, mut a)
+        if pide.sala { p.nave(cine) }
+    } else if pide.sala { p.sala(0.28, 0.12) }
+    p.cerrar(0.08)
+    Hecho { pista: move p, ancla: (ANTES * HZ).to_u64(), meta: nivel(impulso) }
+}
+
+/// Una puerta que se cierra. No es una lámina que canta: la hoja empuja aire, llega dispareja a su marco y se calla; la lengua del
+/// pestillo resbala, cae en su hueco, y la manija queda temblando. `abre` son los segundos que se le oye venir; el golpe es el ancla.
+priv fn puerta(m: Materia, masa: f64, choca: f64, abre: f64, bisagra: f64, cine: f64, sala: bool, mut a: Azar) -> Hecho {
+    let antes = std.num.max(abre, 0.07)
+    let p = Pista.de(antes + 0.9 + 1.1 * cine)
+    let v = std.num.clamp(choca, 0.1, 4.0)
+    let fuerte = std.f64.pow(v, 0.4)
+    let pesa = std.f64.pow(masa / 40.0, 0.25)
+    if abre > 0.1 {
+        // El aire que la hoja va empujando: crece hasta que se cierra.
+        p.rozar(Roce { en: 0.15 * abre, dura: 0.85 * abre, fuerza: 0.05 * fuerte, grave: 70.0, agudo: 480.0, grano: 0.25, paso: 7.0, entra: 0.8 * abre, sale: 0.03 }, mut a)
+        if bisagra > 0.0 {
+            // La bisagra se pega y se suelta: el tono es cuántas veces por segundo, y sigue a la hoja.
+            let mueve: Vec<f64> = Vec.filled((antes * HZ).to_u64(), 0.0)
+            let en = 0.02
+            let veces = a.entre(75.0, 105.0) / pesa
+            while en < 0.72 * abre {
+                let u = en / (0.72 * abre)
+                let forma = std.f64.sin(std.f64.PI * u) * (0.35 + 0.65 * std.f64.sin(std.f64.PI * 2.5 * u).abs())
+                tocar(mut mueve, en, 0.0005, forma * a.entre(0.6, 1.0))
+                en += a.entre(0.9, 1.1) / (veces * (1.0 + 1.6 * std.f64.sin(std.f64.PI * u) - 0.5 * u))
+            }
+            p.frotar(macizo(m, 720.0 / pesa, 0.05, mut a), mueve, 0.10 * bisagra, mut a)
+        }
+    }
+    // La hoja no canta: muchos tonos que se callan juntos en un cuarto de segundo. Los números salen de medir puertas grabadas.
+    let hoja = Cuerpo {}
+    let base = (if m == Materia.Madera { 104.0 } else { 96.0 }) / pesa
+    let largo = if m.canta() { 1.3 } else { 1.0 }
+    for (k, calla, peso) in [(1.0f64, 0.34f64, 1.0f64), (1.62, 0.30, 1.0), (2.31, 0.28, 1.0), (3.4, 0.26, 1.0), (4.7, 0.24, 1.0), (6.6, 0.22, 1.0), (9.3, 0.20, 0.95), (13.0, 0.17, 0.85), (18.0, 0.14, 0.7), (26.0, 0.11, 0.55)] {
+        hoja.modos.push(Modo { hz: base * k * a.entre(0.95, 1.05), calla: calla * largo, peso })
+    }
+    hoja.parejo()
+    let hierro = macizo(Materia.Acero, (if m.canta() { 1450.0 } else { 1250.0 }) / std.f64.sqrt(pesa), 0.03, mut a)
+    let caja = macizo(Materia.Acero, 430.0 / pesa, 0.05, mut a)
+    // Una puerta no da un golpe, da varios casi iguales: la lengua roza, pega la hoja, rebota en su marco, el pestillo cae y la manija tiembla.
+    for (cuando, pega, clac) in [(-0.05f64, 0.0f64, 0.22f64), (0.0, 1.0, 0.35), (0.042, 0.62, 0.3), (0.088, 0.28, 0.42), (0.128, 0.18, 0.22), (0.172, 0.10, 0.16), (0.22, 0.05, 0.1)] {
+        let en = antes + cuando * a.entre(0.88, 1.12)
+        if pega > 0.0 {
+            p.golpear(hoja, Golpe { en, fuerza: pega * fuerte, dura: (if m.canta() { 0.0007 } else { 0.0012 }) / fuerte, raspa: 0.35 }, mut a)
+            // El aire que sale por las orillas.
+            p.estallar(Estallido { en, fuerza: 0.22 * pega * fuerte, de: if m.canta() { 3600.0 } else { 2600.0 }, a: 350.0, cierra: 0.05, calla: 0.30 }, mut a)
+        }
+        p.golpear(hierro, Golpe { en: en + 0.003, fuerza: clac * fuerte, dura: 0.0001, raspa: 0.8, lado: 0.2 }, mut a)
+        p.golpear(caja, Golpe { en: en + 0.004, fuerza: 1.2 * clac * fuerte, dura: 0.0005, raspa: 0.2, lado: 0.2 }, mut a)
+    }
+    p.hundir(Hundido { en: antes, fuerza: 0.10 * fuerte * pesa, de: base * 1.5, a: base * 0.62, cae: 0.035, calla: 0.26 })
+    if sala { if cine > 0.0 { p.nave(0.6 * cine) } else { p.sala(0.35, 0.14) } }
+    p.cerrar(0.08)
+    Hecho { pista: move p, ancla: (antes * HZ).to_u64(), meta: std.num.clamp(nivel(0.02 * masa * v), -26.0, -13.0) }
+}
+
+/// La articulación de una máquina mientras se mueve: arranca, va y frena, y su tono sigue esa velocidad. `gira` son vueltas del motor
+/// por segundo en lo más rápido; al terminar engancha con un clic.
+priv fn articula(dura: f64, gira: f64, fuerza: f64, pide_cine: f64, sala: bool, mut a: Azar) -> Hecho {
+    let cine = 0.3 * pide_cine
+    let p = Pista.de(dura + 0.35 + 1.3 * cine)
+    let n = (dura * HZ).to_u64()
+    let caja_ = macizo(Materia.Acero, 620.0 * a.entre(0.95, 1.05), 0.03, mut a)
+    let mueve: Vec<f64> = []
+    let (vuelta, soplo) = (a.uno(), 0.0f64)
+    for i in 0..n {
+        let u = i.to_f64() / n.to_f64()
+        let v = std.f64.sin(std.f64.PI * u)
+        // Dientes de tres engranes: el tono sube y baja con la velocidad, y cada vuelta aprieta un poco distinto.
+        vuelta += gira * (0.35 + 0.65 * v) / HZ
+        let w = std.f64.TAU * vuelta
+        let dientes = std.f64.sin(w * 11.0) + 0.55 * std.f64.sin(w * 23.0 + 0.7) + 0.35 * std.f64.sin(w * 37.0)
+        soplo += 0.25 * (a.lado() - soplo)
+        mueve.push((0.010 * dientes * (0.75 + 0.25 * std.f64.sin(w)) + 0.022 * soplo) * v * (0.4 + 0.6 * v))
+    }
+    p.frotar(caja_, mueve, 1.0, mut a)
+    p.golpear(caja_, Golpe { en: dura * 0.97, fuerza: 0.02, dura: 0.0002, raspa: 0.1 }, mut a)
+    if !sala {} else if cine > 0.0 { p.nave(cine) } else { p.sala(0.28, 0.12) }
+    p.cerrar(0.08)
+    Hecho { pista: move p, meta: nivel(fuerza * 0.02) - 5.0 }
+}
+
+/// Cuánto carga un diente: se alivia en el primer 15 % y después cada vez más.
+priv fn carga(t: f64, primero: f64, cada: f64) -> f64 {
+    let u = (t - primero) / cada
+    let q = u - std.f64.floor(u)
+    if q < 0.15 { return 1.0 - 0.65 * suave(q / 0.15) }
+    let x = (q - 0.15) / 0.85
+    0.35 + 0.65 * x * x
+}
+
+/// La caja que sostiene a los engranes: un grave que sube y baja con la carga y nunca se queda en la misma nota.
+priv fn Pista.cargar(mut p: Pista, dura: f64, cada: f64, primero: f64, mut a: Azar) {
+    let suma = 0.0
+    for x in p.izq { suma += x * x }
+    let g = 0.6 * std.f64.sqrt(suma / std.num.max(p.largo().to_f64(), 1.0))
+    let hz = 82.0 * a.entre(0.97, 1.03)
+    let (vuelta, vaga, tiembla) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..std.num.min((dura * HZ).to_u64(), p.largo()) {
+        let t = i.to_f64() / HZ
+        let c = carga(t, primero, cada)
+        vaga += 0.0002 * (a.lado() - vaga)
+        tiembla += 0.002 * (a.lado() - tiembla)
+        // Con más carga gira un poco más forzado: baja de tono.
+        vuelta += std.f64.TAU * hz * (1.03 - 0.06 * c + std.num.clamp(vaga * 6.0, -0.05, 0.05)) / HZ
+        let y = g * c * (1.0 + std.num.clamp(tiembla * 18.0, -0.6, 0.6)) * con_multiplos(vuelta, hz) * suave(t / 0.25) * suave((dura - t) / 0.3)
+        p.izq[i] += y
+        p.der[i] += y
+    }
+}
+
+/// Dos engranes que trabajan cargados. La carga sube hasta que entra un diente y ahí se alivia: `cada` son los segundos entre dientes y
+/// `primero` cuándo entra el primero. Nada se repite igual.
+priv fn engrana(dura: f64, cada: f64, primero: f64, fuerza: f64, cine: f64, pide: Pide, mut a: Azar) -> Hecho {
+    let p = Pista.de(dura + 0.1 + 1.3 * cine)
+    let n = (dura * HZ).to_u64()
+    let mueve: Vec<f64> = []
+    let (hondo, medio, vaga) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..n {
+        let t = i.to_f64() / HZ
+        let x = a.lado()
+        hondo += 0.012 * (x - hondo)
+        medio += 0.09 * (x - medio)
+        vaga += 0.00006 * (a.lado() - vaga)
+        mueve.push((0.05 * hondo + 0.008 * medio) * carga(t, primero, cada) * (1.0 + std.num.clamp(vaga * 60.0, -0.4, 0.4)) * suave(t / 0.25) * suave((dura - t) / 0.3))
+    }
+    // El metal se pega y se suelta: tirones más seguidos y más fuertes con más carga.
+    let t = 0.02
+    while t < dura - 0.05 {
+        let c = carga(t, primero, cada)
+        let u = a.uno()
+        tocar(mut mueve, t, a.entre(0.0006, 0.0022), 0.05 * c * c * (0.1 + u * u * u) * suave(t / 0.25) * suave((dura - t) / 0.3))
+        t += a.entre(0.4, 1.8) / (14.0 + 38.0 * c)
+    }
+    p.frotar(macizo(Materia.Acero, 82.0 * a.entre(0.97, 1.03), 0.04, mut a, 0.5), mueve, 1.0, mut a)
+    p.frotar(macizo(Materia.Laton, 430.0 * a.entre(0.97, 1.03), 0.02, mut a, 0.12), mueve, 0.55, mut a)
+    if pide.soporte { p.cargar(dura, cada, primero, mut a) } else { p.calentar(1.2) }
+    if !pide.sala {} else if cine > 0.0 { p.nave(cine) } else { p.sala(0.28, 0.12) }
+    p.cerrar(0.08)
+    Hecho { pista: move p, meta: nivel(fuerza * 0.02) - 5.0 }
+}
+
+/// Una fábrica grande que trabaja lejos: transformadores, aire por ductos y alguna estructura que cruje. Va por debajo de todo.
+priv fn fabrica(dura: f64, mut a: Azar) -> Hecho {
+    let p = Pista.de(dura)
+    p.rozar(Roce { en: 0.0, dura, fuerza: 0.45, grave: 40.0, agudo: 170.0, grano: 0.3, paso: 0.8, entra: 0.6, sale: 0.8 }, mut a)
+    p.rozar(Roce { en: 0.0, dura, fuerza: 0.02, grave: 350.0, agudo: 1400.0, grano: 0.4, paso: 0.5, entra: 0.8, sale: 0.8 }, mut a)
+    let (f1, f2) = (a.uno() * 6.0, a.uno() * 6.0)
+    for i in 0..p.largo() {
+        let t = i.to_f64() / HZ
+        let g = 0.02 * suave(t / 0.6) * suave((dura - t) / 0.8) * (1.0 + 0.3 * std.f64.sin(std.f64.TAU * 0.21 * t + f1))
+        let w = std.f64.TAU * t
+        let y = std.f64.sin(w * 60.0) + 0.7 * std.f64.sin(w * 120.0 + f2) + 0.3 * std.f64.sin(w * 180.3) + 0.22 * std.f64.sin(w * 240.0 + f1)
+        p.izq[i] += y * g
+        p.der[i] += y * g
+    }
+    let lejos = Pista.de(dura)
+    let viga = macizo(Materia.Acero, 170.0, 0.008, mut a, 0.6)
+    let cuantas = (dura / 3.5 + 0.5).to_u64()
+    for k in 0..cuantas { lejos.golpear(viga, Golpe { en: dura * (k.to_f64() + 0.25 + 0.5 * a.uno()) / cuantas.to_f64(), fuerza: a.entre(0.3, 0.7), dura: 0.004, lado: 0.8 * a.lado() }, mut a) }
+    lejos.nave(1.0)
+    lejos.tapar(900.0)
+    p.sumar(lejos, 0.0, 0.05)
+    p.cerrar(0.3)
+    Hecho { pista: move p, meta: -38.0 }
+}
+
+/// El cuerpo de algo que se frota. Al arrastrarlo no se sujeta: el metal sigue sonando.
+priv fn Pieza.frotada(p: Pieza, mut a: Azar) -> Cuerpo {
+    if !p.m.canta() { return p.cuerpo(0.03, mut a) }
+    let c = p.cuerpo(0.005, mut a)
+    let claros: u64 = 0
+    for m in c.modos { if m.hz < 6000.0 { claros += 1 } }
+    if claros >= 4 { return c }
+    // Entre más chica, más aguda.
+    macizo(p.m, std.num.clamp(2100.0 * std.f64.sqrt(0.06 / p.largo), 1300.0, 3600.0), 0.005, mut a)
+}
+
+/// Un roce es ruido de las superficies y toques chicos que mueven a las dos piezas. Rodar lleva menos ruido y un vaivén por vuelta.
+priv fn roce(una: Pieza, otra: Pieza, resbala: f64, gira: f64, fuerza: f64, dura: f64, sala: bool, mut a: Azar) -> Hecho {
+    let x = una.frotada(mut a)
+    let y = otra.frotada(mut a)
+    let p = Pista.de(dura + 0.3)
+    let rueda = gira > 0.0
+    let paso = if rueda { std.num.clamp(gira * 1.3, 4.0, 90.0) } else { std.num.clamp(resbala * 160.0, 12.0, 140.0) }
+    let sale = std.num.min(0.12, dura * 0.4)
+    // Lo rugoso que pasa por segundo da el tono del ruido.
+    let centro = std.num.clamp(std.num.max(resbala, 0.1) / std.f64.sqrt(una.m.rugosa() * otra.m.rugosa()), 300.0, 6000.0)
+    let canta = una.m.canta() || otra.m.canta()
+    let ruido = Pista.de(dura + 0.3)
+    ruido.rozar(Roce { en: 0.0, dura, fuerza: 1.0, grave: std.num.max(centro * 0.35, 180.0), agudo: std.num.min(centro * (if canta { 2.6 } else { 1.4 }), 15000.0), grano: 0.7, paso, entra: 0.04, sale }, mut a)
+    let mueve: Vec<f64> = []
+    for v in ruido.izq { mueve.push(v * (if rueda { 0.0012 } else { 0.007 })) }
+    // Solo toca lo que sobresale, no la pieza entera: lo duro se suelta antes que en un golpe. Lo blando se aplasta y no.
+    let k = tocan(una, otra, 0.3 + resbala) * (if canta { 0.5 } else { 1.2 })
+    let t = 0.0
+    while t < dura {
+        let forma = suave(t / 0.04) * suave((dura - t) / sale)
+        let giro = if rueda { 0.65 + 0.35 * std.f64.sin(gira * t) } else { 1.0 }
+        let f = a.uno()
+        tocar(mut mueve, t, k * a.entre(0.8, 1.8), 0.12 * forma * giro * (0.15 + f * f))
+        t += a.entre(0.4, 1.6) / paso
+    }
+    // Contra algo que no canta, el metal es lo que se reconoce.
+    let resto = if una.m.canta() && !otra.m.canta() { 0.45 } else { 1.0 }
+    p.frotar(x, mueve, 1.0, mut a)
+    p.frotar(y, mueve, resto, mut a)
+    p.sumar(ruido, 0.0, (if rueda { 0.002 } else { 0.012 }) * (if canta { 0.5 } else { 1.0 }))
+    if sala { p.sala(0.28, 0.12) }
+    p.cerrar(0.08)
+    Hecho { pista: move p, meta: nivel(fuerza * 0.02) - 5.0 }
+}
+
+fn es_suelo(s: str) -> bool { s == "madera" || s == "piedra" || s == "metal" || s == "tierra" }
+
+fn nivel_pisada(fuerza: f64) -> f64 { -39.0 + 16.0 * fuerza }
+
+/// El talón carga el peso. La planta cae más suave y arrastra un poco la goma.
+priv fn pisada(suelo: str, fuerza: f64, sala: bool, mut a: Azar) -> Hecho {
+    let p = Pista.de(0.30)
+    let corte = match suelo { "tierra" => 420.0, "madera" => 850.0, "piedra" => 1500.0, _ => 2300.0 }
+    let planta = ANTES + a.entre(0.060, 0.110)
+    let tono = a.entre(0.92, 1.08)
+    p.hundir(Hundido { en: ANTES, fuerza: 0.42, de: 165.0 * tono, a: 64.0, cae: 0.009, calla: 0.085 })
+    p.rozar(Roce { en: ANTES, dura: 0.052, fuerza: 0.9, grave: 65.0, agudo: corte, grano: 0.1, entra: 0.002, sale: 0.049 }, mut a)
+    p.hundir(Hundido { en: planta, fuerza: 0.16, de: 190.0 * tono, a: 80.0, cae: 0.008, calla: 0.065 })
+    p.rozar(Roce { en: planta, dura: 0.045, fuerza: 0.4, grave: 95.0, agudo: corte, grano: 0.1, entra: 0.003, sale: 0.042 }, mut a)
+    p.rozar(Roce { en: planta + 0.009, dura: a.entre(0.055, 0.095), fuerza: 0.075, grave: 320.0, agudo: corte * 2.2, grano: 0.65, paso: 95.0, entra: 0.012, sale: 0.045 }, mut a)
+    if sala { p.sala(0.12, 0.07) }
+    p.cerrar(0.035)
+    Hecho { pista: move p, ancla: (ANTES * HZ).to_u64(), meta: nivel_pisada(fuerza) }
+}
+
+/// Un paso de la hormiga: tres patas que tocan casi a la vez.
+priv fn paso(fuerza: f64, mut a: Azar) -> Hecho {
+    let p = Pista.de(0.5)
+    // El suelo y las patas son siempre los mismos; solo cambia cómo pisa.
+    let fijo = Azar.de(1)
+    let m = tabla(0.33, mut fijo)
+    for k in 0..3u64 {
+        let pata = barra(Materia.Acero, 0.05 * fijo.entre(0.93, 1.07), 0.004, 0.0026, 0.022, mut fijo)
+        let g = Golpe { en: ANTES + 0.013 * k.to_f64() + 0.007 * a.uno() * (if k == 0 { 0.0 } else { 1.0 }), fuerza: a.entre(0.55, 1.0), dura: 0.0003, raspa: 0.05, lado: 0.08 * a.lado() }
+        p.chocar(pata, 0.3, m, 1.0, g, mut a)
+    }
+    p.sala(0.28, 0.14)
+    p.cerrar(0.1)
+    Hecho { pista: move p, ancla: (ANTES * HZ).to_u64(), meta: -23.0 + 20.0 * std.f64.log10(fuerza) }
+}
+
+/// Hace el sonido de una receta. `cabe` es cuánto debe durar algo que no se acaba solo, como el ambiente; 0 deja su largo natural.
+pub fn receta(texto: str, cabe: f64 = 0.0) -> Hecho fails { Falla } {
+    let (v, d) = campos_de(texto)?
+    let h = hacer_receta(v, d, cabe)?
+    h.filo = d.si_no("filo", false)?
+    h
+}
+
+/// Las que saben ir secas para que su cuarto lo ponga el lugar del corto.
+const SECAS: [str; 7] = ["pisada", "golpe", "roce", "rodar", "articula", "engrana", "puerta"]
+
+/// La receta sin su cuarto, si sabe ir seca y no dice otra cosa.
+fn seca(texto: str) -> Option<str> {
+    if texto.contains(" sala=") { return .None }
+    for x in SECAS { if texto.starts_with("$x ") { return .Some("$texto sala=no") } }
+    .None
+}
+
+/// Un golpe contra algo de 20 kg o más, con empuje para moverlo y sin su grave.
+fn sin_soporte(texto: str) -> bool {
+    let (v, d) = try { campos_de(texto)? } catch { _ => return false }
+    if v.len() != 5 || v[0] != "golpe" || d.texto("soporte", "no") == "si" { return false }
+    try {
+        let (una, otra) = (pieza_de(v[1], v[2])?, pieza_de(v[3], v[4])?)
+        if una.m == Materia.Piedra && otra.m == Materia.Piedra { return false }
+        std.num.max(una.kg(), otra.kg()) >= 20.0 && d.real("impulso", 0.0, 0.0, ENORME)? >= 1.0
+    } catch { _ => false }
+}
+
+fn Datos.si_no(d: Datos, campo: str, falta: bool) -> bool fails { Falla } {
+    let x = d.texto(campo, if falta { "si" } else { "no" })
+    if x != "si" && x != "no" { fail Falla { por: "$campo es si o no" } }
+    x == "si"
+}
+
+priv fn hacer_receta(v: Vec<str>, d: Datos, cabe: f64) -> Hecho fails { Falla } {
+    if v.len() == 0 { fail Falla { por: "la receta está vacía" } }
+    let sabe = match v[0] {
+        "taller" => "dura",
+        "paso" => "fuerza",
+        "pisada" => "suelo fuerza sala",
+        "choque" => "velocidad destruccion tamano espera fondo con",
+        "golpe" => "choca impulso con parte apoya cine soporte filo sala",
+        "articula" => "dura gira fuerza cine sala",
+        "engrana" => "dura cada primero fuerza cine soporte filo sala",
+        "fabrica" => "dura",
+        "clima" => CAMPOS_CLIMA,
+        "puerta" => "de masa choca abre bisagra cine filo sala",
+        "piedra" => "tamano fuerza con",
+        "roce" => "resbala fuerza dura sala",
+        "rodar" => "gira resbala fuerza dura sala",
+        _ => fail Falla { por: "no conozco «${v[0]}»; usa taller, paso, pisada, articula, engrana, fabrica, puerta, clima, choque, piedra, golpe, roce o rodar" },
+    }
+    for (n, _) in d.campos { if n != "semilla" && !std.text.split(sabe, " ").contains(n) { fail Falla { por: "${v[0]} no lleva «$n»" } } }
+    let semilla = d.real("semilla", 1.0, 0.0, 1000000000.0)?.to_u64()
+    if d.texto("con", "codigo") != "codigo" { fail Falla { por: "con=natural y con=cine necesitan grabaciones de piedra" } }
+    let a = Azar.de(semilla)
+    let pide = Pide { soporte: d.si_no("soporte", false)?, sala: d.si_no("sala", true)? }
+    if v[0] == "clima" { return clima_solo(v, d, cabe)? }
+    if v[0] == "piedra" {
+        let _ = piedra_de(v, d)?
+        return piedra_por_codigo(v[1], d.real("tamano", 100.0, 5.0, 5000.0)?, d.real("fuerza", 1.0, 0.01, 4.0)?, mut a)
+    }
+    if v[0] == "taller" {
+        if v.len() < 2 || v.len() > 3 { fail Falla { por: "escribe taller NOMBRE [a|b]" } }
+        let cual = ""
+        for e in efectos() { if e.nombre == v[1] { cual = if e.elegida.len() > 0 { e.elegida.clone() } else { "a" } } }
+        if cual.len() == 0 { fail Falla { por: "no hay un sonido «${v[1]}» en el taller" } }
+        if v.len() == 3 { if v[2] != "a" && v[2] != "b" { fail Falla { por: "la versión es a o b" } }; cual = v[2].clone() }
+        let dura = std.num.min(d.real("dura", cabe, 0.0, LARGO)?, LARGO)
+        let .Some(p) = hacer(v[1], cual == "b", semilla, dura) else { fail Falla { por: "no se pudo hacer «${v[1]}»" } }
+        return Hecho { pista: move p, meta: parejo_de(v[1]) }
+    }
+    if v[0] == "pisada" && v.len() == 1 {
+        let suelo = d.texto("suelo", "madera")
+        if !es_suelo(suelo) { fail Falla { por: "suelo es madera, piedra, metal o tierra" } }
+        return pisada(suelo, d.real("fuerza", 1.0, 0.0, 1.0)?, pide.sala, mut a)
+    }
+    if v[0] == "paso" && v.len() == 1 { return paso(d.real("fuerza", 1.0, 0.01, 4.0)?, mut a) }
+    if v[0] == "articula" && v.len() == 1 { return articula(d.real("dura", 0.2, 0.04, 20.0)?, d.real("gira", 22.0, 1.0, 400.0)?, d.real("fuerza", 1.0, 0.01, ENORME)?, d.real("cine", 0.0, 0.0, 1.0)?, pide.sala, mut a) }
+    if v[0] == "engrana" && v.len() == 1 { return engrana(d.real("dura", if cabe > 0.0 { std.num.min(cabe, LARGO) } else { 3.0 }, 0.5, LARGO)?, d.real("cada", 0.5, 0.03, 60.0)?, d.real("primero", 0.0, 0.0, 100000.0)?, d.real("fuerza", 1.0, 0.01, ENORME)?, d.real("cine", 0.0, 0.0, 1.0)?, pide, mut a) }
+    if v[0] == "puerta" && v.len() == 1 {
+        let m = materia_de(d.texto("de", "madera"))
+        if m != Materia.Madera && m != Materia.Acero && m != Materia.Plastico && m != Materia.Laton { fail Falla { por: "de es madera, acero, laton o plastico" } }
+        return puerta(m, d.real("masa", if m == Materia.Madera { 25.0 } else { 60.0 }, 2.0, 5000.0)?, d.real("choca", 0.8, 0.01, 10.0)?, d.real("abre", 0.0, 0.0, 6.0)?, d.real("bisagra", 0.5, 0.0, 1.0)?, d.real("cine", 0.0, 0.0, 1.0)?, pide.sala, mut a)
+    }
+    if v[0] == "fabrica" && v.len() == 1 { return fabrica(d.real("dura", if cabe > 0.0 { std.num.clamp(cabe, 2.0, LARGO) } else { 7.0 }, 2.0, LARGO)?, mut a) }
+    if v[0] == "choque" && v.len() == 1 {
+        let (c, _) = choque_de(d)?
+        let p = choque(c, mut a)
+        p.cerrar(0.5)
+        return Hecho { pista: move p, ancla: (c.antes() * HZ).to_u64(), meta: -15.0 + c.velocidad, fondo: d.real("fondo", 9.0, 0.0, 40.0)? }
+    }
+    if v.len() != 5 { fail Falla { por: "escribe ${v[0]} MATERIAL LxAxG MATERIAL LxAxG" } }
+    let una = pieza_de(v[1], v[2])?
+    let otra = pieza_de(v[3], v[4])?
+    if v[0] == "golpe" {
+        let choca = d.real("choca", 1.0, 0.0, 10000.0)?
+        let m = una.kg() * otra.kg() / (una.kg() + otra.kg())
+        let impulso = d.real("impulso", 1.5 * m * choca, 0.0, ENORME)?
+        let parte = d.texto("parte", "")
+        if parte != "" && !es_parte(parte) { fail Falla { por: "parte es cabeza, punta, lado, diente o pata" } }
+        let apoya = d.real("apoya", -1.0, 0.0, 1.0)?
+        let cine = d.real("cine", 0.0, 0.0, 1.0)?
+        if parte == "" { if apoya >= 0.0 || cine > 0.0 { fail Falla { por: "apoya y cine van junto con parte" } }; return golpe(una, otra, choca, impulso, pide, mut a) }
+        return if una.kg() <= otra.kg() || parte == "diente" { golpe_con(una, otra, parte, choca, impulso, apoya, cine, pide, mut a) } else { golpe_con(otra, una, parte, choca, impulso, apoya, cine, pide, mut a) }
+    }
+    let gira = if v[0] == "rodar" { std.num.max(d.real("gira", 12.0, 0.0, 100000.0)?, 0.1) } else { 0.0 }
+    roce(una, otra, d.real("resbala", 0.3, 0.0, 10000.0)?, gira, d.real("fuerza", 1.0, 0.0, ENORME)?, d.real("dura", 0.5, 0.02, LARGO)?, pide.sala, mut a)
+}
