@@ -1,0 +1,172 @@
+namespace agua
+
+/// Inversas en ejes del mundo, por pieza. Cero para una pared impuesta.
+@derive(Copy)
+pub struct Movilidad {
+    pub velocidad: motor.V3 = SIN_FUERZA
+    pub inversa: f64 = 0.0
+    pub x: motor.V3 = SIN_FUERZA, pub y: motor.V3 = SIN_FUERZA, pub z: motor.V3 = SIN_FUERZA
+}
+
+struct Enlace { fila: u64, pieza: u64, n: motor.V3, t: motor.V3 }
+
+fn Movilidad.rotar(m: Movilidad, v: motor.V3) -> motor.V3 {
+    m.x.mul(v.x).add(m.y.mul(v.y)).add(m.z.mul(v.z))
+}
+
+/// J M^-1 Jᵀ. Cada cara usa el mismo brazo y fracción en ambos sentidos.
+fn reaccion(j: Vec<Enlace>, m: Vec<Movilidad>, x: Vec<f64>, escala: f64) -> Vec<Empuje> {
+    let f = std.Vec.filled<Empuje>(m.len(), Empuje {})
+    for a in j {
+        let k = x[a.fila] * escala
+        f[a.pieza].fuerza = f[a.pieza].fuerza.add(a.n.mul(k))
+        f[a.pieza].giro = f[a.pieza].giro.add(a.t.mul(k))
+    }
+    f
+}
+
+fn Enlace.flujo(a: Enlace, m: Movilidad, f: Empuje) -> f64 {
+    a.n.dot(f.fuerza) * m.inversa + a.t.dot(m.rotar(f.giro))
+}
+
+/// Batty (2007), Robinson-Mosher (2008). Con la presión de pared prescrita
+/// como aproximación inicial, queda (A + rho h³ J M^-1 Jᵀ) dx = -J dv.
+/// A es la matriz de caras abiertas. El término añadido es un Gram positivo.
+/// Una presión constante sin trabajo en una bolsa cerrada sigue siendo nula.
+fn Liquido.acoplar(mut l: Liquido, j: Vec<Enlace>, base: Vec<Movilidad>, mut carga: Vec<Empuje>, dt: f64, previas: u64, piezas: Vec<Pieza>) {
+    if j.len() == 0 { return }
+    // Integra el arrastre en la movilidad antes de proyectar. Una
+    // amortiguación posterior volvería a abrir el volumen del pistón.
+    let m = base.clone()
+    let factores = std.Vec.filled<f64>(m.len(), 1.0)
+    for i in 0..m.len() {
+        if m[i].inversa <= 0.0 || carga[i].area <= 0.0 { continue }
+        let radio = std.f64.sqrt(carga[i].area / 12.566370614359172)
+        let alcance = motor.most(3.0 * radio, 2.0 * l.a.lado)
+        let corriente = SIN_FUERZA
+        let cuenta: f64 = 0.0
+        for k in 0..l.pos.len() {
+            if l.pos[k].sub(l.muros.marcos[i].o).len() < alcance {
+                corriente = corriente.add(l.vel[k]); cuenta += 1.0
+            }
+        }
+        let relativa = m[i].velocidad.sub(corriente.mul(1.0 / motor.most(cuenta, 1.0)))
+        let freno = carga[i].area * (l.a.densidad * (std.f64.sqrt(l.a.gravedad.len() * radio) + 0.5 * relativa.len()) / 6.0 + 2.0 * l.a.viscosidad / l.a.lado)
+        let factor = 1.0 / (1.0 + dt * freno * m[i].inversa)
+        factores[i] = factor
+        m[i].inversa *= factor
+        m[i].x = m[i].x.mul(factor); m[i].y = m[i].y.mul(factor); m[i].z = m[i].z.mul(factor)
+        carga[i].fuerza = carga[i].fuerza.sub(relativa.mul(freno))
+    }
+    let enlaces: Vec<Enlace> = []
+    let h = l.a.lado
+    let escala = l.a.densidad * h * h * h
+    let n = l.r.s.filas.len()
+    if n == 0 { return }
+    let b = std.Vec.filled<f64>(n, 0.0)
+    for a in j {
+        let fila = l.r.s.cual[a.fila]
+        if fila == 0u32 { continue }
+        let i = (fila - 1u32).to_u64()
+        b[i] -= dt * (a.flujo(m[a.pieza], carga[a.pieza]) + a.n.dot(l.a.gravedad) * factores[a.pieza])
+        enlaces.push(Enlace { fila: i, pieza: a.pieza, n: a.n, t: a.t })
+    }
+    // El precondicionador del núcleo (Cholesky incompleto o multirrejilla)
+    // sigue siendo simétrico y positivo para A más el término de las piezas.
+    // En una bolsa cerrada A sola es singular: ahí va sin precondicionar.
+    let previo = true
+    for c in l.r.s.cerradas { if c { previo = false } }
+    let x = std.Vec.filled<f64>(n, 0.0)
+    let y = x.clone()
+    let z = b.clone()
+    if previo { l.r.s.preparar(b, mut z) }
+    let d = z.clone()
+    let rr = producto_acople(b, b)
+    let rz = producto_acople(b, z)
+    let meta = rr * 1.0e-10
+    let vueltas: u64 = 0
+    while rr > meta && vueltas < l.a.vueltas {
+        l.r.s.aplicar(d, mut y)
+        let f = reaccion(enlaces, m, d, escala)
+        for a in enlaces { y[a.fila] += a.flujo(m[a.pieza], f[a.pieza]) }
+        let denom = producto_acople(d, y)
+        if !(denom > 0.0) || !(rz > 0.0) { break }
+        let paso = rz / denom
+        for i in 0..n { x[i] += paso * d[i]; b[i] -= paso * y[i] }
+        rr = producto_acople(b, b)
+        if previo { l.r.s.preparar(b, mut z) } else { for i in 0..n { z[i] = b[i] } }
+        let queda = producto_acople(b, z)
+        for i in 0..n { d[i] = z[i] + queda / rz * d[i] }
+        rz = queda
+        vueltas += 1
+    }
+    if rr > meta { l.medido.cortos += 1 }
+    l.medido.vueltas = std.num.max(previas, l.medido.vueltas + vueltas)
+    l.medido.divergencia = motor.most(l.medido.divergencia, std.f64.sqrt(rr) * dt / h)
+    let df = reaccion(enlaces, m, x, escala / dt)
+    for i in 0..m.len() {
+        carga[i].fuerza = carga[i].fuerza.add(df[i].fuerza).mul(factores[i])
+        if base[i].inversa > 0.0 { carga[i].fuerza = carga[i].fuerza.add(l.a.gravedad.mul((factores[i] - 1.0) / base[i].inversa)) }
+        carga[i].giro = carga[i].giro.add(df[i].giro).mul(factores[i])
+    }
+    let g = l.r.g
+    let du = std.Vec.filled<f64>(g.todos() * 3, 0.0)
+    let gas = std.Vec.filled<f64>(if l.r.s.gases.len() > 0 { g.todos() } else { 0 },0.0)
+    for a in l.r.s.gases { let p = a.media(x); for c in a.celdas { gas[c.to_u64()] = p; l.r.presion[c.to_u64()] += p*l.a.densidad*h/dt } }
+    for i in 0..n {
+        let c = l.r.s.filas[i].to_u64()
+        l.r.presion[c] += x[i] * l.a.densidad * h / dt
+        for e in 0..3u64 { for lado in 0..2u64 {
+            let v = if lado == 0 { g.previo(c, e) } else { g.sigue(c, e) }
+            let z = e * g.todos() + (if lado == 0 { c } else { v })
+            if l.r.ab[z] <= 0.0f32 { continue }
+            let f = l.r.s.cual[v]
+            let delta = if f > 0u32 { x[i] - x[(f - 1u32).to_u64()] } else { x[i] / asoma(l.r.fi[c], l.r.fi[v]) }
+            if f == 0u32 && gas.len() > 0 { delta -= gas[v]/asoma(l.r.fi[c],l.r.fi[v]) }
+            if l.materias.len() > 0 { delta *= l.r.prop.beta[z] }
+            du[z] = if lado == 0 { -delta } else { delta }
+        } }
+    }
+    for i in 0..du.len() { l.r.u[i] += du[i] }
+    for i in 0..l.pos.len() {
+        let q = l.pos[i].sub(g.o).mul(1.0 / h)
+        let v: [f64; 3] = [0.0; 3]
+        let c: [motor.V3; 3] = [SIN_FUERZA; 3]
+        for e in 0..3u64 {
+            let o = g.rodea(q, e)
+            let (a, u, w) = (o.f.x, o.f.y, o.f.z)
+            for k in 0..8u64 {
+                let (wx, gx) = if k & 1u64 > 0 { (a, 1.0f64) } else { (1.0 - a, -1.0f64) }
+                let (wy, gy) = if k & 2u64 > 0 { (u, 1.0f64) } else { (1.0 - u, -1.0f64) }
+                let (wz, gz) = if k & 4u64 > 0 { (w, 1.0f64) } else { (1.0 - w, -1.0f64) }
+                let valor = du[e * g.todos() + o.id[k]]
+                v[e] += wx * wy * wz * valor
+                c[e] = c[e].add(motor.v3(gx * wy * wz, wx * gy * wz, wx * wy * gz).mul(valor / h))
+            }
+        }
+        l.cx[i] = afin(l.cx[i].vector().add(c[0])); l.cy[i] = afin(l.cy[i].vector().add(c[1])); l.cz[i] = afin(l.cz[i].vector().add(c[2]))
+        let dv = motor.v3(v[0], v[1], v[2])
+        if dv.dot(dv) == 0.0 { continue }
+        l.vel[i] = l.vel[i].add(dv)
+        // Segundo tramo de la trayectoria, contra las paredes ya avanzadas.
+        let fin = l.pos[i].add(dv.mul(dt))
+        for pared in piezas {
+            if pared.nx == 0 { continue }
+            let a = pared.ahora.vuelve(l.pos[i])
+            let d = pared.ahora.vuelve(fin).sub(a)
+            if pared.cruza(a, d) is .Some(hit) {
+                let normal = pared.ahora.gira(hit.1)
+                fin = fin.sub(normal.mul(d.dot(hit.1) * (1.0 - hit.0) - 0.225 * h))
+                let entra = l.vel[i].sub(pared.corre(a, dt)).dot(normal)
+                l.vel[i] = l.vel[i].sub(normal.mul(motor.least(0.0, entra)))
+            }
+        }
+        l.pos[i] = fin
+    }
+}
+
+fn producto_acople(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let suma: f64 = 0.0
+    for i in 0..a.len() { suma += a[i] * b[i] }
+    suma
+}

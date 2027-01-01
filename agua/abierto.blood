@@ -1,0 +1,133 @@
+namespace agua
+
+/// Una sola componente para canales de ensayo.
+pub fn regular(largo: f64, amplitud: f64, fondo: f64, rumbo: f64) -> Mar {
+    if !(largo > 0.0 && fondo > 0.0 && amplitud > 0.0) { return Mar { ciclo: 0.0 } }
+    let k = VUELTA / largo
+    let e = std.f64.exp(-2.0 * k * fondo)
+    let w = std.f64.sqrt(9.81 * k * (1.0 - e) / (1.0 + e))
+    Mar { recorte: motor.most(0.0, 1.0 - 0.9 / (k * amplitud)), ciclo: VUELTA / w, olas: [Ola { x: std.f64.cos(rumbo), y: std.f64.sin(rumbo), k, a: amplitud, fase: 0.0, omega: w }] }
+}
+
+/// Inversa de la parametrización horizontal. La contracción está acotada en mar().
+fn material_mar(m: Mar, x: f64, y: f64, t: f64) -> motor.V3 {
+    let (a, b) = (x, y)
+    for _ in 0..96u64 {
+        let d = muestra(m, a, b, t, 0.0).desplazamiento
+        let (u, v) = (x - d.x, y - d.y)
+        if std.f64.abs(u - a) + std.f64.abs(v - b) < 1.0e-10 { return motor.v3(a, b, d.z) }
+        a = u; b = v
+    }
+    motor.v3(a, b, muestra(m, a, b, t, 0.0).desplazamiento.z)
+}
+
+/// Perfiles de Airy normalizados a la velocidad de la piel. Exponentes siempre negativos.
+pub fn orbital(m: Mar, p: motor.V3, t: f64, fondo: f64) -> motor.V3 {
+    let q = material_mar(m, p.x, p.y, t)
+    perfil_mar(m, q, p.z, t, fondo)
+}
+
+fn perfil_mar(m: Mar, q: motor.V3, altura_z: f64, t: f64, fondo: f64) -> motor.V3 {
+    if altura_z >= q.z {
+        let u = muestra(m, q.x, q.y, t, 0.0).velocidad
+        return motor.v3(u.x, u.y, u.z)
+    }
+    let h = motor.most(1.0e-8, fondo + q.z)
+    let z = std.f64.clamp(altura_z + fondo, 0.0, h)
+    let v = motor.v3(0.0, 0.0, 0.0)
+    for o in m.olas {
+        let f = o.k * (q.x * o.x + q.y * o.y) + o.fase - o.omega * t
+        let a = std.f64.exp(o.k * (z - h))
+        let b = std.f64.exp(0.0 - o.k * (z + h))
+        let c = std.f64.exp(-2.0 * o.k * h)
+        let u = o.a * o.omega * std.f64.cos(f) * (1.0 - m.recorte) * (a + b) / (1.0 + c)
+        v = v.add(motor.v3(o.x * u, o.y * u, o.a * o.omega * std.f64.sin(f) * (a - b) / (1.0 - c)))
+    }
+    v
+}
+
+@inline
+fn rampa_mar(x: f64) -> f64 {
+    let a = std.f64.clamp(x, 0.0, 1.0)
+    a * a * (3.0 - 2.0 * a)
+}
+
+/// Ancho en metros. Con una sola fila se simula una sección transversal.
+pub struct Abierto {
+    pub origen: motor.V3
+    pub nx: u64, pub ny: u64, pub nz: u64
+    pub lado: f64, pub ancho: f64, pub capas: u64
+    pub t: f64 = 0.0
+    /// Desnivel respecto al mar y velocidades adicionales en las caras negativas.
+    pub nivel: Vec<f64> = []
+    pub red: Vec<motor.V3> = []
+    /// Z en la columna de referencia [-fondo, 0]. Usar particula_mar para dibujar.
+    pub puntos: Vec<motor.V3> = [], pub impulso: Vec<motor.V3> = []
+    pub entradas: u64 = 0, pub salidas: u64 = 0
+}
+
+pub fn Abierto.nuevo(o: motor.V3, nx: u64, ny: u64, nz: u64, lado: f64, ancho: f64, capas: u64) -> Abierto fails { FallaLiquido } {
+    if nx < 3 || ny < 1 || nz < 1 || !(lado > 0.0 && ancho > 0.0) || nx.to_f64() * ny.to_f64() * nz.to_f64() > 100000000.0 {
+        fail FallaLiquido { por: "dimensiones de mar fuera de rango" }
+    }
+    Abierto { origen: motor.v3(o.x, o.y, 0.0), nx, ny, nz, lado, ancho, capas: std.num.min(capas, nz),
+        nivel: std.Vec.filled<f64>(nx * ny, 0.0), red: std.Vec.filled<motor.V3>(nx * ny * nz, motor.v3(0.0, 0.0, 0.0)) }
+}
+
+fn Abierto.centro(b: Abierto, i: u64) -> motor.V3 {
+    b.origen.add(motor.v3((i % b.nx).to_f64() + 0.5, (i / b.nx % b.ny).to_f64() + 0.5,
+        0.5 - (i / (b.nx * b.ny)).to_f64() - 1.0).mul(b.lado))
+}
+
+fn Abierto.peso_mar(b: Abierto, p: motor.V3) -> f64 {
+    let q = p.sub(b.origen)
+    let x = motor.least(q.x, b.nx.to_f64() * b.lado - q.x)
+    let y = motor.least(q.y, b.ny.to_f64() * b.lado - q.y)
+    rampa_mar(x / b.ancho) * (if b.ny == 1 { 1.0 } else { rampa_mar(y / b.ancho) })
+}
+
+pub fn Abierto.altura_mar(b: Abierto, m: Mar, x: f64, y: f64) -> f64 {
+    let a = material_mar(m, x, y, b.t).z
+    a + b.desnivel_mar(x, y)
+}
+
+fn Abierto.desnivel_mar(b: Abierto, x: f64, y: f64) -> f64 {
+    let u = std.f64.clamp((x - b.origen.x) / b.lado - 0.5, 0.0, (b.nx - 1).to_f64())
+    let v = std.f64.clamp((y - b.origen.y) / b.lado - 0.5, 0.0, (b.ny - 1).to_f64())
+    let i = u.to_u64() + b.nx * v.to_u64()
+    let j = if i % b.nx + 1 < b.nx { i + 1 } else { i }
+    let k = if i + b.nx < b.nivel.len() { b.nx } else { 0u64 }
+    let (s, r) = (u - u.to_u64().to_f64(), v - v.to_u64().to_f64())
+    let d = (1.0 - r) * ((1.0 - s) * b.nivel[i] + s * b.nivel[j]) + r * ((1.0 - s) * b.nivel[i+k] + s * b.nivel[j+k])
+    d * b.peso_mar(motor.v3(x, y, 0.0))
+}
+
+/// Una única gráfica tanto dentro como fuera. La derivada incluye la del peso.
+pub fn Abierto.piel_mar(b: Abierto, m: Mar, o: motor.V3, paso: f64, nx: u64, ny: u64) -> Superficie {
+    let s = Superficie {}
+    let e = b.lado * 0.001
+    for j in 0..ny+1 { for i in 0..nx+1 {
+        let (x, y) = (o.x + paso * i.to_f64(), o.y + paso * j.to_f64())
+        let p = motor.v3(x, y, b.altura_mar(m, x, y))
+        let dx = b.altura_mar(m, x-e, y) - b.altura_mar(m, x+e, y)
+        let dy = b.altura_mar(m, x, y-e) - b.altura_mar(m, x, y+e)
+        s.puntos.push(p); s.normales.push(motor.v3(dx, dy, 2.0 * e).unit())
+        let celda = b.casilla_mar(motor.v3(x, y, 0.0))
+        let v = orbital(m, p, b.t, b.lado * b.nz.to_f64())
+        if celda < b.red.len() { v = v.add(b.red[celda].mul(b.peso_mar(p))) }
+        s.velocidades.push(v); s.contacto.push(0u32)
+        if i > 0 && j > 0 {
+            let a = (i + j * (nx + 1)).to_u32()
+            let c = a - nx.to_u32() - 2u32
+            for v in [c, c + 1u32, a, c, a, a - 1u32] { s.caras.push(v) }
+        }
+    } }
+    s
+}
+
+/// Deshace el cambio vertical de coordenadas sin mover el lecho.
+pub fn Abierto.particula_mar(b: Abierto, m: Mar, i: u64) -> motor.V3 {
+    let p = b.puntos[i]
+    let f = 1.0 + p.z / (b.lado * b.nz.to_f64())
+    motor.v3(p.x, p.y, p.z + f * b.altura_mar(m, p.x, p.y))
+}

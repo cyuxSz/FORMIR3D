@@ -1,0 +1,136 @@
+namespace agua
+
+const VUELTA: f64 = 6.283185307179586
+
+/// SI. Dirección desde +X en radianes, altura significativa y largo de pico.
+@derive(Eq, Show)
+pub struct Clima {
+    pub viento: f64 = 10.0
+    pub direccion: f64 = 0.0
+    pub altura: f64 = 1.0
+    pub largo: f64 = 20.0
+    pub profundidad: f64 = 30.0
+    pub semilla: u64 = 0
+    pub ciclo: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+struct Ola { x: f64, y: f64, k: f64, a: f64, fase: f64, omega: f64 }
+
+@derive(Eq, Show)
+pub struct Mar {
+    olas: Vec<Ola> = []
+    ciclo: f64
+    /// Fracción eliminada del desplazamiento horizontal.
+    pub recorte: f64 = 0.0
+}
+
+priv fn sorteo(base: u64, i: u64) -> f64 {
+    let h = base.wrapping_add((i + 1).wrapping_mul(0xd1342543de82ef95u64))
+    h = (h ^ (h >> 32u64)).wrapping_mul(0xa24baed4963ee407u64)
+    h = (h ^ (h >> 29u64)).wrapping_mul(0x9fb21c651e98df25u64)
+    (h >> 11u64).to_f64()/9007199254740992.0
+}
+
+pub fn mar(c: Clima) -> Mar {
+    let m = Mar { ciclo: c.ciclo }
+    if c.viento <= 0.0 || c.altura <= 0.0 || c.largo <= 0.0 || c.profundidad <= 0.0 { return m }
+    let suma = 0.0
+    let pendiente = 0.0
+    for i in 0..24u64 {
+        let u = std.f64.exp2(1.5 - i.to_f64()/3.0)
+        let k = VUELTA/(c.largo*u)
+        let e = std.f64.exp(-2.0*k*c.profundidad)
+        let w = std.f64.sqrt(9.81*k*(1.0 - e)/(1.0 + e))
+        if c.ciclo > 0.0 {
+            w = VUELTA*std.f64.max(1.0, std.f64.round(w*c.ciclo/VUELTA))/c.ciclo
+        }
+        let g = c.direccion + (sorteo(c.semilla, 2*i) - 0.5)*1.4
+        // Energía por intervalo logarítmico de número de onda.
+        let peso = u*u*std.f64.exp(-1.25*u*u)
+        let a = std.f64.sqrt(peso)
+        suma += peso
+        pendiente += a*k
+        m.olas.push(Ola { x: std.f64.cos(g), y: std.f64.sin(g), k: k, a: a,
+            fase: VUELTA*sorteo(c.semilla, 2*i + 1), omega: w })
+    }
+    // Hs = 4 sigma. La suma de a*k acota la contracción en toda dirección.
+    let hs = std.f64.min(c.altura, 0.21*c.viento*c.viento/9.81)
+    let escala = hs/std.f64.sqrt(8.0*suma)
+    for i in 0..m.olas.len() { m.olas[i].a = m.olas[i].a * escala }
+    if pendiente*escala > 0.9 { m.recorte = 1.0 - 0.9/(pendiente*escala) }
+    m
+}
+
+@derive(Eq, Show)
+pub struct Muestra {
+    pub desplazamiento: Vector
+    pub normal: Vector
+    pub velocidad: Vector
+    pub jacobiano: f64
+    /// Raíz de la varianza de pendiente sin resolver.
+    pub aspereza: f64
+}
+
+priv fn instante(m: Mar, t: f64) -> f64 {
+    if m.ciclo > 0.0 { t - m.ciclo*std.f64.floor(t/m.ciclo) } else { t }
+}
+
+/// Coordenadas materiales XY, Z arriba. Píxel en metros, cero conserva todo.
+pub fn muestra(m: Mar, x: f64, y: f64, t: f64, pixel: f64) -> Muestra {
+    let tiempo = instante(m, t)
+    let dx = 0.0
+    let dy = 0.0
+    let dz = 0.0
+    let vx = 0.0
+    let vy = 0.0
+    let vz = 0.0
+    let xx = 1.0
+    let yy = 1.0
+    let xy = 0.0
+    let zx = 0.0
+    let zy = 0.0
+    let varianza = 0.0
+    let q = 1.0 - m.recorte
+    for o in m.olas {
+        let f = std.f64.clamp(2.0 - 2.0*pixel*o.k/VUELTA, 0.0, 1.0)
+        let ak = o.a*o.k
+        varianza += 0.5*ak*ak*(1.0 - f*f)
+        let fase = o.k*(o.x*x + o.y*y) + o.fase - o.omega*tiempo
+        let s = f*o.a*std.f64.sin(fase)
+        let c = f*o.a*std.f64.cos(fase)
+        dx -= q*s*o.x
+        dy -= q*s*o.y
+        dz += c
+        vx += q*c*o.omega*o.x
+        vy += q*c*o.omega*o.y
+        vz += s*o.omega
+        xx -= q*c*o.k*o.x*o.x
+        yy -= q*c*o.k*o.y*o.y
+        xy -= q*c*o.k*o.x*o.y
+        zx -= s*o.k*o.x
+        zy -= s*o.k*o.y
+    }
+    let j = xx*yy - xy*xy
+    let a = xy*zy - yy*zx
+    let b = xy*zx - xx*zy
+    let r = std.f64.sqrt(a*a + b*b + j*j)
+    Muestra { desplazamiento: Vector { x: dx, y: dy, z: dz },
+        normal: Vector { x: a/r, y: b/r, z: j/r },
+        velocidad: Vector { x: vx, y: vy, z: vz },
+        jacobiano: j, aspereza: std.f64.sqrt(varianza) }
+}
+
+/// Envolvente de compresión de los últimos tres segundos, sin estado.
+pub fn espuma(m: Mar, x: f64, y: f64, t: f64) -> f64 {
+    let tiempo = instante(m, t)
+    let valor = 0.0
+    for i in 0..31u64 {
+        let edad = i.to_f64()*0.1
+        let j = muestra(m, x, y, tiempo - edad, 0.0).jacobiano
+        let fuente = std.f64.clamp((0.85 - j)/0.35, 0.0, 1.0)
+        let resto = 1.0 - edad/3.0
+        valor = std.f64.max(valor, fuente*resto*resto)
+    }
+    valor
+}

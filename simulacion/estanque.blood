@@ -1,0 +1,383 @@
+/// El agua mientras se simula: empuja a lo que se moja, lo frena, y su superficie sube, se hunde y hace ondas. En metros.
+/// La superficie es una altura por lugar: no se enrolla ni salpica. Las gotas y la espuma son de los efectos.
+namespace simulacion
+
+/// La malla de un cuerpo desde su centro de masa, para saber qué parte se mojó.
+struct Casco { quien: u64, puntos: Vec<motor.V3>, caras: Vec<u32>, anterior: Option<u64> = .None }
+
+/// Una pieza a medio romper reúne las mallas enteras de lo que sigue junto.
+fn Casco.sumar(mut c: Casco, m: motor.Mesh, centro: motor.V3) {
+    let inicio = c.puntos.len().to_u32()
+    for x in m.pts { c.puntos.push(x.sub(centro).mul(MM)) }
+    let caras: Vec<u32> = []
+    m.triangles(mut caras)
+    for i in caras { c.caras.push(inicio + i) }
+}
+
+struct Estanque {
+    nombre: str
+    densidad: f64, g: f64, freno: f64
+    nx: u64, ny: u64
+    /// Una esquina, lo que mide un cuadrito y hasta dónde llega.
+    lo: motor.V3, hi: motor.V3, dx: f64, dy: f64
+    /// Cuánto se levantó el agua sobre su nivel, y a qué velocidad pasa de un cuadrito a otro.
+    alto: Vec<f64>, vx: Vec<f64>, vy: Vec<f64>
+    /// Cuánto de cada columna ocupan los cuerpos, en este paso y en el anterior.
+    ocupa: Vec<f64>, ocupaba: Vec<f64>
+    mar: agua.Mar
+    ola: Vec<f64>
+    cascos: Vec<Casco> = []
+    /// Lo mojado de cada casco la última vez, y con qué fuerza entró.
+    mojado: Vec<f64> = []
+    /// Lo más empinada que se puso la superficie, y cuándo.
+    empinada: f64 = 0.0, empino: f64 = 0.0
+    /// Lo que mide el cuerpo más grande que puede entrar.
+    cuerpo: f64 = 0.0
+    toco: bool = false
+    con_olas: bool = false
+    pasos: u64 = 0
+    t: f64 = 0.0
+}
+
+/// Cuántas veces por segundo se calcula el agua.
+const AGUA_CPS: f64 = 480.0
+/// Lo que frena de frente y de lado al pasar.
+const FRENTE: f64 = 1.0
+const LADO_AGUA: f64 = 0.01
+/// Lo que se le pone a un punto que está fuera de la orilla.
+const SECO: f64 = 1000.0
+
+fn Estanque.nuevo(a: fisica.Agua, r: fisica.Rejilla, bajo: motor.V3, g: f64, semilla: u64) -> Estanque {
+    let n = r.ancho * r.alto
+    let lo = r.puntos[0].mul(MM)
+    let hi = r.puntos[n - 1].mul(MM)
+    let hondo = hi.z - bajo.z * MM
+    lo.z = bajo.z * MM
+    let clima = agua.Clima { viento: 1000.0, direccion: a.rumbo * 0.017453292519943295, altura: a.olas * MM, largo: a.largo * MM, profundidad: hondo, semilla }
+    let e = Estanque { nombre: a.pieza.clone(), densidad: a.densidad, g, freno: a.freno, nx: r.ancho, ny: r.alto, lo, hi, dx: (hi.x - lo.x) / (r.ancho - 1).to_f64(), dy: (hi.y - lo.y) / (r.alto - 1).to_f64(),
+        alto: std.Vec.filled<f64>(n, 0.0), vx: std.Vec.filled<f64>(n, 0.0), vy: std.Vec.filled<f64>(n, 0.0), ocupa: std.Vec.filled<f64>(n, 0.0), ocupaba: std.Vec.filled<f64>(n, 0.0), mar: agua.mar(clima), ola: std.Vec.filled<f64>(n, 0.0), con_olas: a.olas > 0.0 }
+    e.oleaje()
+    e
+}
+
+fn Plan.estanques(p: Plan) -> Vec<Estanque> {
+    let aguas: Vec<Estanque> = []
+    for i in 0..p.aguas.len() {
+        let e = Estanque.nuevo(p.aguas[i], p.charcos[i], p.fondos[i], p.gravedad.len(), p.semilla)
+        e.cambiar(p, true)
+        aguas.push(move e)
+    }
+    aguas
+}
+
+/// Los cuerpos que siguen conservan lo mojado. Los nuevos nacen como están, sin golpe de entrada.
+fn Estanque.cambiar(mut e: Estanque, p: Plan, inicio: bool) {
+    let mojado: Vec<f64> = []
+    let calma = e.hi.z + e.sobra() / ((e.hi.x - e.lo.x) * (e.hi.y - e.lo.y))
+    e.cuerpo = 0.0
+    for c in p.cascos {
+        e.cuerpo = motor.most(e.cuerpo, p.solidos[c.quien].tamano * MM)
+        if inicio { mojado.push(0.0); continue }
+        if c.anterior is .Some(i) { mojado.push(e.mojado[i]); continue }
+        let puntos: Vec<motor.V3> = []
+        let d: Vec<f64> = []
+        let moja: f64 = 0.0
+        if e.cortar(c, p.solidos[c.quien].empieza, calma, mut puntos, mut d) {
+            for m in mojadas(c.caras, puntos, d) { for (_, h) in m.medios() { moja -= m.n.z * h / 3.0 } }
+        }
+        mojado.push(if moja > 0.000000001 { moja } else { 0.0 })
+    }
+    e.mojado = move mojado
+    e.cascos = p.cascos.clone()
+}
+
+/// Copia solo lo que puede cambiar en un cuadro, sobre los mismos arreglos.
+fn Estanque.copiar(mut e: Estanque, de: Estanque) {
+    for k in 0..de.alto.len() {
+        e.alto[k] = de.alto[k]; e.vx[k] = de.vx[k]; e.vy[k] = de.vy[k]
+        e.ocupa[k] = de.ocupa[k]; e.ocupaba[k] = de.ocupaba[k]; e.ola[k] = de.ola[k]
+    }
+    for k in 0..de.mojado.len() { e.mojado[k] = de.mojado[k] }
+    e.t = de.t; e.pasos = de.pasos; e.toco = de.toco
+    e.empinada = de.empinada; e.empino = de.empino
+}
+
+/// Las olas que ya traía el agua, en cada punto.
+priv fn Estanque.oleaje(mut e: Estanque) {
+    if !e.con_olas { return }
+    for j in 0..e.ny { for i in 0..e.nx { e.ola[j * e.nx + i] = agua.muestra(e.mar, e.lo.x + i.to_f64() * e.dx, e.lo.y + j.to_f64() * e.dy, e.t, e.dx).desplazamiento.z } }
+}
+
+/// Lo que levanta ahí la ola que ya traía el agua. Fuera de la orilla no hay agua.
+priv fn Estanque.ola_en(e: Estanque, x: f64, y: f64) -> Option<f64> {
+    if x < e.lo.x || y < e.lo.y || x > e.hi.x || y > e.hi.y { return .None }
+    if !e.con_olas { return .Some(0.0) }
+    let (u, v) = ((x - e.lo.x) / e.dx, (y - e.lo.y) / e.dy)
+    let (i, j) = (std.num.min(u.to_u64(), e.nx - 2), std.num.min(v.to_u64(), e.ny - 2))
+    let (a, b) = (u - i.to_f64(), v - j.to_f64())
+    let k = j * e.nx + i
+    .Some(e.ola[k] * (1.0 - a) * (1.0 - b) + e.ola[k + 1] * a * (1.0 - b) + e.ola[k + e.nx] * (1.0 - a) * b + e.ola[k + e.nx + 1] * a * b)
+}
+
+/// Lo que cuenta un punto de la orilla: la mitad, y el de la esquina, la cuarta parte. Así la suma es el volumen de verdad.
+@inline
+priv fn Estanque.parte(e: Estanque, i: u64, j: u64) -> f64 { (if i == 0 || i + 1 == e.nx { 0.5f64 } else { 1.0f64 }) * (if j == 0 || j + 1 == e.ny { 0.5f64 } else { 1.0f64 }) }
+
+/// Cuánta agua hay de más sobre el nivel, en metros cúbicos.
+fn Estanque.sobra(e: Estanque) -> f64 {
+    let s: f64 = 0.0
+    for j in 0..e.ny { for i in 0..e.nx { s += e.alto[j * e.nx + i] * e.parte(i, j) } }
+    s * e.dx * e.dy
+}
+
+/// Avanza la superficie. Lo que un cuerpo le quita de lugar a una columna sale por arriba, y de ahí se reparte en ondas.
+priv fn Estanque.ondas(mut e: Estanque, dt: f64) {
+    // Las ondas cortas no sienten el fondo: corren según lo que mide el cuerpo que las hace, no según lo hondo.
+    let h = std.f64.min(e.hi.z - e.lo.z, std.f64.max(e.cuerpo * 0.5, std.f64.max(e.dx, e.dy)))
+    let rapida = std.f64.sqrt(e.g * h)
+    let veces = std.f64.ceil(rapida * dt / (0.35 * std.f64.min(e.dx, e.dy))).to_u64()
+    let n = std.num.max(veces, 1u64)
+    let p = dt / n.to_f64()
+    for k in 0..e.alto.len() { e.alto[k] = e.alto[k] + e.ocupa[k] - e.ocupaba[k] }
+    let queda = std.f64.exp(0.0 - p * (0.02 + e.freno * e.freno * 8.0))
+    for _ in 0..n {
+        for j in 0..e.ny { for i in 0..e.nx {
+            let k = j * e.nx + i
+            if i + 1 < e.nx { e.vx[k] = (e.vx[k] - e.g * p * (e.alto[k + 1] - e.alto[k]) / e.dx) * queda }
+            if j + 1 < e.ny { e.vy[k] = (e.vy[k] - e.g * p * (e.alto[k + e.nx] - e.alto[k]) / e.dy) * queda }
+        } }
+        for j in 0..e.ny { for i in 0..e.nx {
+            let k = j * e.nx + i
+            // Lo que sale de un punto entra en su vecino, y por la orilla no pasa nada.
+            let sale = (if i + 1 < e.nx { e.vx[k] } else { 0.0f64 }) - (if i > 0 { e.vx[k - 1] } else { 0.0 })
+            let baja = (if j + 1 < e.ny { e.vy[k] } else { 0.0f64 }) - (if j > 0 { e.vy[k - e.nx] } else { 0.0 })
+            let (mx, my) = (if i == 0 || i + 1 == e.nx { 2.0f64 } else { 1.0f64 }, if j == 0 || j + 1 == e.ny { 2.0f64 } else { 1.0f64 })
+            e.alto[k] = e.alto[k] - h * p * (sale * mx / e.dx + baja * my / e.dy)
+        } }
+    }
+}
+
+/// Un pedazo mojado de una cara, con lo hondo que está cada esquina.
+struct Mojada { a: motor.V3, b: motor.V3, c: motor.V3, da: f64, db: f64, dc: f64, n: motor.V3 }
+
+/// Las caras mojadas; las que asoman se cortan en la superficie.
+priv fn mojadas(caras: Vec<u32>, p: Vec<motor.V3>, d: Vec<f64>) -> Vec<Mojada> {
+    let out: Vec<Mojada> = []
+    for t in 0..caras.len() / 3 {
+        let (ia, ib, ic) = (caras[t * 3].to_u64(), caras[t * 3 + 1].to_u64(), caras[t * 3 + 2].to_u64())
+        if d[ia] <= 0.0 && d[ib] <= 0.0 && d[ic] <= 0.0 { continue }
+        let q: Vec<(motor.V3, f64)> = []
+        let es = [ia, ib, ic]
+        for k in 0..3u64 {
+            let (a, b) = (es[k], es[(k + 1) % 3])
+            if d[a] > 0.0 { q.push((p[a], d[a])) }
+            if (d[a] > 0.0) != (d[b] > 0.0) { let u = d[a] / (d[a] - d[b]); q.push((p[a].add(p[b].sub(p[a]).mul(u)), 0.0)) }
+        }
+        for k in 1..q.len() - 1 {
+            let (a, da) = q[0]
+            let (b, db) = q[k]
+            let (c, dc) = q[k + 1]
+            let n = b.sub(a).cross(c.sub(a)).mul(0.5)
+            if n.len() > 0.0 { out.push(Mojada { a, b, c, da, db, dc, n }) }
+        }
+    }
+    out
+}
+
+/// Los medios de los tres lados, con lo hondo de cada uno: con ellos la cuenta del peso del agua es exacta.
+@inline
+priv fn Mojada.medios(m: Mojada) -> [(motor.V3, f64); 3] { [(m.a.add(m.b).mul(0.5), (m.da + m.db) * 0.5), (m.b.add(m.c).mul(0.5), (m.db + m.dc) * 0.5), (m.c.add(m.a).mul(0.5), (m.dc + m.da) * 0.5)] }
+
+/// Los puntos del agua cerca de un cuerpo y cuánto le toca a cada uno; entre todos suman uno.
+struct Cerca { k: u64, w: f64, x: f64, y: f64 }
+
+/// Alrededor de (x, y), tan ancho y alargado como lo mojado: `xx`, `yy` y `xy` dicen cómo se reparte. Hondo, se nota más ancho.
+priv fn Estanque.cerca(e: Estanque, x: f64, y: f64, xx: f64, yy: f64, xy: f64, hondo: f64) -> Vec<Cerca> {
+    let menos = std.f64.max(e.dx, e.dy) * 1.5
+    let base = menos * menos + hondo * hondo
+    let (a, b, c) = (std.f64.max(xx, 0.0) * 9.0 + base, std.f64.max(yy, 0.0) * 9.0 + base, xy * 9.0)
+    let det = std.f64.max(a * b - c * c, base * base)
+    let (rx, ry) = (std.f64.sqrt(a), std.f64.sqrt(b))
+    let (cx, cy) = (std.f64.clamp(x, e.lo.x, e.hi.x), std.f64.clamp(y, e.lo.y, e.hi.y))
+    let i0 = std.f64.ceil(std.f64.max((cx - rx - e.lo.x) / e.dx, 0.0)).to_u64()
+    let j0 = std.f64.ceil(std.f64.max((cy - ry - e.lo.y) / e.dy, 0.0)).to_u64()
+    let i1 = std.num.min(((cx + rx - e.lo.x) / e.dx).to_u64() + 1, e.nx)
+    let j1 = std.num.min(((cy + ry - e.lo.y) / e.dy).to_u64() + 1, e.ny)
+    let out: Vec<Cerca> = []
+    let suma: f64 = 0.0
+    for j in j0..j1 { for i in i0..i1 {
+        let (px, py) = (e.lo.x + i.to_f64() * e.dx, e.lo.y + j.to_f64() * e.dy)
+        let (u, v) = (px - cx, py - cy)
+        let lejos = 1.0 - (b * u * u - 2.0 * c * u * v + a * v * v) / det
+        if lejos <= 0.0 { continue }
+        let w = lejos * lejos * e.parte(i, j)
+        suma += w
+        out.push(Cerca { k: j * e.nx + i, w, x: px, y: py })
+    } }
+    for q in 0..out.len() { out[q].w = out[q].w / suma }
+    out
+}
+
+/// Cuánto levantó el agua junto al cuerpo y cómo la inclinó: el plano que mejor le queda. Da la altura en (x, y) y lo que sube hacia cada lado.
+priv fn Estanque.plano(e: Estanque, cerca: Vec<Cerca>, x: f64, y: f64) -> (f64, f64, f64) {
+    let (mx, my, mz) = (0.0f64, 0.0f64, 0.0f64)
+    for q in cerca { mx += q.w * q.x; my += q.w * q.y; mz += q.w * e.alto[q.k] }
+    let (xx, yy, xy, xz, yz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for q in cerca {
+        let (u, v, z) = (q.x - mx, q.y - my, e.alto[q.k] - mz)
+        xx += q.w * u * u; yy += q.w * v * v; xy += q.w * u * v; xz += q.w * u * z; yz += q.w * v * z
+    }
+    let det = xx * yy - xy * xy
+    if !(det > 0.0) { return (mz, 0.0, 0.0) }
+    let (gx, gy) = ((xz * yy - yz * xy) / det, (yz * xx - xz * xy) / det)
+    (mz + gx * (x - mx) + gy * (y - my), gx, gy)
+}
+
+/// Qué tan abajo del agua en calma está cada punto del casco. Seco, negativo.
+priv fn Estanque.cortar(e: Estanque, c: Casco, s: fisica.Estado, calma: f64, mut p: Vec<motor.V3>, mut d: Vec<f64>) -> bool {
+    let hay = false
+    for x in c.puntos {
+        let w = s.p.add(s.q.gira(x))
+        let y = if e.ola_en(w.x, w.y) is .Some(z) { calma + z - w.z } else { 0.0 - SECO }
+        if y > 0.0 { hay = true }
+        p.push(w)
+        d.push(y)
+    }
+    hay
+}
+
+/// Lo que el agua le hace a cada cuerpo en `dt` segundos. Cambia sus velocidades en `ahora` y dice a quiénes tocó.
+/// Cada cara mojada recibe el peso del agua que tiene encima; sumadas, dan lo que pesa el agua desalojada.
+fn Estanque.empujar(mut e: Estanque, solidos: Vec<Solido>, mut ahora: Vec<fisica.Estado>, dt: f64, segundo: f64, mut contactos: Vec<fisica.Contacto>, quien: Vec<fisica.Quien>, mut migas: Vec<Flota>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    for k in 0..e.ocupa.len() { e.ocupaba[k] = e.ocupa[k]; e.ocupa[k] = 0.0 }
+    let media = e.sobra() / ((e.hi.x - e.lo.x) * (e.hi.y - e.lo.y))
+    let calma = e.hi.z + media
+    for c in 0..e.cascos.len() {
+        let i = e.cascos[c].quien
+        let s = ahora[i]
+        let (f, giro, moja) = (cero, cero, 0.0f64)
+        let p: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(e.cascos[c].puntos.len())
+        let d: Vec<f64> = std.Vec.with_capacity<f64>(e.cascos[c].puntos.len())
+        if !e.cortar(e.cascos[c], s, calma, mut p, mut d) { e.mojado[c] = 0.0; continue }
+        // El lugar que ocupa se cuenta contra el agua en calma, y la onda la siente con el mismo reparto con que la hace.
+        // Si se midiera contra el bulto que él mismo levanta, el cuerpo se empujaría solo y nunca se calmaría.
+        let (cx, cy, cz, xx, yy, xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        for m in mojadas(e.cascos[c].caras, p, d) {
+            for (q, dq) in m.medios() {
+                // Lo que tiene de cuerpo la columna de agua: lo de abajo menos lo de arriba.
+                let tapa = 0.0 - m.n.z * dq / 3.0
+                let (u, v) = (q.x - s.p.x, q.y - s.p.y)
+                moja += tapa
+                cx += tapa * u; cy += tapa * v; cz += tapa * dq * 0.5
+                xx += tapa * u * u; yy += tapa * v * v; xy += tapa * u * v
+            }
+        }
+        if !(moja > 0.000000001) { e.mojado[c] = 0.0; continue }
+        cx = cx / moja; cy = cy / moja; cz = std.f64.max(cz / moja, 0.0)
+        let cerca = e.cerca(s.p.x + cx, s.p.y + cy, xx / moja - cx * cx, yy / moja - cy * cy, xy / moja - cx * cy, cz)
+        for q in cerca { e.ocupa[q.k] = e.ocupa[q.k] + moja * q.w / (e.dx * e.dy * e.parte(q.k % e.nx, q.k / e.nx)) }
+        let (alza, gx, gy) = e.plano(cerca, s.p.x, s.p.y)
+        for k in 0..p.len() { if d[k] > 0.0 - SECO { d[k] = d[k] + alza - media + gx * (p[k].x - s.p.x) + gy * (p[k].y - s.p.y) } }
+        for m in mojadas(e.cascos[c].caras, p, d) {
+            for (q, dq) in m.medios() {
+                let empuje = m.n.mul(0.0 - e.densidad * e.g * dq / 3.0)
+                f = f.add(empuje)
+                giro = giro.add(q.sub(s.p).cross(empuje))
+            }
+            let area = m.n.len()
+            let q = m.a.add(m.b).add(m.c).mul(1.0 / 3.0)
+            let v = s.v.add(s.w.cross(q.sub(s.p)))
+            let u = m.n.mul(1.0 / area)
+            let entra = v.dot(u)
+            let lado = v.sub(u.mul(entra))
+            let frena = lado.mul(0.0 - 0.5 * e.densidad * LADO_AGUA * lado.len() * area)
+            if entra > 0.0 { frena = frena.sub(u.mul(0.5 * e.densidad * FRENTE * entra * entra * area)) }
+            // Mover el agua de junto cuesta aunque vaya despacio.
+            frena = frena.sub(v.mul(0.02 * e.densidad * std.f64.sqrt(e.g * (m.da + m.db + m.dc) / 3.0) * area))
+            f = f.add(frena)
+            giro = giro.add(q.sub(s.p).cross(frena))
+        }
+        let masa = solidos[i].masa
+        // El agua de alrededor también se tiene que mover: pesa como la mitad de la desalojada.
+        let arrastra = 0.5 * e.densidad * std.f64.max(moja, 0.0)
+        let peso = motor.v3(0.0, 0.0, 0.0 - e.g * masa.kg)
+        let cambia = f.add(peso).mul(dt / (masa.kg + arrastra)).sub(motor.v3(0.0, 0.0, 0.0 - e.g * dt))
+        let gira = s.q.gira(masa.acelera(s.q.inverso().gira(giro))).mul(dt * masa.kg / (masa.kg + arrastra))
+        if e.mojado[c] <= 0.0 {
+            // Entró: de aquí salen el sonido, las gotas y la espuma.
+            let (mejor, donde) = (0.0f64, s.p)
+            for k in 0..p.len() { if d[k] > mejor { mejor = d[k]; donde = p[k] } }
+            let v = s.v.add(s.w.cross(donde.sub(s.p)))
+            if v.z < -0.05 {
+                contactos.push(fisica.Contacto { desde: segundo, dura: 0.02, tipo: "golpe", a: quien[i].nombre.clone(), b: e.nombre.clone(), materia_a: quien[i].materia.clone(), materia_b: "agua",
+                    punto: [donde.x / MM, donde.y / MM, donde.z / MM], normal: [0.0, 0.0, 1.0], impulso: std.f64.abs(cambia.z) * masa.kg, fuerza: std.f64.abs(cambia.z) * masa.kg / dt, choca: 0.0 - v.z, resbala: std.f64.sqrt(v.x * v.x + v.y * v.y), gira: s.w.len(), masa_a: masa.kg, tamano_a: quien[i].tamano, tamano_b: std.f64.max(e.hi.x - e.lo.x, e.hi.y - e.lo.y) / MM })
+            }
+        }
+        e.mojado[c] = moja
+        e.toco = true
+        ahora[i].v = s.v.add(cambia)
+        ahora[i].w = s.w.add(gira)
+        out.push(i)
+    }
+    e.menudear(dt, segundo, calma, media, mut migas, mut contactos)
+    e.t += dt
+    e.pasos += 1
+    // Las olas van despacio: basta con ponerlas al día unas cien veces por segundo.
+    if e.pasos % 4 == 0 { e.oleaje() }
+    e.ondas(dt)
+    for j in 0..e.ny - 1 { for i in 0..e.nx - 1 {
+        let k = j * e.nx + i
+        let z = e.alto[k] + e.ola[k]
+        let sube = std.f64.max(std.f64.abs(e.alto[k + 1] + e.ola[k + 1] - z) / e.dx, std.f64.abs(e.alto[k + e.nx] + e.ola[k + e.nx] - z) / e.dy)
+        if sube > e.empinada { e.empinada = sube; e.empino = segundo }
+    } }
+    out
+}
+
+/// Los trocitos son bolas: con la misma cuenta que lo grande se hunden o flotan, se frenan y levantan el agua que les quita el lugar.
+priv fn Estanque.menudear(mut e: Estanque, dt: f64, segundo: f64, calma: f64, media: f64, mut migas: Vec<Flota>, mut contactos: Vec<fisica.Contacto>) {
+    for i in 0..migas.len() {
+        let (p, v, r, kg) = (migas[i].p, migas[i].v, migas[i].r, migas[i].kg)
+        let .Some(ola) = e.ola_en(p.x, p.y) else { continue }
+        let quieta = calma + ola - p.z
+        if quieta <= 0.0 - r || p.z < e.lo.z - r { migas[i].mojada = false; continue }
+        let entero = 4.1887902047863905 * r * r * r
+        let cerca = e.cerca(p.x, p.y, r * r * 0.2, r * r * 0.2, 0.0, std.f64.max(quieta, 0.0) * 0.5)
+        let ocupa = entero * hundida(quieta, r)
+        for q in cerca { e.ocupa[q.k] = e.ocupa[q.k] + ocupa * q.w / (e.dx * e.dy * e.parte(q.k % e.nx, q.k / e.nx)) }
+        let (alza, gx, gy) = e.plano(cerca, p.x, p.y)
+        let parte = hundida(quieta + alza - media, r)
+        let moja = entero * parte
+        // El agua de alrededor también se mueve: pesa como la mitad de la desalojada.
+        let m = kg + 0.5 * e.densidad * moja
+        let pesa = e.densidad * moja * e.g
+        let f = motor.v3(0.0 - pesa * gx, 0.0 - pesa * gy, pesa - e.g * kg)
+        // El freno crece con la velocidad: así escrito nunca la voltea, por chico que sea el trocito.
+        let area = 3.141592653589793 * r * r * parte
+        let frena = 1.0 + dt * area * e.densidad * (0.5 * v.len() + 0.08 * std.f64.sqrt(e.g * r)) / m
+        // El peso ya lo pone el motor.
+        let va = v.add(f.mul(dt / m)).mul(1.0 / frena).add(motor.v3(0.0, 0.0, e.g * dt))
+        if !migas[i].mojada && v.z < -0.05 && contactos.len() < CONTACTOS {
+            let fuerza = std.f64.abs(va.z - v.z) * kg / dt
+            contactos.push(fisica.Contacto { desde: segundo, dura: 0.02, tipo: "golpe", a: migas[i].nombre.clone(), b: e.nombre.clone(), materia_a: migas[i].materia.clone(), materia_b: "agua",
+                punto: [p.x / MM, p.y / MM, (calma + ola) / MM], normal: [0.0, 0.0, 1.0], impulso: fuerza * dt, fuerza, choca: 0.0 - v.z, resbala: std.f64.sqrt(v.x * v.x + v.y * v.y), gira: migas[i].w.len(), masa_a: kg, tamano_a: migas[i].tamano })
+        }
+        migas[i].mojada = true
+        migas[i].toca = true
+        migas[i].v = va
+        migas[i].w = migas[i].w.mul(1.0 / (1.0 + dt * 4.0 * parte))
+        e.toco = true
+    }
+}
+
+/// Qué parte de una bola de radio `r` está bajo el agua si su centro está a esa profundidad.
+priv fn hundida(hondo: f64, r: f64) -> f64 { let u = std.f64.clamp((hondo + r) / (2.0 * r), 0.0, 1.0); u * u * (3.0 - 2.0 * u) }
+
+/// La superficie como se ve, en mm.
+fn Estanque.puntos(e: Estanque) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(e.alto.len())
+    for j in 0..e.ny { for i in 0..e.nx { let k = j * e.nx + i; out.push(motor.v3(e.lo.x + i.to_f64() * e.dx, e.lo.y + j.to_f64() * e.dy, e.hi.z + e.alto[k] + e.ola[k]).mul(1.0 / MM)) } }
+    out
+}

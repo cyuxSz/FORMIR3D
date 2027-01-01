@@ -1,0 +1,678 @@
+/// Rompe un sólido cerrado en trozos cerrados. Cada trozo es lo que queda más cerca de su semilla que de las demás, y las semillas van
+/// más juntas donde pegó. Dos trozos vecinos comparten los mismos puntos: antes de separarse no se nota la grieta y sus volúmenes suman
+/// el del sólido. Las caras de adentro salen onduladas porque el corte se hace en un espacio torcido y después se endereza.
+namespace fisica
+
+/// En qué cara de la pieza original quedó un triángulo de adentro.
+pub const DENTRO: u32 = 4294967295u32
+
+pub struct Trozo {
+    pub puntos: Vec<motor.V3> = []
+    /// De tres en tres, antihorario visto desde fuera.
+    pub esquinas: Vec<u32> = []
+    /// De qué triángulo de la pieza salió cada uno, o `DENTRO`.
+    pub de: Vec<u32> = []
+    /// De qué semilla es.
+    pub celda: u64 = 0
+}
+
+pub fn Trozo.volumen(t: Trozo) -> f64 {
+    let s: f64 = 0.0
+    if t.puntos.len() == 0 { return s }
+    let o = t.puntos[0]
+    for i in 0..t.de.len() { s += t.p(i * 3).sub(o).dot(t.p(i * 3 + 1).sub(o).cross(t.p(i * 3 + 2).sub(o))) }
+    s / 6.0
+}
+@inline
+pub fn Trozo.p(t: Trozo, esquina: u64) -> motor.V3 { t.puntos[t.esquinas[esquina].to_u64()] }
+
+/// Cómo se rompe algo.
+@derive(Copy, Eq, Show)
+pub struct Corte {
+    pub semilla: u64 = 1
+    /// Trozos en toda la pieza y, además, trocitos junto al golpe.
+    pub trozos: u64 = 60, pub trocitos: u64 = 0
+    /// Dónde pegó, en las medidas de la pieza.
+    pub punto: motor.V3
+    /// Qué tan juntos van cerca del golpe: 1 es casi parejo.
+    pub cerca: f64 = 1.6
+    /// Hasta dónde llega lo triturado, como parte del tamaño de la pieza.
+    pub alcance: f64 = 0.3
+    /// Cuánto se ondulan las caras de adentro; 0 las deja planas.
+    pub rugoso: f64 = 1.0
+    /// El tamaño de los triángulos de adentro; 0 usa el de afuera.
+    pub detalle: f64 = 0.0
+    /// Cómo se reparten los tamaños: hay `tamaño^-reparto` trozos más grandes que cada tamaño. La roca rota anda cerca de 2.6; con 0 salen parejos.
+    pub reparto: f64 = 2.6
+}
+
+/// Una semilla y cuánto jala: su trozo mide más o menos eso de radio.
+@derive(Copy)
+priv struct Semilla { p: motor.V3, peso: f64 = 0.0 }
+
+@derive(Copy)
+priv struct Esq { id: u32, lado: u64 }
+/// Los tres lados del triángulo van después de cualquier semilla.
+const LADO: u64 = 1000000
+const MUROS: u64 = 6
+
+priv struct Obra {
+    /// Donde se corta y donde de verdad va.
+    w: Vec<motor.V3>, p: Vec<motor.V3>
+    s: Vec<motor.V3>
+    peso: Vec<f64>, mas_peso: f64
+    n: u64
+    lo: motor.V3, hi: motor.V3
+    ids: std.Map<(u64, u64), u32>
+    /// Los puntos de la superficie que caen en la raya entre tres trozos.
+    rayas: std.Map<u64, Vec<u32>>
+    onda: Onda
+}
+
+@derive(Copy)
+priv struct Onda { celda: f64, alto: f64, semilla: u64 }
+priv fn Onda.en(o: Onda, p: motor.V3) -> motor.V3 {
+    if o.alto == 0.0 { return motor.v3(0.0, 0.0, 0.0) }
+    let q = p.mul(1.0 / o.celda)
+    motor.v3(motor.ruidos(q, 3, o.semilla), motor.ruidos(q, 3, o.semilla + 40), motor.ruidos(q, 3, o.semilla + 80)).mul(o.alto)
+}
+
+/// De qué punto del espacio de los cortes sale `p`: se busca tanteando.
+priv fn Onda.torcer(o: Onda, p: motor.V3, grande: f64) -> motor.V3 {
+    let q = p
+    for _ in 0..40u64 { let r = p.sub(o.en(q)); let falta = r.sub(q).len(); q = r; if falta < grande * 0.0000001 { break } }
+    q
+}
+
+@inline
+priv fn ordenados(a: u64, b: u64, c: u64) -> [u64; 3] {
+    let (x, y) = if a < b { (a, b) } else { (b, a) }
+    if c < x { [c, x, y] } else if c < y { [x, c, y] } else { [x, y, c] }
+}
+@inline
+priv fn empacado(t: [u64; 3]) -> u64 { (t[0] << 42u64) | (t[1] << 21u64) | t[2] }
+
+/// Menor que cero del lado de `a`. Con `a < b` da siempre el mismo número, lo pregunte quien lo pregunte.
+@inline
+priv fn Obra.lado(o: Obra, q: motor.V3, a: u64, b: u64) -> f64 {
+    if b >= o.n {
+        let k = b - o.n
+        return if k == 0 { o.lo.x - q.x } else if k == 1 { q.x - o.hi.x } else if k == 2 { o.lo.y - q.y } else if k == 3 { q.y - o.hi.y } else if k == 4 { o.lo.z - q.z } else { q.z - o.hi.z }
+    }
+    let d = o.s[b].sub(o.s[a])
+    q.sub(o.s[a].add(o.s[b]).mul(0.5)).dot(d) - (o.peso[a] - o.peso[b]) * 0.5
+}
+@inline
+priv fn Obra.mio(o: Obra, q: motor.V3, i: u64, j: u64) -> bool { if i < j { o.lado(q, i, j) <= 0.0 } else { o.lado(q, j, i) > 0.0 } }
+
+priv fn Obra.nuevo(mut o: Obra, k: (u64, u64), w: motor.V3, p: motor.V3) -> u32 { let id = o.w.len().to_u32(); o.w.push(w); o.p.push(p); let _ = o.ids.insert(k, id); id }
+
+/// Donde la orilla `a b` de la superficie pasa de un trozo a otro.
+priv fn Obra.en_orilla(mut o: Obra, x: u32, y: u32, i: u64, j: u64) -> u32 {
+    let (a, b) = if x < y { (x.to_u64(), y.to_u64()) } else { (y.to_u64(), x.to_u64()) }
+    let (c, d) = if i < j { (i, j) } else { (j, i) }
+    let k = ((a << 32u64) | b, (c << 32u64) | d)
+    if o.ids.lookup(k) is .Some(id) { return id }
+    let u = o.lado(o.w[a], c, d)
+    let v = o.lado(o.w[b], c, d)
+    let t = std.f64.clamp(u / (u - v), 0.0, 1.0)
+    o.nuevo(k, o.w[a].add(o.w[b].sub(o.w[a]).mul(t)), o.p[a].add(o.p[b].sub(o.p[a]).mul(t)))
+}
+
+/// Donde el triángulo `t` toca a tres trozos.
+priv fn Obra.en_cara(mut o: Obra, t: u64, e: [u32; 3], i: u64, j: u64, m: u64) -> u32 {
+    let q = ordenados(i, j, m)
+    let k = ((1u64 << 63u64) | t, empacado(q))
+    if o.ids.lookup(k) is .Some(id) { return id }
+    let (a, b, c) = (e[0].to_u64(), e[1].to_u64(), e[2].to_u64())
+    let u = motor.v3(o.lado(o.w[a], q[0], q[1]), o.lado(o.w[b], q[0], q[1]), o.lado(o.w[c], q[0], q[1]))
+    let v = motor.v3(o.lado(o.w[a], q[0], q[2]), o.lado(o.w[b], q[0], q[2]), o.lado(o.w[c], q[0], q[2]))
+    let l = u.cross(v)
+    l = l.mul(1.0 / (l.x + l.y + l.z))
+    let id = o.nuevo(k, o.w[a].mul(l.x).add(o.w[b].mul(l.y)).add(o.w[c].mul(l.z)), o.p[a].mul(l.x).add(o.p[b].mul(l.y)).add(o.p[c].mul(l.z)))
+    let r = o.rayas.lookup(empacado(q)) ?? std.Vec.new<u32>()
+    r.push(id)
+    let _ = o.rayas.insert(empacado(q), r)
+    id
+}
+
+/// El punto que queda igual de lejos de cuatro semillas, contando su peso, o donde la caja corta la raya entre ellas.
+priv fn Obra.en_medio(mut o: Obra, a: u64, b: u64, c: u64, d: u64) -> u32 {
+    let v = [a, b, c, d]
+    for i in 1..4u64 { let j = i; while j > 0 && v[j] < v[j - 1] { let x = v[j]; v[j] = v[j - 1]; v[j - 1] = x; j -= 1 } }
+    let k = ((1u64 << 62u64) | (v[0] << 30u64) | v[1], (1u64 << 63u64) | (v[2] << 30u64) | v[3])
+    if o.ids.lookup(k) is .Some(id) { return id }
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    let n: [motor.V3; 3] = [cero; 3]
+    let h: [f64; 3] = [0.0; 3]
+    let base = o.s[v[0]]
+    for i in 0..3u64 {
+        let f = o.lado(base, v[0], v[i + 1])
+        n[i] = motor.v3(o.lado(base.add(motor.v3(1.0, 0.0, 0.0)), v[0], v[i + 1]) - f, o.lado(base.add(motor.v3(0.0, 1.0, 0.0)), v[0], v[i + 1]) - f, o.lado(base.add(motor.v3(0.0, 0.0, 1.0)), v[0], v[i + 1]) - f)
+        h[i] = 0.0 - f
+    }
+    let x = n[1].cross(n[2])
+    let q = base.add(x.mul(h[0]).add(n[2].cross(n[0]).mul(h[1])).add(n[0].cross(n[1]).mul(h[2])).mul(1.0 / n[0].dot(x)))
+    o.nuevo(k, q, q.add(o.onda.en(q)))
+}
+
+/// Una cara del trozo: con quién la comparte y sus puntas.
+priv struct Pared { con: u64, r: Vec<Esq> }
+
+/// El trozo `i` entero, sin contar todavía la superficie de la pieza.
+priv fn Obra.celda(mut o: Obra, i: u64, orden: Vec<u32>) -> Vec<Pared> {
+    let n = o.n
+    // La caja: cada cara dice con cuáles otras hace esquina, vista desde fuera.
+    let cajas = [[2u64, 5, 3, 4], [4u64, 3, 5, 2], [4u64, 1, 5, 0], [0u64, 5, 1, 4], [0u64, 3, 1, 2], [2u64, 1, 3, 0]]
+    let out: Vec<Pared> = []
+    for f in 0..MUROS {
+        let r: Vec<Esq> = []
+        for k in 0..4u64 { r.push(Esq { id: o.en_medio(i, n + f, n + cajas[f][(k + 3) % 4], n + cajas[f][k]), lado: n + cajas[f][k] }) }
+        // El orden de la tabla puede quedar al revés; se endereza midiendo.
+        let c = o.w[r[1].id.to_u64()].sub(o.w[r[0].id.to_u64()]).cross(o.w[r[2].id.to_u64()].sub(o.w[r[1].id.to_u64()]))
+        let fuera = o.w[r[0].id.to_u64()].sub(o.s[i]).dot(c) > 0.0
+        if !fuera {
+            let z: Vec<Esq> = []
+            for k in 0..4u64 { z.push(Esq { id: r[3 - k].id, lado: r[(6 - k) % 4].lado }) }
+            r = z
+        }
+        out.push(Pared { con: n + f, r })
+    }
+    let si = o.s[i]
+    for jj in orden {
+        let j = jj.to_u64()
+        if j == i { continue }
+        let radio: f64 = 0.0
+        for c in out { for e in c.r { radio = std.f64.max(radio, o.w[e.id.to_u64()].sub(si).len()) } }
+        // De aquí en adelante ninguna alcanza a cortarlo, por mucho que pese.
+        if o.s[j].sub(si).len() > radio + std.f64.sqrt(std.f64.max(0.0, radio * radio + o.mas_peso - o.peso[i])) { break }
+        let sigue = std.Map.new<u32, Esq>()
+        let empieza: u32 = 0u32
+        let corta_algo = false
+        let quedan: Vec<Pared> = []
+        for c in out {
+            let r: Vec<Esq> = []
+            let m = c.r.len()
+            let sale: u32 = DENTRO
+            let entra: u32 = DENTRO
+            for k in 0..m {
+                let e = c.r[k]
+                let f = c.r[(k + 1) % m]
+                let a = o.mio(o.w[e.id.to_u64()], i, j)
+                let b = o.mio(o.w[f.id.to_u64()], i, j)
+                if a { r.push(e) }
+                if a && !b { sale = o.en_medio(i, j, c.con, e.lado); r.push(Esq { id: sale, lado: j }) }
+                if !a && b { entra = o.en_medio(i, j, c.con, e.lado); r.push(Esq { id: entra, lado: e.lado }) }
+            }
+            if sale != DENTRO && entra != DENTRO { let _ = sigue.insert(entra, Esq { id: sale, lado: c.con }); empieza = entra; corta_algo = true }
+            if r.len() >= 3 { quedan.push(Pared { con: c.con, r }) }
+        }
+        // Otra más pesada se lo quedó completo.
+        if quedan.len() == 0 { return [] }
+        if !corta_algo { continue }
+        // La cara nueva recorre las orillas cortadas al revés.
+        let r: Vec<Esq> = []
+        let va = empieza
+        while r.len() <= sigue.len() {
+            let .Some(e) = sigue.lookup(va) else { break }
+            r.push(Esq { id: va, lado: e.lado })
+            va = e.id
+            if va == empieza { break }
+        }
+        quedan.push(Pared { con: j, r })
+        out = quedan
+    }
+    out
+}
+
+/// Los puntos que parten la raya de `a` a `b` en pedazos de `h`. Los que comparten la raya reciben los mismos.
+priv fn Obra.partir(mut o: Obra, a: u32, b: u32, h: f64) -> Vec<u32> {
+    let (x, y) = if a < b { (a, b) } else { (b, a) }
+    let p = o.w[x.to_u64()]
+    let d = o.w[y.to_u64()].sub(p)
+    let n = std.num.min(std.f64.ceil(d.len() / h).to_u64(), 400)
+    let out: Vec<u32> = []
+    if n < 2 { return out }
+    let k = ((3u64 << 62u64) | (x.to_u64() << 30u64), y.to_u64())
+    let desde = if o.ids.lookup(k) is .Some(id) { id } else {
+        let id = o.w.len().to_u32()
+        for i in 1..n { let q = p.add(d.mul(i.to_f64() / n.to_f64())); o.w.push(q); o.p.push(q.add(o.onda.en(q))) }
+        let _ = o.ids.insert(k, id)
+        id
+    }
+    for i in 0..n - 1 { out.push(desde + (if a < b { i } else { n - 2 - i }).to_u32()) }
+    out
+}
+
+/// Qué cuadritos quedan dentro de un sólido cerrado. Sirve para sembrar adentro, no para medir.
+struct Lleno { lo: motor.V3, paso: motor.V3, si: Vec<bool> }
+const CUADROS: u64 = 40
+
+fn Lleno.de(w: Vec<motor.V3>, t: Vec<u32>, lo: motor.V3, hi: motor.V3) -> Lleno {
+    let d = hi.sub(lo).mul(1.0 / CUADROS.to_f64())
+    let l = Lleno { lo, paso: motor.v3(std.f64.max(d.x, 1.0e-9), std.f64.max(d.y, 1.0e-9), std.f64.max(d.z, 1.0e-9)), si: std.Vec.filled<bool>(CUADROS * CUADROS * CUADROS, false) }
+    // Una raya vertical por columna, un poco corrida para que no caiga justo en una orilla. Cada cara que cruza cambia lo que sigue.
+    let (ox, oy) = (0.4871f64, 0.5213f64)
+    for f in 0..t.len() / 3 {
+        let (a, b, c) = (w[t[f * 3].to_u64()].sub(lo), w[t[f * 3 + 1].to_u64()].sub(lo), w[t[f * 3 + 2].to_u64()].sub(lo))
+        let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        if area == 0.0 { continue }
+        let (x0, x1) = (std.f64.min(a.x, std.f64.min(b.x, c.x)) / l.paso.x, std.f64.max(a.x, std.f64.max(b.x, c.x)) / l.paso.x)
+        let (y0, y1) = (std.f64.min(a.y, std.f64.min(b.y, c.y)) / l.paso.y, std.f64.max(a.y, std.f64.max(b.y, c.y)) / l.paso.y)
+        for i in std.f64.max(0.0, x0 - 1.0).to_u64()..std.num.min(CUADROS, x1.to_u64() + 1) {
+            for j in std.f64.max(0.0, y0 - 1.0).to_u64()..std.num.min(CUADROS, y1.to_u64() + 1) {
+                let (x, y) = ((i.to_f64() + ox) * l.paso.x, (j.to_f64() + oy) * l.paso.y)
+                let u = ((x - a.x) * (c.y - a.y) - (c.x - a.x) * (y - a.y)) / area
+                let v = ((b.x - a.x) * (y - a.y) - (x - a.x) * (b.y - a.y)) / area
+                if u < 0.0 || v < 0.0 || u + v > 1.0 { continue }
+                let z = (a.z + (b.z - a.z) * u + (c.z - a.z) * v) / l.paso.z
+                for k in std.f64.ceil(std.f64.max(0.0, z - 0.5)).to_u64()..CUADROS { let q = (i * CUADROS + j) * CUADROS + k; l.si[q] = !l.si[q] }
+            }
+        }
+    }
+    l
+}
+
+fn Lleno.tiene(l: Lleno, p: motor.V3) -> bool {
+    let (x, y, z) = ((p.x - l.lo.x) / l.paso.x, (p.y - l.lo.y) / l.paso.y, (p.z - l.lo.z) / l.paso.z)
+    let n = CUADROS.to_f64()
+    if !(x >= 0.0 && y >= 0.0 && z >= 0.0 && x < n && y < n && z < n) { return false }
+    l.si[(x.to_u64() * CUADROS + y.to_u64()) * CUADROS + z.to_u64()]
+}
+
+/// Lleva cada semilla hacia el centro de lo que le toca.
+priv fn Lleno.centrar(l: Lleno, mut v: Vec<Semilla>) {
+    let suma = std.Vec.filled<motor.V3>(v.len(), motor.v3(0.0, 0.0, 0.0))
+    let cuantos = std.Vec.filled<f64>(v.len(), 0.0)
+    for i in 0..l.si.len() {
+        if !l.si[i] { continue }
+        let q = motor.v3(l.lo.x + ((i / (CUADROS * CUADROS)).to_f64() + 0.5) * l.paso.x, l.lo.y + ((i / CUADROS % CUADROS).to_f64() + 0.5) * l.paso.y, l.lo.z + ((i % CUADROS).to_f64() + 0.5) * l.paso.z)
+        let (de, cerca) = (0u64, 1.0e300f64)
+        for j in 0..v.len() {
+            let (x, y, z) = (v[j].p.x - q.x, v[j].p.y - q.y, v[j].p.z - q.z)
+            let d = x * x + y * y + z * z - v[j].peso
+            if d < cerca { cerca = d; de = j }
+        }
+        suma[de] = suma[de].add(q)
+        cuantos[de] += 1.0
+    }
+    for j in 0..v.len() {
+        if cuantos[j] == 0.0 { continue }
+        let q = v[j].p.add(suma[j].mul(1.0 / cuantos[j]).sub(v[j].p).mul(0.9))
+        if l.tiene(q) { v[j].p = q }
+    }
+}
+
+/// Cuánto mide de largo contra lo que da su volumen: un cubo da 1.7 y una astilla más de 4.
+priv fn delgado(lo: motor.V3, hi: motor.V3, volumen: f64) -> f64 { hi.sub(lo).len() / std.f64.cbrt(std.f64.max(volumen, 1.0e-300)) }
+const ASTILLA: f64 = 4.0
+
+/// Una migaja o una astilla se queda pegada al trozo que toca y con el que queda más compacta: así la suma no cambia.
+priv fn juntar(mut v: Vec<Trozo>, total: f64) {
+    let lo: Vec<motor.V3> = []
+    let hi: Vec<motor.V3> = []
+    let vol: Vec<f64> = []
+    for x in v { let (a, b) = motor.Mesh { pts: x.puntos.clone() }.bounds(); lo.push(a); hi.push(b); vol.push(x.volumen()) }
+    let i = v.len()
+    while i > 0 {
+        i -= 1
+        let migaja = vol[i] <= total * 1.0e-10
+        if v.len() < 2 || (!migaja && delgado(lo[i], hi[i], vol[i]) < ASTILLA) { continue }
+        let junto = hi[i].sub(lo[i]).len() * 0.000001
+        let mejor = i
+        let gana: f64 = 1.0e300
+        for j in 0..v.len() {
+            if j == i || lo[j].x > hi[i].x + junto || lo[j].y > hi[i].y + junto || lo[j].z > hi[i].z + junto || hi[j].x < lo[i].x - junto || hi[j].y < lo[i].y - junto || hi[j].z < lo[i].z - junto { continue }
+            let (a, b) = (lo[i].low(lo[j]), hi[i].high(hi[j]))
+            let da = delgado(a, b, vol[i] + vol[j])
+            if da >= gana { continue }
+            let toca = false
+            for p in v[i].puntos { for q in v[j].puntos { if q.sub(p).len() <= junto { toca = true; break } }; if toca { break } }
+            if toca { gana = da; mejor = j }
+        }
+        if mejor == i {
+            if !migaja { continue }
+            let lejos: f64 = 1.0e300
+            for j in 0..v.len() { if j != i { for q in v[j].puntos { let d = q.sub(v[i].puntos[0]).len(); if d < lejos { lejos = d; mejor = j } } } }
+        }
+        let .Some(x) = v.try_remove(i) else { break }
+        let (a, b, c) = (lo[i], hi[i], vol[i])
+        let _ = lo.try_remove(i)
+        let _ = hi.try_remove(i)
+        let _ = vol.try_remove(i)
+        if mejor > i { mejor -= 1 }
+        lo[mejor] = lo[mejor].low(a)
+        hi[mejor] = hi[mejor].high(b)
+        vol[mejor] += c
+        let n = v[mejor].puntos.len().to_u32()
+        for q in x.puntos { v[mejor].puntos.push(q) }
+        for e in x.esquinas { v[mejor].esquinas.push(e + n) }
+        for f in x.de { v[mejor].de.push(f) }
+    }
+}
+
+/// Dónde van las semillas: unas en toda la pieza y otras amontonadas en el golpe.
+priv fn semillas(c: Corte, w: Vec<motor.V3>, golpe: motor.V3, volumen: f64, t: Vec<u32>) -> Vec<Semilla> {
+    let a = motor.Suerte { h: motor.revuelve(c.semilla + 991) }
+    let lejos: f64 = 0.0
+    let (lo, hi) = motor.Mesh { pts: w.clone() }.bounds()
+    for q in w { lejos = std.f64.max(lejos, q.sub(golpe).len()) }
+    let out: Vec<Semilla> = []
+    if c.reparto > 0.0 {
+        // De la más grande a la más chica, cada una donde quepa. Al crecer hasta tocarse, las chicas
+        // ganan más que las grandes: por eso se siembran un poco más disparejas de lo que se pide.
+        let n = c.trozos + c.trocitos
+        let d = c.reparto * 0.85
+        let lleno = Lleno.de(w, t, lo, hi)
+        let suma: f64 = 0.0
+        for k in 0..n { suma += std.f64.pow((k + 1).to_f64(), -3.0 / d) }
+        let r1 = std.f64.cbrt(volumen / (4.1887902047863905 * suma))
+        for k in 0..n {
+            let r = r1 * std.f64.pow((k + 1).to_f64(), -1.0 / d)
+            let mejor = golpe
+            let hueco: f64 = -1.0e300
+            for _ in 0..60u64 {
+                let q = golpe.add(a.rumbo().mul(if k < c.trozos || a.va() < 0.25 { lejos * std.f64.pow(a.va(), c.cerca / 3.0) } else { lejos * c.alcance * std.f64.pow(a.va(), 0.62) }))
+                if !lleno.tiene(q) { continue }
+                // Lo grande no queda en pie donde pegó.
+                let libre = if k < c.trozos { q.sub(golpe).len() - r } else { r }
+                for x in out { libre = std.f64.min(libre, x.p.sub(q).len() - std.f64.sqrt(x.peso) - r); if libre < hueco { break } }
+                if libre > hueco { hueco = libre; mejor = q }
+                if libre >= 0.0 { break }
+            }
+            out.push(Semilla { p: mejor, peso: r * r })
+        }
+        // Una semilla en la orilla de lo suyo da una astilla larga, y la roca no se rompe así.
+        for _ in 0..2u64 { lleno.centrar(mut out) }
+        return out
+    }
+    let intentos: u64 = 0
+    while out.len() < c.trozos && intentos < c.trozos * 200 {
+        intentos += 1
+        let q = golpe.add(a.rumbo().mul(lejos * std.f64.pow(a.va(), c.cerca / 3.0)))
+        if q.x < lo.x || q.y < lo.y || q.z < lo.z || q.x > hi.x || q.y > hi.y || q.z > hi.z { continue }
+        out.push(Semilla { p: q })
+    }
+    let hasta = out.len() + c.trocitos
+    intentos = 0
+    while out.len() < hasta && intentos < c.trocitos * 200 {
+        intentos += 1
+        let u = a.va()
+        let q = golpe.add(a.rumbo().mul(lejos * c.alcance * std.f64.pow(u, 0.62)))
+        if q.x < lo.x || q.y < lo.y || q.z < lo.z || q.x > hi.x || q.y > hi.y || q.z > hi.z { continue }
+        out.push(Semilla { p: q })
+    }
+    out
+}
+
+/// Rompe `m`. Los trozos salen en el orden de sus semillas; uno que quedó en varias partes sueltas sale como varios.
+pub fn romper(m: motor.Mesh, c: Corte) -> Vec<Trozo> fails { Falla } {
+    if c.trozos + c.trocitos > 20000 { fail Falla { por: "se admiten hasta 20000 trozos" } }
+    if m.open_edges().len() > 0 { fail Falla { por: "solo se rompe un sólido cerrado" } }
+    let t: Vec<u32> = []
+    m.triangles(mut t)
+    if t.len() == 0 { fail Falla { por: "no hay nada que romper" } }
+    let largo: f64 = 0.0
+    for i in 0..t.len() { largo += m.pts[t[i].to_u64()].sub(m.pts[t[if i % 3 == 2 { i - 2 } else { i + 1 }].to_u64()]).len() }
+    let h = if c.detalle > 0.0 { c.detalle } else { largo / t.len().to_f64() * 1.2 }
+    let (lo, hi) = m.bounds()
+    let grande = hi.sub(lo).len()
+    // Una semilla que cae justo en una coincidencia no cierra; con otra a un pelo de distancia sí.
+    for va in 0..4u64 {
+        let d = c
+        d.semilla = c.semilla + va * 7919
+        if intentar(m, t, d, h, grande) is .Some(x) { return x }
+    }
+    fail Falla { por: "no se pudo romper en trozos cerrados" }
+}
+
+priv fn intentar(m: motor.Mesh, t: Vec<u32>, c: Corte, h: f64, grande: f64) -> Option<Vec<Trozo>> {
+    let onda = Onda { celda: grande * 0.16, alto: grande * 0.045 * c.rugoso, semilla: c.semilla + 5000 }
+    let w: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(m.pts.len())
+    for p in m.pts { w.push(onda.torcer(p, grande)) }
+    let s: Vec<motor.V3> = []
+    let peso: Vec<f64> = []
+    let mas_peso: f64 = 0.0
+    for x in semillas(c, w, onda.torcer(c.punto, grande), m.volume(), t) { s.push(x.p); peso.push(x.peso); mas_peso = std.f64.max(mas_peso, x.peso) }
+    let n = s.len()
+    if n == 0 { return .None }
+    let (lo, hi) = motor.Mesh { pts: w.clone() }.bounds()
+    let aire = motor.v3(1.0, 1.0, 1.0).mul(grande * 0.05)
+    let o = Obra { w, p: m.pts.clone(), s, peso, mas_peso, n, lo: lo.sub(aire), hi: hi.add(aire), ids: std.Map.new<(u64, u64), u32>(), rayas: std.Map.new<u64, Vec<u32>>(), onda }
+    let caras: Vec<Vec<u32>> = std.Vec.filled<Vec<u32>>(n, [])
+    let de: Vec<Vec<u32>> = std.Vec.filled<Vec<u32>>(n, [])
+    // Las orillas que cada par de trozos deja en la superficie.
+    let rim = std.Map.new<u64, Vec<(u32, u32)>>()
+    let cerca: Vec<u64> = []
+    let lejos: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    for f in 0..t.len() / 3 {
+        let e = [t[f * 3], t[f * 3 + 1], t[f * 3 + 2]]
+        let q = [o.w[e[0].to_u64()], o.w[e[1].to_u64()], o.w[e[2].to_u64()]]
+        let centro = q[0].add(q[1]).add(q[2]).mul(1.0 / 3.0)
+        let r = std.f64.max(centro.sub(q[0]).len(), std.f64.max(centro.sub(q[1]).len(), centro.sub(q[2]).len()))
+        let menor: f64 = 1.0e300
+        for i in 0..n { lejos[i] = o.s[i].sub(centro).len(); menor = std.f64.min(menor, (lejos[i] + r) * (lejos[i] + r) - o.peso[i]) }
+        cerca.clear()
+        for i in 0..n { let d = std.f64.max(0.0, lejos[i] - r); if d * d - o.peso[i] <= menor { cerca.push(i) } }
+        for i in cerca {
+            let v: Vec<Esq> = [Esq { id: e[0], lado: LADO }, Esq { id: e[1], lado: LADO + 1 }, Esq { id: e[2], lado: LADO + 2 }]
+            for j in cerca {
+                if j == i { continue }
+                let x: Vec<Esq> = []
+                for k in 0..v.len() {
+                    let a = v[k]
+                    let b = v[(k + 1) % v.len()]
+                    let si = o.mio(o.w[a.id.to_u64()], i, j)
+                    let sb = o.mio(o.w[b.id.to_u64()], i, j)
+                    if si { x.push(a) }
+                    if si == sb { continue }
+                    let id = if a.lado >= LADO { o.en_orilla(e[a.lado - LADO], e[(a.lado - LADO + 1) % 3], i, j) } else { o.en_cara(f, e, i, j, a.lado) }
+                    x.push(Esq { id, lado: if si { j } else { a.lado } })
+                }
+                v = x
+                if v.len() < 3 { break }
+            }
+            if v.len() < 3 { continue }
+            for k in 1..v.len() - 1 { for z in [v[0].id, v[k].id, v[k + 1].id] { caras[i].push(z) }; de[i].push(f.to_u32()) }
+            for k in 0..v.len() {
+                if v[k].lado >= LADO || v[k].lado < i { continue }
+                let l = (i << 32u64) | v[k].lado
+                let r2 = rim.lookup(l) ?? std.Vec.new<(u32, u32)>()
+                r2.push((v[(k + 1) % v.len()].id, v[k].id))
+                let _ = rim.insert(l, r2)
+            }
+        }
+    }
+    // Los trozos enteros. Se sabe si una punta quedó dentro de la pieza siguiendo las rayas desde la caja, que está fuera.
+    let paredes: Vec<Vec<Pared>> = []
+    let orden: Vec<motor.Ranked> = []
+    for i in 0..n {
+        orden.clear()
+        for j in 0..n { orden.push(motor.Ranked { key: motor.order_key(o.s[j].sub(o.s[i]).len()), id: j.to_u32() }) }
+        orden.sort_unstable_by({ a, b => a.key.cmp(b.key) })
+        let v: Vec<u32> = []
+        for x in orden { v.push(x.id) }
+        paredes.push(o.celda(i, v))
+    }
+    let estado = std.Map.new<u32, bool>()
+    let vecinas = std.Map.new<u32, Vec<(u32, bool)>>()
+    let cola: Vec<u32> = []
+    for i in 0..n {
+        for c in paredes[i] {
+            for k in 0..c.r.len() {
+                let a = c.r[k]
+                let b = c.r[(k + 1) % c.r.len()].id
+                let muros: u64 = 0
+                if c.con >= n { muros += 1 }
+                if a.lado >= n { muros += 1 }
+                if muros > 0 { for x in [a.id, b] { if !estado.contains(x) { let _ = estado.insert(x, false); cola.push(x) } } }
+                let cruces = if o.rayas.lookup(empacado(ordenados(i, c.con, a.lado))) is .Some(r) { o.entre(r, a.id, b).len() } else { 0u64 }
+                let v = vecinas.lookup(a.id) ?? std.Vec.new<(u32, bool)>()
+                v.push((b, cruces % 2 == 1))
+                let _ = vecinas.insert(a.id, v)
+            }
+        }
+    }
+    let k0: u64 = 0
+    while k0 < cola.len() {
+        let a = cola[k0]
+        k0 += 1
+        let mio = estado.lookup(a) ?? false
+        for (b, cambia) in vecinas.lookup(a) ?? std.Vec.new<(u32, bool)>() {
+            let suyo = if cambia { !mio } else { mio }
+            if estado.lookup(b) is .Some(ya) { if ya != suyo { return .None } } else { let _ = estado.insert(b, suyo); cola.push(b) }
+        }
+    }
+    for i in 0..n {
+        for c in paredes[i] {
+            if c.con >= n || c.con < i { continue }
+            let j = c.con
+            let orillas = rim.lookup((i << 32u64) | j) ?? std.Vec.new<(u32, u32)>()
+            for k in 0..c.r.len() {
+                let a = c.r[k]
+                let b = c.r[(k + 1) % c.r.len()].id
+                let puntos: Vec<u32> = [a.id]
+                if o.rayas.lookup(empacado(ordenados(i, j, a.lado))) is .Some(r) { for x in o.entre(r, a.id, b) { puntos.push(x) } }
+                puntos.push(b)
+                let adentro = estado.lookup(a.id) ?? false
+                for x in 0..puntos.len() - 1 {
+                    if adentro {
+                        let antes = puntos[x]
+                        for y in o.partir(puntos[x], puntos[x + 1], h) { orillas.push((antes, y)); antes = y }
+                        orillas.push((antes, puntos[x + 1]))
+                    }
+                    adentro = !adentro
+                }
+            }
+            if orillas.len() == 0 { continue }
+            let sigue = std.Map.new<u32, u32>()
+            for (a, b) in orillas { if sigue.contains(a) { return .None }; let _ = sigue.insert(a, b) }
+            let vueltas: Vec<Vec<u32>> = []
+            let usado = std.Set.new<u32>()
+            for (a, _) in orillas {
+                if usado.contains(a) { continue }
+                let v: Vec<u32> = []
+                let x = a
+                while usado.insert(x) { v.push(x); let .Some(y) = sigue.lookup(x) else { return .None }; x = y }
+                if x != a || v.len() < 3 { return .None }
+                vueltas.push(v)
+            }
+            if !o.tapar(i, j, vueltas, h, mut caras, mut de) { return .None }
+        }
+    }
+    let out: Vec<Trozo> = []
+    for i in 0..n { let v = separar(o.p, caras[i], de[i], i); while v.len() > 0 { let x = v.try_remove(0) ?? Trozo {}; out.push(move x) } }
+    juntar(mut out, m.volume())
+    // Cerrado de verdad: cada orilla con su pareja.
+    for x in out { if !x.cerrado() { return .None } }
+    .Some(out)
+}
+
+/// Los de `r` que quedan entre `a` y `b`, en ese orden.
+priv fn Obra.entre(o: Obra, r: Vec<u32>, a: u32, b: u32) -> Vec<u32> {
+    let p = o.w[a.to_u64()]
+    let d = o.w[b.to_u64()].sub(p)
+    let dd = d.dot(d)
+    let v: Vec<(f64, u32)> = []
+    for x in r { let t = o.w[x.to_u64()].sub(p).dot(d); if t > 0.0 && t < dd { v.push((t, x)) } }
+    for i in 1..v.len() { let j = i; while j > 0 && v[j].0 < v[j - 1].0 { let z = v[j]; v[j] = v[j - 1]; v[j - 1] = z; j -= 1 } }
+    let out: Vec<u32> = []
+    for (_, x) in v { out.push(x) }
+    out
+}
+
+/// La cara entre dos trozos: la misma para los dos, vista de cada lado.
+priv fn Obra.tapar(mut o: Obra, i: u64, j: u64, vueltas: Vec<Vec<u32>>, h: f64, mut caras: Vec<Vec<u32>>, mut de: Vec<Vec<u32>>) -> bool {
+    let z = o.s[j].sub(o.s[i]).unit()
+    let u = (if std.f64.abs(z.x) < 0.6 { motor.v3(1.0, 0.0, 0.0) } else { motor.v3(0.0, 1.0, 0.0) }).cross(z).unit()
+    let v = z.cross(u)
+    // El corte no va a la mitad: el más pesado se queda con más.
+    let medio = o.s[i].add(o.s[j]).mul(0.5).add(z.mul((o.peso[i] - o.peso[j]) * 0.5 / o.s[j].sub(o.s[i]).len()))
+    let ids: Vec<u32> = []
+    let q: Vec<motor.P2> = []
+    let aqui: Vec<Vec<u32>> = []
+    let (x0, y0, x1, y1) = (1.0e300f64, 1.0e300f64, -1.0e300f64, -1.0e300f64)
+    for r in vueltas {
+        let l: Vec<u32> = []
+        for id in r {
+            let d = o.w[id.to_u64()].sub(medio)
+            let p = motor.P2 { x: d.dot(u), y: d.dot(v) }
+            x0 = std.f64.min(x0, p.x); x1 = std.f64.max(x1, p.x); y0 = std.f64.min(y0, p.y); y1 = std.f64.max(y1, p.y)
+            l.push(ids.len().to_u32())
+            ids.push(id)
+            q.push(p)
+        }
+        aqui.push(l)
+    }
+    let orilla = q.len()
+    let sueltos: Vec<u32> = []
+    let nx = std.num.min(((x1 - x0) / h).to_u64() + 1, 300)
+    let ny = std.num.min(((y1 - y0) / (h * 0.866)).to_u64() + 1, 300)
+    let a = motor.Suerte { h: motor.revuelve(i * 1000003 + j) }
+    for y in 0..ny {
+        for x in 0..nx {
+            let p = motor.P2 { x: x0 + (x.to_f64() + (y % 2).to_f64() * 0.5 + 0.3 * a.va()) * h, y: y0 + (y.to_f64() + 0.3 * a.va()) * h * 0.866 }
+            let dentro_de = false
+            for r in aqui { if contiene(q, r, p) { dentro_de = !dentro_de } }
+            if !dentro_de { continue }
+            let libre = true
+            for k in 0..orilla { let dx = q[k].x - p.x; let dy = q[k].y - p.y; if dx * dx + dy * dy < h * h * 0.3 { libre = false; break } }
+            if !libre { continue }
+            let w = medio.add(u.mul(p.x)).add(v.mul(p.y))
+            sueltos.push(q.len().to_u32())
+            q.push(p)
+            ids.push(o.w.len().to_u32())
+            o.w.push(w)
+            o.p.push(w.add(o.onda.en(w)))
+        }
+    }
+    let .Some(t) = rellenar(q, aqui, sueltos) else { return false }
+    for e in t {
+        for k in [e[0], e[1], e[2]] { caras[i].push(ids[k.to_u64()]) }
+        for k in [e[0], e[2], e[1]] { caras[j].push(ids[k.to_u64()]) }
+        de[i].push(DENTRO)
+        de[j].push(DENTRO)
+    }
+    true
+}
+
+/// Las partes de un trozo que no se tocan, cada una con sus propios puntos.
+priv fn separar(p: Vec<motor.V3>, t: Vec<u32>, de: Vec<u32>, celda: u64) -> Vec<Trozo> {
+    let sitio = std.Map.new<u32, u32>()
+    let ids: Vec<u32> = []
+    let e: Vec<u32> = []
+    for x in t { if sitio.lookup(x) is .Some(k) { e.push(k) } else { e.push(ids.len().to_u32()); let _ = sitio.insert(x, ids.len().to_u32()); ids.push(x) } }
+    let padre: Vec<u32> = []
+    for i in 0..ids.len() { padre.push(i.to_u32()) }
+    for f in 0..de.len() {
+        for k in 1..3u64 { let a = raiz(mut padre, e[f * 3]); let b = raiz(mut padre, e[f * 3 + k]); if a < b { padre[b.to_u64()] = a } else { padre[a.to_u64()] = b } }
+    }
+    let out: Vec<Trozo> = []
+    let cual = std.Map.new<u32, u32>()
+    let nuevo = std.Vec.filled<u32>(ids.len(), DENTRO)
+    for f in 0..de.len() {
+        let r = raiz(mut padre, e[f * 3])
+        let c = if cual.lookup(r) is .Some(k) { k.to_u64() } else { let _ = cual.insert(r, out.len().to_u32()); out.push(Trozo { celda }); out.len() - 1 }
+        for k in 0..3u64 {
+            let x = e[f * 3 + k].to_u64()
+            if nuevo[x] == DENTRO { nuevo[x] = out[c].puntos.len().to_u32(); out[c].puntos.push(p[ids[x].to_u64()]) }
+            out[c].esquinas.push(nuevo[x])
+        }
+        out[c].de.push(de[f])
+    }
+    out
+}
+priv fn raiz(mut p: Vec<u32>, x: u32) -> u32 { let a = x; while p[a.to_u64()] != a { p[a.to_u64()] = p[p[a.to_u64()].to_u64()]; a = p[a.to_u64()] }; a }
+
+/// Si cada orilla tiene su pareja del otro lado.
+pub fn Trozo.cerrado(t: Trozo) -> bool {
+    let v: Vec<u64> = []
+    let w: Vec<u64> = []
+    for f in 0..t.de.len() {
+        for k in 0..3u64 { let (a, b) = (t.esquinas[f * 3 + k], t.esquinas[f * 3 + (k + 1) % 3]); v.push(llave(a, b)); w.push(llave(b, a)) }
+    }
+    v.sort_unstable_by({ a, b => a.cmp(b) })
+    w.sort_unstable_by({ a, b => a.cmp(b) })
+    for i in 1..v.len() { if v[i] == v[i - 1] { return false } }
+    v == w
+}

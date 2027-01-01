@@ -1,0 +1,285 @@
+/// Lo que toca el líquido: qué tan lejos está de cada pieza y si algo la cruza. En metros.
+namespace agua
+
+/// Los ejes de una pieza y dónde quedó su centro.
+@derive(Copy, Eq, Show)
+pub struct Marco {
+    pub x: motor.V3 = motor.V3 { x: 1.0, y: 0.0, z: 0.0 }, pub y: motor.V3 = motor.V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub z: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 1.0 }, pub o: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+@inline
+pub fn Marco.va(m: Marco, p: motor.V3) -> motor.V3 { m.x.mul(p.x).add(m.y.mul(p.y)).add(m.z.mul(p.z)).add(m.o) }
+@inline
+pub fn Marco.gira(m: Marco, p: motor.V3) -> motor.V3 { m.x.mul(p.x).add(m.y.mul(p.y)).add(m.z.mul(p.z)) }
+@inline
+pub fn Marco.vuelve(m: Marco, p: motor.V3) -> motor.V3 { let q = p.sub(m.o); motor.v3(q.dot(m.x), q.dot(m.y), q.dot(m.z)) }
+
+/// A medio camino entre dos marcos, con los ejes otra vez derechos.
+pub fn Marco.entre(a: Marco, b: Marco, u: f64) -> Marco {
+    if u <= 0.0 || a == b { return a }
+    if u >= 1.0 { return b }
+    let o = a.o.add(b.o.sub(a.o).mul(u))
+    let cruz = a.x.cross(b.x).add(a.y.cross(b.y)).add(a.z.cross(b.z))
+    let traza = a.x.dot(b.x) + a.y.dot(b.y) + a.z.dot(b.z) - 1.0
+    let eje = cruz
+    if cruz.len() < 1.0e-10 {
+        if traza > 0.0 { return Marco { x: a.x, y: a.y, z: a.z, o } }
+        // A 180 grados, la suma de cada par de ejes apunta al eje de giro.
+        eje = a.x.add(b.x)
+        for v in [a.y.add(b.y), a.z.add(b.z)] { if v.len() > eje.len() { eje = v } }
+        if eje.dot(cruz) < 0.0 { eje = eje.mul(-1.0) }
+    }
+    let ang = std.f64.atan2(cruz.len(), traza) * u
+    let n = eje.unit()
+    let c = std.f64.cos(ang)
+    let s = std.f64.sin(ang)
+    let x = a.x.mul(c).add(n.cross(a.x).mul(s)).add(n.mul(n.dot(a.x) * (1.0 - c)))
+    let y = a.y.mul(c).add(n.cross(a.y).mul(s)).add(n.mul(n.dot(a.y) * (1.0 - c)))
+    Marco { x, y, z: x.cross(y), o }
+}
+
+/// Hasta cuántos cuadritos de una pieza se mide con cuidado.
+const BANDA: f64 = 3.0
+const TOPE_NODOS: f64 = 3000000.0
+
+/// Una pieza cerrada lista para chocar. La distancia va en una rejilla y los triángulos, repartidos por casillas: con ellos ni la pared
+/// más delgada se atraviesa.
+pub struct Pieza {
+    pub nombre: str = ""
+    puntos: Vec<motor.V3> = [], caras: Vec<u32> = []
+    lo: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }, hi: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    h: f64 = 1.0, nx: u64 = 0, ny: u64 = 0, nz: u64 = 0
+    fi: Vec<f32> = []
+    inicio: Vec<u32> = [], lista: Vec<u32> = []
+    /// Dónde está al empezar y al acabar el cuadro.
+    pub antes: Marco = Marco {}, pub ahora: Marco = Marco {}
+    pub mueve: bool = false
+    /// Pared ideal: el líquido resbala sin roce. Sirve para un corte del mar, que no es un sólido.
+    pub lisa: bool = false
+}
+
+/// El punto de un triángulo más cercano a `p`: dentro, en una orilla o en una esquina.
+fn cerca_de_cara(p: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> motor.V3 {
+    let (ab, ac) = (b.sub(a), c.sub(a))
+    let n = ab.cross(ac)
+    let nn = n.dot(n)
+    if nn > 0.0 {
+        let q = p.sub(a)
+        let v = q.cross(ac).dot(n) / nn
+        let w = ab.cross(q).dot(n) / nn
+        if v >= 0.0 && w >= 0.0 && v + w <= 1.0 { return a.add(ab.mul(v)).add(ac.mul(w)) }
+    }
+    let mejor = a
+    let lejos: f64 = 1.0e300
+    let e: [(motor.V3, motor.V3); 3] = [(a, b), (b, c), (c, a)]
+    for (s, t) in e {
+        let d = t.sub(s)
+        let l = d.dot(d)
+        let u = if l > 0.0 { std.f64.clamp(p.sub(s).dot(d) / l, 0.0, 1.0) } else { 0.0f64 }
+        let q = s.add(d.mul(u))
+        let r = p.sub(q).dot(p.sub(q))
+        if r < lejos { lejos = r; mejor = q }
+    }
+    mejor
+}
+
+/// En qué parte del camino `d` desde `p` se cruza la cara. Una orilla cuenta: es mejor chocar dos veces que ninguna.
+@inline
+fn cruza_cara(p: motor.V3, d: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> f64 {
+    let (e, f) = (b.sub(a), c.sub(a))
+    let h = d.cross(f)
+    let det = e.dot(h)
+    if std.f64.abs(det) < 1.0e-300 { return 2.0 }
+    let s = p.sub(a)
+    let u = s.dot(h) / det
+    if !(u >= -1.0e-9 && u <= 1.000000001) { return 2.0 }
+    let q = s.cross(e)
+    let v = d.dot(q) / det
+    if !(v >= -1.0e-9 && u + v <= 1.000000001) { return 2.0 }
+    let t = f.dot(q) / det
+    if t >= 0.0 && t <= 1.0 { t } else { 2.0 }
+}
+
+@inline
+priv fn nodo_desde(x: f64, h: f64) -> u64 { std.f64.max(std.f64.floor(x / h), 0.0).to_u64() }
+@inline
+priv fn nodo_hasta(x: f64, h: f64, k: u64) -> u64 { std.num.min(std.f64.ceil(x / h).to_u64() + 1, k) }
+
+/// `caras` va de tres en tres. `lado` es lo que mide un cuadrito del líquido. Los puntos cuentan desde el centro de la pieza.
+pub fn Pieza.nueva(nombre: str, puntos: Vec<motor.V3>, caras: Vec<u32>, lado: f64) -> Pieza {
+    let lo = motor.v3(1.0e300, 1.0e300, 1.0e300)
+    let hi = lo.mul(-1.0)
+    for i in caras { lo = lo.low(puntos[i.to_u64()]); hi = hi.high(puntos[i.to_u64()]) }
+    let p = Pieza { nombre: nombre.clone(), puntos: puntos.clone(), caras: caras.clone(), lo, hi, h: lado }
+    if caras.len() == 0 { return p }
+    let d = hi.sub(lo)
+    while (d.x / p.h + 8.0) * (d.y / p.h + 8.0) * (d.z / p.h + 8.0) > TOPE_NODOS { p.h = p.h * 1.15 }
+    let h = p.h
+    let orilla = motor.v3(h, h, h).mul(BANDA + 0.5)
+    p.lo = lo.sub(orilla)
+    p.nx = std.f64.ceil((d.x + orilla.x * 2.0) / h).to_u64() + 1
+    p.ny = std.f64.ceil((d.y + orilla.y * 2.0) / h).to_u64() + 1
+    p.nz = std.f64.ceil((d.z + orilla.z * 2.0) / h).to_u64() + 1
+    p.hi = p.lo.add(motor.v3((p.nx - 1).to_f64(), (p.ny - 1).to_f64(), (p.nz - 1).to_f64()).mul(h))
+    let n = p.nx * p.ny * p.nz
+    let lejos = (BANDA * h).to_f32()
+    p.fi = std.Vec.filled<f32>(n, lejos)
+    // Un renglón de cortes por columna: entre uno y otro se está adentro.
+    let cortes: Vec<(u64, f64)> = []
+    let corre = h * 0.0000123457
+    let alcance = lado * 2.0 + h * 0.8661
+    let cuantos = std.Vec.filled<u32>(n + 1, 0u32)
+    let tocan: Vec<(u32, u32)> = []
+    for f in 0..caras.len() / 3 {
+        let (a, b, c) = (puntos[caras[f * 3].to_u64()], puntos[caras[f * 3 + 1].to_u64()], puntos[caras[f * 3 + 2].to_u64()])
+        let (t0, t1) = (a.low(b).low(c).sub(p.lo), a.high(b).high(c).sub(p.lo))
+        let m = motor.most(alcance + h, BANDA * h)
+        for k in nodo_desde(t0.z - m, h)..nodo_hasta(t1.z + m, h, p.nz) { for j in nodo_desde(t0.y - m, h)..nodo_hasta(t1.y + m, h, p.ny) { for i in nodo_desde(t0.x - m, h)..nodo_hasta(t1.x + m, h, p.nx) {
+            let q = p.lo.add(motor.v3(i.to_f64(), j.to_f64(), k.to_f64()).mul(h))
+            let g = i + p.nx * (j + p.ny * k)
+            let r = cerca_de_cara(q, a, b, c).sub(q).len().to_f32()
+            if r < p.fi[g] { p.fi[g] = r }
+            let medio = q.add(motor.v3(h, h, h).mul(0.5))
+            if cerca_de_cara(medio, a, b, c).sub(medio).len() <= alcance { tocan.push((g.to_u32(), f.to_u32())); cuantos[g + 1] += 1u32 }
+        } } }
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if std.f64.abs(area) <= 0.0 { continue }
+        for j in std.f64.max(std.f64.floor(t0.y / h), 0.0).to_u64()..std.num.min((t1.y / h).to_u64() + 2, p.ny) { for i in std.f64.max(std.f64.floor(t0.x / h), 0.0).to_u64()..std.num.min((t1.x / h).to_u64() + 2, p.nx) {
+            let (x, y) = (p.lo.x + i.to_f64() * h + corre, p.lo.y + j.to_f64() * h + corre * 1.61803)
+            let v = ((x - a.x) * (c.y - a.y) - (y - a.y) * (c.x - a.x)) / area
+            let w = ((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)) / area
+            if v < 0.0 || w < 0.0 || v + w >= 1.0 { continue }
+            cortes.push((i + p.nx * j, a.z + (b.z - a.z) * v + (c.z - a.z) * w))
+        } }
+    }
+    cortes.sort_by(|a: (u64, f64), b: (u64, f64)| -> Ordering { let k = a.0.cmp(b.0); if k == .Equal { motor.order_key(a.1).cmp(motor.order_key(b.1)) } else { k } })
+    let i: u64 = 0
+    while i < cortes.len() {
+        let columna = cortes[i].0
+        let z = i
+        while z < cortes.len() && cortes[z].0 == columna { z += 1 }
+        let k = i
+        while k + 1 < z {
+            let de = std.f64.ceil((cortes[k].1 - p.lo.z) / h).to_u64()
+            let a = std.f64.floor((cortes[k + 1].1 - p.lo.z) / h).to_u64()
+            for q in de..std.num.min(a + 1, p.nz) { let g = columna + p.nx * p.ny * q; p.fi[g] = 0.0f32 - std.f32.abs(p.fi[g]) }
+            k += 2
+        }
+        i = z
+    }
+    for g in 0..n { cuantos[g + 1] += cuantos[g] }
+    p.lista = std.Vec.filled<u32>(tocan.len(), 0u32)
+    let van = cuantos.clone()
+    for (g, f) in tocan { p.lista[van[g.to_u64()].to_u64()] = f; van[g.to_u64()] += 1u32 }
+    p.inicio = move cuantos
+    p
+}
+
+/// Dónde va la pieza en una parte del cuadro.
+@inline
+fn Pieza.marco(p: Pieza, u: f64) -> Marco { if p.mueve { p.antes.entre(p.ahora, u) } else { p.ahora } }
+
+/// La velocidad de un punto de la pieza, si el cuadro dura `dura`.
+@inline
+fn Pieza.corre(p: Pieza, q: motor.V3, dura: f64) -> motor.V3 { if p.mueve { p.ahora.va(q).sub(p.antes.va(q)).mul(1.0 / dura) } else { motor.v3(0.0, 0.0, 0.0) } }
+
+/// Lo más rápido que se mueve algún punto suyo.
+fn Pieza.rapidez(p: Pieza, dura: f64) -> f64 {
+    if !p.mueve { return 0.0 }
+    let v: f64 = 0.0
+    for i in 0..8u64 { v = motor.most(v, p.corre(motor.v3(if i & 1u64 > 0 { p.lo.x } else { p.hi.x }, if i & 2u64 > 0 { p.lo.y } else { p.hi.y }, if i & 4u64 > 0 { p.lo.z } else { p.hi.z }), dura).len()) }
+    v
+}
+
+@inline
+fn Pieza.fuera(p: Pieza, q: motor.V3) -> bool { !(q.x > p.lo.x && q.y > p.lo.y && q.z > p.lo.z && q.x < p.hi.x && q.y < p.hi.y && q.z < p.hi.z) }
+
+/// Qué tan lejos está la pieza; adentro, negativo. Más allá de la banda da siempre lo mismo.
+fn Pieza.distancia(p: Pieza, q: motor.V3) -> f64 {
+    if p.fuera(q) { return BANDA * p.h }
+    let g = q.sub(p.lo).mul(1.0 / p.h)
+    let (i, j, k) = (std.num.min(g.x.to_u64(), p.nx - 2), std.num.min(g.y.to_u64(), p.ny - 2), std.num.min(g.z.to_u64(), p.nz - 2))
+    let (a, b, c) = (g.x - i.to_f64(), g.y - j.to_f64(), g.z - k.to_f64())
+    let o = i + p.nx * (j + p.ny * k)
+    let sube = p.nx * p.ny
+    (p.fila(o, a) * (1.0 - b) + p.fila(o + p.nx, a) * b) * (1.0 - c) + (p.fila(o + sube, a) * (1.0 - b) + p.fila(o + sube + p.nx, a) * b) * c
+}
+@inline
+priv fn Pieza.fila(p: Pieza, z: u64, a: f64) -> f64 { p.fi[z].to_f64() * (1.0 - a) + p.fi[z + 1].to_f64() * a }
+
+@inline
+fn Pieza.casilla(p: Pieza, q: motor.V3) -> u64 {
+    let g = q.sub(p.lo).mul(1.0 / p.h)
+    std.num.min(g.x.to_u64(), p.nx - 2) + p.nx * (std.num.min(g.y.to_u64(), p.ny - 2) + p.ny * std.num.min(g.z.to_u64(), p.nz - 2))
+}
+
+/// El punto de la pieza más cercano, si está a menos de `alcance`.
+fn Pieza.toca(p: Pieza, q: motor.V3, alcance: f64) -> Option<motor.V3> {
+    if p.fuera(q) { return .None }
+    let g = p.casilla(q)
+    let lejos = alcance * alcance
+    let out: Option<motor.V3> = .None
+    for i in p.inicio[g].to_u64()..p.inicio[g + 1].to_u64() {
+        let f = p.lista[i].to_u64() * 3
+        let x = cerca_de_cara(q, p.puntos[p.caras[f].to_u64()], p.puntos[p.caras[f + 1].to_u64()], p.puntos[p.caras[f + 2].to_u64()])
+        let r = x.sub(q).dot(x.sub(q))
+        if r < lejos { lejos = r; out = .Some(x) }
+    }
+    out
+}
+
+/// Si el camino `d`, de menos de dos cuadritos, cruza la pieza: en qué parte y hacia dónde mira la cara, del lado de donde viene.
+fn Pieza.cruza(p: Pieza, q: motor.V3, d: motor.V3) -> Option<(f64, motor.V3)> {
+    if p.fuera(q) { return .None }
+    let g = p.casilla(q)
+    let mejor: f64 = 1.5
+    let n = motor.v3(0.0, 0.0, 0.0)
+    for i in p.inicio[g].to_u64()..p.inicio[g + 1].to_u64() {
+        let f = p.lista[i].to_u64() * 3
+        let (a, b, c) = (p.puntos[p.caras[f].to_u64()], p.puntos[p.caras[f + 1].to_u64()], p.puntos[p.caras[f + 2].to_u64()])
+        let t = cruza_cara(q, d, a, b, c)
+        if t < mejor { mejor = t; n = b.sub(a).cross(c.sub(a)).unit() }
+    }
+    if mejor > 1.0 { return .None }
+    .Some((mejor, if n.dot(d) > 0.0 { n.mul(-1.0) } else { n }))
+}
+
+/// La caja de los triángulos sin la banda de consulta. Incluye el camino entero.
+@inline
+fn Pieza.alcanza(p: Pieza, a: motor.V3, b: motor.V3, margen: f64) -> bool {
+    let d = (BANDA + 0.49999) * p.h - margen
+    !(motor.most(a.x, b.x) < p.lo.x + d || motor.least(a.x, b.x) > p.hi.x - d ||
+      motor.most(a.y, b.y) < p.lo.y + d || motor.least(a.y, b.y) > p.hi.y - d ||
+      motor.most(a.z, b.z) < p.lo.z + d || motor.least(a.z, b.z) > p.hi.z - d)
+}
+
+/// Cada tramo debe caber en el alcance de la lista de triángulos.
+/// El movimiento relativo incluye pared, advección y ajuste del volumen.
+fn Pieza.barrido(p: Pieza, q: motor.V3, d: motor.V3) -> Option<(f64, motor.V3)> {
+    if d.dot(d) <= 4.0 * p.h * p.h { return p.cruza(q, d) }
+    let cantidad = std.f64.ceil(d.len() / (2.0 * p.h))
+    let paso = d.mul(1.0 / cantidad)
+    for i in 0..cantidad.to_u64() {
+        if p.cruza(q.add(paso.mul(i.to_f64())), paso) is .Some((t, normal)) {
+            return .Some(((i.to_f64() + t) / cantidad, normal))
+        }
+    }
+    .None
+}
+
+/// En aristas y esquinas la interpolación lineal redondea el interior.
+/// Comprueba el segmento hasta un nodo interior con la malla original.
+fn Pieza.contiene_muestra(p: Pieza, q: motor.V3) -> bool {
+    let d = p.distancia(q)
+    if d < 0.0 { return true }
+    if d > p.h * 0.5 { return false }
+    let g = p.casilla(q)
+    let capa = p.nx * p.ny
+    for k in [0u64, capa] { for j in [0u64, p.nx] { for i in 0..2u64 {
+        let t = g + i + j + k
+        if p.fi[t] >= 0.0f32 { continue }
+        let nodo = p.lo.add(motor.v3((t % p.nx).to_f64(), (t / p.nx % p.ny).to_f64(), (t / capa).to_f64()).mul(p.h))
+        if p.cruza(q, nodo.sub(q)).is_none() { return true }
+    } } }
+    false
+}

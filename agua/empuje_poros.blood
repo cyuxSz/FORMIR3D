@@ -1,0 +1,190 @@
+namespace agua
+
+/// Capacidad en m³, difusión en m²/s, altura capilar y espesor en m,
+/// permeabilidad intrínseca en m² y secado en fracción por segundo.
+@derive(std.Json)
+pub struct Poros {
+    pub ancho: u64
+    pub capacidad: Vec<f64>
+    pub agua: Vec<f64>
+    pub vapor: f64 = 0.0
+    pub pendiente: Vec<f64>
+    pub gotas: Vec<f64>
+    /// Volumen absorbido por su velocidad relativa a la tela, en m⁴/s. Quien
+    /// mueve la tela lo reparte en su masa y lo deja en cero.
+    pub impulso: Vec<motor.V3> = []
+    pub hilo: f64 = 0.0, pub trama: f64 = 0.0
+    pub altura: f64 = 0.1, pub espesor: f64 = 0.001
+    pub permeabilidad: f64 = 0.0, pub secado: f64 = 0.0
+    pub retiene: f64 = 0.8
+}
+
+pub fn Poros.nuevo(ancho: u64, capacidad: Vec<f64>) -> Poros {
+    let n = capacidad.len()
+    Poros { ancho, capacidad: capacidad.clone(), agua: std.Vec.filled<f64>(n, 0.0), pendiente: std.Vec.filled<f64>(n, 0.0), gotas: std.Vec.filled<f64>(n, 0.0), impulso: std.Vec.filled<motor.V3>(n, SIN_FUERZA) }
+}
+
+pub fn Poros.contenido(t: Poros) -> f64 {
+    let v: f64 = 0.0
+    for x in t.agua { v += x }
+    for x in t.gotas { v += x }
+    v
+}
+
+pub fn Poros.humedad(t: Poros, i: u64) -> f64 {
+    if t.capacidad[i] <= 0.0 { return 0.0 }
+    std.f64.clamp(t.agua[i] / t.capacidad[i], 0.0, 1.0)
+}
+
+/// Multiplicadores de albedo lineal y rugosidad, y peso de película de agua.
+pub fn Poros.acabado(t: Poros, i: u64) -> motor.V3 {
+    acabado_humedo(t.humedad(i))
+}
+
+pub fn acabado_humedo(s: f64) -> motor.V3 {
+    motor.v3(1.0 - 0.35 * s, 1.0 - 0.65 * s, s * s)
+}
+
+/// Una terna por vértice, lista para el render: x multiplica el color,
+/// y multiplica la aspereza y z pesa el brillo de agua. Seco da (1, 1, 0).
+pub fn Poros.acabados(t: Poros) -> Vec<motor.V3> {
+    let out = std.Vec.with_capacity<motor.V3>(t.agua.len())
+    for i in 0..t.agua.len() { out.push(t.acabado(i)) }
+    out
+}
+
+pub fn Poros.darcy(t: Poros, presion: f64, mu: f64) -> f64 {
+    motor.most(0.0, t.permeabilidad) * presion / motor.most(1.0e-15, mu * t.espesor)
+}
+
+/// Integra exactamente la relajación de cada par, sin sobrepasar el equilibrio.
+pub fn Poros.repartir(mut t: Poros, p: Vec<motor.V3>, g: motor.V3, dt: f64) {
+    if dt <= 0.0 || t.ancho == 0 { return }
+    for i in 0..p.len() {
+        for e in 0..2u64 {
+            let j = if e == 0 { i + 1 } else { i + t.ancho }
+            if j >= p.len() || (e == 0 && j % t.ancho == 0) { continue }
+            let d = p[j].sub(p[i])
+            let dif = if e == 0 { t.hilo } else { t.trama }
+            let (a, b) = (t.capacidad[i], t.capacidad[j])
+            if a <= 0.0 || b <= 0.0 || dif <= 0.0 { continue }
+            let desnivel = t.humedad(i) - t.humedad(j) + g.dot(d) / (9.81 * motor.most(1.0e-6, t.altura))
+            let factor = 1.0 - std.f64.exp(-2.0 * dif * dt / motor.most(d.dot(d), 1.0e-16))
+            let v = std.f64.clamp(desnivel * a * b / (a + b) * factor, -motor.least(t.agua[j], motor.most(0.0, a - t.agua[i])), motor.least(t.agua[i], motor.most(0.0, b - t.agua[j])))
+            t.agua[i] -= v; t.agua[j] += v
+        }
+        // La gota que aún no alcanza una partícula sigue expuesta al aire.
+        let fraccion = 1.0 - std.f64.exp(-motor.most(0.0, t.secado) * dt)
+        let pelicula = t.gotas[i] * fraccion
+        t.vapor += pelicula; t.gotas[i] -= pelicula
+        let sale = t.agua[i] * fraccion
+        t.vapor += sale; t.agua[i] -= sale
+    }
+}
+
+/// La rejilla de triángulos limita la búsqueda a la vecindad de la partícula.
+/// `corre` es la velocidad de cada vértice. Lo absorbido entrega su momento
+/// relativo en `impulso` y las gotas salen con la velocidad de la tela.
+pub fn Liquido.filtrar(mut l: Liquido, mut t: Poros, tela: Pieza, dt: f64, corre: Vec<motor.V3> = []) {
+    let p = tela.puntos
+    let movil = corre.len() == p.len() && t.impulso.len() == p.len()
+    if dt <= 0.0 || tela.nx == 0 || t.ancho == 0 || p.len() != t.agua.len() { return }
+    let s = l.separa()
+    let vol = s * s * s
+    let k: u64 = 0
+    let area = std.Vec.filled<f64>(p.len(), 0.0)
+    if t.permeabilidad > 0.0 {
+        for j in 0..tela.caras.len() / 3 {
+            let (a, b, c) = (tela.caras[3 * j].to_u64(), tela.caras[3 * j + 1].to_u64(), tela.caras[3 * j + 2].to_u64())
+            let parte = p[b].sub(p[a]).cross(p[c].sub(p[a])).len() / 6.0
+            for u in [a, b, c] { area[u] += parte }
+        }
+    }
+    let usado = std.Vec.filled<bool>(p.len(), false)
+    for i in 0..l.pos.len() {
+        let x = l.pos[i]
+        let cerca = s
+        let v = p.len()
+        let normal = SIN_FUERZA
+        let cara: u64 = 0
+        if !tela.fuera(x) {
+            let z = tela.casilla(x)
+            for r in tela.inicio[z].to_u64()..tela.inicio[z + 1].to_u64() {
+                let f = tela.lista[r].to_u64() * 3
+                let (a, b, c) = (p[tela.caras[f].to_u64()], p[tela.caras[f + 1].to_u64()], p[tela.caras[f + 2].to_u64()])
+                let q = cerca_de_cara(x, a, b, c)
+                let d = x.sub(q)
+                if d.len() >= cerca { continue }
+                cara = f
+                cerca = d.len()
+                normal = b.sub(a).cross(c.sub(a)).unit()
+                if normal.dot(d) < 0.0 { normal = normal.mul(-1.0) }
+                v = tela.caras[f].to_u64()
+                for u in 1..3u64 {
+                    let j = tela.caras[f + u].to_u64()
+                    if p[j].sub(q).len() < p[v].sub(q).len() { v = j }
+                }
+            }
+        }
+        if v < p.len() {
+            if t.capacidad[v] - t.agua[v] >= vol {
+                t.agua[v] += vol
+                if movil { t.impulso[v] = t.impulso[v].add(l.vel[i].sub(corre[v]).mul(vol)) }
+                continue
+            }
+            // Si un poro es menor que la partícula, la comparten los
+            // tres vértices de la cara sin crear fracciones en APIC.
+            let sitio: f64 = 0.0
+            for u in 0..3u64 {
+                let j = tela.caras[cara + u].to_u64()
+                sitio += t.capacidad[j] - t.agua[j]
+            }
+            if sitio >= vol {
+                for u in 0..3u64 {
+                    let j = tela.caras[cara + u].to_u64()
+                    let parte = vol * (t.capacidad[j] - t.agua[j]) / sitio
+                    t.agua[j] += parte
+                    if movil { t.impulso[j] = t.impulso[j].add(l.vel[i].sub(corre[j]).mul(parte)) }
+                }
+                continue
+            }
+            if t.permeabilidad > 0.0 {
+                let dx = normal.mul(l.a.lado * 0.6)
+                let dp = l.presion(x.add(dx)) - l.presion(x.sub(dx))
+                let entra = motor.most(0.0, -l.vel[i].dot(normal))
+                let flujo = t.darcy(motor.most(0.0, dp) + 0.5 * l.a.densidad * entra * entra, l.a.viscosidad)
+                if !usado[v] {
+                    t.pendiente[v] += flujo * dt * area[v]
+                    usado[v] = true
+                }
+                if flujo > 0.0 && t.pendiente[v] >= vol {
+                    t.pendiente[v] -= vol
+                    l.pos[i] = x.sub(normal.mul(cerca + s))
+                    l.vel[i] = l.vel[i].sub(normal.mul(l.vel[i].dot(normal) + motor.least(flujo, s / dt)))
+                }
+            }
+        }
+        if k < i { l.pos[k] = l.pos[i]; l.vel[k] = l.vel[i]; if l.materias.len() > 0 { l.materias[k] = l.materias[i] }; l.cx[k] = l.cx[i]; l.cy[k] = l.cy[i]; l.cz[k] = l.cz[i] }
+        k += 1
+    }
+    // No se guarda crédito de flujo cuando se agota el agua disponible.
+    for i in 0..p.len() { t.pendiente[i] = motor.least(t.pendiente[i], vol) }
+    if l.materias.len() > 0 { l.materias.truncate(k) }; l.pos.truncate(k); l.vel.truncate(k); l.cx.truncate(k); l.cy.truncate(k); l.cz.truncate(k)
+    let g = l.a.gravedad
+    t.repartir(p, g, dt)
+    if g.len() <= 0.0 { return }
+    for i in 0..p.len() {
+        let bajo = true
+        for j in [i + 1, i + t.ancho, if i > 0 { i - 1 } else { i }, if i >= t.ancho { i - t.ancho } else { i }] {
+            if j >= p.len() || (i / t.ancho != j / t.ancho && i % t.ancho != j % t.ancho) { continue }
+            if p[j].sub(p[i]).dot(g) > 1.0e-10 { bajo = false }
+        }
+        if !bajo { continue }
+        let exceso = motor.most(0.0, t.agua[i] - std.f64.clamp(t.retiene, 0.0, 1.0) * t.capacidad[i])
+        t.agua[i] -= exceso; t.gotas[i] += exceso
+        if t.gotas[i] >= vol {
+            t.gotas[i] -= vol
+            l.nacer(p[i].add(g.unit().mul(1.5 * s)), g.mul(dt).add(if movil { corre[i] } else { SIN_FUERZA }))
+        }
+    }
+}
