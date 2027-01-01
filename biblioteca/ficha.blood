@@ -1,0 +1,405 @@
+/// Una entrada de la biblioteca: su ficha y una pieza o un material. La pudo escribir otra persona, así que todo se comprueba al abrir.
+namespace biblioteca
+
+@derive(Eq, Show)
+pub struct Falla { pub por: str }
+
+const VERSION: u64 = 1
+const FICHA_MAX: u64 = 65536
+const DATOS_MAX: u64 = 4194304
+
+/// Una medida que se puede pedir. `cambia` dice qué mueve en el proyecto: `base.ancho` queda en valor × el primer número + el segundo.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Medida { pub de: f64, pub min: f64, pub max: f64, pub unidad: str = "mm", pub cambia: std.Map<str, Vec<f64>> }
+
+/// Una imagen copiada con la entrada: su archivo dentro de la carpeta, quién la hizo y con qué licencia.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Imagen { pub archivo: str, pub licencia: str = "", pub autor: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Ficha {
+    pub ficha: u64
+    pub tipo: str
+    pub nombre: str
+    pub sirve_para: str
+    pub palabras: Vec<str> = []
+    pub autor: str = ""
+    pub licencia: str
+    pub origen: str = ""
+    @std.Json(default: true)
+    pub medidas: std.Map<str, Medida>
+    pub espera: Vec<str> = []
+    pub imagenes: Vec<Imagen> = []
+}
+
+/// De qué parece estar hecho algo, como en los datos de «pantalla». Todo va de 0 a 1.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Acabado { pub metal: f64 = 0.0, pub aspereza: f64 = 0.65, pub transparencia: f64 = 0.0, pub reflejo: f64 = 1.0, pub capa: f64 = 0.0, pub suciedad: f64 = 0.0, pub luz: f64 = 0.0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Material {
+    pub color: str
+    pub acabado: Acabado
+    pub materiales: Option<std.json.Value> = .None
+    pub brillos: Option<std.json.Value> = .None
+    pub texturas: Option<std.json.Value> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tipo { Pieza, Material }
+const TIPOS: [Tipo; 2] = [Tipo.Pieza, Tipo.Material]
+pub fn Tipo.nombre(t: Tipo) -> str { if t == .Pieza { "pieza" } else { "material" } }
+fn Tipo.carpeta(t: Tipo) -> str { if t == .Pieza { "piezas" } else { "materiales" } }
+
+pub struct Entrada {
+    /// El nombre de su carpeta.
+    pub clave: str
+    pub tipo: Tipo
+    pub ficha: Ficha
+    /// De una pieza; en un material queda vacío.
+    pub datos: proyecto.Proyecto
+    pub material: Option<Material> = .None
+    /// De una serie: las órdenes de `ordenes.txt`. Vacío en las demás.
+    pub ordenes: Vec<str> = []
+    /// La carpeta de donde se abrió.
+    pub carpeta: str = ""
+    /// Si vino de un sobre, sus imágenes van aquí y no en la carpeta.
+    en_sobre: bool = false
+    archivos: Vec<(str, Vec<u8>)> = []
+}
+
+/// Solo letras sin acento, números y guiones: así no puede salir de la carpeta y se llama igual en todos los sistemas.
+pub fn clave_buena(s: str) -> bool {
+    if s.len == 0 || s.len > 64 || s.byte(0) == 45u8 { return false }
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if !(c == 45u8 || (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)) { return false }
+    }
+    // Windows no deja usar estos.
+    for x in ["con", "prn", "aux", "nul"] { if s == x { return false } }
+    !(s.len == 4 && (std.text.starts_with(s, "com") || std.text.starts_with(s, "lpt")))
+}
+
+/// Minúsculas y sin acentos, para comparar.
+pub fn llano(texto: str) -> str {
+    let s = std.text.lower(texto)
+    for (de, a) in [("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u"), ("ñ", "n")] { s = std.text.replace(s, de, a) }
+    s
+}
+
+priv fn que_paso(kind: std.sys.IoKind) -> str { if kind is .NotFound { "no existe" } else { proyecto.reason(kind) } }
+
+/// `stat` no sigue los enlaces: dice que lo son.
+priv fn traer(ruta: str, corto: str, tope: u64) -> str needs { std.sys.Fs } fails { Falla } {
+    let bytes: Vec<u8> = []
+    try {
+        let s = std.sys.Fs.stat(ruta)?
+        if !(s.kind is .File) { fail Falla { por: "$corto debe ser un archivo, no un enlace" } }
+        if s.len > tope { fail Falla { por: "$corto es demasiado grande" } }
+        bytes = std.sys.Fs.read(ruta)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$corto: ${que_paso(kind)}" },
+        f => fail f,
+    }
+    if bytes.len() > tope { fail Falla { por: "$corto es demasiado grande" } }
+    let s = std.text.from_utf8_lossy(bytes.view_of())
+    if std.bytes.of_str(s).view_of() != bytes.view_of() { fail Falla { por: "$corto no es texto" } }
+    s
+}
+
+priv fn revisar_ficha(f: Ficha, t: Tipo) fails { Falla } {
+    if f.ficha != VERSION { fail Falla { por: "ficha.json es de otra versión: ${f.ficha}" } }
+    if f.tipo != t.nombre() { fail Falla { por: "ficha.json dice «${f.tipo}» y está con los de tipo ${t.nombre()}" } }
+    for (que, v) in [("nombre", f.nombre.clone()), ("sirve_para", f.sirve_para.clone()), ("licencia", f.licencia.clone())] {
+        if std.text.trim(v).len == 0 { fail Falla { por: "a ficha.json le falta $que" } }
+    }
+    let vistas: Vec<str> = []
+    for (n, m) in f.medidas.entries() {
+        if !(std.f64.is_finite(m.min) && std.f64.is_finite(m.max) && m.min <= m.de && m.de <= m.max) { fail Falla { por: "medida «$n»: debe ser min ≤ de ≤ max" } }
+        if m.cambia.len() == 0 { fail Falla { por: "la medida «$n» no cambia nada" } }
+        for (que, k) in m.cambia.entries() {
+            if k.len() != 2 || !std.f64.is_finite(k[0]) || !std.f64.is_finite(k[1]) { fail Falla { por: "medida «$n»: «$que» lleva dos números, por cuánto multiplica y cuánto suma" } }
+            for x in vistas { if x == que { fail Falla { por: "dos medidas cambian «$que»" } } }
+            vistas.push(que.clone())
+        }
+    }
+}
+
+const ASPECTO: [str; 5] = ["colores", "acabados", "texturas", "materiales", "brillos"]
+
+/// Al abrir, una pieza lleva su aspecto. Lo demás no viaja en la entrada.
+fn solo_pintura(p: proyecto.Proyecto, imagenes: Vec<Imagen>) fails { Falla } {
+    for m in p.modulos {
+        if m.nombre != "pantalla" { fail Falla { por: "lleva datos de «${m.nombre}», que la biblioteca no guarda" } }
+        let datos = try { std.json.decode<std.Map<str, std.json.Value>>(m.datos)? } catch { _ => fail Falla { por: "los datos de «pantalla» no se entienden" } }
+        for (k, _) in datos.entries() {
+            let vale = false
+            for x in ASPECTO { if k == x { vale = true } }
+            if !vale { fail Falla { por: "lleva $k, que la biblioteca aún no guarda" } }
+        }
+        rutas_en_ficha(datos, imagenes)?
+    }
+}
+
+priv fn rutas_en_ficha(datos: std.Map<str, std.json.Value>, imagenes: Vec<Imagen>) fails { Falla } {
+    let .Some(v) = datos.lookup("texturas") else { return }
+    let lista = try { std.json.decode<std.Map<str, std.json.Value>>(std.json.encode<std.json.Value>(v))? } catch { _ => fail Falla { por: "las texturas no se entienden" } }
+    for (_, t) in lista.entries() {
+        let o = try { std.json.decode<std.Map<str, std.json.Value>>(std.json.encode<std.json.Value>(t))? } catch { _ => fail Falla { por: "las texturas no se entienden" } }
+        for campo in ["imagen", "relieve"] {
+            let .Some(x) = o.lookup(campo) else { continue }
+            let ruta = proyecto.nodo.letras(x)
+            if ruta.len == 0 { continue }
+            let hay = false
+            for im in imagenes { if im.archivo == ruta { hay = true } }
+            if !hay { fail Falla { por: "«$ruta» no está en ficha.imagenes" } }
+        }
+    }
+}
+
+/// Deja en `p` el aspecto de sus piezas y dice qué se quedó fuera.
+pub fn recortar(mut p: proyecto.Proyecto) -> str {
+    let avisos = ""
+    let queda: Vec<proyecto.Modulo> = []
+    for m in p.modulos {
+        if m.nombre != "pantalla" { avisos.push("se dejó fuera «${m.nombre}»\n"); continue }
+        try {
+            let datos = std.json.decode<std.Map<str, std.json.Value>>(m.datos)?
+            let limpio: std.Map<str, std.json.Value> = std.Map.new()
+            for (k, v) in datos.entries() {
+                let vale = false
+                for x in ASPECTO { if k == x { vale = true } }
+                if !vale { avisos.push("se dejó fuera $k\n"); continue }
+                let lista = std.json.decode<std.Map<str, std.json.Value>>(std.json.encode<std.json.Value>(v))?
+                let suyas: std.Map<str, std.json.Value> = std.Map.new()
+                for (quien, w) in lista.entries() {
+                    if p.nombrada(quien) { suyas.insert(quien.clone(), w.clone()) } else { avisos.push("se dejó fuera $k de $quien\n") }
+                }
+                if suyas.len() > 0 { limpio.insert(k.clone(), std.json.decode<std.json.Value>(std.json.encode<std.Map<str, std.json.Value>>(suyas))?) }
+            }
+            if limpio.len() > 0 { queda.push(proyecto.Modulo { nombre: "pantalla", datos: std.json.encode<std.Map<str, std.json.Value>>(limpio) }) }
+        } catch { _ => avisos.push("se dejó fuera «pantalla», que no se entiende\n") }
+    }
+    p.modulos = queda
+    avisos
+}
+
+priv fn revisar_material(m: Material) fails { Falla } {
+    let bien = m.color.len == 7 && m.color.byte(0) == 35u8
+    if bien { for i in 1..7u64 { if !std.text.is_ascii_hexdigit(m.color.byte(i)) { bien = false } } }
+    if !bien { fail Falla { por: "«${m.color}» no es un color; escribe seis cifras después de #" } }
+    let a = m.acabado
+    for (que, v) in [("metal", a.metal), ("aspereza", a.aspereza), ("transparencia", a.transparencia), ("luz", a.luz), ("capa", a.capa), ("suciedad", a.suciedad)] {
+        if !(v >= 0.0 && v <= 1.0) { fail Falla { por: "$que va de 0 a 1" } }
+    }
+    if !(a.reflejo >= 0.0 && a.reflejo <= 6.0) { fail Falla { por: "reflejo va de 0 a 6" } }
+    if a.transparencia == 0.0 && (a.reflejo != 1.0 || a.capa > 0.0 || a.suciedad > 0.0) { fail Falla { por: "reflejo, capa y suciedad son de un vidrio; falta transparencia" } }
+}
+
+/// Un archivo o una carpeta de la entrada, sin salir ni seguir enlaces.
+pub fn dentro(raiz: str, nombre: str) -> str fails { Falla } {
+    if nombre.len == 0 || std.text.contains(nombre, "\\") || std.text.contains(nombre, ":") || std.text.starts_with(nombre, "/") { fail Falla { por: "«$nombre» sale de la carpeta" } }
+    for p in std.text.split(nombre, "/") { if p.len() == 0 || p == "." || p == ".." { fail Falla { por: "«$nombre» sale de la carpeta" } } }
+    "$raiz/$nombre"
+}
+
+priv fn carpeta_firme(ruta: str, corto: str) needs { std.sys.Fs } fails { Falla } {
+    try { if !(std.sys.Fs.stat(ruta)?.kind is .Dir) { fail Falla { por: "$corto debe ser una carpeta, no un enlace" } } } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$corto: ${que_paso(kind)}" },
+        f => fail f,
+    }
+}
+
+const ORDENES_MAX: u64 = 32
+const HACER: [str; 39] = ["esqueleto", "jaula", "escultura", "esculpir", "zona", "linea", "boceto", "regla", "pieza", "poner", "quitar", "medir", "mover", "llevar", "punto", "girar", "escalar", "alinear", "copiar", "agrupar", "desagrupar", "material", "textura", "capa", "nueva", "duplicar", "nombrar", "durar", "camara", "curva", "luz", "cambiar", "fuerza", "efecto", "ambiente", "biblioteca", "terreno", "andar", "proponer"]
+
+/// Las órdenes de una serie: de `hacer`, sin salir de la carpeta, sin llamarse a sí misma y con tope.
+pub fn leer_ordenes(texto: str, clave: str, nombre: str) -> Vec<str> fails { Falla } {
+    let out: Vec<str> = []
+    for linea in std.text.split(texto, "\n") {
+        let s = std.text.trim(linea)
+        if s.len == 0 || std.text.starts_with(s, "#") { continue }
+        if out.len() >= ORDENES_MAX { fail Falla { por: "una serie lleva hasta $ORDENES_MAX órdenes" } }
+        let corte = try { std.text.find(s, " ")? } catch { _ => s.len }
+        let op = s[0..corte].clone()
+        let vale = false
+        for x in HACER { if op == x { vale = true } }
+        if !vale { fail Falla { por: "«$op» no es una orden de hacer" } }
+        if std.text.contains(s, "..") || std.text.contains(s, "\\") || std.text.contains(s, ":") { fail Falla { por: "una orden no lleva rutas fuera de la carpeta" } }
+        if op == "escultura" && std.text.contains(s, " importar") { fail Falla { por: "una serie no importa mallas" } }
+        if op == "biblioteca" {
+            let t = std.text.replace(s, "'", "")
+            if std.text.contains(t, " guardar") || std.text.starts_with(t, "biblioteca guardar") { fail Falla { por: "una serie no guarda en la biblioteca" } }
+            if std.text.contains(t, " material ") && !std.text.contains(t, " en=") { fail Falla { por: "una serie no guarda en la biblioteca" } }
+            if std.text.contains(s, " $clave") || std.text.contains(s, " $nombre") || std.text.contains(s, "'$nombre'") { fail Falla { por: "una serie no se llama a sí misma" } }
+        }
+        out.push(s)
+    }
+    if out.len() == 0 { fail Falla { por: "ordenes.txt no tiene órdenes" } }
+    out
+}
+
+/// Abre una entrada y comprueba todo lo que no necesita construirla.
+pub fn abrir(carpeta: str, t: Tipo, clave: str) -> Entrada needs { std.sys.Fs } fails { Falla } {
+    if !clave_buena(clave) { fail Falla { por: "«$clave» no sirve de nombre de carpeta: usa minúsculas sin acento, números y guiones" } }
+    carpeta_firme(carpeta, carpeta)?
+    let raiz = "$carpeta/${t.carpeta()}/$clave"
+    carpeta_firme(raiz, clave)?
+    let texto = traer("$raiz/ficha.json", "ficha.json", FICHA_MAX)?
+    let ficha = try { std.json.decode<Ficha>(texto)? } catch { b => fail Falla { por: "ficha.json no se entiende: ${proyecto.lugar(b, texto)}" } }
+    if t == .Material { return comprobar(carpeta, t, clave, ficha, traer("$raiz/datos.json", "datos.json", FICHA_MAX)?, .None)? }
+    let hay_ordenes = try { std.sys.Fs.exists("$raiz/ordenes.txt")? } catch { _ => false }
+    if hay_ordenes { return comprobar(carpeta, t, clave, ficha, "", .Some(traer("$raiz/ordenes.txt", "ordenes.txt", FICHA_MAX)?))? }
+    comprobar(carpeta, t, clave, ficha, traer("$raiz/datos.formir", "datos.formir", DATOS_MAX)?, .None)?
+}
+
+/// Lo que se revisa igual venga de su carpeta o de un sobre.
+fn comprobar(carpeta: str, t: Tipo, clave: str, ficha: Ficha, escrito: str, serie: Option<str>) -> Entrada fails { Falla } {
+    revisar_ficha(ficha, t)?
+    for im in ficha.imagenes { let _ = dentro("$carpeta/${t.carpeta()}/$clave", im.archivo)? }
+    if t == .Material {
+        let m = try { std.json.decode<Material>(escrito)? } catch { b => fail Falla { por: "datos.json no se entiende: ${proyecto.lugar(b, escrito)}" } }
+        revisar_material(m)?
+        if ficha.medidas.len() + ficha.espera.len() > 0 { fail Falla { por: "un material no lleva medidas" } }
+        if m.texturas is .Some(x) {
+            let uno: std.Map<str, std.json.Value> = std.Map.new()
+            uno.insert("m", x.clone())
+            let datos: std.Map<str, std.json.Value> = std.Map.new()
+            datos.insert("texturas", try { std.json.decode<std.json.Value>(std.json.encode<std.Map<str, std.json.Value>>(uno))? } catch { _ => fail Falla { por: "las texturas no se entienden" } })
+            rutas_en_ficha(datos, ficha.imagenes)?
+        }
+        return Entrada { clave: clave.clone(), tipo: t, ficha: ficha.clone(), datos: proyecto.Proyecto.nuevo(), material: .Some(m), carpeta: carpeta.clone() }
+    }
+    if serie is .Some(texto) {
+        let ordenes = leer_ordenes(texto, clave, ficha.nombre)?
+        return Entrada { clave: clave.clone(), tipo: t, ficha: ficha.clone(), datos: proyecto.Proyecto.nuevo(), ordenes, carpeta: carpeta.clone() }
+    }
+    let p = try { proyecto.de_texto(escrito)? } catch { f => fail Falla { por: "datos.formir: ${f.texto()}" } }
+    if p.piezas.len() == 0 { fail Falla { por: "datos.formir no tiene piezas" } }
+    solo_pintura(p, ficha.imagenes)?
+    Entrada { clave: clave.clone(), tipo: t, ficha: ficha.clone(), datos: p, carpeta: carpeta.clone() }
+}
+
+/// Una entrada que no se pudo abrir.
+@derive(Eq, Show)
+pub struct Rota { pub clave: str, pub por: str }
+
+/// Todas, primero las piezas y cada tipo en orden de nombre. Una rota no esconde a las demás.
+pub fn todas(carpeta: str) -> (Vec<Entrada>, Vec<Rota>) needs { std.sys.Fs } fails { Falla } {
+    try { carpeta_firme(carpeta, carpeta)? } catch { f => { if std.text.contains(f.por, "no existe") { fail Falla { por: "no hay una biblioteca en «$carpeta»" } }; fail f } }
+    let bien: Vec<Entrada> = []
+    let mal: Vec<Rota> = []
+    let hay = false
+    for t in TIPOS {
+        let lista: Vec<std.sys.DirEntry> = []
+        try { lista = std.sys.Fs.list("$carpeta/${t.carpeta()}")? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
+            std.sys.IoError { kind, .. } => fail Falla { por: "$carpeta/${t.carpeta()}: ${que_paso(kind)}" },
+        }
+        hay = true
+        let claves: Vec<str> = []
+        for e in lista { if !std.text.starts_with(e.name, ".") { claves.push(e.name.clone()) } }
+        claves.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+        for c in claves { try { bien.push(abrir(carpeta, t, c)?) } catch { f => mal.push(Rota { clave: c.clone(), por: f.por.clone() }) } }
+    }
+    // Un sobre vale por la entrada de antes que se llama igual.
+    let sobres = claves_sobre(carpeta)?
+    let nuevas: Vec<Entrada> = []
+    for (c, tipo) in sobres {
+        hay = true
+        if tipo != "pieza" && tipo != "material" && tipo != "serie" { continue }
+        try { nuevas.push(entrada_de(abrir_sobre(carpeta, c, tipo)?, c, carpeta)?) } catch { f => mal.push(Rota { clave: c.clone(), por: f.por.clone() }) }
+    }
+    if nuevas.len() > 0 {
+        for e in bien {
+            let ya = false
+            for x in nuevas { if x.clave == e.clave && x.tipo == e.tipo { ya = true } }
+            if !ya { nuevas.push(e.clone()) }
+        }
+        nuevas.sort_by(|a: Entrada, b: Entrada| -> Ordering { if a.tipo == b.tipo { a.clave.cmp(b.clave) } else if a.tipo == .Pieza { .Less } else { .Greater } })
+        bien = nuevas
+    }
+    if !hay { fail Falla { por: "no hay una biblioteca en «$carpeta»" } }
+    (bien, mal)
+}
+
+/// La que se llama así, por su carpeta o por su nombre.
+pub fn hallar(carpeta: str, nombre: str, tipo: Option<Tipo> = .None) -> Entrada needs { std.sys.Fs } fails { Falla } {
+    let (bien, mal) = todas(carpeta)?
+    let hits: Vec<Entrada> = []
+    for e in bien {
+        if tipo is .Some(t) { if e.tipo != t { continue } }
+        if e.clave == nombre || llano(e.ficha.nombre) == llano(nombre) { hits.push(e.clone()) }
+    }
+    if hits.len() == 1 { return hits[0].clone() }
+    if hits.len() > 1 { fail Falla { por: "hay ${hits.len()} entradas «$nombre»" } }
+    for r in mal { if r.clave == nombre { fail Falla { por: "$nombre: ${r.por}" } } }
+    fail Falla { por: "no hay una entrada «$nombre»; búscala con: formir biblioteca buscar" }
+}
+
+/// Proyecto, luego la otra si se pidió, y al final la de fábrica. Una carpeta vacía no entra.
+pub fn carpetas(proyecto: str, otra: str, fabrica: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in [proyecto.clone(), otra.clone(), fabrica.clone()] {
+        if c.len == 0 { continue }
+        let ya = false
+        for x in out { if x == c { ya = true } }
+        if !ya { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Junta varias carpetas: gana la primera que tenga esa clave.
+pub fn todas_en(dirs: Vec<str>) -> (Vec<Entrada>, Vec<Rota>) needs { std.sys.Fs } fails { Falla } {
+    let bien: Vec<Entrada> = []
+    let mal: Vec<Rota> = []
+    let hay = false
+    for d in dirs {
+        try {
+            let (a, b) = todas(d)?
+            hay = true
+            for e in a {
+                let vista = false
+                for x in bien { if x.clave == e.clave && x.tipo == e.tipo { vista = true } }
+                if !vista { bien.push(e.clone()) }
+            }
+            for r in b { mal.push(r.clone()) }
+        } catch { f => { if !std.text.contains(f.por, "no hay una biblioteca") { fail f } } }
+    }
+    if !hay { fail Falla { por: "no hay una biblioteca" } }
+    (bien, mal)
+}
+
+/// La primera carpeta que tenga esa entrada.
+pub fn hallar_en(dirs: Vec<str>, nombre: str, tipo: Option<Tipo> = .None) -> Entrada needs { std.sys.Fs } fails { Falla } {
+    let ultima = Falla { por: "no hay una entrada «$nombre»; búscala con: formir buscar proyecto biblioteca:" }
+    for d in dirs {
+        try { return hallar(d, nombre, tipo)? } catch {
+            f => {
+                if !(std.text.contains(f.por, "no hay una entrada") || std.text.contains(f.por, "no hay una biblioteca")) { fail f }
+                ultima = f
+            }
+        }
+    }
+    fail ultima
+}
+
+/// La carpeta del proyecto.
+pub fn lado(ruta: str) -> str {
+    let s = std.text.replace(ruta, "\\", "/")
+    let k = try { std.text.rfind(s, "/")? } catch { _ => return "." }
+    if k == 0 { "/" } else { s[0..k].clone() }
+}
+
+priv fn en_lado(lado: str, resto: str) -> str { if lado == "." || lado.len == 0 { resto.clone() } else { "$lado/$resto" } }
+
+/// Junto al proyecto, en `biblioteca/`.
+pub fn del_proyecto(ruta: str) -> str {
+    let d = lado(ruta)
+    if d == "." { "biblioteca" } else if d == "/" { "/biblioteca" } else { "$d/biblioteca" }
+}
