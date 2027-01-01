@@ -1,0 +1,395 @@
+/// `formir corto`: crea, muestra y cambia un corto con órdenes cortas. Los cambios son los del módulo `corto`.
+namespace orden
+
+/// Cuadros, o segundos si termina en `s`.
+priv fn cuadros(s: str, cps: u64) -> u64 fails { Sintaxis } {
+    if s.ends_with("s") {
+        let v = real(s[0..s.len - 1])? * cps.to_f64()
+        if !(v >= 0.0 && v <= 10000000.0) { fail Sintaxis { por: "«$s» no es un tiempo" } }
+        return (v + 0.5).to_u64()
+    }
+    entero(s)?
+}
+
+priv fn entero(s: str) -> u64 fails { Sintaxis } { try { std.text.parse_u64(s)? } catch { _ => fail Sintaxis { por: "«$s» no es un número entero" } } }
+
+/// Los lugares se escriben desde 1.
+priv fn sitio(s: str) -> u64 fails { Sintaxis } {
+    let n = entero(s)?
+    if n == 0 { fail Sintaxis { por: "los lugares cuentan desde 1" } }
+    n - 1
+}
+
+priv fn con_id(s: str) -> u64 fails { Sintaxis } { entero(if s.starts_with("#") { s[1..s.len].clone() } else { s.clone() })? }
+
+/// Un plano por su #id o por su nombre, si solo uno se llama así.
+priv fn plano_de(c: corto.Corto, s: str) -> u64 fails { Sintaxis, corto.Falla } { if s.starts_with("#") { con_id(s)? } else { c.plano_de(s)? } }
+
+priv fn tomas_de(ruta: str) -> Vec<escena.Ficha> needs { std.sys.Fs } fails { corto.Falla } {
+    try {
+        if std.sys.Fs.stat(ruta)?.len > TOPE { fail corto.Falla { por: "$ruta: es demasiado grande para ser un proyecto" } }
+        escena.fichas(proyecto.historia.abrir(ruta)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail corto.Falla { por: "$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
+        escena.Falla { por } => fail corto.Falla { por: "$ruta: $por" },
+        corto.Falla { por } => fail corto.Falla { por },
+        e => fail corto.Falla { por: "$ruta: ${e.texto()}" },
+    }
+}
+
+/// La capa que sale de un archivo, y cuánto dura si se sabe.
+priv fn capa_de(base: str, archivo: str, toma: str, cps: u64) -> (corto.Capa, Option<u64>) needs { std.sys.Fs } fails { Sintaxis, corto.Falla } {
+    if !corto.ruta_sirve(archivo) { fail Sintaxis { por: "«$archivo» debe estar dentro de la carpeta del corto" } }
+    let low = std.text.ascii_lower_str(archivo)
+    if !low.ends_with(".formir") {
+        if toma.len > 0 { fail Sintaxis { por: "solo un .formir lleva toma" } }
+        let foto = low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+        let hay = try { std.sys.Fs.exists("$base$archivo")? } catch { _ => false }
+        if !hay { fail corto.Falla { por: "$archivo: no existe" } }
+        return (corto.Capa { tipo: if foto { "imagen" } else { "dibujos" }, archivo: archivo.clone() }, .None)
+    }
+    let todas = tomas_de("$base$archivo")?
+    let nombre = if toma.len == 0 && todas.len() == 1 { todas[0].nombre.clone() } else { toma.clone() }
+    let .Some(i) = escena.cual(todas, 0, nombre) else {
+        let hay = ""
+        for t in todas { hay.push(if hay.len == 0 { "" } else { ", " }); hay.push(t.nombre) }
+        fail corto.Falla { por: if hay.len == 0 { "$archivo no tiene tomas" } else { "$archivo tiene estas tomas: $hay" } }
+    }
+    let dura = std.num.max(1u64, (todas[i].segundos * cps.to_f64() + 0.5).to_u64())
+    (corto.Capa { tipo: "toma", archivo: archivo.clone(), toma: nombre, toma_id: todas[i].id }, .Some(dura))
+}
+
+/// Las palabras que van antes del primer `campo=valor`.
+priv fn sueltas(v: Vec<str>) -> u64 {
+    let n: u64 = 1
+    while n < v.len() && !v[n].contains("=") { n += 1 }
+    n
+}
+
+priv fn si_no(s: str) -> bool fails { Sintaxis } { if s == "si" || s == "sí" { true } else if s == "no" { false } else { fail Sintaxis { por: "escribe sí o no" } } }
+
+priv fn rango_de(mut p: corto.Plano, datos: Vec<(str, str)>, cps: u64) fails { Sintaxis } {
+    let largo = p.sale - p.entra
+    let sale: Option<u64> = .None
+    let dura: Option<u64> = .None
+    let entra: Option<u64> = .None
+    for (n, valor) in datos {
+        if n == "entra" { entra = .Some(cuadros(valor, cps)?) } else if n == "sale" { sale = .Some(cuadros(valor, cps)?) } else if n == "dura" { dura = .Some(cuadros(valor, cps)?) }
+    }
+    if sale.is_some() && dura.is_some() { fail Sintaxis { por: "usa sale o dura, no las dos" } }
+    if entra is .Some(x) { p.entra = x }
+    if sale is .Some(x) { p.sale = x } else if dura is .Some(x) { p.sale = p.entra + x } else if largo == 0 { fail Sintaxis { por: "falta cuánto dura: dura=48 o dura=2s" } }
+    if p.sale <= p.entra { fail Sintaxis { por: "el plano debe durar al menos un cuadro" } }
+}
+
+priv fn poner_plano(mut c: corto.Corto, base: str, v: Vec<str>) needs { std.sys.Fs } fails { Sintaxis, corto.Falla } {
+    let n = sueltas(v)
+    if n < 2 || n > 3 { fail Sintaxis { por: "escribe plano ARCHIVO [toma] campo=valor" } }
+    let (a, largo) = capa_de(base, v[1], if n == 3 { v[2].clone() } else { "" }, c.cuadros_por_segundo)?
+    let p = corto.Plano { nombre: a.toma.clone(), sale: 0 }
+    if largo is .Some(x) { p.sale = x }
+    let en: Option<u64> = .None
+    let datos = campos(v, n)?
+    for (campo, valor) in datos {
+        if campo == "nombre" { p.nombre = valor.clone() } else if campo == "espacio" { p.espacio = if valor == "aire" { "" } else { valor.clone() } } else if campo == "en" { en = .Some(sitio(valor)?) } else if campo == "cada" { a.cada = entero(valor)? } else if campo != "entra" && campo != "sale" && campo != "dura" { fail Sintaxis { por: "plano no lleva «$campo»" } }
+    }
+    rango_de(mut p, datos, c.cuadros_por_segundo)?
+    p.capas.push(move a)
+    let _ = c.agregar(move p, en)?
+}
+
+/// En segundos cae en su muestra exacta; en cuadros, al empezar el cuadro.
+priv fn cuando(mut s: corto.Sonido, valor: str, cps: u64) fails { Sintaxis } {
+    let _ = cuadros(valor, cps)?
+    let a = s.ajuste ?? corto.Ajuste {}
+    a.muestras = 0
+    if valor.ends_with("s") {
+        let m = (real(valor[0..valor.len - 1])? * 48000.0 + 0.5).to_u64()
+        s.desde = m * cps / 48000
+        a.muestras = m - corto.muestra_de(s.desde, cps)
+    } else { s.desde = entero(valor)? }
+    s.ajuste = if a == (corto.Ajuste {}) { .None } else { .Some(a) }
+}
+
+priv fn cambiar(mut c: corto.Corto, id: u64, datos: Vec<(str, str)>) fails { Sintaxis, corto.Falla } {
+    let cps = c.cuadros_por_segundo
+    match c.buscar(id)? {
+        .Plano(i) => for (n, valor) in datos {
+            if n == "nombre" { c.planos[i].nombre = valor.clone() } else if n == "espacio" { c.planos[i].espacio = if valor == "aire" { "" } else { valor.clone() } } else { fail Sintaxis { por: "un plano no lleva «$n»; para sus tiempos usa recortar" } }
+        },
+        .Capa(i, j) => for (n, valor) in datos {
+            if c.planos[i].capas[j].rotulo is .Some(q) { if n != "opacidad" && n != "visible" { let r = q.clone(); rotular(mut r, n, valor, cps)?; c.planos[i].capas[j].rotulo = .Some(r); continue } }
+            if n == "opacidad" { c.planos[i].capas[j].opacidad = real(valor)? } else if n == "visible" { c.planos[i].capas[j].visible = si_no(valor)? } else if n == "cada" { c.planos[i].capas[j].cada = entero(valor)? } else { fail Sintaxis { por: "una capa no lleva «$n»" } }
+        },
+        .Sonido(i) => { for (n, valor) in datos {
+            if n == "punto" {
+                let punto: Vec<f64> = []
+                if valor != "no" { for x in std.text.split(valor, ",") { punto.push(real(x)?) } }
+                c.sonidos[i].punto = punto
+            } else if n == "plano" { let p = plano_de(c, valor)?; c.sonidos[i].plano = p } else if n == "desde" { cuando(mut c.sonidos[i], valor, cps)? } else if n == "entra" { c.sonidos[i].entra = cuadros(valor, cps)? } else if n == "dura" { c.sonidos[i].dura = cuadros(valor, cps)? } else if n == "volumen" { c.sonidos[i].volumen = real(valor)? } else if n == "pista" { c.sonidos[i].pista = if valor == "efectos" { "" } else { valor.clone() } } else if n == "oye" { c.sonidos[i].oye = if valor == "aire" { "" } else { valor.clone() } } else if n == "hecho" { c.sonidos[i].hecho = valor.clone(); c.sonidos[i].archivo = "" } else if n == "sube" || n == "baja" {
+                let a = c.sonidos[i].ajuste ?? corto.Ajuste {}
+                let k = cuadros(valor, cps)?
+                if n == "sube" { a.sube = k } else { a.baja = k }
+                c.sonidos[i].ajuste = .Some(a)
+            } else if n == "suena" {
+                let a = c.sonidos[i].ajuste ?? corto.Ajuste {}
+                a.calla = !si_no(valor)?
+                c.sonidos[i].ajuste = .Some(a)
+            } else { fail Sintaxis { por: "un sonido no lleva «$n»" } }
+        }
+        c.fijar(i) },
+    }
+    c.revisar()?
+}
+
+priv fn numeros(s: str) -> Vec<f64> fails { Sintaxis } {
+    let out: Vec<f64> = []
+    for x in std.text.split(s, ",") { out.push(real(x)?) }
+    out
+}
+
+/// Un campo de un texto o un dibujo. `puntos` agrega otra línea.
+priv fn rotular(mut r: corto.Rotulo, n: str, valor: str, cps: u64) fails { Sintaxis } {
+    if n == "texto" { r.texto = std.text.replace(valor, "|", "\n") } else if n == "x" { r.x = real(valor)? } else if n == "y" { r.y = real(valor)? } else if n == "alto" { r.alto = real(valor)? }
+    else if n == "alinea" { r.alinea = valor.clone() } else if n == "color" { r.color = valor.clone() } else if n == "grosor" { r.grosor = real(valor)? } else if n == "aparece" { r.aparece = valor.clone() }
+    else if n == "entra" { r.entra = cuadros(valor, cps)? } else if n == "sale" { r.sale = cuadros(valor, cps)? } else if n == "desde" { r.desde = cuadros(valor, cps)? } else if n == "dura" { r.dura = cuadros(valor, cps)? }
+    else if n == "punto" { r.punto = if valor == "ninguno" { [] } else { numeros(valor)? } } else if n == "pieza" { r.pieza = if valor == "ninguna" { "" } else { valor.clone() } }
+    else if n == "puntos" { r.trazos.push(corto.Trazo { puntos: numeros(valor)? }) }
+    else if n == "cerrado" || n == "relleno" || n == "suave" {
+        // Va para la última línea escrita.
+        let k = r.trazos.len()
+        if k == 0 { fail Sintaxis { por: "«$n» va después de puntos" } }
+        let si = si_no(valor)?
+        if n == "cerrado" { r.trazos[k - 1].cerrado = si } else if n == "relleno" { r.trazos[k - 1].relleno = si } else { r.trazos[k - 1].suave = si }
+    } else { fail Sintaxis { por: "un texto o dibujo no lleva «$n»" } }
+}
+
+/// `planeta PLANO PIEZA campo=valor` y `cielo PLANO campo=valor`. `usa=NOMBRE` toma un guardado y `original` quita el cambio.
+priv fn ajustar(mut c: corto.Corto, v: Vec<str>, cielo: bool) fails { Sintaxis, corto.Falla } {
+    let n: u64 = if cielo { 2 } else { 3 }
+    if v.len() <= n || (!cielo && v[2].contains("=")) { fail Sintaxis { por: if cielo { "escribe cielo PLANO campo=valor, o cielo PLANO original" } else { "escribe planeta PLANO PIEZA campo=valor, o planeta PLANO PIEZA original" } } }
+    let id = plano_de(c, v[1])?
+    let pieza = if cielo { "" } else { v[2].clone() }
+    if v.len() == n + 1 && v[n] == "original" { c.ajustar(id, pieza, [], true)?; return }
+    let van: Vec<corto.AjusteVisual> = []
+    // Otra familia u otro tipo empieza de cero: lo que se ajustó era del anterior.
+    let todo = false
+    for (campo, valor) in campos(v, n)? {
+        if campo == "usa" {
+            let g = c.guardado(valor)?
+            if g.cielo != cielo { fail corto.Falla { por: "«$valor» es ${if g.cielo { "un cielo" } else { "un planeta" }}" } }
+            van = g.ajustes.clone()
+            todo = true
+            continue
+        }
+        if campo == "familia" || campo == "tipo" { todo = true }
+        let k: u64 = 0
+        while k < van.len() && van[k].campo != campo { k += 1 }
+        let x = corto.AjusteVisual { campo: campo.clone(), valor: valor.clone() }
+        if k < van.len() { van[k] = move x } else { van.push(move x) }
+    }
+    c.ajustar(id, pieza, move van, todo)?
+}
+
+priv fn aplicar_corto(mut c: corto.Corto, base: str, texto: str) needs { std.sys.Fs } fails { Sintaxis, corto.Falla } {
+    let v = palabras(texto)?
+    let op = v[0]
+    let cps = c.cuadros_por_segundo
+    if op == "planeta" || op == "cielo" { ajustar(mut c, v, op == "cielo")?; return }
+    if op == "guardar" && (v.len() == 3 || v.len() == 4) {
+        let pieza = if v.len() == 4 { v[3].clone() } else { "" }
+        let ajustes = c.cambiado(plano_de(c, v[2])?, pieza)?
+        if ajustes.len() == 0 { fail corto.Falla { por: "ese plano no cambia ${if pieza.len() > 0 { "«$pieza»" } else { "su cielo" }}: no hay qué guardar" } }
+        c.guardar_ajustes(corto.Guardado { nombre: v[1].clone(), cielo: pieza.len() == 0, ajustes })?
+        return
+    }
+    if op == "traer" && v.len() == 3 {
+        if !corto.ruta_sirve(v[2]) { fail Sintaxis { por: "«${v[2]}» debe estar dentro de la carpeta del corto" } }
+        let otro = try {
+            if std.sys.Fs.stat("$base${v[2]}")?.len > corto.TOPE { fail corto.Falla { por: "${v[2]}: es demasiado grande para ser un corto" } }
+            corto.leer(std.sys.Fs.read("$base${v[2]}")?)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail corto.Falla { por: "${v[2]}: ${proyecto.reason(kind)}" },
+            corto.Falla { por } => fail corto.Falla { por: "${v[2]}: $por" },
+        }
+        c.guardar_ajustes(otro.guardado(v[1])?)?
+        return
+    }
+    if op == "plano" { poner_plano(mut c, base, v)?; return }
+    if op == "corto" {
+        for (n, valor) in campos(v, 1)? {
+            if n == "nombre" { c.nombre = valor.clone() } else if n == "perfil" { c.perfil = if valor == "no" { "" } else { valor.clone() } } else if n == "oido" { c.oido = if valor == "bocinas" { "" } else { valor.clone() } } else if n == "lugar" { c.lugar = if valor == "no" { "" } else { valor.clone() } } else if n == "ancho" { c.ancho = entero(valor)? } else if n == "alto" { c.alto = entero(valor)? } else if n == "cps" { c.ritmo(entero(valor)?)? } else { fail Sintaxis { por: "un corto no lleva «$n»" } }
+        }
+        c.revisar()?
+        return
+    }
+    if op == "sonido" {
+        if v.len() > 1 && v[1].starts_with("hecho=") {
+            let datos = campos(v, 1)?
+            let id = c.sonar(corto.Sonido { archivo: "", hecho: datos[0].1.clone() })?
+            cambiar(mut c, id, datos)?
+            return
+        }
+        if sueltas(v) != 2 { fail Sintaxis { por: "escribe sonido ARCHIVO campo=valor, o sonido hecho='receta' campo=valor" } }
+        if !corto.ruta_sirve(v[1]) { fail Sintaxis { por: "«${v[1]}» debe estar dentro de la carpeta del corto" } }
+        let hay = try { std.sys.Fs.exists("$base${v[1]}")? } catch { _ => false }
+        if !hay { fail corto.Falla { por: "${v[1]}: no existe" } }
+        let id = c.sonar(corto.Sonido { archivo: v[1].clone() })?
+        cambiar(mut c, id, campos(v, 2)?)?
+        return
+    }
+    if op == "texto" || op == "dibujo" {
+        let n = sueltas(v)
+        if n != (if op == "texto" { 3 } else { 2 }) { fail Sintaxis { por: if op == "texto" { "escribe texto PLANO 'LO QUE DICE' campo=valor" } else { "escribe dibujo PLANO puntos=x,y,x,y campo=valor" } } }
+        let plano = plano_de(c, v[1])?
+        let p = c.planos[c.plano(plano)?].clone()
+        // Mientras no se diga otra cosa, dura lo que se ve del plano.
+        let r = corto.Rotulo { desde: p.entra, dura: p.cuadros() }
+        if op == "texto" { r.texto = std.text.replace(v[2], "|", "\n") }
+        let datos = campos(v, n)?
+        let a = corto.Capa { tipo: op.clone() }
+        let quedan: Vec<(str, str)> = []
+        for (campo, valor) in datos { if campo == "opacidad" || campo == "visible" { quedan.push((campo.clone(), valor.clone())) } else { rotular(mut r, campo, valor, cps)? } }
+        a.rotulo = .Some(r)
+        let id = c.encimar(plano, move a)?
+        cambiar(mut c, id, quedan)?
+        return
+    }
+    if op == "proposito" && v.len() == 3 {
+        let i = c.plano(plano_de(c, v[1])?)?
+        c.planos[i].a_proposito = if v[2] == "ninguno" { [] } else { std.text.split(v[2], ",") }
+        c.revisar()?
+        return
+    }
+    if op == "capa" {
+        let n = sueltas(v)
+        if n < 3 || n > 4 { fail Sintaxis { por: "escribe capa PLANO ARCHIVO [toma] campo=valor" } }
+        let (a, _) = capa_de(base, v[2], if n == 4 { v[3].clone() } else { "" }, cps)?
+        let plano = plano_de(c, v[1])?
+        let id = c.encimar(plano, move a)?
+        cambiar(mut c, id, campos(v, n)?)?
+        return
+    }
+    if op == "recortar" && v.len() > 2 {
+        let id = plano_de(c, v[1])?
+        let p = c.planos[c.plano(id)?].clone()
+        let datos = campos(v, 2)?
+        for (n, _) in datos { if n != "entra" && n != "sale" && n != "dura" { fail Sintaxis { por: "recortar no lleva «$n»" } } }
+        // Con solo `entra`, el final se queda donde estaba.
+        rango_de(mut p, datos, cps)?
+        c.recortar(id, p.entra, p.sale)?
+        return
+    }
+    if op == "transicion" && (v.len() == 3 || v.len() == 4) {
+        let id = plano_de(c, v[1])?
+        let n = if v.len() == 4 { cuadros(v[3], cps)? } else if v[2] == "corte" { 0u64 } else { std.num.min(cps / 2 + 1, c.planos[c.plano(id)?].cuadros()) }
+        c.unir(id, corto.Transicion { tipo: v[2].clone(), cuadros: n })?
+        return
+    }
+    if op == "partir" && v.len() == 3 { let id = plano_de(c, v[1])?; let _ = c.partir(id, cuadros(v[2], cps)?)?; return }
+    if op == "cambiar" && v.len() > 2 { cambiar(mut c, con_id(v[1])?, campos(v, 2)?)?; return }
+    if op == "mover" && v.len() == 3 { c.mover(con_id(v[1])?, sitio(v[2])?)?; return }
+    if op == "duplicar" && v.len() == 2 { let _ = c.duplicar(con_id(v[1])?)?; return }
+    if op == "quitar" && v.len() == 2 { c.quitar(con_id(v[1])?)?; return }
+    fail Sintaxis { por: "orden desconocida o cantidad de argumentos incorrecta" }
+}
+
+priv fn mostrar(c: corto.Corto, base: str) -> str needs { std.sys.Fs } {
+    let total = c.cuadros()
+    let out = "${if c.nombre.len > 0 { c.nombre.clone() } else { "Corto" }}: ${c.ancho}x${c.alto} a ${c.cuadros_por_segundo} cuadros por segundo, ${fmt(c.segundos(total))} s, $total cuadros\n"
+    for i in 0..c.planos.len() {
+        let p = c.planos[i]
+        let t = p.transicion
+        let a = c.inicio(i)
+        out.push("${i + 1}. #${p.id} ${p.nombre} · ${fmt(c.segundos(a))} a ${fmt(c.segundos(a + p.cuadros()))} s · material ${p.entra} a ${p.sale}${if t.cuadros > 0 { " · ${t.tipo} ${t.cuadros}" } else { "" }}${if p.espacio.len > 0 { " · espacio ${p.espacio}" } else { "" }}\n")
+        for k in p.capas {
+            let que = if k.rotulo is .Some(r) { if k.tipo == "texto" { "«${std.text.replace(r.texto, "\n", " / ")}»" } else { "de ${r.trazos.len()} líneas" } } else { k.archivo.clone() }
+            out.push("   #${k.id} ${k.tipo} $que${if k.toma.len > 0 { " ${k.toma}" } else { "" }}${if k.visible { "" } else { " · oculta" }}${if k.opacidad < 1.0 { " · opacidad ${fmt(k.opacidad)}" } else { "" }}\n")
+            for x in k.cambios {
+                out.push(if x.pieza.len > 0 { "      planeta ${x.pieza}:" } else { "      cielo:" })
+                for a in x.ajustes { out.push(" ${a.campo}=${a.valor}") }
+                out.push("\n")
+            }
+            if k.tipo != "toma" { continue }
+            let todas = try { tomas_de("$base${k.archivo}")? } catch { f => { out.push("   Aviso: ${f.por}\n"); continue } }
+            let .Some(j) = escena.cual(todas, k.toma_id, k.toma) else { out.push("   Aviso: ${k.archivo} ya no tiene la toma «${k.toma}»\n"); continue }
+            let fin = (todas[j].segundos * c.cuadros_por_segundo.to_f64() + 0.5).to_u64()
+            if p.sale > fin { out.push("   Aviso: la toma acaba en su cuadro $fin; de ahí al ${p.sale} se queda quieta\n") }
+        }
+    }
+    for s in c.sonidos {
+        let (en, _) = c.suena(s)
+        let cuando = c.segundos(en) + s.afina().to_f64() / 48000.0
+        out.push("#${s.id} sonido ${if s.hecho.len() > 0 { s.hecho.clone() } else { s.archivo.clone() }} · desde ${std.text.fmt_f64_fixed(cuando, if s.afina() > 0 { 3 } else { 2 })} s${if s.pista.len() > 0 { " · ${s.pista}" } else { "" }}${if s.oye.len() > 0 { " · por ${s.oye}" } else { "" }}${if s.punto.len() == 3 { " · en ${fmt(s.punto[0])},${fmt(s.punto[1])},${fmt(s.punto[2])}" } else { "" }}${if s.callado() { " · callado" } else { "" }}${if s.fijo() { " · a mano" } else { "" }}\n")
+    }
+    for g in c.guardados {
+        out.push("${if g.cielo { "cielo" } else { "planeta" }} guardado ${g.nombre}:")
+        for a in g.ajustes { out.push(" ${a.campo}=${a.valor}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Lo que solo suena con el módulo `sonido`: recetas, lugares y la mezcla final. Un archivo suelto se une al video sin él.
+priv fn pide_sonido(c: corto.Corto) -> bool {
+    for s in c.sonidos { if !s.callado() && (s.hecho.len() > 0 || s.punto.len() > 0 || c.perfil.len() > 0 || c.oido.len() > 0) { return true } }
+    false
+}
+
+/// Qué le falta al corto para sonar. El corto abre, cambia y se guarda igual. Sin carpeta de módulos no se revisa.
+priv fn sin_sonido(c: corto.Corto, instalados: str) -> str needs { std.sys.Fs } {
+    if instalados.len == 0 || !pide_sonido(c) { return "" }
+    let puesto = try { modulos.hallar(instalados, "sonido")? } catch { modulos.Falla { por } => return "Aviso: este corto usa sonido y su módulo no sirve: $por\n" }
+    if puesto is .Some(p) {
+        if p.encendido { return "" }
+        return "Aviso: este corto usa sonido y el módulo «sonido» está apagado. Enciéndelo con: formir modulos encender sonido\n"
+    }
+    "Aviso: este corto usa sonido y falta el módulo «sonido». Se puede ver y cambiar, pero saldrá sin esos sonidos. Instálalo con: formir modulos instalar sonido\n"
+}
+
+priv fn cortos(args: Vec<str>, ahora: i64, instalados: str) -> Salida needs { std.sys.Fs } {
+    if args.len() < 2 || !std.text.ascii_lower_str(args[1]).ends_with(".corto") { return Salida { codigo: 2, texto: "Usa formir corto mi.corto [\"orden\" ...]. formir funcion corto dice cuáles hay." } }
+    let ruta = args[1]
+    let base = proyecto.carpeta_de(ruta)
+    let leido: Option<Vec<u8>> = .None
+    let c = corto.Corto {}
+    let volver = args.len() == 4 && args[2] == "--volver"
+    let versiones_ = args.len() == 3 && args[2] == "--versiones"
+    try {
+        if std.sys.Fs.exists(ruta)? {
+            if std.sys.Fs.stat(ruta)?.len > corto.TOPE { return mal("$ruta: es demasiado grande para ser un corto") }
+            let datos = std.sys.Fs.read(ruta)?
+            // Volver sirve también para salir de un archivo que ya no se entiende.
+            if !volver && !versiones_ { c = corto.leer(datos)? }
+            leido = .Some(datos)
+        } else if args.len() == 2 { return mal("$ruta: ese archivo no existe") }
+        if versiones_ {
+            let out = ""
+            for v in corto.historial(ruta)?.versiones { out.push("${v.id} · ${v.resumen}\n") }
+            return Salida { codigo: 0, texto: if out.len > 0 { out } else { "No hay versiones guardadas\n" } }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$ruta: ${proyecto.reason(kind)}"),
+        corto.Falla { por } => return mal("$ruta: $por"),
+    }
+    if args.len() == 2 { return Salida { codigo: 0, texto: "${mostrar(c, base)}${sin_sonido(c, instalados)}" } }
+    let resumen = ""
+    if volver {
+        let id = try { con_id(args[3])? } catch { f => return Salida { codigo: 2, texto: f.por.clone() } }
+        c = try { corto.version(ruta, id)? } catch { _ => return mal("$ruta: no hay una versión $id que se pueda leer") }
+        resumen = "de vuelta a la versión $id"
+    } else {
+        for i in 2..args.len() {
+            try { aplicar_corto(mut c, base, args[i])? } catch {
+                Sintaxis { por } => return Salida { codigo: 2, texto: motivo(args, i, por) },
+                corto.Falla { por } => return mal(motivo(args, i, por)),
+            }
+            resumen.push("${if i > 2 { "; " } else { "" }}${args[i]}")
+        }
+    }
+    try { if !corto.guardar(ruta, c, leido, resumen, ahora)? { return mal("$ruta: el archivo cambió mientras tanto; no se guardó nada, repite la orden") } } catch {
+        std.sys.IoError { kind, .. } => return mal("$ruta: ${proyecto.reason(kind)}"),
+        _ => return mal("$ruta: no se pudo guardar el corto con su historial"),
+    }
+    Salida { codigo: 0, texto: "${mostrar(c, base)}${sin_sonido(c, instalados)}" }
+}

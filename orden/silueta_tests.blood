@@ -1,0 +1,139 @@
+namespace orden
+
+priv fn leer_medida(s: Salida) -> (f64, f64, f64) fails { Sintaxis } {
+    let v = std.text.split(std.text.split(s.texto, "\n")[0], " ")
+    if s.codigo != 0u8 || v.len() != 3 || v[0] != "silueta" || !v[2].starts_with("angulo=") { fail Sintaxis { por: s.texto.clone() } }
+    let a = std.text.split(v[2][7..v[2].len].clone(), "/")
+    if a.len() != 2 { fail Sintaxis { por: s.texto.clone() } }
+    (real(v[1])?, real(a[0])?, real(a[1])?)
+}
+
+test "recupera la vista de una pieza asimétrica con fondo liso y con sombra" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert lote(["pieza A", "poner A caja nombre=base ancho=60 fondo=32 alto=18",
+            "poner A caja nombre=alto ancho=22 fondo=18 alto=36 x=16 y=-4 z=16"]).codigo == 0u8
+        let antes = std.sys.Fs.read("a.formir")?
+        let abierto = proyecto.historia.abrir("a.formir")?
+        let m = abierto.piezas[0].malla()?
+        let (png, _) = lamina_talla(m, Lamina { angulos: [angulo_de("35/18")?] }, abierto)?
+        std.sys.Fs.write("ref.png", png)?
+        let args: Vec<str> = ["silueta", "a.formir", "A", "imagen=ref.png"]
+        let r = correr(args, "")
+        let (valor, giro, altura) = leer_medida(r)?
+        assert valor > 0.97 && std.f64.abs(giro - 35.0) <= 5.0 && std.f64.abs(altura - 18.0) <= 5.0
+        let otra = por_mcp("a.formir", "silueta", r#"{"que":"A imagen=ref.png"}"#, "", "", 1)
+        assert otra.bien && otra.foto.len() == 0 && otra.texto == r.texto
+        let im = image.png_decode(png, image.Caps { max_pixels: 120000 }, .Libpng)?
+        for y in 0..300u64 {
+            for x in 0..400u64 {
+                let i = (400 * y + x) * 4
+                if im.pixels[i] != 242u8 && !guia_talla(x, y, 400, 300) { continue }
+                let dx = (x.to_f64() - 200.0) / 150.0
+                let dy = (y.to_f64() - 255.0) / 28.0
+                let sombra = 24.0 * std.f64.max(0.0, 1.0 - dx * dx - dy * dy)
+                let gris = (255.0 - y.to_f64() / 15.0 - sombra).to_u8()
+                for k in 0..3u64 { im.pixels[i + k] = gris }
+            }
+        }
+        std.sys.Fs.write("suave.png", image.png_encode(im)?)?
+        let (suave, _, _) = leer_medida(correr(["silueta", "a.formir", "A", "imagen=suave.png", "angulo=30/20"], ""))?
+        assert std.f64.abs(suave - valor) < 0.02
+        assert std.sys.Fs.read("a.formir")? == antes
+    }
+}
+
+test "la diferencia mayor queda a la derecha y el PNG distingue huecos y coincidencias" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert lote(["pieza A", "poner A caja ancho=12 fondo=4 alto=60"]).codigo == 0u8
+        let pixels = std.Vec.filled<u8>(100 * 100 * 4, 0u8)
+        for y in 10..90u64 {
+            for x in 10..90u64 {
+                if (x < 46 && y < 50) || (x >= 47 && x < 53 && y >= 55 && y < 65) { continue }
+                pixels[(y * 100 + x) * 4 + 3] = 255u8
+            }
+        }
+        std.sys.Fs.write("ref.png", image.png_encode(image.Image { w: 100, h: 100, pixels })?)?
+        let args: Vec<str> = ["silueta", "a.formir", "A", "imagen=ref.png", "angulo=0/0", "salida=d.png"]
+        let r = correr(args, "")
+        let (valor, giro, altura) = leer_medida(r)?
+        assert valor < 0.5 && std.f64.abs(giro) <= 8.0 && std.f64.abs(altura) <= 8.0
+        assert r.texto.contains("falta: a la derecha (") && r.texto.contains("sobra:") && r.texto.contains("aviso: la silueta")
+        let png = std.sys.Fs.read("d.png")?
+        let im = image.png_decode(png, image.Caps { max_pixels: 65536 }, .Libpng)?
+        assert im.w == 256u32 && im.h == 256u32
+        for (x, y, rojo, azul) in [(200u64, 128u64, 0u8, 255u8), (128u64, 128u64, 150u8, 150u8), (128u64, 160u64, 255u8, 0u8)] {
+            let i = (y * 256 + x) * 4
+            assert im.pixels[i] == rojo && im.pixels[i + 2] == azul
+        }
+        assert correr(args, "").codigo == 1u8 && std.sys.Fs.read("d.png")? == png
+    }
+}
+
+/// El lugar que informa si solo sobra ese píxel.
+priv fn lugar_informe(c: Comparacion, i: u64) -> motor.V3 fails { Sintaxis } {
+    let referencia = c.pieza.clone()
+    referencia[i] = 0u8
+    let una = Comparacion { angulo: c.angulo.clone(), referencia, pieza: c.pieza.clone(), valor: 1.0, total: c.total, marco: c.marco.clone() }
+    let uv = std.text.split(std.text.split(std.text.split(informe_silueta(una), "(")[1], ")")[0].clone(), ",")
+    motor.v3(real(uv[0])?, real(uv[1])?, 0.0)
+}
+
+test "el lugar de una diferencia es el de la casilla de la foto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = motor.box(60.0, 30.0, 16.0, motor.v3(0.0, 0.0, 0.0))
+        m.append(motor.box(20.0, 16.0, 36.0, motor.v3(18.0, -5.0, 24.0)))
+        let .Some(c) = comparar_silueta(m, Mascara { w: 8, h: 8, tinta: std.Vec.filled<u8>(64, 1u8) }, .Some(angulo_de("35/18")?)) else { assert false; return }
+        let s = trazo.dibujo.Solid.of(m)
+        let vista: Vec<trazo.dibujo.F3> = []
+        let cam = encuadrar(m.pts, s, c.angulo, mut vista)
+        let bajo = motor.v3(1.0, 1.0, 0.0)
+        let alto = motor.v3(0.0, 0.0, 0.0)
+        for q in m.pts {
+            let .Some((x, y)) = cam.spot(s, q, 400.0, 300.0) else { assert false; return }
+            let p = motor.v3(x.to_f64() / 400.0, y.to_f64() / 300.0, 0.0)
+            bajo = bajo.low(p)
+            alto = alto.high(p)
+        }
+        let lado = LADO_SILUETA
+        let cima = c.pieza.len()
+        let pie: u64 = 0
+        let izq: u64 = 0
+        let der: u64 = 0
+        for i in 0..c.pieza.len() {
+            if c.pieza[i] == 0u8 { continue }
+            if cima == c.pieza.len() { cima = i; izq = i; der = i }
+            pie = i
+            if i % lado < izq % lado { izq = i }
+            if i % lado > der % lado { der = i }
+        }
+        assert std.f64.abs(lugar_informe(c, izq)?.x - bajo.x) < 0.02 && std.f64.abs(lugar_informe(c, der)?.x - alto.x) < 0.02
+        assert std.f64.abs(lugar_informe(c, cima)?.y - bajo.y) < 0.02 && std.f64.abs(lugar_informe(c, pie)?.y - alto.y) < 0.02
+    }
+}
+
+test "el texto del lugar habla de la casilla de la foto" {
+    let lado = LADO_SILUETA
+    let pieza = std.Vec.filled<u8>(lado * lado, 0u8)
+    for y in 120..136u64 { for x in 8..24u64 { pieza[y * lado + x] = 1u8 } }
+    let c = Comparacion { angulo: angulo_de("0/0")?, referencia: std.Vec.filled<u8>(lado * lado, 0u8), pieza, valor: 0.5, total: 256, marco: Marco { x: 0.4, y: 0.4, kx: 0.2, ky: 0.2 } }
+    let s = informe_silueta(c)
+    let uv = std.text.split(std.text.split(std.text.split(s, "(")[1], ")")[0].clone(), ",")
+    let x = real(uv[0])?
+    assert x > 0.4 && x < 0.6 && s.contains("sobra: en el centro (") && !s.contains("a la izquierda")
+}
+
+test "el fondo vacío solo avisa y la referencia debe ser vecina" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert lote(["pieza A", "poner A caja ancho=10 fondo=10 alto=10"]).codigo == 0u8
+        let im = image.Image { w: 16, h: 16, pixels: std.Vec.filled<u8>(1024, 255u8) }
+        std.sys.Fs.write("b.png", image.png_encode(im)?)?
+        let r = correr(["silueta", "a.formir", "A", "imagen=b.png", "salida=d.png"], "")
+        assert r.codigo == 0u8 && r.texto == "aviso: no se pudo separar el fondo\n" && !std.sys.Fs.exists("d.png")?
+        // Una escena, con la orilla de muchos colores, no tiene un fondo que quitar.
+        for i in 0..256u64 { for k in 0..3u64 { im.pixels[i * 4 + k] = (i / 16 * 16).to_u8() } }
+        std.sys.Fs.write("escena.png", image.png_encode(im)?)?
+        assert correr(["silueta", "a.formir", "A", "imagen=escena.png"], "").texto == r.texto
+        assert correr(["silueta", "a.formir", "A", "imagen=../b.png"], "").codigo != 0u8
+        assert correr(["silueta", "a.formir", "A", "imagen=b.png", "angulo=0/91"], "").codigo == 2u8
+    }
+}

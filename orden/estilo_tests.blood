@@ -1,0 +1,206 @@
+namespace orden_estilo_tests
+
+const CAJA: str = "{\"formato\":1,\"piezas\":[{\"id\":1,\"nombre\":\"Caja\",\"pasos\":[{\"id\":2,\"nombre\":\"base\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}}]}]}"
+/// Un estilo inventado: el programa solo ve sus valores.
+const CREAR: str = "estilo crear Bloques intencion='Un faro de juguete' forma.triangulos=2000 forma.rasgo=2 normales=planas superficie.colores=4"
+const OTRO: str = "estilo crear Manchas intencion='Todo suave' forma.triangulos=20000 forma.detalle=1 forma.rasgo=2.5 normales=suaves grano=0.3"
+priv fn va(args: Vec<str>) -> orden.Salida needs { std.sys.Fs, std.tasks.Tasks } { orden.correr(args, "letras", 1) }
+priv fn poner() needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("a.formir", std.bytes.of_str(CAJA))? }
+
+test "sin estilo activo las respuestas son las de siempre" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        assert va(["buscar", "a.formir"]).texto == "1 piezas, 1 pasos, 0 tomas\npiezas: #1 Caja\n"
+        let r = orden.por_mcp("a.formir", "hacer", "{\"ordenes\":[\"medir Caja/base ancho=80\",\"material Caja color=#ff0000\"]}", "letras", "", 1)
+        assert r.bien && r.texto == "bien\n"
+        assert !proyecto.historia.abrir("a.formir")?.a_texto().contains("estilos")
+        assert va(["ver", "a.formir", "estilo"]).codigo == 1u8 && va(["hacer", "a.formir", "estilo quitar"]).codigo == 2u8
+    }
+}
+
+test "elegir un estilo da sus notas y después cada cambio lleva su resumen y sus avisos" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        let r = va(["hacer", "a.formir", CREAR])
+        assert r.codigo == 0u8 && r.texto.contains("Un faro de juguete") && r.texto.contains("hasta 2000 triángulos")
+        assert va(["buscar", "a.formir"]).texto.contains("estilo «Bloques»")
+        let bien = orden.por_mcp("a.formir", "hacer", "{\"ordenes\":[\"medir Caja/base ancho=80\"]}", "letras", "", 2)
+        assert bien.bien && bien.texto.starts_with("bien\nestilo «Bloques»: Un faro de juguete\n") && !bien.texto.contains("aviso")
+        let mal = orden.por_mcp("a.formir", "hacer", "{\"ordenes\":[\"pieza Bote\",\"poner Bote cilindro nombre=c diametro=1 alto=30\"]}", "letras", "", 3)
+        assert mal.bien && mal.texto.contains("aviso de estilo · rasgo · Bote") && mal.texto.contains("aviso de estilo · normales")
+        // Solo mover no gasta en repetir el estilo; un color sí lo lleva.
+        assert !va(["hacer", "a.formir", "mover Caja 5,0,0"]).texto.contains("estilo «")
+        assert va(["hacer", "a.formir", "material Caja color=#ff0000"]).texto.contains("estilo «")
+        let v = va(["ver", "a.formir", "estilo"])
+        assert v.codigo == 0u8 && v.texto.contains("aviso de estilo · rasgo · Bote") && !v.texto.contains("rasgo · Caja")
+        assert va(["a.formir", "--revisar"]).texto.contains("aviso de estilo")
+    }
+}
+
+test "el estilo se cambia, se deshace y se quita, sin pisar lo fijado a mano" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        assert va(["hacer", "a.formir", "estilo cambiar forma.rasgo=1"]).codigo == 2u8
+        assert va(["hacer", "a.formir", "estilo usar nada"]).codigo == 2u8 && va(["hacer", "a.formir", "estilo usar"]).codigo == 2u8
+        assert va(["hacer", "a.formir", OTRO, "estilo cambiar forma.rasgo=4 superficie.colores=2"]).codigo == 0u8
+        assert va(["hacer", "a.formir", "estilo cambiar normales=raras"]).codigo == 2u8
+        assert va(["hacer", "a.formir", "deshacer"]).codigo == 0u8 && proyecto.historia.abrir("a.formir")? == proyecto.de_texto(CAJA)?
+        assert va(["hacer", "a.formir", OTRO]).codigo == 0u8
+        let p = proyecto.historia.abrir("a.formir")?
+        let .Some(e) = estilos.activo(p)? else { assert false; return }
+        let antes = std.sys.Fs.read("a.formir")?
+        estilos.poner_activo(mut p, .Some(estilos.editar_campos(e, [("forma.rasgo", "7")], false)?))?
+        assert proyecto.historia.editar("a.formir", p, .Some(antes), 5)?
+        for x in ["estilo cambiar forma.rasgo=1", CREAR, "estilo quitar", "deshacer"] {
+            let r = va(["hacer", "a.formir", x.clone()])
+            assert r.codigo != 0u8 && r.texto.contains("a mano")
+        }
+        assert va(["hacer", "a.formir", "estilo cambiar forma.triangulos=900"]).codigo == 0u8
+        assert estilos.abrir_estilo("a.formir")?.forma == estilos.Forma { triangulos: 900, detalle: 1.0, rasgo: 7.0 }
+    }
+}
+
+test "un estilo propio entra desde un archivo junto al proyecto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        std.sys.Fs.write("mio.json", std.bytes.of_str("{\"nombre\":\"Mío\",\"forma\":{\"triangulos\":300}}"))?
+        assert va(["hacer", "a.formir", "estilo usar mio.json"]).texto.contains("hasta 300 triángulos")
+        assert va(["hacer", "a.formir", "estilo usar ../otro.json"]).codigo == 2u8
+        assert va(["buscar", "a.formir", "ayuda", "estilo"]).texto.contains("estilo cambiar")
+    }
+}
+
+test "un estilo se guarda, se lista, se vuelve a usar en otro proyecto y se mezcla por partes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        std.sys.Fs.write("b.formir", std.bytes.of_str(CAJA))?
+        assert va(["ver", "a.formir", "estilos"]).texto.contains("No hay estilos guardados")
+        assert va(["hacer", "a.formir", CREAR, "estilo guardar"]).codigo == 0u8 && std.sys.Fs.exists("estilos/bloques.json")?
+        assert va(["hacer", "a.formir", OTRO, "estilo guardar en=mios"]).codigo == 0u8
+        let lista = va(["ver", "b.formir", "estilos"]).texto
+        assert lista.contains("bloques") && lista.contains("Un faro de juguete") && lista.contains("manchas")
+        let r = va(["hacer", "b.formir", "estilo mezclar forma,normales=bloques imagen=Manchas nombre='Las dos'"])
+        assert r.codigo == 0u8
+        let e = estilos.abrir_estilo("b.formir")?
+        assert e.nombre == "Las dos" && e.forma.triangulos == 2000 && e.normales == "planas" && e.grano == 0.3 && e.superficie.colores == 0
+        assert va(["hacer", "b.formir", "estilo usar bloques forma.rasgo=5"]).codigo == 0u8 && estilos.abrir_estilo("b.formir")?.forma.rasgo == 5.0
+        assert estilos.abrir_estilo("estilos/bloques.json")?.forma.rasgo == 2.0
+        assert va(["hacer", "b.formir", "estilo mezclar cielo=bloques"]).codigo == 2u8 && va(["hacer", "b.formir", "estilo usar nadie"]).texto.contains("bloques")
+        // Guardar solo, sin otro cambio, también escribe; si el grupo falla no se escribe nada.
+        assert va(["hacer", "b.formir", "estilo guardar"]).codigo == 0u8 && estilos.abrir_estilo("estilos/bloques.json")?.forma.rasgo == 5.0
+        assert va(["hacer", "b.formir", "estilo cambiar nombre=Nuevo", "estilo guardar", "medir Nadie/x alto=1"]).codigo != 0u8 && !std.sys.Fs.exists("estilos/nuevo.json")?
+    }
+}
+
+test "crear dice qué quedó sin decidir y qué no cubre ningún control" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        let malo = va(["hacer", "a.formir", "estilo crear X intencion='tinta que escurre' forma.escurrido=3"])
+        assert malo.codigo == 2u8 && malo.texto.contains("ningún control cubre «forma.escurrido»") && malo.texto.contains("forma.rasgo") && malo.texto.contains("sin_control")
+        assert va(["hacer", "a.formir", "estilo crear X grano=0.1"]).texto.contains("falta intencion")
+        assert va(["hacer", "a.formir", "estilo crear X intencion='y' grano=7"]).texto.contains("grano va de 0")
+        let r = va(["hacer", "a.formir", "estilo crear X intencion='tinta que escurre' grano=0.1 sin_control='la tinta escurre con el tiempo; huele a sal'"])
+        assert r.codigo == 0u8 && r.texto.contains("Sin decidir: forma, normales") && !r.texto.contains("Sin decidir: forma, normales, superficie, color, luz, mundo, imagen")
+        assert r.texto.contains("Ningún control cubre: la tinta escurre con el tiempo. Falta una operación general") && r.texto.contains("huele a sal")
+        assert va(["buscar", "a.formir", "ayuda", "controles"]).texto.contains("forma.rasgo (0 a 100000)")
+        assert orden.por_mcp("a.formir", "buscar", "{\"que\":\"ayuda controles\"}", "letras", "", 1).bien
+    }
+}
+
+test "lo guardado en un mismo grupo cuenta antes de escribirse" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        let r = va(["hacer", "a.formir", "estilo crear 'A b' intencion=x", "estilo guardar", "estilo crear 'A-b' intencion=y", "estilo guardar"])
+        assert r.codigo == 2u8 && r.texto.contains("ya es de «A b»") && !std.sys.Fs.exists("estilos/a-b.json")?
+        assert va(["hacer", "a.formir", CREAR, "estilo guardar", "estilo quitar", "estilo usar bloques"]).codigo == 0u8
+        assert estilos.abrir_estilo("a.formir")?.nombre == "Bloques"
+        // El mismo dos veces: vale el último.
+        assert va(["hacer", "a.formir", "estilo guardar", "estilo cambiar grano=0.5", "estilo guardar", "estilo quitar", "estilo usar bloques"]).codigo == 0u8
+        assert estilos.abrir_estilo("a.formir")?.grano == 0.5 && estilos.abrir_estilo("estilos/bloques.json")?.grano == 0.5
+    }
+}
+
+test "un archivo de estilo junto al proyecto pasa por los mismos topes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        let largo = "x"
+        for _ in 0..21u64 { let copia = largo.clone(); largo.push(copia) }
+        std.sys.Fs.write("x.json", std.bytes.of_str("{\"nombre\":\"X\",\"intencion\":\"$largo\"}"))?
+        let r = va(["hacer", "a.formir", "estilo usar x.json"])
+        assert r.codigo == 2u8 && r.texto.contains("demasiado grande")
+        let justo = ""
+        for _ in 0..200u64 { justo.push("x") }
+        std.sys.Fs.write("y.json", std.bytes.of_str("{\"nombre\":\"Y\",\"licencias\":[\"$justo\"]}"))?
+        assert va(["hacer", "a.formir", "estilo usar y.json"]).codigo == 0u8
+        std.sys.Fs.write("z.json", std.bytes.of_str("{\"nombre\":\"Z\",\"licencias\":[\"${justo}x\"]}"))?
+        assert va(["hacer", "a.formir", "estilo usar z.json"]).texto.contains("licencias lleva hasta 200")
+        std.sys.Fs.make_dir_all("c.json")?
+        assert va(["hacer", "a.formir", "estilo usar c.json"]).texto.contains("no es un archivo")
+        assert va(["hacer", "a.formir", "estilo usar falta.json"]).codigo == 2u8
+    }
+}
+
+test "significado y grupo se pueden repetir; lo demás no" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        assert va(["hacer", "a.formir", "estilo crear X intencion=y significado=acento:a significado=fondo:b grupo=g:2:0:Caja grupo=h:3:0:Caja"]).codigo == 0u8
+        let e = estilos.abrir_estilo("a.formir")?
+        assert e.significados.len() == 2 && e.movimiento.grupos.len() == 2
+        assert va(["hacer", "a.formir", "estilo cambiar significado=luz:c significado=sombra:d"]).codigo == 0u8 && estilos.abrir_estilo("a.formir")?.significados.len() == 4
+        assert va(["hacer", "a.formir", "estilo cambiar grano=0.1 grano=0.2"]).texto.contains("se repite «grano»")
+        assert va(["hacer", "a.formir", "estilo cambiar grupo="]).codigo == 2u8
+    }
+}
+
+test "una pieza que no se construye no esconde el estilo" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.de_texto(CAJA)?
+        let _ = p.escribir(1, "Año", .Unir, 8.0, 1.0, motor.v3(0.0, 0.0, 4.5))?
+        estilos.poner_activo(mut p, .Some(estilos.Estilo { nombre: "Libre" }))?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let r = va(["ver", "a.formir", "estilo"])
+        assert r.codigo == 0u8 && r.texto.contains("Estilo: Libre") && r.texto.contains("Nada se sale del estilo")
+        estilos.poner_activo(mut p, .Some(estilos.Estilo { nombre: "Exigente", forma: estilos.Forma { triangulos: 5 } }))?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let s = va(["ver", "a.formir", "estilo"])
+        assert s.codigo == 0u8 && s.texto.contains("Estilo: Exigente") && s.texto.contains("Caja no se pudo revisar")
+    }
+}
+
+test "una variante usa los estilos de su proyecto" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        poner()?
+        assert va(["hacer", "a.formir", CREAR, "estilo guardar"]).codigo == 0u8
+        let v = proyecto.historia.variante("a.formir", proyecto.de_texto(CAJA)?, "Otra", 2)?
+        assert va(["ver", v.ruta.clone(), "estilos"]).texto.contains("bloques")
+        assert va(["hacer", v.ruta.clone(), "estilo usar bloques"]).codigo == 0u8
+    }
+}
+
+test "ver un estilo activo dañado dice por qué" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.de_texto(CAJA)?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert va(["ver", "a.formir", "estilo"]).texto.contains("no tiene un estilo activo")
+        p.poner(estilos.MODULO, "{\"futuro\":1}")?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let r = va(["ver", "a.formir", "estilo"])
+        assert r.codigo == 1u8 && r.texto.contains("no se entienden")
+        assert va(["buscar", "a.formir"]).codigo == 1u8 && va(["buscar", "a.formir"]).texto.contains("no se entienden")
+        assert va(["hacer", "a.formir", "medir Caja/base ancho=80"]).codigo == 1u8 && va(["hacer", "a.formir", "medir Caja/base ancho=80"]).texto.contains("no se entienden")
+        assert va(["a.formir", "--revisar"]).codigo == 1u8 && va(["a.formir", "--revisar"]).texto.contains("no se entienden")
+    }
+}
+
+test "ver estilo y estilos no los tapa una pieza ni una toma con ese nombre" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"id\":1,\"nombre\":\"estilo\",\"pasos\":[{\"id\":2,\"nombre\":\"base\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":60,\"fondo\":40,\"alto\":5}}]},{\"id\":3,\"nombre\":\"estilos\",\"pasos\":[{\"id\":4,\"nombre\":\"base\",\"tipo\":\"caja\",\"medidas\":{\"ancho\":20,\"fondo\":20,\"alto\":5}}]}]}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"estilo\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[0,-80,40],\"hacia\":[0,0,0],\"abertura\":35}]}]}")?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        assert va(["hacer", "a.formir", CREAR]).codigo == 0u8
+        let e = va(["ver", "a.formir", "estilo"])
+        assert e.codigo == 0u8 && e.texto.contains("Estilo: Bloques") && !e.texto.contains("cm³")
+        let l = va(["ver", "a.formir", "estilos"])
+        assert l.codigo == 0u8 && !l.texto.contains("mm")
+    }
+}

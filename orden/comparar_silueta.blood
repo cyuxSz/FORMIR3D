@@ -1,0 +1,130 @@
+namespace orden
+
+priv struct Comparacion {
+    angulo: Angulo,
+    referencia: Vec<u8>,
+    pieza: Vec<u8>,
+    valor: f64,
+    total: u64,
+    marco: Marco,
+}
+
+priv fn normalizar(m: Mascara, lado: u64) -> Vec<u8> {
+    let izq = m.w
+    let der: u64 = 0
+    let cima = m.h
+    let pie: u64 = 0
+    for i in 0..m.tinta.len() {
+        if m.tinta[i] == 0u8 { continue }
+        izq = std.num.min(izq, i % m.w)
+        der = std.num.max(der, i % m.w + 1)
+        cima = std.num.min(cima, i / m.w)
+        pie = std.num.max(pie, i / m.w + 1)
+    }
+    let k = escala_silueta((der - izq).to_f32(), (pie - cima).to_f32(), lado)
+    let centro = lado.to_f32() * 0.5
+    let tinta = std.Vec.filled<u8>(lado * lado, 0u8)
+    for y in 0..lado {
+        let v = (cima + pie).to_f32() * 0.5 + (y.to_f32() + 0.5 - centro) / k
+        if v < 0.0 || v >= m.h.to_f32() { continue }
+        for x in 0..lado {
+            let u = (izq + der).to_f32() * 0.5 + (x.to_f32() + 0.5 - centro) / k
+            if u >= 0.0 && u < m.w.to_f32() { tinta[y * lado + x] = m.tinta[v.to_u64() * m.w + u.to_u64()] }
+        }
+    }
+    tinta
+}
+
+priv fn coincidencia(a: Vec<u8>, b: Vec<u8>) -> (f64, u64) {
+    let comun: u64 = 0
+    let total: u64 = 0
+    for i in 0..a.len() {
+        if a[i] != 0u8 || b[i] != 0u8 { total += 1 }
+        if a[i] != 0u8 && b[i] != 0u8 { comun += 1 }
+    }
+    (comun.to_f64() / std.num.max(1u64, total).to_f64(), total)
+}
+
+const INTENTOS: u64 = 6
+
+/// La nota de cada cámara. De lejos, mirar desde arriba o desde atrás y abajo da la misma silueta: sin ángulo pedido gana la de arriba.
+priv fn notas_vistas(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, lado: u64, vistas: Vec<Angulo>, libre: bool) -> Vec<f64> needs { std.tasks.Tasks } {
+    let notas = std.Vec.filled<f64>(vistas.len(), 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut notas.view_of_mut(), 1, |i: u64, mut nota: [f64]| -> () {
+        let pieza = proyectar(m.pts, indices, s, vistas[i], lado)
+        let (valor, _) = coincidencia(foto, pieza)
+        nota[0] = if libre && vistas[i].altura < 0.0 { valor - 0.03 } else { valor }
+    })
+    notas
+}
+
+// En empates gana siempre la primera.
+priv fn la_mejor(notas: Vec<f64>) -> u64 {
+    let mejor: u64 = 0
+    for i in 1..notas.len() { if notas[i] > notas[mejor] { mejor = i } }
+    mejor
+}
+
+priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>) -> Option<Comparacion> needs { std.tasks.Tasks } {
+    let (lo, hi) = m.bounds()
+    let s = trazo.dibujo.Solid { center: trazo.dibujo.narrow(lo.add(hi).mul(0.5)), radius: (hi.sub(lo).len() / 2.0).to_f32() }
+    let indices: Vec<u32> = []
+    m.triangles(mut indices)
+    if s.radius <= 0.0 || indices.len() == 0 { return .None }
+    let foto = normalizar(mascara, LADO_SILUETA)
+    if !foto.contains(1u8) { return .None }
+    let libre = cerca.is_none()
+    // Las patas delgadas engañan a la vuelta gruesa: se afinan varias salidas separadas y gana la mejor.
+    let salidas: Vec<Angulo> = []
+    if cerca is .Some(a) { salidas.push(a.clone()) } else {
+        let vistas: Vec<Angulo> = []
+        for altura in [0.0f64, 20.0, -20.0, 40.0, -40.0, 60.0, -60.0] {
+            for i in 0..18u64 { vistas.push(Angulo { nombre: "", giro: i.to_f64() * 20.0, altura }) }
+        }
+        let notas = notas_vistas(m, indices, s, normalizar(mascara, 96), 96, vistas, true)
+        for _ in 0..INTENTOS {
+            let k = la_mejor(notas)
+            salidas.push(vistas[k].clone())
+            for i in 0..vistas.len() {
+                let d = std.f64.abs(vistas[i].giro - vistas[k].giro)
+                if std.f64.min(d, 360.0 - d) < 30.0 && std.f64.abs(vistas[i].altura - vistas[k].altura) < 30.0 { notas[i] = -2.0 }
+            }
+        }
+    }
+    let mejor = salidas[0].clone()
+    let nota = -2.0f64
+    for salida in salidas {
+        let (a, n) = afinar_vista(m, indices, s, foto, salida, libre)
+        if n > nota { nota = n; mejor = a.clone() }
+    }
+    let marco = Marco {}
+    let pieza = proyectar_en(m.pts, indices, s, mejor, LADO_SILUETA, mut marco)
+    if !pieza.contains(1u8) { return .None }
+    let (valor, total) = coincidencia(foto, pieza)
+    .Some(Comparacion { angulo: mejor, referencia: foto, pieza, valor, total, marco })
+}
+
+priv fn afinar_vista(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, desde: Angulo, libre: bool) -> (Angulo, f64) needs { std.tasks.Tasks } {
+    let mejor = desde.clone()
+    let nota = 0.0f64
+    for paso in [10.0f64, 5.0, 2.0, 1.0] {
+        if !libre && paso > 5.0 { continue }
+        let vistas: Vec<Angulo> = [mejor.clone()]
+        for dx in [-1.0f64, 0.0, 1.0] {
+            for dy in [-1.0f64, 0.0, 1.0] {
+                if dx == 0.0 && dy == 0.0 { continue }
+                let altura = mejor.altura + dy * paso
+                if std.f64.abs(altura) > 90.0 { continue }
+                let giro = mejor.giro + dx * paso
+                if giro >= 360.0 { giro -= 360.0 }
+                if giro < -360.0 || (libre && giro < 0.0) { giro += 360.0 }
+                vistas.push(Angulo { nombre: "", giro, altura })
+            }
+        }
+        let notas = notas_vistas(m, indices, s, foto, LADO_SILUETA, vistas, libre)
+        let k = la_mejor(notas)
+        nota = notas[k]
+        mejor = vistas[k].clone()
+    }
+    (move mejor, nota)
+}
