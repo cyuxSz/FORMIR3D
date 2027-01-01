@@ -1,0 +1,219 @@
+namespace pantalla
+
+/// Una entrada por posición, incluso si las esquinas vienen en lotes distintos.
+/// La normal sigue siendo por esquina. Ante dos propuestas distintas se fija el canto.
+@derive(Copy)
+struct SitioCanto { x: Punta, cara: u32 }
+
+struct RedCantos {
+    activa: bool = false
+    llena: bool = false
+    cara: u32 = 0u32
+    sitios: Vec<SitioCanto> = []
+    tabla: Vec<u32> = []
+}
+
+priv fn bits_canto(x: f64) -> u64 { if x == 0.0 { 0u64 } else { x.to_bits() } }
+
+priv fn casilla_canto(p: motor.V3, n: u64) -> u64 {
+    revolver(revolver(revolver(bits_canto(p.x)) ^ bits_canto(p.y)) ^ bits_canto(p.z)) & (n - 1)
+}
+
+fn RedCantos.anotar(mut r: RedCantos, x: Punta) -> u64 {
+    if r.sitios.len() * 3 >= r.tabla.len() * 2 {
+        let n = if r.tabla.len() == 0 { 64u64 } else { r.tabla.len() * 2 }
+        r.tabla = std.Vec.filled<u32>(n, NADIE)
+        for i in 0..r.sitios.len() {
+            let h = casilla_canto(r.sitios[i].x.p, n)
+            while r.tabla[h] != NADIE { h = (h + 1) & (n - 1) }
+            r.tabla[h] = i.to_u32()
+        }
+    }
+    let h = casilla_canto(x.p, r.tabla.len())
+    while r.tabla[h] != NADIE {
+        let i = r.tabla[h].to_u64()
+        let y = r.sitios[i].x
+        if x.p == y.p {
+            if x.n != y.n || x.tinta != y.tinta { r.sitios[i].cara = NADIE }
+            return i
+        }
+        h = (h + 1) & (r.tabla.len() - 1)
+    }
+    let i = r.sitios.len()
+    r.tabla[h] = i.to_u32()
+    r.sitios.push(SitioCanto { x, cara: r.cara })
+    i
+}
+
+fn Plato.con_relieve(s: Plato, l: Ligera) -> bool {
+    for t in l.tintas { if s.pintadas[t.to_u64()].materia.honda() { return true } }
+    false
+}
+
+/// Árbol de cajas sobre la malla gruesa. Recorrido en preorden sin pila por consulta.
+@derive(Copy)
+priv struct CajaCanto { lo: motor.V3, hi: motor.V3, inicio: u64, fin: u64, salto: u64 }
+
+priv fn cara_canto(ps: [motor.V3], es: [u32], o: motor.V3, t: u64) -> Cara3 {
+    let a = ps[es[3 * t].to_u64()].add(o)
+    let b = ps[es[3 * t + 1].to_u64()].add(o)
+    let c = ps[es[3 * t + 2].to_u64()].add(o)
+    Cara3 { a, b, c, lo: a.low(b).low(c), hi: a.high(b).high(c) }
+}
+
+priv fn cajas_canto(l: Ligera, o: motor.V3, mut ids: Vec<u32>, mut cajas: Vec<CajaCanto>, i: u64, j: u64, nivel: u64) {
+    let ps = l.puntos.view_of()
+    let es = l.esquinas.view_of()
+    let primera = cara_canto(ps, es, o, ids[i].to_u64())
+    let lo = primera.lo
+    let hi = primera.hi
+    for k in i + 1..j {
+        let c = cara_canto(ps, es, o, ids[k].to_u64())
+        lo = lo.low(c.lo)
+        hi = hi.high(c.hi)
+    }
+    let indice = cajas.len()
+    cajas.push(CajaCanto { lo, hi, inicio: i, fin: j, salto: indice + 1 })
+    if j - i <= 8 { return }
+    let d = hi.sub(lo)
+    let medio = lo.add(hi)
+    let m = i
+    for k in i..j {
+        let c = cara_canto(ps, es, o, ids[k].to_u64())
+        let r = c.lo.add(c.hi).sub(medio)
+        if (if d.x >= d.y && d.x >= d.z { r.x } else if d.y >= d.z { r.y } else { r.z }) < 0.0 {
+            let tmp = ids[k]
+            ids[k] = ids[m]
+            ids[m] = tmp
+            m += 1
+        }
+    }
+    if m == i || m == j || nivel >= 32 { m = (i + j) / 2 }
+    cajas_canto(l, o, mut ids, mut cajas, i, m, nivel + 1)
+    cajas_canto(l, o, mut ids, mut cajas, m, j, nivel + 1)
+    let salto = cajas.len()
+    cajas[indice].salto = salto
+}
+
+/// Deja margen para que también se mueva la otra cara. No mide contra las
+/// diagonales coplanarias ni contra el tamaño de los triángulos de pantalla.
+priv fn altura_segura(p: motor.V3, alto: f64, t: u32, ps: [motor.V3], es: [u32], o: motor.V3, ids: [u32], cajas: [CajaCanto]) -> f64 {
+    let propia = cara_canto(ps, es, o, t.to_u64())
+    let n = propia.b.sub(propia.a).cross(propia.c.sub(propia.a)).unit()
+    let radio = 4.0 * std.f64.abs(alto)
+    let i: u64 = 0
+    while i < cajas.len() && radio > 0.0 {
+        let b = cajas[i]
+        if p.x + radio < b.lo.x || p.x - radio > b.hi.x || p.y + radio < b.lo.y || p.y - radio > b.hi.y || p.z + radio < b.lo.z || p.z - radio > b.hi.z {
+            i = b.salto
+            continue
+        }
+        i += 1
+        if b.salto != i { continue }
+        for k in b.inicio..b.fin {
+            if ids[k] == t { continue }
+            let c = cara_canto(ps, es, o, ids[k].to_u64())
+            let d = p.low(c.hi).high(c.lo).sub(p)
+            if d.dot(d) >= radio * radio { continue }
+            if std.f64.abs(c.a.sub(p).dot(n)) < 1.0e-9 && std.f64.abs(c.b.sub(p).dot(n)) < 1.0e-9 && std.f64.abs(c.c.sub(p).dot(n)) < 1.0e-9 { continue }
+            radio = std.f64.min(radio, c.cerca(p).sub(p).len())
+        }
+    }
+    std.f64.clamp(alto, -radio * 0.25, radio * 0.25)
+}
+
+fn Plato.unir_cantos(mut s: Plato, l: Ligera, o: motor.V3, pieza: u32, v: Vec<Mirada>, lado: f64, lote: u64 = LOTE, apoyos: Vec<u32> = []) -> bool needs { std.tasks.Tasks } {
+    if l.tintas.len() == 0 || s.tinta.len() + l.tintas.len() > TOPE_FINOS { return false }
+    let paso = lado
+    for _ in 0..3u64 {
+        if s.intentar_cantos(l, o, pieza, v, paso, lote, apoyos) { return true }
+        paso *= 2.0
+    }
+    false
+}
+
+priv fn Plato.intentar_cantos(mut s: Plato, l: Ligera, o: motor.V3, pieza: u32, v: Vec<Mirada>, lado: f64, lote: u64, apoyos: Vec<u32>) -> bool needs { std.tasks.Tasks } {
+    let inicio = s.tinta.len()
+    let normales = s.normales.len()
+    let red = RedCantos { activa: true }
+    let puntas: Vec<Punta> = []
+    for t in 0..l.tintas.len() {
+        red.cara = t.to_u32()
+        let c = cara_canto(l.puntos.view_of(), l.esquinas.view_of(), o, t)
+        s.dividir(v, lado, c.a, c.b, c.c, l.normales[l.luces[t * 3].to_u64()], l.normales[l.luces[t * 3 + 1].to_u64()], l.normales[l.luces[t * 3 + 2].to_u64()], l.tintas[t], pieza, mut puntas, mut red)
+        if apoyos.len() > 0 { while s.apoyo.len() < s.tinta.len() { s.apoyo.push(apoyos[t]) } }
+        if red.llena {
+            if apoyos.len() > 0 { s.apoyo.truncate(inicio) }
+            // Nunca cortar la subdivisión a mitad de un lado compartido.
+            s.solido.corners.truncate(inicio * 3)
+            s.tinta.truncate(inicio)
+            s.pieza.truncate(inicio)
+            s.normales.truncate(normales)
+            return false
+        }
+    }
+    red.tabla = []
+    let orden: Vec<u32> = []
+    for t in 0..l.tintas.len() { orden.push(t.to_u32()) }
+    let arbol: Vec<CajaCanto> = []
+    cajas_canto(l, o, mut orden, mut arbol, 0, l.tintas.len(), 0)
+    let cajas = arbol.view_of()
+    let ids = orden.view_of()
+    let ps = l.puntos.view_of()
+    let es = l.esquinas.view_of()
+    let pintadas = s.pintadas.view_of()
+    let grupo = std.Vec.with_capacity<SitioCanto>(if lote < red.sitios.len() { lote } else { red.sitios.len() })
+    for i in 0..red.sitios.len() {
+        grupo.push(red.sitios[i])
+        if grupo.len() < lote && i + 1 < red.sitios.len() { continue }
+        let donde = std.tasks.par_map_dynamic<SitioCanto, trazo.dibujo.F3>(grupo.view_of(), 512, |sitio: SitioCanto| -> trazo.dibujo.F3 {
+            let x = sitio.x
+            let a = pintadas[x.tinta.to_u64()]
+            if sitio.cara == NADIE || !a.materia.honda() {
+                trazo.dibujo.narrow(x.p)
+            } else {
+                let alto = a.materia.en(a.base, x.p, x.n, x.n.z, 0.0, true).alto
+                trazo.dibujo.narrow(x.p.add(x.n.mul(altura_segura(x.p, alto, sitio.cara, ps, es, o, ids, cajas))))
+            }
+        })
+        for q in donde { s.puntos.push(q) }
+        grupo.truncate(0)
+    }
+    true
+}
+
+/// Una muestra por triángulo original, sin preparar la toma ni subdividir.
+/// Estimación de la profundidad de junta o de la falta de material, en mm.
+fn Escena.aviso_cantos(e: Escena, c: Cosa) -> str {
+    let hay = false
+    for tinta in c.tintas {
+        if e.tintas[tinta.to_u64()].materia is .Some(k) {
+            let m = e.materias[k.to_u64()]
+            if m.relieve > 0.0 && (m.tipo == "pared" || m.tipo == "ladrillo") { hay = true; break }
+        }
+    }
+    if !hay && !c.lista.is_some() { return "" }
+    let l = if c.lista is .Some(ya) { ya.clone() } else { Ligera.de(c.malla, c.tintas, 0u32) }
+    // En un suelo pintado no se levanta el relieve: no hay nada que choque.
+    if l.tonos_suelo.len() > 0 { return "" }
+    let o = parejo(0.0)
+    let ids: Vec<u32> = []
+    let cajas: Vec<CajaCanto> = []
+    for t in 0..l.tintas.len() {
+        if e.tintas[l.tintas[t].to_u64()].materia is .Some(k) {
+            let m = e.materias[k.to_u64()]
+            if m.relieve <= 0.0 || (m.tipo != "pared" && m.tipo != "ladrillo") { continue }
+            if cajas.len() == 0 {
+                for j in 0..l.tintas.len() { ids.push(j.to_u32()) }
+                cajas_canto(l, o, mut ids, mut cajas, 0, l.tintas.len(), 0)
+            }
+            let alto = m.relieve * (if m.tipo == "pared" { 1.0 } else { 0.085 * m.escala })
+            let a = cara_canto(l.puntos.view_of(), l.esquinas.view_of(), o, t)
+            let p = a.a.add(a.b).add(a.c).mul(1.0 / 3.0)
+            if altura_segura(p, alto, t.to_u32(), l.puntos.view_of(), l.esquinas.view_of(), o, ids.view_of(), cajas.view_of()) < alto {
+                return "Aviso. En ${c.nombre} el relieve de ${m.tipo} puede superar el espacio disponible. Reduce el relieve o usa FORMIR_CANTOS=1.\n"
+            }
+        }
+    }
+    ""
+}

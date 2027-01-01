@@ -1,0 +1,106 @@
+/// Pruebas deterministas del guardado en hilo aparte con dos lugares: cuentan trabajo y comparan bytes, sin medir segundos.
+namespace pantalla
+
+test "dos cuadros con todas las capas caben a 1080p y respetan el límite a tamaño máximo" {
+    assert cabe_guardado(Giro { ancho: 1920, alto: 1080 }, CAPAS.len)
+    assert !cabe_guardado(Giro { ancho: 3840, alto: 3840 }, CAPAS.len)
+    assert cabe_guardado(Giro { ancho: 3840, alto: 3840 }, 0)
+}
+
+test "el interruptor de hilo aparte da los mismos PNG en tomas y capas, incluso al parar o fallar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":50,\"fondo\":50,\"alto\":4}}]},{\"nombre\":\"Torre\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":12,\"fondo\":12,\"alto\":18},\"z\":4}]}]}")?
+        p.poner("pantalla", "{\"colores\":{\"Torre\":\"#e06020\"},\"imagen\":{\"va\":{\"muestras\":2,\"rebotes\":1,\"limpiar\":0}}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[50,-80,60],\"hacia\":[0,0,8],\"abertura\":45}],\"piezas\":{\"Torre\":[{\"segundo\":0},{\"segundo\":1,\"mueve\":[10,0,0]}]}}]}")?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let a = correr(["a.formir", "--toma", "va", "sin_hilo", "--cps", "4", "--tamano", "32x24", "--capas", "directa,color"], "letras", 0, ModoMateria {}, OpcionesMuestreo {}, false, false, Modos { revelar_tarjeta: false, guardar_hilo: false })
+        let b = correr(["a.formir", "--toma", "va", "con_hilo", "--cps", "4", "--tamano", "32x24", "--capas", "directa,color"], "letras", 0, ModoMateria {}, OpcionesMuestreo {}, false, false, Modos { revelar_tarjeta: false, guardar_hilo: true })
+        let c = correr(["a.formir", "--toma", "va", "activo", "--cps", "4", "--tamano", "32x24", "--capas", "directa,color"], "letras", 0, ModoMateria {}, OpcionesMuestreo {}, false, false, Modos { revelar_tarjeta: true, guardar_hilo: true })
+        assert a.codigo == 0u8 && b.codigo == 0u8 && c.codigo == 0u8
+        let .Some(avance) = proyecto.avance.leer("activo") else { assert false; return }
+        assert avance.hechos == 4 && avance.estado == "listo"
+        for k in 0..4u64 {
+            for capa in ["", "directa", "color"] {
+                assert std.sys.Fs.read(ruta_cuadro("activo", k, capa))? == std.sys.Fs.read(ruta_cuadro("sin_hilo", k, capa))?
+            }
+            assert std.sys.Fs.read("sin_hilo/${nombre_de(k)}")? == std.sys.Fs.read("con_hilo/${nombre_de(k)}")?
+            assert std.sys.Fs.read("sin_hilo/cuadro-000$k-directa.png")? == std.sys.Fs.read("con_hilo/cuadro-000$k-directa.png")?
+            assert std.sys.Fs.read("sin_hilo/cuadro-000$k-color.png")? == std.sys.Fs.read("con_hilo/cuadro-000$k-color.png")?
+        }
+        // La unión publica primero el principal. Ni siquiera con el hilo pedido se cambia ese orden al apagar.
+        std.sys.Fs.make_dir_all("apagado/cuadro-0000-directa.png")?
+        let apagado = correr(["a.formir", "--toma", "va", "apagado", "--cps", "4", "--tamano", "32x24", "--capas", "directa"], "letras", 0, ModoMateria {}, OpcionesMuestreo {}, false, false, Modos { revelar_tarjeta: false, guardar_hilo: true })
+        assert apagado.codigo != 0u8
+        assert std.sys.Fs.read("apagado/cuadro-0000.png")? == std.sys.Fs.read("sin_hilo/cuadro-0000.png")?
+        assert !std.sys.Fs.exists("apagado/cuadro-0001.png")?
+        let e = Escena.de(p)?
+        let t = escena.leer(p, e.cajas(), 32.0 / 24.0)?[0].clone()
+        let g = Giro { ancho: 32, alto: 24, por_segundo: 4 }
+        let serie = Rodaje.final(e, t.clone())?
+        assert !serie.puede_guardar_en_hilo(true, g, 0, 4)
+        serie.revelar_tarjeta = true
+        assert !serie.puede_guardar_en_hilo(false, g, 0, 4)
+        serie.rapidez.png = true
+        assert !serie.puede_guardar_en_hilo(true, g, 0, 4)
+        serie.rapidez.png = false
+        serie.plato[0].muestreo.crudo = true
+        assert !serie.puede_guardar_en_hilo(true, g, 0, 4)
+        serie.plato[0].muestreo.crudo = false
+        std.sys.Fs.make_dir_all("reciclado")?
+        let (error, cuenta) = serie.filmar_serie("reciclado", 0, 4, g, [], true)
+        assert error.is_none() && cuenta.escritos == 4
+        if doble_guardado(g, 0, 4) { assert cuenta.solapados == 3 && cuenta.reutilizados == 2 }
+        for k in 0..4u64 {
+            assert std.sys.Fs.read(ruta_cuadro("reciclado", k))? == std.sys.Fs.read(ruta_cuadro("sin_hilo", k))?
+        }
+        for hilo in [false, true] {
+            let ruta = if hilo { "corte_h" } else { "corte_s" }
+            std.sys.Fs.make_dir_all(ruta)?
+            let r = Rodaje.final(e, t.clone())?
+            r.revelar_tarjeta = true
+            let (fallo, stats) = r.filmar_serie(ruta, 1, 4, g, [LAMPARAS, COLOR], hilo, 2)
+            assert fallo.is_some() && stats.interrumpido && stats.escritos == 2
+            if hilo && doble_guardado(g, 2, 3) { assert stats.solapados == 1 }
+            for k in 1..3u64 {
+                for capa in ["", "directa", "color"] {
+                    assert std.sys.Fs.read(ruta_cuadro(ruta, k, capa))? == std.sys.Fs.read(ruta_cuadro("sin_hilo", k, capa))?
+                }
+            }
+            assert !std.sys.Fs.exists(ruta_cuadro(ruta, 3))?
+            let err = if hilo { "error_h" } else { "error_s" }
+            std.sys.Fs.make_dir_all(ruta_cuadro(err, 2, "directa"))?
+            let (falla, hechos) = r.filmar_serie(err, 1, 4, g, [LAMPARAS], hilo)
+            assert falla.is_some() && hechos.escritos == 1
+            assert std.sys.Fs.exists(ruta_cuadro(err, 1))?
+            assert !std.sys.Fs.exists(ruta_cuadro(err, 2))?
+            assert !std.sys.Fs.exists(ruta_cuadro(err, 3))?
+        }
+    }
+}
+
+test "al seguir un corto, cada interruptor cuenta por su cuenta y ninguno se confunde con otro" {
+    provide { std.sys.MemFs } {
+        let c = corto.Corto { ancho: 32, alto: 16, cuadros_por_segundo: 4 }
+        let _ = c.agregar(corto.Plano { sale: 1 })?
+        let f = Filmacion.abrir(move c, "v/", "letras")?
+        // Lo filmado de fábrica antes de este cambio sigue valiendo.
+        assert f.interruptores() == " interruptores 4"
+        let modos = [ModoMateria {}, ModoMateria { derivada: true }, ModoMateria { azar32: false }, ModoMateria { humo: true }, ModoMateria { humo_razon: true }]
+        let muestreos = [OpcionesMuestreo {}, OpcionesMuestreo { acotado: true }, OpcionesMuestreo { piso_bajo: true }, OpcionesMuestreo { g2_correlada: true }, OpcionesMuestreo { azul: true }, OpcionesMuestreo { azul_fijo: true }, OpcionesMuestreo { energia: true }, OpcionesMuestreo { pareja_luz: true }, OpcionesMuestreo { pareja_material: true }, OpcionesMuestreo { referencia: true }, OpcionesMuestreo { energia: true, referencia: true }]
+        let vistas: Vec<str> = []
+        for modo in modos {
+            for muestreo in muestreos {
+                f.modo = modo.clone()
+                f.muestreo = muestreo.clone()
+                let h = f.huellas()?[0].clone()
+                assert !vistas.contains(h)
+                vistas.push(h)
+            }
+        }
+        assert vistas.len() == 55
+        // Medir la luz no cambia la imagen.
+        f.modo = ModoMateria {}
+        f.muestreo = OpcionesMuestreo { medir: true, crudo: true }
+        assert f.huellas()?[0] == vistas[0]
+    }
+}

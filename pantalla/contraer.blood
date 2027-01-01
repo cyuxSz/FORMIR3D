@@ -1,0 +1,316 @@
+/// Malla ligera por contracción de aristas con error cuadrático. Conserva silueta, bordes, zonas y materiales.
+namespace pantalla
+
+@derive(Copy)
+priv struct Cuad { xx: f64 = 0.0, xy: f64 = 0.0, xz: f64 = 0.0, xd: f64 = 0.0, yy: f64 = 0.0, yz: f64 = 0.0, yd: f64 = 0.0, zz: f64 = 0.0, zd: f64 = 0.0, dd: f64 = 0.0 }
+
+priv fn Cuad.uno(n: motor.V3, p: motor.V3, peso: f64) -> Cuad {
+    let d = 0.0 - n.dot(p)
+    Cuad { xx: n.x * n.x * peso, xy: n.x * n.y * peso, xz: n.x * n.z * peso, xd: n.x * d * peso, yy: n.y * n.y * peso, yz: n.y * n.z * peso, yd: n.y * d * peso, zz: n.z * n.z * peso, zd: n.z * d * peso, dd: d * d * peso }
+}
+priv fn Cuad.y(a: Cuad, b: Cuad) -> Cuad {
+    Cuad { xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, xd: a.xd + b.xd, yy: a.yy + b.yy, yz: a.yz + b.yz, yd: a.yd + b.yd, zz: a.zz + b.zz, zd: a.zd + b.zd, dd: a.dd + b.dd }
+}
+priv fn Cuad.lejos(q: Cuad, p: motor.V3) -> f64 {
+    let v = q.xx * p.x * p.x + q.yy * p.y * p.y + q.zz * p.z * p.z + 2.0 * (q.xy * p.x * p.y + q.xz * p.x * p.z + q.yz * p.y * p.z + q.xd * p.x + q.yd * p.y + q.zd * p.z) + q.dd
+    if v > 0.0 { v } else { 0.0 }
+}
+
+/// El punto donde la suma de planos pesa menos. En una zona plana no hay uno solo: se queda con la mejor punta o el medio.
+priv fn Cuad.donde(q: Cuad, a: motor.V3, b: motor.V3) -> motor.V3 {
+    let m = a.add(b).mul(0.5)
+    let det = q.xx * (q.yy * q.zz - q.yz * q.yz) - q.xy * (q.xy * q.zz - q.yz * q.xz) + q.xz * (q.xy * q.yz - q.yy * q.xz)
+    let traza = (q.xx + q.yy + q.zz) / 3.0
+    if det > 0.0001 * traza * traza * traza {
+        let (bx, by, bz) = (0.0 - q.xd, 0.0 - q.yd, 0.0 - q.zd)
+        let x = (bx * (q.yy * q.zz - q.yz * q.yz) - q.xy * (by * q.zz - q.yz * bz) + q.xz * (by * q.yz - q.yy * bz)) / det
+        let y = (q.xx * (by * q.zz - q.yz * bz) - bx * (q.xy * q.zz - q.yz * q.xz) + q.xz * (q.xy * bz - by * q.xz)) / det
+        let z = (q.xx * (q.yy * bz - by * q.yz) - q.xy * (q.xy * bz - by * q.xz) + bx * (q.xy * q.yz - q.yy * q.xz)) / det
+        let p = motor.v3(x, y, z)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) && p.sub(m).len() <= b.sub(a).len() * 1.5 { return p }
+    }
+    q.mejor_punta(a, b, true)
+}
+priv fn Cuad.mejor_punta(q: Cuad, a: motor.V3, b: motor.V3, medio: bool) -> motor.V3 {
+    let (ca, cb) = (q.lejos(a), q.lejos(b))
+    if medio { let m = a.add(b).mul(0.5); let cm = q.lejos(m); if cm <= ca && cm <= cb { return m } }
+    if ca <= cb { a } else { b }
+}
+
+/// Una arista que se puede cerrar. `su` y `sv` dicen cuándo se calculó: si una punta cambió después, ya no vale.
+@derive(Copy)
+priv struct Salto { costo: f64, u: u32, v: u32, su: u32, sv: u32 }
+
+priv fn Salto.antes(a: Salto, b: Salto) -> bool { if a.costo != b.costo { a.costo < b.costo } else if a.u != b.u { a.u < b.u } else { a.v < b.v } }
+
+priv fn meter_salto(mut m: Vec<Salto>, s: Salto) {
+    m.push(s)
+    let i = m.len() - 1
+    while i > 0 {
+        let madre = (i - 1) / 2
+        if !s.antes(m[madre]) { break }
+        m[i] = m[madre]
+        i = madre
+    }
+    m[i] = s
+}
+
+priv fn sacar_salto(mut m: Vec<Salto>) -> Option<Salto> {
+    if m.len() == 0 { return .None }
+    let out = m[0]
+    let s = m[m.len() - 1]
+    m.truncate(m.len() - 1)
+    let n = m.len()
+    if n == 0 { return .Some(out) }
+    let i: u64 = 0
+    while true {
+        let h = i * 2 + 1
+        if h >= n { break }
+        if h + 1 < n { if m[h + 1].antes(m[h]) { h += 1 } }
+        if !m[h].antes(s) { break }
+        m[i] = m[h]
+        i = h
+    }
+    m[i] = s
+    .Some(out)
+}
+
+priv fn tramo_c(l: Vec<Lado>, i: u64) -> u64 {
+    let j = i + 1
+    while j < l.len() && l[j].clave == l[i].clave { j += 1 }
+    j
+}
+
+priv fn misma_orilla(m: Ligera, t: u64, u: u64) -> bool {
+    m.piezas[t] == m.piezas[u] && m.tintas[t] == m.tintas[u] && m.zonas[t] == m.zonas[u]
+}
+
+priv fn cruz_tri(m: Ligera, t: u64) -> motor.V3 {
+    let a = m.puntos[m.esquinas[t * 3].to_u64()]
+    m.puntos[m.esquinas[t * 3 + 1].to_u64()].sub(a).cross(m.puntos[m.esquinas[t * 3 + 2].to_u64()].sub(a))
+}
+
+priv fn mira_tri(m: Ligera, t: u64) -> motor.V3 {
+    let g = cruz_tri(m, t)
+    if g.len() > 1.0e-18 { g.unit() } else { motor.v3(0.0, 0.0, 1.0) }
+}
+
+/// Lo que cambia mientras se cierran aristas. `raya` cuenta, por punto, las aristas que son orilla o límite: con dos es parte de una línea; con otra cuenta es una esquina y no se mueve.
+priv struct Contraccion { m: Ligera, q: Vec<Cuad>, vivo: Vec<bool>, de: Vec<Vec<u32>>, raya: Vec<u32>, sello: Vec<u32>, quieto: Vec<bool>, lejos: f64 }
+
+priv fn Contraccion.tiene(w: Contraccion, t: u64, p: u32) -> bool { w.m.esquinas[t * 3] == p || w.m.esquinas[t * 3 + 1] == p || w.m.esquinas[t * 3 + 2] == p }
+
+priv fn Contraccion.vecinos(w: Contraccion, p: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in w.de[p.to_u64()] {
+        if !w.vivo[t.to_u64()] { continue }
+        for k in 0..3u64 { let x = w.m.esquinas[t.to_u64() * 3 + k]; if x != p && !out.contains(x) { out.push(x) } }
+    }
+    out
+}
+
+/// Los triángulos vivos que comparten la arista.
+priv fn Contraccion.juntos(w: Contraccion, u: u32, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in w.de[u.to_u64()] { if w.vivo[t.to_u64()] && w.tiene(t.to_u64(), v) { out.push(t) } }
+    out
+}
+
+/// Dónde quedaría la arista cerrada y cuánto se aparta. Nada si cerrarla rompe una orilla o un límite.
+priv fn Contraccion.probar(w: Contraccion, u: u32, v: u32) -> Option<(f64, motor.V3)> {
+    let (a, b) = (u.to_u64(), v.to_u64())
+    let (pa, pb) = (w.m.puntos[a], w.m.puntos[b])
+    let (ra, rb) = (w.raya[a], w.raya[b])
+    let (ea, eb) = (w.quieto[a] || (ra != 0u32 && ra != 2u32), w.quieto[b] || (rb != 0u32 && rb != 2u32))
+    if ea && eb { return .None }
+    let q = w.q[a].y(w.q[b])
+    let p = pa
+    if ra == 0u32 && rb == 0u32 && !ea && !eb { p = q.donde(pa, pb) } else {
+        if ra != 0u32 && rb != 0u32 {
+            // Dos puntos de una línea solo se juntan a lo largo de ella.
+            let j = w.juntos(u, v)
+            let linea = j.len() == 1
+            if j.len() == 2 { linea = !misma_orilla(w.m, j[0].to_u64(), j[1].to_u64()) }
+            if !linea { return .None }
+        }
+        p = if ea { pa } else if eb { pb } else if ra == 0u32 { pb } else if rb == 0u32 { pa } else { q.mejor_punta(pa, pb, false) }
+    }
+    // Los pesos de una suma de planos son su traza: así sale lo que se aparta en promedio.
+    if q.lejos(p) > w.lejos * w.lejos * (q.xx + q.yy + q.zz) { return .None }
+    let d = pb.sub(pa)
+    // En una zona plana todo cuesta cero: se cierra antes lo más corto.
+    .Some((q.lejos(p) + 0.000000001 * d.dot(d) * d.dot(d), p))
+}
+
+/// Mover una punta no debe voltear ni aplastar sus triángulos.
+priv fn Contraccion.sano(w: Contraccion, u: u32, v: u32, p: motor.V3) -> bool {
+    for t in w.de[u.to_u64()] {
+        let i = t.to_u64()
+        if !w.vivo[i] || w.tiene(i, v) { continue }
+        let q: [motor.V3; 3] = [p, p, p]
+        let largo = 0.0
+        for k in 0..3u64 { if w.m.esquinas[i * 3 + k] != u { q[k] = w.m.puntos[w.m.esquinas[i * 3 + k].to_u64()] } }
+        for k in 0..3u64 { largo = std.f64.max(largo, q[(k + 1) % 3].sub(q[k]).len()) }
+        let g = q[1].sub(q[0]).cross(q[2].sub(q[0]))
+        let antes = cruz_tri(w.m, i)
+        if g.len() <= 0.002 * largo * largo && g.len() < antes.len() { return false }
+        if g.dot(antes) <= 0.3 * g.len() * antes.len() { return false }
+    }
+    true
+}
+
+/// Lo más lejos que queda la malla densa de la ligera, en mm: se mide en cada punto y en medio de cada triángulo.
+pub fn error_mallas(alta: Ligera, baja: Ligera) -> f64 needs { std.tasks.Tasks } {
+    if baja.triangulos() == 0 { return 0.0 }
+    let r = Triangulos.de(baja.puntos, baja.esquinas)
+    let np = alta.puntos.len()
+    let d = std.Vec.filled<f64>(np + alta.triangulos(), 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut d.view_of_mut(), 1024, |n: u64, mut parte: [f64]| -> () {
+        for k in 0..parte.len() {
+            let i = n * 1024 + k
+            let p = if i < np { alta.puntos[i] } else {
+                let t = i - np
+                alta.puntos[alta.esquinas[t * 3].to_u64()].add(alta.puntos[alta.esquinas[t * 3 + 1].to_u64()]).add(alta.puntos[alta.esquinas[t * 3 + 2].to_u64()]).mul(1.0 / 3.0)
+            }
+            parte[k] = r.cerca(p).0
+        }
+    })
+    let peor = 0.0
+    for x in d { peor = std.f64.max(peor, x) }
+    peor
+}
+
+/// Dos caras que se doblan más que esto conservan su filo. El coseno de 60 grados.
+priv const FILO: f64 = 0.5
+
+/// Quita los puntos sin uso y calcula la luz de cada esquina con las caras vecinas que no hacen filo con la suya.
+priv fn compactar(mut m: Ligera) {
+    let donde = std.Vec.filled<u32>(m.puntos.len(), NADIE)
+    let puntos: Vec<motor.V3> = []
+    let de: Vec<Vec<u32>> = []
+    for k in 0..m.esquinas.len() {
+        let p = m.esquinas[k].to_u64()
+        if donde[p] == NADIE { donde[p] = puntos.len().to_u32(); puntos.push(m.puntos[p]); de.push([]) }
+        m.esquinas[k] = donde[p]
+        de[donde[p].to_u64()].push((k / 3).to_u32())
+    }
+    m.puntos = puntos
+    for t in 0..m.triangulos() { m.miras[t] = mira_tri(m, t) }
+    m.normales = []
+    m.luces = std.Vec.filled<u32>(m.esquinas.len(), 0u32)
+    let suyas: Vec<Vec<u32>> = []
+    for _ in 0..m.puntos.len() { suyas.push([]) }
+    for k in 0..m.esquinas.len() {
+        let p = m.esquinas[k].to_u64()
+        let mira = m.miras[k / 3]
+        let suma = motor.v3(0.0, 0.0, 0.0)
+        for t in de[p] { if m.miras[t.to_u64()].dot(mira) > FILO { suma = suma.add(cruz_tri(m, t.to_u64())) } }
+        let n = if suma.len() > 1.0e-15 { suma.unit() } else { mira }
+        let id = NADIE
+        for x in suyas[p] { if m.normales[x.to_u64()] == n { id = x; break } }
+        if id == NADIE { id = m.normales.len().to_u32(); m.normales.push(n); suyas[p].push(id) }
+        m.luces[k] = id
+    }
+}
+
+/// Lo más que se puede apartar un punto de sus caras, como parte de lo que mide la malla. Más que eso ya es otra forma.
+priv const APARTA: f64 = 0.05
+priv fn mide_ligera(m: Ligera) -> f64 {
+    let lo = m.puntos[0]
+    let hi = lo
+    for p in m.puntos { lo = lo.low(p); hi = hi.high(p) }
+    hi.sub(lo).len()
+}
+
+/// Deja `meta` triángulos o los menos que se pueda sin romper orillas, zonas ni materiales. Devuelve la malla y el error máximo en mm.
+pub fn Ligera.contraer(m: Ligera, meta: u64) -> (Ligera, f64) needs { std.tasks.Tasks } {
+    let out = m.clone()
+    if out.triangulos() <= meta || out.triangulos() < 4 { return (out, 0.0) }
+    if out.zonas.len() != out.triangulos() { out.zonas = std.Vec.filled<u32>(out.triangulos(), 0u32) }
+    let np = out.puntos.len()
+    let nt = out.triangulos()
+    let de: Vec<Vec<u32>> = []
+    for _ in 0..np { de.push([]) }
+    let w = Contraccion { m: out, q: std.Vec.filled<Cuad>(np, Cuad {}), vivo: std.Vec.filled<bool>(nt, true), de, raya: std.Vec.filled<u32>(np, 0u32), sello: std.Vec.filled<u32>(np, 0u32), quieto: std.Vec.filled<bool>(np, false), lejos: mide_ligera(m) * APARTA }
+    let queda = nt
+    for t in 0..nt {
+        let c = Cuad.uno(mira_tri(w.m, t), w.m.puntos[w.m.esquinas[t * 3].to_u64()], cruz_tri(w.m, t).len() * 0.5)
+        for k in 0..3u64 { let p = w.m.esquinas[t * 3 + k].to_u64(); w.q[p] = w.q[p].y(c); w.de[p].push(t.to_u32()) }
+    }
+    let l = lados(w.m.esquinas)
+    let i: u64 = 0
+    while i < l.len() {
+        let j = tramo_c(l, i)
+        let e = l[i].puntas()
+        let (a, b) = (e[0].to_u64(), e[1].to_u64())
+        let limite = j == i + 1
+        if j == i + 2 { limite = !misma_orilla(w.m, l[i].t.to_u64(), l[i + 1].t.to_u64()) }
+        if j > i + 2 { w.quieto[a] = true; w.quieto[b] = true }
+        if limite {
+            w.raya[a] += 1u32
+            w.raya[b] += 1u32
+            let largo = w.m.puntos[b].sub(w.m.puntos[a])
+            for k in i..j {
+                let cruz = largo.cross(mira_tri(w.m, l[k].t.to_u64()))
+                if cruz.len() > 1.0e-15 { let c = Cuad.uno(cruz.unit(), w.m.puntos[a], largo.dot(largo) * 4.0); w.q[a] = w.q[a].y(c); w.q[b] = w.q[b].y(c) }
+            }
+        }
+        i = j
+    }
+    let monte: Vec<Salto> = []
+    i = 0
+    while i < l.len() {
+        let e = l[i].puntas()
+        i = tramo_c(l, i)
+        if w.probar(e[0], e[1]) is .Some((costo, _)) { meter_salto(mut monte, Salto { costo, u: e[0], v: e[1], su: 0u32, sv: 0u32 }) }
+    }
+    while queda > meta {
+        let .Some(s) = sacar_salto(mut monte) else { break }
+        let (a, b) = (s.u.to_u64(), s.v.to_u64())
+        if s.su != w.sello[a] || s.sv != w.sello[b] { continue }
+        let juntos = w.juntos(s.u, s.v)
+        if juntos.len() == 0 || juntos.len() > 2 { continue }
+        let .Some((_, p)) = w.probar(s.u, s.v) else { continue }
+        // Con más vecinos en común que triángulos, cerrar la arista pegaría dos paredes.
+        let (na, nb) = (w.vecinos(s.u), w.vecinos(s.v))
+        let comunes: u64 = 0
+        for x in na { if nb.contains(x) { comunes += 1 } }
+        if comunes != juntos.len() || na.len() + nb.len() < 7 { continue }
+        if !w.sano(s.u, s.v, p) || !w.sano(s.v, s.u, p) { continue }
+        for t in juntos { w.vivo[t.to_u64()] = false }
+        queda -= juntos.len()
+        let nuevos: Vec<u32> = []
+        for t in w.de[b] { if w.vivo[t.to_u64()] { nuevos.push(t) } }
+        for t in w.de[a] {
+            if !w.vivo[t.to_u64()] { continue }
+            for k in 0..3u64 { if w.m.esquinas[t.to_u64() * 3 + k] == s.u { w.m.esquinas[t.to_u64() * 3 + k] = s.v } }
+            nuevos.push(t)
+        }
+        w.de[b] = nuevos
+        w.de[a] = []
+        w.m.puntos[b] = p
+        w.q[b] = w.q[a].y(w.q[b])
+        w.quieto[b] = w.quieto[a] || w.quieto[b]
+        w.raya[b] = if w.raya[a] == 0u32 { w.raya[b] } else if w.raya[b] == 0u32 { w.raya[a] } else { w.raya[a] + w.raya[b] - 2u32 }
+        w.sello[a] += 1u32
+        w.sello[b] += 1u32
+        for x in w.vecinos(s.v) {
+            let (lo, hi) = if x < s.v { (x, s.v) } else { (s.v, x) }
+            if w.probar(lo, hi) is .Some((costo, _)) { meter_salto(mut monte, Salto { costo, u: lo, v: hi, su: w.sello[lo.to_u64()], sv: w.sello[hi.to_u64()] }) }
+        }
+    }
+    let baja = Ligera {}
+    for t in 0..nt {
+        if !w.vivo[t] { continue }
+        for h in 0..3u64 { baja.esquinas.push(w.m.esquinas[t * 3 + h]) }
+        baja.tintas.push(w.m.tintas[t])
+        baja.piezas.push(w.m.piezas[t])
+        baja.caras.push(w.m.caras[t])
+        baja.miras.push(w.m.miras[t])
+        baja.zonas.push(w.m.zonas[t])
+    }
+    baja.puntos = w.m.puntos.clone()
+    compactar(mut baja)
+    let error = error_mallas(m, baja)
+    (move baja, error)
+}

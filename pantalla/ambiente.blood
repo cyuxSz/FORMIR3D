@@ -1,0 +1,349 @@
+/// Dónde pasa una toma. Cada ambiente trae reglas de cómo se porta ahí la luz: el motor las aplica al filmar y dice qué no cuadra.
+/// Una regla se puede romper a propósito con una licencia, que se guarda en el proyecto.
+namespace pantalla
+
+const AMBIENTES: [str; 3] = ["espacio", "interior", "exterior"]
+const REGLAS: [str; 6] = ["fondo", "sol", "relleno", "sombras", "niebla", "estrellas"]
+
+/// Con la cámara ajustada a algo que está al sol, las estrellas casi no se ven.
+const TENUES: f64 = 0.35
+/// Lo que mide el sol en el cielo, en grados.
+const DISCO: f64 = 0.53
+
+/// Algo que no cuadra con el ambiente. `arreglo` dice cómo queda.
+@derive(Eq, Show)
+pub struct Aviso { pub regla: str, pub que: str, pub arreglo: str }
+
+/// Lo que hay que cambiar para que la toma cumpla: las luces que sobran y las piezas que hacen de cielo, por su sitio.
+struct Dictamen { avisos: Vec<Aviso> = [], sobran: Vec<u64> = [], cielos: Vec<u64> = [], borrosos: Vec<u64> = [], sin_sol: bool = false }
+
+/// Si ahí manda esa regla.
+fn Imagen.manda(m: Imagen, regla: str) -> bool { m.ambiente.len() > 0 && !m.licencias.contains(regla) }
+
+/// También rige el mapa HDR, cuya fuerza se conserva para la cámara.
+fn Imagen.permite_relleno(m: Imagen) -> bool { m.ambiente != "espacio" || !m.manda("relleno") }
+
+/// Si la pieza es un planeta: está lejos aunque en la escena quede cerca.
+fn Escena.astro(e: Escena, i: u64) -> bool {
+    for t in e.cosas[i].tintas { if e.tintas[t.to_u64()].materia is .Some(k) { if e.materias[k.to_u64()].tipo == "planeta" { return true } } }
+    false
+}
+
+/// Lo que falta para llegar de `p` a la caja.
+fn falta_a(p: motor.V3, lo: motor.V3, hi: motor.V3) -> f64 {
+    motor.v3(std.f64.max(std.f64.max(lo.x - p.x, p.x - hi.x), 0.0), std.f64.max(std.f64.max(lo.y - p.y, p.y - hi.y), 0.0), std.f64.max(std.f64.max(lo.z - p.z, p.z - hi.z), 0.0)).len()
+}
+
+/// Compara una toma con las reglas de su ambiente. No cambia nada.
+fn dictar(m: Imagen, e: Escena, t: escena.Toma) -> Dictamen {
+    let out = Dictamen {}
+    if m.ambiente.len() == 0 { return out }
+    let espacio = m.ambiente == "espacio"
+    let inicio = t.en(0.0)
+    let soles: u64 = 0
+    for i in 0..inicio.luces.len() {
+        if inicio.luces[i].tipo != .Sol { continue }
+        soles += 1
+        if soles > 1 { if m.manda("sol") && m.ambiente != "interior" { out.sobran.push(i) } } else if espacio && inicio.luces[i].tamano > DISCO * 1.5 && m.manda("sombras") { out.borrosos.push(i) }
+    }
+    if m.manda("sol") && m.ambiente != "interior" && soles > 1 { out.avisos.push(Aviso { regla: "sol", que: "Hay $soles soles", arreglo: "queda el primero" }) }
+    if espacio && m.manda("sol") && soles == 0 { out.sin_sol = true; out.avisos.push(Aviso { regla: "sol", que: "Falta el sol: en el espacio casi toda la luz viene de él", arreglo: "se agrega uno" }) }
+    let e_luz = m.entorno.fuerza > 0.0
+    if espacio {
+        let cajas = e.cajas()
+        if m.manda("niebla") && m.niebla.densidad > 0.0 { out.avisos.push(Aviso { regla: "niebla", que: "Hay niebla, y en el vacío no hay aire que deje ver la luz", arreglo: "la densidad queda en 0" }) }
+        if m.manda("relleno") && (e_luz || m.entorno.ventanas.len() > 0) { out.avisos.push(Aviso { regla: "relleno", que: "El entorno está aclarando el lado oscuro", arreglo: "el entorno deja de alumbrar" }) }
+        if out.borrosos.len() > 0 { out.avisos.push(Aviso { regla: "sombras", que: "Las sombras del sol salen borrosas", arreglo: "el sol queda de ${proyecto.cifra(DISCO)} grados" }) }
+        if m.manda("fondo") && cajas.len() > 1 {
+            for i in 0..cajas.len() {
+                // Un cielo de mentira rodea a la cámara y a lo demás, y es muchísimo más grande.
+                let c = cajas[i]
+                let mayor: f64 = 0.0
+                let dentro = falta_a(inicio.camara.desde, c.bajo, c.alto) == 0.0
+                for j in 0..cajas.len() {
+                    if j == i { continue }
+                    dentro = dentro && falta_a(cajas[j].bajo, c.bajo, c.alto) == 0.0 && falta_a(cajas[j].alto, c.bajo, c.alto) == 0.0
+                    mayor = std.f64.max(mayor, cajas[j].alto.sub(cajas[j].bajo).len())
+                }
+                if dentro && c.alto.sub(c.bajo).len() > mayor * 1.5 && c.alto.sub(c.bajo).len() > inicio.camara.hacia.sub(inicio.camara.desde).len() * 4.0 {
+                    out.cielos.push(i)
+                    out.avisos.push(Aviso { regla: "fondo", que: "El cielo está recibiendo luz y sombra: «${c.nombre}» envuelve la escena", arreglo: "esa pieza no sale en la toma y se ve el cielo del entorno" })
+                }
+            }
+        }
+        if m.manda("relleno") {
+            // Una luz del espacio sale de algo: tiene que quedar junto a una pieza en algún momento.
+            let momentos = [inicio.clone(), t.en(t.segundos * 0.5), t.en(t.segundos)]
+            for i in 0..inicio.luces.len() {
+                if inicio.luces[i].tipo != .Punto { continue }
+                let suelta = true
+                for k in momentos {
+                    for j in 0..cajas.len() {
+                        if out.cielos.contains(j) || e.astro(j) { continue }
+                        // Se lleva la luz al sitio original de la pieza, en vez de mover la pieza.
+                        let l = k.piezas[j]
+                        let g = Marco.de(l)
+                        let p = g.vuelve(k.luces[i].lugar.sub(g.o))
+                        if falta_a(p, cajas[j].bajo, cajas[j].alto) <= 0.15 * cajas[j].alto.sub(cajas[j].bajo).len() { suelta = false }
+                    }
+                }
+                if suelta { out.sobran.push(i); out.avisos.push(Aviso { regla: "relleno", que: "La luz ${i + 1} no sale de ninguna pieza", arreglo: "se quita" }) }
+            }
+        }
+        if m.manda("estrellas") && m.entorno.estrellas > TENUES { out.avisos.push(Aviso { regla: "estrellas", que: "Las estrellas brillan de más para una cámara ajustada a algo que está al sol", arreglo: "quedan en ${proyecto.cifra(TENUES)}" }) }
+        return out
+    }
+    if m.manda("estrellas") && m.entorno.estrellas + m.entorno.nebulosa > 0.0 && (m.ambiente == "interior" || soles > 0) {
+        out.avisos.push(Aviso { regla: "estrellas", que: if soles > 0 { "Hay estrellas de día" } else { "Hay estrellas dentro del cuarto" }, arreglo: "se apagan" })
+    }
+    if m.ambiente == "exterior" && m.manda("relleno") && !e_luz { out.avisos.push(Aviso { regla: "relleno", que: "El cielo no alumbra, y al aire libre siempre aclara las sombras", arreglo: "el entorno queda en 0.6" }) }
+    if m.ambiente == "interior" && m.manda("relleno") && m.entorno.fuerza > 1.0 { out.avisos.push(Aviso { regla: "relleno", que: "El entorno alumbra más que las lámparas del cuarto", arreglo: "el entorno queda en 0.3" }) }
+    out
+}
+
+/// Deja los valores de la imagen como los pide su ambiente.
+fn Imagen.cumplir(mut m: Imagen) {
+    if m.ambiente == "espacio" {
+        if m.manda("niebla") { m.niebla.densidad = 0.0 }
+        if !m.permite_relleno() { m.entorno.fuerza = 0.0; m.entorno.ventanas = [] }
+        if m.manda("estrellas") { m.entorno.estrellas = std.f64.min(m.entorno.estrellas, TENUES) }
+        return
+    }
+    if m.manda("relleno") {
+        if m.ambiente == "exterior" && m.entorno.fuerza <= 0.0 { m.entorno.fuerza = 0.6 }
+        if m.ambiente == "interior" && m.entorno.fuerza > 1.0 { m.entorno.fuerza = 0.3 }
+    }
+}
+
+/// Lo que se pone al elegir un ambiente.
+fn Imagen.elegir(mut m: Imagen, ambiente: str) {
+    m.ambiente = ambiente.clone()
+    m.licencias = []
+    if ambiente == "espacio" { m.entorno = Entorno { arriba: "#000000", horizonte: "#000000", abajo: "#000000", fuerza: 0.0, estrellas: TENUES } }
+    if ambiente == "interior" { m.entorno.estrellas = 0.0; m.entorno.nebulosa = 0.0 }
+    if ambiente == "exterior" { m.entorno = Entorno { arriba: "#5f8fd0", horizonte: "#c9d6e4", abajo: "#6b6358", fuerza: 0.6 } }
+    m.cumplir()
+}
+
+/// Lo que delata a un cuerpo que camina: pies que patinan y patas que no llegan al piso.
+fn pasos_mal(t: escena.Toma) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    for p in t.andares() {
+        if p.resbala > 0.1 { out.push(Aviso { regla: "andar", que: "A «${p.cuerpo}» se le resbala un pie ${mm(p.resbala)} mm en el segundo ${mm(p.segundo)}", arreglo: "acorta el paso para que la pata alcance" }) }
+        if p.falta > 0.05 { out.push(Aviso { regla: "andar", que: "A «${p.cuerpo}» le faltan ${mm(p.falta)} mm de pata en el segundo ${mm(p.cuando)}", arreglo: "acorta el paso o gira más despacio" }) }
+        if p.hunde > 0.1 { out.push(Aviso { regla: "andar", que: "A «${p.cuerpo}» se le hunde un pie ${mm(p.hunde)} mm en el segundo ${mm(p.hundido)}", arreglo: "baja el cuerpo o acorta el paso para que la pata alcance" }) }
+    }
+    out
+}
+
+/// Juntas que piden más de lo que dejan sus topes y cadenas que no llegan a su meta.
+fn juntas_mal(t: escena.Toma) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    for x in t.topes() {
+        if x.falla.len > 0 { out.push(Aviso { regla: "esqueleto", que: "«${x.esqueleto}» no se pudo poner en el segundo ${mm(x.segundo)} y queda en reposo: ${x.falla}", arreglo: "revisa sus claves y sus metas" }) }
+        if x.grados > 0.1 { out.push(Aviso { regla: "esqueleto", que: "En «${x.esqueleto}» la junta ${x.junta} pide ${mm(x.grados)}° más de lo que deja su tope en el segundo ${mm(x.segundo)} y se queda en el tope", arreglo: "gira menos en esa clave o abre su tope" }) }
+        if x.mm > 0.1 { out.push(Aviso { regla: "esqueleto", que: "En «${x.esqueleto}» a la junta ${x.junta} le faltan ${mm(x.mm)} mm para su meta en el segundo ${mm(x.segundo)}", arreglo: "acerca la meta o abre los topes" }) }
+    }
+    out
+}
+
+fn anotados(avisos: Vec<Aviso>, hecho: bool) -> str {
+    let out = ""
+    for a in avisos { out.push("  ${a.regla}: ${a.que}. ${if hecho { "Arreglado" } else { "Arreglo" }}: ${a.arreglo}.\n") }
+    out
+}
+
+/// Elige el ambiente de una toma, lo revisa o lo arregla. `--licencia` permite romper reglas y `--licencia ninguna` las devuelve.
+fn ambientes(args: Vec<str>, letras: str, ahora: i64, modo: ModoMateria, muestreo: OpcionesMuestreo) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
+    let entrada = ""
+    let toma = ""
+    let ambiente = ""
+    let luz = ""
+    let pedidos: Vec<(str, str)> = []
+    let sujeto = ""
+    let licencias: Option<Vec<str>> = .None
+    let revisar = false
+    let arreglar = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--revisar" { revisar = true; continue }
+        if a == "--arreglar" { arreglar = true; continue }
+        if !a.starts_with("--") { if entrada.len() > 0 { return duda("Sobra $a.") }; entrada = a; continue }
+        if a != "--toma" && a != "--ambiente" && a != "--licencia" && a != "--luz" && a != "--sujeto" && a != "--apoyo" && a != "--callar" && a != "--atender" && a != "--asentar" && a != "--revision" && a != "--proposito" { return duda("$a no va con los ambientes.") }
+        if i >= args.len() { return duda("Falta el valor de $a.") }
+        let v = args[i].clone()
+        i += 1
+        if a == "--toma" { toma = v } else if a == "--apoyo" || a == "--callar" || a == "--atender" || a == "--asentar" || a == "--revision" || a == "--proposito" { pedidos.push((a, v)) } else if a == "--sujeto" { sujeto = v } else if a == "--luz" {
+            if !ESTILOS_LUZ.to_vec().contains(v) { return duda("--luz lleva ${std.text.join(ESTILOS_LUZ.to_vec(), ", ")}.") }
+            luz = v
+        } else if a == "--ambiente" {
+            if v != "ninguno" && !AMBIENTES.to_vec().contains(v) { return duda("--ambiente lleva ${std.text.join(AMBIENTES.to_vec(), ", ")} o ninguno.") }
+            ambiente = v
+        } else {
+            let lista: Vec<str> = []
+            if v != "ninguna" {
+                for x in std.text.split(v, ",") {
+                    if !REGLAS.to_vec().contains(x) { return duda("--licencia lleva reglas separadas por comas: ${std.text.join(REGLAS.to_vec(), ", ")}, o ninguna.") }
+                    if !lista.contains(x) { lista.push(x.clone()) }
+                }
+            }
+            licencias = .Some(move lista)
+        }
+    }
+    let cambia = ambiente.len() > 0 || licencias.is_some() || luz.len() > 0 || pedidos.len() > 0
+    if (luz.len() > 0) != (sujeto.len() > 0) { return duda("--luz va con --sujeto: la pieza que se quiere ver.") }
+    if entrada.len() == 0 { return duda("Falta el proyecto.") }
+    if cambia && toma.len() == 0 { return duda("Di de qué toma con --toma.") }
+    let p = proyecto.Proyecto.nuevo()
+    let leido: Vec<u8> = []
+    try {
+        if std.sys.Fs.stat(entrada)?.len > TOPE { return mal("$entrada: es demasiado grande para ser un proyecto") }
+        leido = std.sys.Fs.read(entrada)?
+        p = proyecto.historia.leer(leido)?
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$entrada: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
+        f => return mal("$entrada: ${f.texto()}"),
+    }
+    let letra = motor.Letter {}
+    if p.lleva_texto() { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+    let e = try { Escena.de(p, letra)? } catch { f => return mal("$entrada: ${f.por}") }
+    e.muestreo = muestreo
+    let tomas = try { escena.leer(p, e.cajas(), 16.0 / 9.0)? } catch { f => return mal("$entrada: ${f.por}") }
+    let g = try { escena.Guion.de(p)? } catch { f => return mal("$entrada: ${f.por}") }
+    let datos = try { datos_de(p)? } catch { f => return mal("$entrada: ${f.por}") }
+    let out = ""
+    let malas: u64 = 0
+    let contactos: u64 = 0
+    let listas = true
+    if revisar {
+        if e.fotos.len() > 0 {
+            try { e.leer_fotos(carpeta_de(entrada))? } catch { f => out.push("  Aviso. ${f.por}\n") }
+        }
+        out.push(anotados(e.revisar_superficies(tomas), false))
+        for m in e.materias {
+            if m.tipo != "concreto" && (m.cimbra != 0.0 || m.poros != 0.65) { out.push("Aviso. Solo concreto usa cimbra y poros.\n") }
+            if m.variedad != 1.0 && (m.tipo != "ladrillo" || modo.dibujo == false) { out.push("Aviso. Variedad solo cambia el ladrillo con FORMIR_MATERIA_DIBUJO=1.\n") }
+            if m.esquinas && (m.tipo != "ladrillo" || modo.dibujo == false) { out.push("Aviso. Esquinas solo cambia el ladrillo con FORMIR_MATERIA_DIBUJO=1.\n") }
+            if m.tipo != "tierra" && m.piedras != 0.5 { out.push("Aviso. Solo tierra usa piedras.\n") }
+            if m.tipo != "tierra" && m.tipo != "concreto" && m.humedad != 0.35 { out.push("Aviso. Solo concreto y tierra usan humedad.\n") }
+            if m.tipo == "concreto" && m.cimbra > 0.0 && modo.lados { out.push("Aviso. Las juntas de cimbra conservan un solo plano.\n") }
+            if (m.tipo == "concreto" || m.tipo == "tierra") && m.otro != "#8a8580" { out.push("Aviso. ${m.tipo} no usa el segundo color.\n") }
+        }
+        if modo.dibujo && (!modo.azar32 || e.dibujo_antes) {
+            out.push("Aviso. FORMIR_MATERIA_DIBUJO necesita azar de 32 bits. Se conserva el dibujo anterior.\n")
+        }
+        for c in e.cosas {
+            out.push(c.avisos)
+            out.push(proyecto.avisos_uniones(c.malla, c.nombre))
+            out.push(e.aviso_cantos(c))
+            for d in motor.FORMATOS {
+                let m = c.malla.clone_flat()
+                if d != .Glb { m.move_by(c.lugar) }
+                let (aviso, vale) = m.informe(d, c.nombre)
+                out.push(aviso)
+                if !vale { listas = false }
+            }
+        }
+    }
+    if revisar { out.push(e.aviso_juego(p, toma, true)); out.push(e.aviso_mate()) }
+    let vista = revisar && tomas.len() == 0 && toma.len() == 0 && !arreglar
+    // Una toma escrita a mano puede no traer número: el que vale es el del guion.
+    let fichas = g.fichas()
+    for n in 0..tomas.len() {
+        let t = tomas[n]
+        let id = fichas[n].id
+        if toma.len() > 0 && t.nombre != toma { continue }
+        vista = true
+        let m = datos.imagen.lookup(t.nombre) ?? Imagen {}
+        if revisar { out.push(e.revisar_agua(m)); out.push(revisar_acople(p, t.nombre, m.liquidos)) }
+        if ambiente == "ninguno" { m.ambiente = ""; m.licencias = [] } else if ambiente.len() > 0 { m.elegir(ambiente) }
+        if licencias is .Some(l) {
+            if m.ambiente.len() == 0 { return mal("la toma «${t.nombre}» no tiene ambiente: elige uno con --ambiente") }
+            m.licencias = l.clone()
+        }
+        out.push("${t.nombre}: ${if m.ambiente.len() == 0 { "sin ambiente" } else { m.ambiente.clone() }}${if m.licencias.len() > 0 { ", con licencia en ${std.text.join(m.licencias, ", ")}" } else { "" }}\n")
+        let d = dictar(m, e, t)
+        let corrige = arreglar || (ambiente.len() > 0 && ambiente != "ninguno")
+        out.push(anotados(d.avisos, corrige))
+        for (que, v) in pedidos {
+            if que == "--apoyo" { try { m.revision.apoyar(e, v)? } catch { f => return mal("${t.nombre}: ${f.por}") } }
+            else if que == "--revision" { m.revision.cuando = v.clone(); try { m.revision.revisar("revision")? } catch { f => return mal("${t.nombre}: ${f.por}") } }
+            else if que == "--proposito" { m.revision.a_proposito = if v == "ninguna" { [] } else { std.text.split(v, ",") }; try { m.revision.revisar("revision")? } catch { f => return mal("${t.nombre}: ${f.por}") } }
+            else if que == "--asentar" {
+                let k = e.cual(v)
+                if k == e.cosas.len() { return mal("${t.nombre}: no hay una pieza «$v»") }
+                let d = m.asentar(e, t, k)
+                if d.len() == 0.0 { out.push("«$v» ya está en su lugar\n"); continue }
+                if !datos.correr_pieza(v, d) { return mal("${t.nombre}: «$v» no es una talla ni una figura: muévela en la escena") }
+                out.push("«$v» se movió ${mm(d.x)}, ${mm(d.y)}, ${mm(d.z)} mm\n")
+            } else { m.revision.callar(v, que == "--callar") }
+        }
+        if luz.len() > 0 {
+            m.revision.sujeto = std.text.split(sujeto, ",")
+            try { out.push(iluminar(mut g, e, t, id, luz, sujeto)?) } catch { Falla { por } => return mal("${t.nombre}: $por"), escena.Falla { por } => return mal("${t.nombre}: $por") }
+        }
+        if corrige {
+            m.cumplir()
+            if m.ambiente != "espacio" && m.manda("estrellas") { for a in d.avisos { if a.regla == "estrellas" { m.entorno.estrellas = 0.0; m.entorno.nebulosa = 0.0 } } }
+            let luces: Vec<u64> = []
+            try {
+                for q in g.pistas(id)? { if q is .Luz(l) { luces.push(l) } }
+                for k in d.borrosos { let l = g.ver_luz(luces[k])?; l.tamano = DISCO; g.cambiar_luz(luces[k], l)? }
+                if d.sin_sol { let _ = g.alumbrar(id, escena.Luz { tipo: .Sol, direccion: motor.v3(0.5, -0.7, 0.5), fuerza: 4.0, tamano: DISCO })? }
+                for k in d.sobran { g.quitar(luces[k])? }
+            } catch { f => return mal("${t.nombre}: ${f.por}") }
+        } else { malas += d.avisos.len() }
+        // Mover una pieza cambia la imagen: se dice cuánto falta, pero no se arregla solo.
+        let sueltos = if revisar { m.contactos_mal(e, t) } else { [] }
+        if revisar { for a in m.acomodo_mal(e, t, d.cielos) { sueltos.push(a.clone()) } }
+        if revisar && !m.revision.a_proposito.contains("andar") { for a in pasos_mal(t) { sueltos.push(a.clone()) } }
+        if revisar && !m.revision.a_proposito.contains("esqueleto") { for a in juntas_mal(t) { sueltos.push(a.clone()) }; for a in pieles_mal(e, t) { sueltos.push(a.clone()) } }
+        out.push(anotados(sueltos, false))
+        contactos += sueltos.len()
+        if revisar && m.revision.cuando != "apagada" { out.push(anotados(m.estelas_mal(t), false)); out.push(anotados(e.luz_propia_mal(m), false)) }
+        // Dónde se trazará también se dice sin contar como falla.
+        if revisar && datos.imagen.lookup(t.nombre).is_some() {
+            try { out.push(e.aviso_entorno(m, carpeta_de(entrada))?) } catch { f => out.push("  Aviso. ${f.por}\n") }
+            if e.fotos.len() > 0 {
+                try { e.comprobar_memoria(m.memoria_texturas)? } catch { f => out.push("  Aviso. ${f.por}\n") }
+            }
+            let causas = e.falta_en_tarjeta(m, t.en(0.0).luces.len(), modo)
+            for x in escena.tarjeta.de_pieles(p, t.nombre) { causas.push(x.clone()) }
+            if causas.len() > 0 { out.push("  ${escena.tarjeta.aviso(t.nombre, causas)}\n") }
+        }
+        // Lo de los efectos y la luz se dice, pero no cuenta como falla.
+        if revisar && m.revision.cuando != "apagada" { try { out.push(anotados(m.vuelos_mal(t)?, false)); out.push(anotados(m.volumenes_mal(t)?, false)) } catch { _ => {} } }
+        if revisar && m.revision.cuando != "apagada" { out.push(anotados(m.poco_natural(e, t), false)) }
+        if revisar && m.revision.cuando != "apagada" && datos.imagen.lookup(t.nombre).is_some() {
+            out.push(anotados(m.costo_mal(t), false))
+            try {
+                let consejos = m.luz_mal(mut e, t, mut out, modo)?
+                out.push(anotados(consejos, false))
+            } catch { _ => {} }
+        }
+        // Lo de los materiales también es un consejo.
+        if revisar { out.push(anotados(m.lejos_mal(e), false)); out.push(anotados(procesos_mal(e), false)); out.push(anotados(brillos_mal(e), false)); out.push(anotados(muare_mal(e, t), false)); out.push(anotados(m.mundos_mal(e, t), false)) }
+        if revisar && m.revision.cuando != "apagada" { try { out.push(anotados(m.vara_mal(e, modo)?, false)) } catch { _ => {} } }
+        if cambia || arreglar { let _ = datos.imagen.insert(t.nombre.clone(), move m) }
+    }
+    if !vista { return mal(if toma.len() > 0 { "$entrada: no hay una toma «$toma»" } else { "$entrada: el proyecto no tiene tomas" }) }
+    if cambia || arreglar {
+        try { g.en(mut p)?; p.poner(MODULO, std.json.encode<Datos>(datos))?; let _ = Escena.de(p, letra)? } catch {
+            Falla { por } => return mal("$entrada: $por"),
+            escena.Falla { por } => return mal("$entrada: $por"),
+            _ => return mal("$entrada: no se pudo guardar el ambiente"),
+        }
+        let sube = proyecto.historia.aviso(leido, p)
+        if sube.len > 0 { out.push("$sube\n") }
+        try { if !proyecto.historia.editar(entrada, p, .Some(leido), ahora)? { return mal("$entrada: el archivo cambió mientras tanto; no se guardó nada, repite la orden") } } catch {
+            std.sys.IoError { kind, .. } => return mal("$entrada: ${proyecto.reason(kind)}"),
+            proyecto.Falla.NoSale { por } => return mal("$entrada: $por"),
+            _ => return mal("$entrada: no se pudo guardar el proyecto con su historial"),
+        }
+    }
+    if contactos > 0 { out.push("$contactos ${if contactos == 1 { "aviso" } else { "avisos" }} de acomodo por corregir a mano.\n"); listas = false }
+    if malas == 0 { return Salida { codigo: if listas { 0u8 } else { 1u8 }, texto: out } }
+    Salida { codigo: 1, texto: "${out}$malas ${if malas == 1 { "aviso" } else { "avisos" }}. Con --arreglar se corrigen; con --licencia se permiten." }
+}

@@ -1,0 +1,566 @@
+/// Un corto completo en imágenes. Cada proyecto se construye una vez y se suelta cuando ya no se ve ningún plano suyo.
+namespace pantalla
+
+/// Una carpeta de dibujos no pasa de aquí.
+const DIBUJOS: u64 = 100000
+
+/// `toma` va vacía, salvo que ahí se rompa algo: esa toma lleva su propia escena, con los trozos.
+priv struct Montado { archivo: str, toma: str = "", escena: Escena }
+/// `hecha` es la imagen que otro ya dibujó con este rodaje para el cuadro que viene.
+priv struct Rodando { capa: u64, rodaje: Rodaje, hecha: Vec<u8> = [] }
+/// Una imagen ya al tamaño del cuadro.
+priv struct Lamina { capa: u64, ruta: str, puntos: Vec<u8> }
+priv struct Cuenta { archivo: str, dibujos: u64 }
+
+pub struct Filmacion {
+    modo: ModoMateria = ModoMateria {}
+    muestreo: OpcionesMuestreo = OpcionesMuestreo {}
+    pub corto: corto.Corto
+    /// La carpeta del corto, con su `/` al final, o vacía.
+    base: str
+    letras: str
+    montados: Vec<Montado> = []
+    rodando: Vec<Rodando> = []
+    laminas: Vec<Lamina> = []
+    cuentas: Vec<Cuenta> = []
+    en_tarjeta: bool = false
+    revelar_tarjeta: bool = false
+    muestras: u64 = 0
+    notas: Vec<str> = []
+    letra: motor.Letter = motor.Letter {}
+}
+
+fn carpeta_de(ruta: str) -> str {
+    let fin: u64 = 0
+    for i in 0..ruta.len() { if ruta.byte(i) == 47u8 || ruta.byte(i) == 92u8 { fin = i + 1 } }
+    ruta[0..fin].clone()
+}
+
+/// Lo que se va a leer debe ser un archivo de la carpeta del corto. Una carpeta enlazada llevaría a leer fuera de ella.
+fn propio(base: str, ruta: str, tope: u64) needs { std.sys.Fs } fails { Falla } {
+    try {
+        for i in 0..ruta.len() {
+            if ruta.byte(i) != 47u8 { continue }
+            let dir = ruta[0..i].clone()
+            if !(std.sys.Fs.stat("$base$dir")?.kind is .Dir) { fail Falla { por: "$ruta: «$dir» debe ser una carpeta, no un enlace" } }
+        }
+        let s = std.sys.Fs.stat("$base$ruta")?
+        if !(s.kind is .File) { fail Falla { por: "$ruta: no es un archivo" } }
+        if s.len > tope { fail Falla { por: "$ruta: es demasiado grande" } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
+        f => fail f,
+    }
+}
+
+fn abrir_en(base: str, ruta: str) -> proyecto.Proyecto needs { std.sys.Fs } fails { Falla } {
+    propio(base, ruta, TOPE)?
+    try { proyecto.historia.abrir("$base$ruta")? } catch {
+        std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${proyecto.reason(kind)}" },
+        f => fail Falla { por: "$ruta: ${f.texto()}" },
+    }
+}
+
+priv fn letra_de(p: proyecto.Proyecto, letras: str) -> motor.Letter needs { std.sys.Fs } {
+    let letra = motor.Letter {}
+    // Sin letra, el paso de texto dice que no la pudo leer.
+    if p.lleva_texto() { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+    letra
+}
+
+/// Pone en la escena lo que el plano cambia: el planeta de una pieza o el cielo de la toma.
+priv fn Escena.cambiar(mut e: Escena, toma: str, cambios: Vec<corto.Cambio>) fails { Falla } {
+    for c in cambios {
+        if c.pieza.len() == 0 {
+            let k: u64 = 0
+            while k < e.imagenes.len() && e.imagenes[k].0 != toma { k += 1 }
+            if k == e.imagenes.len() { fail Falla { por: "la toma «$toma» no dice cómo se termina su imagen: sin eso no lleva cielo" } }
+            let (nombre, m) = e.imagenes[k].clone()
+            for a in c.ajustes { m.entorno.cambiar(a.campo, a.valor)? }
+            m.revisar("cielo de «$toma»")?
+            e.imagenes[k] = (nombre, m)
+            continue
+        }
+        let hay = false
+        for i in 0..e.cosas.len() {
+            if e.cosas[i].nombre != c.pieza { continue }
+            for t in e.cosas[i].tintas.clone() {
+                let .Some(k) = e.tintas[t.to_u64()].materia else { continue }
+                let x = e.materias[k.to_u64()].clone()
+                if x.tipo != "planeta" { continue }
+                hay = true
+                let w = if x.mundo is .Some(m) { m.clone() } else { Mundo { semilla: x.semilla } }
+                // Otra familia empieza de cero.
+                for a in c.ajustes { if a.campo == "familia" { w = Mundo { semilla: w.semilla, ritmo: w.ritmo } } }
+                // La `atmosfera` del material mandaría sobre la del mundo nuevo.
+                for a in c.ajustes { if a.campo == "familia" || a.campo == "aire" { x.atmosfera = 0.0 } }
+                for a in c.ajustes { w.poner(a.campo, a.valor)? }
+                let _ = w.hacer("planeta «${c.pieza}»")?
+                x.mundo = .Some(move w)
+                e.materias[k.to_u64()] = move x
+                break
+            }
+        }
+        if !hay { fail Falla { por: "«${c.pieza}» no es un planeta de esa toma" } }
+    }
+}
+
+/// `estrellas` y `objetos=no` son del cielo entero; lo demás, de su gas.
+fn Entorno.cambiar(mut e: Entorno, campo: str, valor: str) fails { Falla } {
+    if campo == "estrellas" { e.estrellas = real_de(campo, valor)?; return }
+    if campo == "objetos" { if valor != "no" { fail Falla { por: "objetos solo acepta «no»" } }; e.objetos = []; return }
+    if campo == "tipo" { e.cosmos = Cosmos {}; e.nebulosa = 0.0 }
+    e.cosmos.poner(campo, valor)?
+}
+
+/// Comprueba que esté todo lo que el corto usa antes de dibujar el primer cuadro.
+pub fn Filmacion.abrir(move c: corto.Corto, base: str, letras: str) -> Filmacion needs { std.sys.Fs } fails { Falla } {
+    let f = Filmacion { corto: move c, base: base.clone(), letras: letras.clone() }
+    if f.corto.cuadros() == 0 { fail Falla { por: "el corto no tiene planos" } }
+    let vistos: Vec<(str, Vec<escena.Ficha>)> = []
+    let con_letra = false
+    for p in f.corto.planos {
+        for a in p.capas {
+            if a.rotulo is .Some(r) {
+                if r.texto.len() > 0 && !con_letra { con_letra = true; try { f.letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => fail Falla { por: "falta la letra Barlow-SemiBold.ttf en $letras" } } }
+                if r.texto.len() > 0 { let _ = renglones(f.letra, r, f.corto.alto.to_f64())? }
+                if r.punto.len() == 3 && base_plano(p).is_none() { fail Falla { por: "el rótulo #${a.id} se pega a un punto de la escena, y su plano no tiene una toma" } }
+                continue
+            }
+            if a.tipo == "imagen" { propio(base, a.archivo, PESO)?; continue }
+            if a.tipo == "dibujos" {
+                let ya = false
+                for x in f.cuentas { if x.archivo == a.archivo { ya = true } }
+                if ya { continue }
+                let n: u64 = 0
+                while n < DIBUJOS && (try { std.sys.Fs.exists("$base${a.archivo}/${nombre_de(n)}")? } catch { _ => false }) { n += 1 }
+                if n == 0 { fail Falla { por: "${a.archivo}: falta ${nombre_de(0)}" } }
+                f.cuentas.push(Cuenta { archivo: a.archivo.clone(), dibujos: n })
+                continue
+            }
+            let k: u64 = 0
+            while k < vistos.len() && vistos[k].0 != a.archivo { k += 1 }
+            if k == vistos.len() {
+                let fichas = try { escena.fichas(abrir_en(base, a.archivo)?)? } catch {
+                    escena.Falla { por } => fail Falla { por: "${a.archivo}: $por" },
+                    x => fail x,
+                }
+                vistos.push((a.archivo.clone(), move fichas))
+            }
+            if escena.cual(vistos[k].1, a.toma_id, a.toma).is_none() { fail Falla { por: "${a.archivo}: no hay una toma «${a.toma}»" } }
+        }
+    }
+    for i in 1..f.corto.planos.len() {
+        if f.corto.planos[i].transicion.tipo == "sigue" && (base_plano(f.corto.planos[i]).is_none() || base_plano(f.corto.planos[i - 1]).is_none()) { fail Falla { por: "«${f.corto.planos[i].nombre}» sigue al plano anterior, y para eso los dos necesitan una toma" } }
+    }
+    for s in f.corto.sonidos { if s.archivo.len() > 0 { propio(base, s.archivo, 1073741824)? } }
+    // Un cambio mal escrito se dice ahora y no a media película.
+    for p in f.corto.planos {
+        for a in p.capas {
+            for c in a.cambios {
+                let w = Mundo {}
+                let e = Entorno {}
+                for x in c.ajustes {
+                    try { if c.pieza.len() > 0 { w.poner(x.campo, x.valor)? } else { e.cambiar(x.campo, x.valor)? } } catch { g => fail Falla { por: "plano #${p.id}: ${g.por}" } }
+                }
+                try {
+                    if c.pieza.len() > 0 { let _ = w.hacer(c.pieza)? } else { Imagen { entorno: e }.revisar("cielo")? }
+                } catch { g => fail Falla { por: "plano #${p.id}: ${g.por}" } }
+            }
+        }
+    }
+    f
+}
+
+priv fn Filmacion.montar(mut f: Filmacion, archivo: str, toma: str = "") -> u64 needs { std.sys.Fs } fails { Falla } {
+    for i in 0..f.montados.len() { if f.montados[i].archivo == archivo && f.montados[i].toma == toma { return i } }
+    let p = abrir_en(f.base, archivo)?
+    let e = Escena.de(p, letra_de(p, f.letras), false)?
+    e.muestreo = f.muestreo
+    e.cargar("${f.base}${carpeta_de(archivo)}")?
+    if toma.len() > 0 { e.partir(p, toma)? }
+    f.montados.push(Montado { archivo: archivo.clone(), toma: toma.clone(), escena: move e })
+    f.montados.len() - 1
+}
+
+/// La toma que manda en un plano: la de más arriba que llena el cuadro.
+fn base_plano(p: corto.Plano) -> Option<u64> {
+    let out: Option<u64> = .None
+    for j in 0..p.capas.len() { if p.capas[j].tipo == "toma" && p.capas[j].visible && p.capas[j].opacidad == 1.0 { out = .Some(j) } }
+    out
+}
+
+/// La toma de una capa. Si su plano sigue al anterior, ya con la cámara enlazada; el anterior también puede seguir a otro.
+fn Filmacion.toma(mut f: Filmacion, i: u64, a: corto.Capa) -> (escena.Toma, u64) needs { std.sys.Fs } fails { Falla } {
+    let m = f.montar(a.archivo)?
+    let p = abrir_en(f.base, a.archivo)?
+    let tomas = try { escena.leer(p, f.montados[m].escena.cajas(), f.corto.ancho.to_f64() / f.corto.alto.to_f64())? } catch { x => fail Falla { por: "${a.archivo}: ${x.por}" } }
+    let fichas: Vec<escena.Ficha> = []
+    for t in tomas { fichas.push(t.ficha()) }
+    let .Some(k) = escena.cual(fichas, a.toma_id, a.toma) else { fail Falla { por: "${a.archivo}: no hay una toma «${a.toma}»" } }
+    if (try { fisica.leer(p)? } catch { x => fail Falla { por: "${a.archivo}: ${x.por}" } }).rompe(tomas[k].nombre) {
+        m = f.montar(a.archivo, tomas[k].nombre)?
+        tomas = try { escena.leer(p, f.montados[m].escena.cajas(), f.corto.ancho.to_f64() / f.corto.alto.to_f64())? } catch { x => fail Falla { por: "${a.archivo}: ${x.por}" } }
+    }
+    let t = tomas[k].clone()
+    let plano = f.corto.planos[i].clone()
+    if i > 0 && plano.transicion.tipo == "sigue" {
+        if base_plano(f.corto.planos[i - 1]) is .Some(j) {
+            let antes = f.corto.planos[i - 1].clone()
+            let (anterior, _) = f.toma(i - 1, antes.capas[j])?
+            let fin = anterior.muestra(f.corto.segundos(antes.sale), -1.0 / 240.0)
+            t.continuar(fin, f.corto.segundos(plano.entra), f.corto.segundos(plano.transicion.cuadros))
+        }
+    }
+    (t, m)
+}
+
+priv fn Filmacion.rodar(mut f: Filmacion, i: u64, a: corto.Capa) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+    for q in 0..f.rodando.len() { if f.rodando[q].capa == a.id { return q } }
+    let (t, m) = f.toma(i, a)?
+    f.montados[m].escena.simular_liquidos("${f.base}${a.archivo}", t)?
+    let r = if a.cambios.len() > 0 {
+        let e = f.montados[m].escena.clone()
+        e.cambiar(t.nombre, a.cambios)?
+        Rodaje.final(e, move t, [], f.muestras, "", false, f.modo)?
+    } else {
+        Rodaje.final(f.montados[m].escena, move t, [], f.muestras, "", false, f.modo)?
+    }
+    r.en_tarjeta = f.en_tarjeta
+    r.revelar_tarjeta = f.revelar_tarjeta
+    f.rodando.push(Rodando { capa: a.id, rodaje: move r })
+    f.rodando.len() - 1
+}
+
+/// Las tomas que se ven en el plano `i`, por su lugar en sus capas.
+pub fn Filmacion.tomas_de(f: Filmacion, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if i >= f.corto.planos.len() { return out }
+    let desde = base_plano(f.corto.planos[i]) ?? 0u64
+    for j in desde..f.corto.planos[i].capas.len() {
+        let a = f.corto.planos[i].capas[j]
+        if a.tipo == "toma" && a.visible && a.opacidad > 0.0 { out.push(j) }
+    }
+    out
+}
+
+/// La toma de una capa, sin armar su rodaje.
+pub fn Filmacion.toma_de(mut f: Filmacion, i: u64, j: u64) -> escena.Toma needs { std.sys.Fs } fails { Falla } {
+    if !f.tomas_de(i).contains(j) { fail Falla { por: "ahí no hay una toma que se vea" } }
+    let a = f.corto.planos[i].capas[j].clone()
+    let (t, _) = f.toma(i, a)?
+    t
+}
+
+/// Presta el rodaje de una capa para que otro dibuje su imagen. Se devuelve con `devolver`.
+pub fn Filmacion.prestar(mut f: Filmacion, i: u64, j: u64) -> Rodaje needs { std.sys.Fs, std.tasks.Tasks } fails { Falla } {
+    if !f.tomas_de(i).contains(j) { fail Falla { por: "ahí no hay una toma que se vea" } }
+    let a = f.corto.planos[i].capas[j].clone()
+    let q = f.rodar(i, a)?
+    let .Some(x) = f.rodando.try_remove(q) else { fail Falla { por: "falta el rodaje de la capa #${a.id}" } }
+    move x.rodaje
+}
+
+/// Recibe el rodaje prestado y la imagen que `plano` pondrá en esa capa en el próximo cuadro.
+pub fn Filmacion.devolver(mut f: Filmacion, capa: u64, move r: Rodaje, move hecha: Vec<u8>) {
+    f.rodando.push(Rodando { capa, rodaje: move r, hecha: move hecha })
+}
+
+/// Olvida lo que no usan los planos que se ven ahora.
+priv fn Filmacion.soltar(mut f: Filmacion, vistas: Vec<corto.Vista>) {
+    let capas: std.Set<u64> = std.Set.new<u64>()
+    let archivos: std.Set<str> = std.Set.new<str>()
+    for v in vistas { for a in f.corto.planos[v.plano].capas { let _ = capas.insert(a.id); let _ = archivos.insert(a.archivo.clone()) } }
+    let i = f.rodando.len()
+    while i > 0 { i -= 1; if !capas.contains(f.rodando[i].capa) { let _ = f.rodando.try_remove(i) } }
+    i = f.laminas.len()
+    while i > 0 { i -= 1; if !capas.contains(f.laminas[i].capa) { let _ = f.laminas.try_remove(i) } }
+    i = f.montados.len()
+    while i > 0 { i -= 1; if !archivos.contains(f.montados[i].archivo) { let _ = f.montados.try_remove(i) } }
+}
+
+/// La imagen entera y centrada, sin deformarla. Cada punto promedia los que tapa.
+fn caber(m: image.Image, ancho: u64, alto: u64) -> Vec<u8> {
+    let w = m.w.to_u64()
+    let h = m.h.to_u64()
+    let dw = ancho
+    let dh = std.num.max(1u64, (h * ancho + w / 2) / w)
+    if dh > alto { dh = alto; dw = std.num.min(ancho, std.num.max(1u64, (w * alto + h / 2) / h)) }
+    let out = std.Vec.filled<u8>(ancho * alto * 4, 0u8)
+    let x0 = (ancho - dw) / 2
+    let y0 = (alto - dh) / 2
+    for y in 0..dh {
+        let a0 = y * h / dh
+        let a1 = std.num.max(a0 + 1, (y + 1) * h / dh)
+        for x in 0..dw {
+            let b0 = x * w / dw
+            let b1 = std.num.max(b0 + 1, (x + 1) * w / dw)
+            let suma = [0u64; 4]
+            for j in a0..a1 {
+                for i in b0..b1 {
+                    let k = (j * w + i) * 4
+                    let o = m.pixels[k + 3].to_u64()
+                    for q in 0..3u64 { suma[q] += m.pixels[k + q].to_u64() * o }
+                    suma[3] += o
+                }
+            }
+            if suma[3] == 0 { continue }
+            let n = (a1 - a0) * (b1 - b0)
+            let k = ((y0 + y) * ancho + x0 + x) * 4
+            for q in 0..3u64 { out[k + q] = ((suma[q] + suma[3] / 2) / suma[3]).to_u8() }
+            out[k + 3] = ((suma[3] + n / 2) / n).to_u8()
+        }
+    }
+    out
+}
+
+/// Pone `ruta` como lo que se ve en esa capa y dice en qué lugar quedó.
+priv fn Filmacion.lamina(mut f: Filmacion, capa: u64, ruta: str) -> u64 needs { std.sys.Fs } fails { Falla } {
+    let i: u64 = 0
+    while i < f.laminas.len() && f.laminas[i].capa != capa { i += 1 }
+    if i < f.laminas.len() { if f.laminas[i].ruta == ruta { return i } }
+    propio(f.base, ruta, PESO)?
+    let bytes = try { std.sys.Fs.read("${f.base}$ruta")? } catch { x => fail Falla { por: "$ruta: ${proyecto.reason(x.kind)}" } }
+    let caps = image.Caps { max_pixels: LADO.to_u64() * LADO.to_u64() }
+    let m = try { image.decode(bytes.view_of(), caps)? } catch { _ => fail Falla { por: "$ruta: no es una imagen PNG o JPEG de hasta $LADO puntos por lado, o está dañada" } }
+    let nueva = Lamina { capa, ruta: ruta.clone(), puntos: caber(m, f.corto.ancho, f.corto.alto) }
+    if i < f.laminas.len() { f.laminas[i] = move nueva } else { f.laminas.push(move nueva) }
+    i
+}
+
+/// Encima `src` sobre `dst`, que ya es opaco.
+fn encimar(mut dst: Vec<u8>, src: Vec<u8>, opacidad: f64) {
+    let parte = (opacidad * 256.0 + 0.5).to_u64()
+    let k: u64 = 0
+    while k < dst.len() {
+        let a = src[k + 3].to_u64() * parte
+        if a > 0 { for q in k..k + 3 { dst[q] = ((dst[q].to_u64() * (65280 - a) + src[q].to_u64() * a + 32640) / 65280).to_u8() } }
+        k += 4
+    }
+}
+
+priv fn Filmacion.plano(mut f: Filmacion, v: corto.Vista) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let ancho = f.corto.ancho
+    let alto = f.corto.alto
+    let capas = f.corto.planos[v.plano].capas.clone()
+    // Una toma llena el cuadro: lo que queda debajo de la última opaca no se dibuja.
+    let desde: u64 = 0
+    for j in 0..capas.len() { if capas[j].tipo == "toma" && capas[j].visible && capas[j].opacidad == 1.0 { desde = j } }
+    let out: Vec<u8> = []
+    for j in desde..capas.len() {
+        let a = capas[j]
+        if !a.visible || a.opacidad == 0.0 { continue }
+        if a.tipo == "toma" {
+            let r = f.rodar(v.plano, a)?
+            let canales = Capas {}
+            let foto = f.rodando[r].hecha.clone()
+            f.rodando[r].hecha = []
+            if foto.len() != ancho * alto * 4 { foto = f.rodando[r].rodaje.elegir_video(v.cuadro, f.corto.cuadros_por_segundo, ancho, alto, mut canales) }
+            if foto.len() == 0 { fail Falla { por: motivo_parada() } }
+            for nota in f.rodando[r].rodaje.notas { f.notas.push(nota.clone()) }
+            f.rodando[r].rodaje.notas = []
+            if a.opacidad == 1.0 { out = move foto; continue }
+            if out.len() == 0 { out = negro(ancho, alto) }
+            encimar(mut out, foto, a.opacidad)
+            continue
+        }
+        if a.rotulo is .Some(q) {
+            if out.len() == 0 { out = negro(ancho, alto) }
+            let punto: Option<(f64, f64)> = .None
+            if q.punto.len() == 3 {
+                let .Some(b) = base_plano(f.corto.planos[v.plano]) else { continue }
+                let r = f.rodar(v.plano, capas[b])?
+                punto = en_cuadro(f.rodando[r].rodaje.toma, q, f.corto.segundos(v.cuadro), ancho.to_f64() / alto.to_f64())?
+                // Quedó detrás de la cámara.
+                if punto.is_none() { continue }
+            }
+            pintar(mut out, q, v.cuadro, a.opacidad, punto ?? (0.5, 0.5), f.letra, ancho, alto)?
+            continue
+        }
+        let ruta = a.archivo.clone()
+        if a.tipo == "dibujos" {
+            let n: u64 = 1
+            for x in f.cuentas { if x.archivo == a.archivo { n = x.dibujos } }
+            // Después del último dibujo se queda ese.
+            ruta = "${a.archivo}/${nombre_de(std.num.min(v.cuadro / a.cada, n - 1))}"
+        }
+        let l = f.lamina(a.id, ruta)?
+        if out.len() == 0 { out = negro(ancho, alto) }
+        encimar(mut out, f.laminas[l].puntos, a.opacidad)
+    }
+    if out.len() == 0 { out = negro(ancho, alto) }
+    out
+}
+
+fn negro(ancho: u64, alto: u64) -> Vec<u8> {
+    let out = std.Vec.filled<u8>(ancho * alto * 4, 0u8)
+    let k: u64 = 3
+    while k < out.len() { out[k] = 255u8; k += 4 }
+    out
+}
+
+/// La imagen de un cuadro del corto, contando desde 0.
+pub fn Filmacion.cuadro(mut f: Filmacion, k: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let vistas = f.corto.en(k)
+    f.soltar(vistas)
+    if vistas.len() == 1 && vistas[0].peso == 1.0 { return f.plano(vistas[0])? }
+    let out = negro(f.corto.ancho, f.corto.alto)
+    let suma = std.Vec.filled<f32>(out.len(), 0.5f32)
+    for v in vistas {
+        let foto = f.plano(v)?
+        let peso = v.peso.to_f32()
+        for i in 0..suma.len() { suma[i] += foto[i].to_f32() * peso }
+    }
+    for i in 0..suma.len() { if i % 4 != 3 { out[i] = std.num.min(suma[i], 255.0f32).to_u8() } }
+    out
+}
+
+/// Si algún sonido se hace con receta, el módulo de sonido los junta todos en un archivo y el video usa ese.
+pub fn Filmacion.lleva_recetas(f: Filmacion) -> bool {
+    for s in f.corto.sonidos { if s.hecho.len() > 0 && !s.callado() && s.volumen > 0.0 { return true } }
+    false
+}
+
+/// La orden que junta los cuadros y los sonidos en un video.
+pub fn Filmacion.ffmpeg(f: Filmacion, carpeta: str, windows: bool) -> str {
+    let c = f.corto
+    let cps = c.cuadros_por_segundo
+    let n = c.cuadros()
+    let entradas = ""
+    let filtros = ""
+    let juntos = ""
+    let hay: u64 = 0
+    let juntas = f.lleva_recetas()
+    if juntas {
+        hay = 1
+        entradas = " -i ${entre_comillas("$carpeta/sonido.wav", windows)}"
+    }
+    for s in c.sonidos {
+        if juntas { break }
+        let (en, salta) = c.suena(s)
+        // Uno que acabó antes de que entrara su plano, o que empezaría cuando el corto ya terminó, no se oye.
+        if en >= n || s.volumen == 0.0 || s.callado() { continue }
+        let pasado = salta - s.entra
+        if s.dura > 0 && s.dura <= pasado { continue }
+        hay += 1
+        entradas.push(" -i ${entre_comillas("${f.base}${s.archivo}", windows)}")
+        let largo = if s.dura > 0 { ":duration=${std.text.fmt_f64_fixed(c.segundos(s.dura - pasado), 6)}" } else { "" }
+        let espera = ((c.segundos(en) + (if pasado == 0 { s.afina().to_f64() / 48000.0 } else { 0.0 })) * 1000.0 + 0.5).to_u64()
+        let a = s.ajuste ?? corto.Ajuste {}
+        let fundidos = if a.sube > 0 { ",afade=t=in:d=${std.text.fmt_f64_fixed(c.segundos(a.sube), 6)}" } else { "" }
+        if a.baja > 0 && s.dura > 0 {
+            let b = std.num.min(a.baja, s.dura - pasado)
+            fundidos.push(",afade=t=out:st=${std.text.fmt_f64_fixed(c.segundos(s.dura - pasado - b), 6)}:d=${std.text.fmt_f64_fixed(c.segundos(b), 6)}")
+        }
+        filtros.push(";[$hay:a]atrim=start=${std.text.fmt_f64_fixed(c.segundos(salta), 6)}$largo,asetpts=PTS-STARTPTS,volume=${std.text.fmt_f64_fixed(s.volumen, 3)}$fundidos,adelay=$espera:all=1[s$hay]")
+        juntos.push("[s$hay]")
+    }
+    let color = "[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]"
+    let sonido = if hay == 0 || juntas { "" } else { "$filtros;${juntos}amix=inputs=$hay:normalize=0[a]" }
+    let mapa = if hay == 0 { "" } else { " -map ${if juntas { "1:a" } else { "\"[a]\"" }} -c:a aac -b:a 192k" }
+    "ffmpeg -framerate $cps -i ${entre_comillas("$carpeta/cuadro-%04d.png", windows)}$entradas -filter_complex \"$color$sonido\" -map \"[v]\"$mapa -t ${std.text.fmt_f64_fixed(c.segundos(n), 6)} -c:v libx264 -crf 18 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart ${entre_comillas("$carpeta/corto.mp4", windows)}"
+}
+
+const USO_CORTO: str = "Uso: formir-pantalla mi.corto carpeta [--desde cuadro] [--hasta cuadro] [--tamano 1280x720] [--muestras N] [--calidad borrador|final] [--tarjeta] [--rehacer]\n     formir-pantalla mi.corto --revisar\n     --calidad borrador|final pone 64 o 512 muestras; --muestras gana si no coinciden."
+
+priv fn mala(t: str) -> Salida { Salida { codigo: 2, texto: "$t\n$USO_CORTO" } }
+
+/// `--desde` y `--hasta` filman solo ese tramo, los dos incluidos, con los mismos nombres que en el corto completo.
+priv fn filmar_corto(pedido: Vec<str>, letras: str, modo: ModoMateria, muestreo: OpcionesMuestreo, modos: Modos) -> Salida needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    let args: Vec<str> = []
+    let rehacer = false
+    for a in pedido { if a == "--rehacer" { rehacer = true } else { args.push(a.clone()) } }
+    let revisar = args.len() == 2 && args[1] == "--revisar"
+    if args.len() < 2 || (!revisar && args[1].starts_with("--")) { return Salida { codigo: 2, texto: USO_CORTO.clone() } }
+    let ruta = args[0]
+    let carpeta = args[1]
+    // ffmpeg lee un % como parte del número del cuadro.
+    if carpeta.contains("%") || carpeta.contains("\"") { return mala("$carpeta: usa una carpeta sin % ni comillas.") }
+    let c = corto.Corto {}
+    try {
+        if std.sys.Fs.stat(ruta)?.len > corto.TOPE { return mal("$ruta: es demasiado grande para ser un corto") }
+        c = corto.leer(std.sys.Fs.read(ruta)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
+        corto.Falla { por } => return mal("$ruta: $por"),
+    }
+    let total = c.cuadros()
+    if total == 0 { return mal("$ruta: el corto no tiene planos") }
+    let desde: u64 = 0
+    let hasta = total - 1
+    let en_tarjeta = false
+    let muestras: u64 = 0
+    let calidad = ""
+    let aviso = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--tarjeta" { en_tarjeta = true; i += 1; continue }
+        if i + 1 >= args.len() { return mala("Falta el valor de ${args[i]}.") }
+        let v = args[i + 1]
+        if args[i] == "--desde" || args[i] == "--hasta" {
+            let .Some(n) = entero(v, 0, total - 1) else { return mala("${args[i]} lleva un cuadro del 0 al ${total - 1}.") }
+            if args[i] == "--desde" { desde = n } else { hasta = n }
+        } else if args[i] == "--tamano" {
+            let lados = std.text.split(v, "x")
+            if lados.len() != 2 { return mala("--tamano va como 1280x720.") }
+            c.ancho = entero(lados[0], 16, 3840) ?? 0
+            c.alto = entero(lados[1], 16, 3840) ?? 0
+            if c.ancho * c.alto == 0 || c.ancho % 2 + c.alto % 2 != 0 { return mala("--tamano lleva lados pares entre 16 y 3840.") }
+        } else if args[i] == "--muestras" {
+            let .Some(n) = entero(v, 1, 65536) else { return mala("--muestras lleva un número de 1 a 65536.") }
+            muestras = n
+        } else if args[i] == "--calidad" {
+            if escena.efectos.muestras_de(v).is_none() { return mala("--calidad lleva borrador o final.") }
+            calidad = v.clone()
+        } else { return mala("No conozco ${args[i]}.") }
+        i += 2
+    }
+    if calidad.len() > 0 {
+        let .Some(de) = escena.efectos.muestras_de(calidad) else { return mala("--calidad lleva borrador o final.") }
+        if muestras > 0 { if muestras != de { aviso = "Aviso: --muestras $muestras gana sobre --calidad $calidad ($de).\n" } } else { muestras = de }
+    }
+    if desde > hasta { return mala("--desde no puede ir después de --hasta.") }
+    let f = try { Filmacion.abrir(move c, carpeta_de(ruta), letras)? } catch { x => return mal("$ruta: ${x.por}") }
+    f.muestras = muestras
+    if revisar { return try { f.revision()? } catch { x => mal("$ruta: ${x.por}") } }
+    f.modo = modo
+    f.muestreo = muestreo
+    if muestreo.crudo || muestreo.limpia {
+        f.muestreo.crudo = false
+        f.muestreo.limpia = false
+        f.notas.push("muestreo: FORMIR_CRUDO guarda la luz de una toma; en un corto no se usa")
+    }
+    try { std.sys.Fs.make_dir_all(carpeta)? } catch { x => return mal("$carpeta: ${proyecto.reason(x.kind)}") }
+    f.en_tarjeta = en_tarjeta
+    f.revelar_tarjeta = modos.revelar_tarjeta
+    let g = Giro { ancho: f.corto.ancho, alto: f.corto.alto }
+    // Lo que ya está filmado y no ha cambiado se queda: así un corto grande sigue donde se cortó.
+    let huellas = try { f.huellas()? } catch { x => return mal("$ruta: ${x.por}") }
+    let avance = Avance.leer(carpeta)
+    if rehacer { if avance.olvidar(carpeta, desde, hasta) is .Some(por) { return mal(por) } }
+    let estaban: u64 = 0
+    if modos.revelar_tarjeta {
+        let (fallo, cuenta) = f.filmar_tramo(ruta, carpeta, desde, hasta, g, modos.guardar_hilo, mut avance, huellas)
+        if fallo is .Some(por) { return mal(por) }
+        estaban = hasta - desde + 1 - cuenta.escritos
+    } else {
+        for k in desde..hasta + 1 {
+            let h = f.huella(huellas, k)
+            if avance.hecho(carpeta, k, h) { estaban += 1; continue }
+            let foto = try { f.cuadro(k)? } catch { x => return mal("$ruta: ${x.por}") }
+            if guardar(carpeta, k, g, move foto) is .Some(por) { return mal(por) }
+            if avance.anotar(carpeta, k, h) is .Some(por) { return mal(por) }
+        }
+    }
+    let out = "${aviso}Guardados ${hasta - desde + 1} cuadros de $total en $carpeta.\n"
+    for aviso in f.notas { out.push("$aviso\n") }
+    if estaban > 0 { out.push("$estaban ya estaban hechos; con --rehacer se filman otra vez.\n") }
+    if desde == 0 && hasta + 1 == total && f.lleva_recetas() {
+        let hay = try { std.sys.Fs.exists("$carpeta/sonido.wav")? } catch { _ => false }
+        out.push(if hay { "El video usa $carpeta/sonido.wav. Si cambiaste sonidos, repite: " } else { "Aviso: el corto lleva sonidos con receta. Con el módulo «sonido» instalado, primero corre: " })
+        let windows = std.os.target() is .Windows
+        out.push("formir sonido mezclar ${entre_comillas(ruta, windows)} ${entre_comillas(carpeta, windows)}\n")
+    }
+    if desde == 0 && hasta + 1 == total { out.push("Para el video:\n${f.ffmpeg(carpeta, std.os.target() is .Windows)}\n") }
+    Salida { codigo: 0, texto: out }
+}

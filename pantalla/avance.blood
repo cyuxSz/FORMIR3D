@@ -1,0 +1,116 @@
+/// Qué cuadros de un corto ya están filmados y de qué salieron. Vive en `avance.json`, junto a ellos.
+namespace pantalla
+
+/// Sube cuando la misma escena ya no da la misma imagen: entonces lo filmado con la versión anterior se repite.
+priv const REVELADO: u64 = 1
+priv const AVANCE: str = "avance.json"
+
+/// La huella de lo que se ve en un cuadro y lo que pesa su archivo.
+@derive(Eq, Show, std.Json)
+priv struct Hecho { cuadro: u64, de: str, pesa: u64 }
+
+@derive(Eq, Show, std.Json)
+struct Avance { hechos: Vec<Hecho> = [] }
+
+/// Uno que falta o no se entiende solo significa empezar de cero.
+fn Avance.leer(carpeta: str) -> Avance needs { std.sys.Fs } {
+    try { std.json.decode<Avance>(std.text.from_utf8_lossy(std.sys.Fs.read("$carpeta/$AVANCE")?.view_of()))? } catch { _ => Avance {} }
+}
+
+priv fn pesa(carpeta: str, k: u64) -> u64 needs { std.sys.Fs } {
+    try { let s = std.sys.Fs.stat("$carpeta/${nombre_de(k)}")?; if s.kind is .File { s.len } else { 0 } } catch { _ => 0 }
+}
+
+fn Avance.hecho(a: Avance, carpeta: str, k: u64, de: str) -> bool needs { std.sys.Fs } {
+    for h in a.hechos { if h.cuadro == k { return h.de == de && h.pesa > 0 && pesa(carpeta, k) == h.pesa } }
+    false
+}
+
+priv fn Avance.escribir(a: Avance, carpeta: str) -> Option<str> needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic("$carpeta/$AVANCE", std.bytes.of_str(std.json.encode<Avance>(a)).view_of())?; .None } catch { f => .Some("$carpeta/$AVANCE: ${proyecto.reason(f.kind)}") }
+}
+
+/// Da por no hechos esos cuadros, también si el trabajo se corta y se sigue después.
+fn Avance.olvidar(mut a: Avance, carpeta: str, desde: u64, hasta: u64) -> Option<str> needs { std.sys.Fs } {
+    let quedan: Vec<Hecho> = []
+    for h in a.hechos { if h.cuadro < desde || h.cuadro > hasta { quedan.push(h.clone()) } }
+    a.hechos = quedan
+    a.escribir(carpeta)
+}
+
+/// Se guarda después de cada cuadro. Si no se pudo, dice por qué.
+fn Avance.anotar(mut a: Avance, carpeta: str, k: u64, de: str) -> Option<str> needs { std.sys.Fs } {
+    // Otro proceso pudo filmar otro tramo en la misma carpeta.
+    for h in Avance.leer(carpeta).hechos {
+        let ya = false
+        for q in a.hechos { if q.cuadro == h.cuadro { ya = true; break } }
+        if !ya { a.hechos.push(h.clone()) }
+    }
+    let nuevo = Hecho { cuadro: k, de: de.clone(), pesa: pesa(carpeta, k) }
+    let i: u64 = 0
+    while i < a.hechos.len() && a.hechos[i].cuadro != k { i += 1 }
+    if i < a.hechos.len() { a.hechos[i] = nuevo } else { a.hechos.push(nuevo) }
+    a.escribir(carpeta)
+}
+
+priv fn suma(datos: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str(datos).view_of())) }
+
+fn Filmacion.archivo(f: Filmacion, ruta: str, mut vistos: std.Map<str, str>) -> str needs { std.sys.Fs } fails { Falla } {
+    if vistos.lookup(ruta) is .Some(h) { return h.clone() }
+    let bytes = try { std.sys.Fs.read("${f.base}$ruta")? } catch { x => fail Falla { por: "$ruta: ${proyecto.reason(x.kind)}" } }
+    let h = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    let _ = vistos.insert(ruta.clone(), h.clone())
+    h
+}
+
+/// Con interruptores la imagen es otra. Van por nombre: así dos no se confunden y uno nuevo cuenta sin anotarlo aquí.
+/// De fábrica se escribe como siempre, para que valga lo ya filmado.
+fn Filmacion.interruptores(f: Filmacion) -> str {
+    let m = f.muestreo
+    // Estos solo miden: no cambian la imagen.
+    m.medir = false
+    m.crudo = false
+    m.limpia = false
+    let modo_fabrica = ModoMateria {}
+    let muestreo_fabrica = OpcionesMuestreo {}
+    if f.modo == modo_fabrica && m == muestreo_fabrica { return " interruptores ${f.modo.mascara()}" }
+    " ${f.modo} $m"
+}
+
+/// De qué depende la imagen de cada plano: sus capas, sus archivos y, si sigue a otro, también él.
+fn Filmacion.huellas(f: Filmacion) -> Vec<str> needs { std.sys.Fs } fails { Falla } {
+    let vistos: std.Map<str, str> = std.Map.new<str, str>()
+    let out: Vec<str> = []
+    for i in 0..f.corto.planos.len() {
+        let p = f.corto.planos[i]
+        let texto = "$REVELADO ${f.corto.ancho}x${f.corto.alto} ${f.corto.cuadros_por_segundo}"
+        if f.en_tarjeta && f.revelar_tarjeta { texto.push(" revelar_tarjeta") }
+        texto.push(f.interruptores())
+        if i > 0 && p.transicion.tipo == "sigue" { texto.push(" sigue ${out[i - 1]} ${f.corto.planos[i - 1].sale} ${p.entra} ${p.transicion.cuadros}") }
+        for a in p.capas {
+            texto.push(" ${std.json.encode<corto.Capa>(a)}")
+            if a.tipo == "imagen" || a.tipo == "toma" { texto.push(f.archivo(a.archivo, mut vistos)?) }
+            if a.tipo == "dibujos" { for x in f.cuentas { if x.archivo == a.archivo { for k in 0..x.dibujos { texto.push(f.archivo("${a.archivo}/${nombre_de(k)}", mut vistos)?) } } } }
+            if a.tipo != "toma" { continue }
+            // Las imágenes que envuelven a las piezas van aparte del proyecto.
+            let rutas: Vec<str> = []
+            for (_, t) in datos_de(abrir_en(f.base, a.archivo)?)?.texturas.entries() { for r in [t.imagen.clone(), t.relieve.clone()] { if r.len() > 0 && !rutas.contains(r) { rutas.push(r.clone()) } } }
+            rutas.sort_by(|x: str, y: str| -> Ordering { x.cmp(y) })
+            for r in rutas {
+                if !adentro(r) { fail Falla { por: "${a.archivo}: la imagen «$r» debe estar en la carpeta del proyecto" } }
+                propio(f.base, "${carpeta_de(a.archivo)}$r", PESO_TEXTURA)?
+            }
+            for r in rutas { texto.push(f.archivo("${carpeta_de(a.archivo)}$r", mut vistos)?) }
+            // Solo las tomas con imagen cambian de revelado. Sin ellas, lo ya filmado sigue valiendo.
+            if rutas.len() > 0 { texto.push(" imagen") }
+        }
+        out.push(suma(texto))
+    }
+    out
+}
+
+fn Filmacion.huella(f: Filmacion, planos: Vec<str>, k: u64) -> str {
+    let texto = ""
+    for v in f.corto.en(k) { texto.push("${planos[v.plano]} ${v.cuadro} ${v.peso.to_bits()} ") }
+    suma(texto)
+}

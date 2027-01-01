@@ -1,0 +1,215 @@
+/// OpenEXR de una parte, por líneas: canales float de 32 bits, ZIP de 16 líneas.
+namespace pantalla
+
+const EXR_MAGIA: u32 = 20000630
+const EXR_ZIP: u8 = 3
+const EXR_LINEAS: u64 = 16
+const EXR_FLOAT: u32 = 2
+
+priv fn cabe_producto(a: u64, b: u64) -> bool { b == 0 || a <= 18446744073709551615 / b }
+
+priv fn poner_texto(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(s).view_of())
+    out.push(0u8)
+}
+
+priv fn poner_attr(mut out: Vec<u8>, nombre: str, tipo: str, valor: Vec<u8>) {
+    poner_texto(mut out, nombre)
+    poner_texto(mut out, tipo)
+    out.push_u32_le(valor.len().to_u32())
+    out.push_bytes(valor.view_of())
+}
+
+priv fn caja_exr(ancho: u64, alto: u64) -> Vec<u8> {
+    let v = std.Vec.with_capacity<u8>(16)
+    v.push_u32_le(0u32)
+    v.push_u32_le(0u32)
+    v.push_u32_le((ancho - 1).to_u32())
+    v.push_u32_le((alto - 1).to_u32())
+    v
+}
+
+priv fn canales_exr(capas: Capas) -> Vec<str> {
+    let nombres: Vec<str> = ["B", "G", "R"]
+    for j in 0..capas.pedidas.len() {
+        let capa = CAPAS[capas.pedidas[j]]
+        nombres.push("$capa.B")
+        nombres.push("$capa.G")
+        nombres.push("$capa.R")
+    }
+    nombres.sort_by(|x: str, y: str| -> Ordering { x.cmp(y) })
+    nombres
+}
+
+priv fn lista_canales(nombres: Vec<str>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for n in nombres {
+        poner_texto(mut v, n)
+        v.push_u32_le(EXR_FLOAT)
+        v.push(0u8)
+        v.push(0u8)
+        v.push(0u8)
+        v.push(0u8)
+        v.push_u32_le(1u32)
+        v.push_u32_le(1u32)
+    }
+    v.push(0u8)
+    v
+}
+
+/// Valor lineal de un canal ya ordenado. La imagen va en `luz`; las capas, en `capas`.
+priv fn valor_exr(nombre: str, i: u64, luz: Vec<f32>, capas: Capas) -> f32 {
+    if nombre == "R" { return luz[i * 3] }
+    if nombre == "G" { return luz[i * 3 + 1] }
+    if nombre == "B" { return luz[i * 3 + 2] }
+    let punto = nombre.len()
+    while punto > 0 && nombre.byte(punto - 1) != 46u8 { punto -= 1 }
+    let capa = nombre[0..punto - 1]
+    let eje = if nombre[punto..nombre.len()] == "R" { 0u64 } else if nombre[punto..nombre.len()] == "G" { 1u64 } else { 2u64 }
+    let j: u64 = 0
+    while j < capas.pedidas.len() && CAPAS[capas.pedidas[j]] != capa { j += 1 }
+    let cual = capas.pedidas[j]
+    let v = capas.datos[i * capas.paso() + CAMPOS + j * 3 + eje]
+    if cual == RESPLANDOR || es_mascara(cual) { return v }
+    (v.to_f64() / capas.muestras).to_f32()
+}
+
+priv fn reordenar(datos: Vec<u8>) -> Vec<u8> {
+    let n = datos.len()
+    let out = std.Vec.filled<u8>(n, 0u8)
+    let t1: u64 = 0
+    let t2 = (n + 1) / 2
+    let i: u64 = 0
+    while i < n {
+        out[t1] = datos[i]
+        t1 += 1
+        i += 1
+        if i < n {
+            out[t2] = datos[i]
+            t2 += 1
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn predecir(mut datos: Vec<u8>) {
+    if datos.len() == 0 { return }
+    let t = datos[0]
+    for i in 1..datos.len() {
+        let d = datos[i]
+        datos[i] = ((d.to_u64() + 384 - t.to_u64()) % 256).to_u8()
+        t = d
+    }
+}
+
+/// Un bloque de hasta 16 líneas, planar por canal. Si ZIP no achica, queda crudo.
+priv fn bloque_exr(ancho: u64, desde: u64, hasta: u64, nombres: Vec<str>, luz: Vec<f32>, capas: Capas) -> Vec<u8> {
+    let crudo = std.Vec.with_capacity<u8>((hasta - desde) * ancho * nombres.len() * 4)
+    for y in desde..hasta {
+        for n in nombres {
+            for x in 0..ancho { crudo.push_u32_le(std.f32.to_bits(valor_exr(n, y * ancho + x, luz, capas))) }
+        }
+    }
+    let listo = reordenar(crudo.clone())
+    predecir(mut listo)
+    let zip = std.compress.deflate.deflate_zlib_level(listo.view_of(), 6u8)
+    if zip.len() < crudo.len() { return zip }
+    crudo
+}
+
+/// Arma el archivo. Vacío, desborde o medidas que no cuadran fallan antes de reservar.
+fn armar_exr(ancho: u64, alto: u64, luz: Vec<f32>, capas: Capas) -> Vec<u8> fails { Falla } {
+    if ancho == 0 || alto == 0 { fail Falla { por: "el EXR necesita ancho y alto mayores que cero." } }
+    // La ventana del formato guarda enteros con signo.
+    if ancho > 2147483647 || alto > 2147483647 { fail Falla { por: "el EXR no cabe en 32 bits." } }
+    if !cabe_producto(ancho, alto) { fail Falla { por: "el tamaño del EXR se desborda." } }
+    let puntos = ancho * alto
+    if !cabe_producto(puntos, 3) { fail Falla { por: "el tamaño del EXR se desborda." } }
+    if luz.len() != puntos * 3 { fail Falla { por: "la luz lineal no mide lo mismo que el cuadro." } }
+    if capas.pedidas.len() > 0 {
+        if !cabe_producto(puntos, capas.paso()) || capas.datos.len() != puntos * capas.paso() {
+            fail Falla { por: "las capas no miden lo mismo que el cuadro." }
+        }
+        if !(capas.muestras > 0.0) { fail Falla { por: "las capas no tienen muestras." } }
+    }
+    let nombres = canales_exr(capas)
+    if !cabe_producto(puntos, nombres.len()) || !cabe_producto(puntos * nombres.len(), 4) {
+        fail Falla { por: "el tamaño del EXR se desborda." }
+    }
+    let out = std.Vec.with_capacity<u8>(256)
+    out.push_u32_le(EXR_MAGIA)
+    out.push_u32_le(2u32)
+    poner_attr(mut out, "channels", "chlist", lista_canales(nombres.clone()))
+    let comp = std.Vec.with_capacity<u8>(1)
+    comp.push(EXR_ZIP)
+    poner_attr(mut out, "compression", "compression", comp)
+    poner_attr(mut out, "dataWindow", "box2i", caja_exr(ancho, alto))
+    poner_attr(mut out, "displayWindow", "box2i", caja_exr(ancho, alto))
+    let orden = std.Vec.with_capacity<u8>(1)
+    orden.push(0u8)
+    poner_attr(mut out, "lineOrder", "lineOrder", orden)
+    let aspecto = std.Vec.with_capacity<u8>(4)
+    aspecto.push_u32_le(std.f32.to_bits(1.0f32))
+    poner_attr(mut out, "pixelAspectRatio", "float", aspecto)
+    let centro = std.Vec.with_capacity<u8>(8)
+    centro.push_u32_le(std.f32.to_bits(0.0f32))
+    centro.push_u32_le(std.f32.to_bits(0.0f32))
+    poner_attr(mut out, "screenWindowCenter", "v2f", centro)
+    let ventana = std.Vec.with_capacity<u8>(4)
+    ventana.push_u32_le(std.f32.to_bits(1.0f32))
+    poner_attr(mut out, "screenWindowWidth", "float", ventana)
+    out.push(0u8)
+    let bloques = (alto + EXR_LINEAS - 1) / EXR_LINEAS
+    let tabla = out.len()
+    for _ in 0..bloques {
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    let y: u64 = 0
+    let b: u64 = 0
+    while y < alto {
+        let hasta = std.num.min(y + EXR_LINEAS, alto)
+        let datos = bloque_exr(ancho, y, hasta, nombres, luz, capas)
+        let en = out.len()
+        let sitio = tabla + b * 8
+        out[sitio] = (en & 255).to_u8()
+        out[sitio + 1] = ((en >> 8) & 255).to_u8()
+        out[sitio + 2] = ((en >> 16) & 255).to_u8()
+        out[sitio + 3] = ((en >> 24) & 255).to_u8()
+        out[sitio + 4] = ((en >> 32) & 255).to_u8()
+        out[sitio + 5] = ((en >> 40) & 255).to_u8()
+        out[sitio + 6] = ((en >> 48) & 255).to_u8()
+        out[sitio + 7] = ((en >> 56) & 255).to_u8()
+        out.push_u32_le(y.to_u32())
+        out.push_u32_le(datos.len().to_u32())
+        out.push_bytes(datos.view_of())
+        y = hasta
+        b += 1
+    }
+    out
+}
+
+fn ruta_exr(carpeta: str, k: u64) -> str {
+    let n = nombre_de(k)
+    "$carpeta/${n[0..n.len() - 4]}.exr"
+}
+
+/// Guarda la luz lineal del cuadro. Sin esos valores no escribe nada.
+fn Rodaje.guardar_exr(mut r: Rodaje, carpeta: str, k: u64, g: Giro, capas: Capas) -> Option<str> needs { std.sys.Fs } {
+    if !r.exr { return .None }
+    if r.plato.len() == 0 || r.plato[0].luz_exr.len() != g.ancho * g.alto * 3 {
+        return .Some("--exr necesita la luz lineal antes del revelado; esta ruta de la tarjeta no la tiene.")
+    }
+    let datos = try { armar_exr(g.ancho, g.alto, r.plato[0].luz_exr, capas)? } catch { f => return .Some(f.por) }
+    let ruta = ruta_exr(carpeta, k)
+    try { std.sys.Fs.write_atomic(ruta, datos.view_of())? } catch { f => return .Some("$ruta: ${proyecto.reason(f.kind)}") }
+    r.plato[0].luz_exr = []
+    .None
+}
+
+fn Rodaje.preparar_exr(mut r: Rodaje) {
+    if r.plato.len() == 0 { return }
+    r.plato[0].exr = r.exr
+    r.plato[0].luz_exr = []
+}

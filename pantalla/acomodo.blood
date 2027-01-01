@@ -1,0 +1,429 @@
+/// Lo que se encima y lo que queda en el aire, sin tener que declararlo: se buscan todos los pares y se siguen durante la toma.
+/// Cada cuerpo cerrado de una pieza se mira por separado; así un tornillo suelto entre diez también se nota.
+namespace pantalla
+
+/// Cómo se sostiene una pieza: `automatico` busca en qué se apoya, `flota` va sola en el aire a propósito y `unida` va pegada a la pieza `a`
+/// o, si no se dice cuál, embutida en lo que toque.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Sosten { pub pieza: str, pub modo: str = "automatico", pub a: str = "" }
+
+/// Cuándo se revisa el acomodo de una escena y qué se deja pasar.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Revision {
+    /// `apagada`, `revisar` (solo al pedirlo) o `vivo` (mientras se edita).
+    pub cuando: str = "revisar"
+    /// Cómo empiezan las piezas que no dicen el suyo. Vacío lo decide el ambiente: en el espacio flotan.
+    pub apoyo: str = ""
+    /// Si se buscan piezas encimadas.
+    pub choques: bool = true
+    /// Lo que se perdona, en milímetros.
+    pub holgura: f64 = 0.3
+    pub piezas: Vec<Sosten> = []
+    /// Avisos que se callan: una pieza, o dos para su choque.
+    pub callados: Vec<Vec<str>> = []
+    /// Si también se mira cómo se lee la luz, y qué piezas son lo que se quiere ver.
+    pub luz: bool = true
+    /// Si también se mide si un material se repite o tiene un color imposible.
+    pub materiales: bool = true
+    pub sujeto: Vec<str> = []
+    /// Reglas de `NATURALES` que esta toma rompe a propósito.
+    @std.Json(omit_empty: true) pub a_proposito: Vec<str> = []
+}
+
+const APOYOS: [str; 3] = ["automatico", "flota", "unida"]
+const CUANDO: [str; 3] = ["apagada", "revisar", "vivo"]
+/// En cuántos momentos de la toma se mira.
+priv const MOMENTOS: u64 = 13
+
+fn Revision.revisar(r: Revision, donde: str) fails { Falla } {
+    if !CUANDO.to_vec().contains(r.cuando) { fail Falla { por: "$donde.cuando es ${std.text.join(CUANDO.to_vec(), ", ")}" } }
+    if r.apoyo.len() > 0 && !APOYOS.to_vec().contains(r.apoyo) { fail Falla { por: "$donde.apoyo es ${std.text.join(APOYOS.to_vec(), ", ")}" } }
+    if !(r.holgura >= 0.0 && r.holgura <= 1000.0) { fail Falla { por: "$donde.holgura va de 0 a 1000" } }
+    for x in r.a_proposito { if !NATURALES.to_vec().contains(x) { fail Falla { por: "$donde.a_proposito lleva ${std.text.join(NATURALES.to_vec(), ", ")}" } } }
+    for p in r.piezas { if !APOYOS.to_vec().contains(p.modo) { fail Falla { por: "$donde.piezas: el modo de «${p.pieza}» es ${std.text.join(APOYOS.to_vec(), ", ")}" } } }
+    for c in r.callados { if c.len() == 0 || c.len() > 2 { fail Falla { por: "$donde.callados lleva una pieza o un par" } } }
+}
+
+fn Revision.callado(r: Revision, una: str, otra: str) -> bool {
+    for c in r.callados {
+        if otra.len() == 0 { if c.len() == 1 && c[0] == una { return true }; continue }
+        if c.len() == 2 && ((c[0] == una && c[1] == otra) || (c[0] == otra && c[1] == una)) { return true }
+    }
+    false
+}
+
+/// Un cuerpo cerrado: de qué pieza es y sus caras ya en su lugar.
+struct Bulto { cosa: u64, caras: Vec<Cara3>, lo: motor.V3, hi: motor.V3 }
+
+/// A qué cuerpo toca cada triángulo y cuántos cuerpos hay.
+fn Cosa.cuerpos(c: Cosa) -> (Vec<u64>, u64) {
+    let g = if c.lista is .Some(ya) { ya.clone() } else { Ligera.de(c.malla, c.tintas, 0u32) }
+    let padre: Vec<u32> = []
+    for i in 0..g.puntos.len() { padre.push(i.to_u32()) }
+    let n = g.esquinas.len() / 3
+    for t in 0..n {
+        let a = raiz_de(mut padre, g.esquinas[t * 3])
+        for k in 1..3u64 { let b = raiz_de(mut padre, g.esquinas[t * 3 + k]); padre[b.to_u64()] = a }
+    }
+    let cual = std.Vec.filled<u64>(g.puntos.len(), n)
+    let out: Vec<u64> = []
+    let van: u64 = 0
+    for t in 0..n {
+        let r = raiz_de(mut padre, g.esquinas[t * 3]).to_u64()
+        if cual[r] == n { cual[r] = van; van += 1 }
+        out.push(cual[r])
+    }
+    (out, van)
+}
+priv fn raiz_de(mut p: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while p[k.to_u64()] != k { let s = p[p[k.to_u64()].to_u64()]; p[k.to_u64()] = s; k = s }
+    k
+}
+
+fn bultos_de(e: Escena, i: u64, de: Vec<u64>, cuantos: u64, l: escena.Lugar) -> Vec<Bulto> {
+    let out: Vec<Bulto> = []
+    if cuantos == 0 { return out }
+    for _ in 0..cuantos { out.push(Bulto { cosa: i, caras: [], lo: motor.v3(1.0e30, 1.0e30, 1.0e30), hi: motor.v3(-1.0e30, -1.0e30, -1.0e30) }) }
+    let caras = e.cosas[i].caras_en(l)
+    for t in 0..caras.len() {
+        let k = de[t]
+        out[k].lo = menor(out[k].lo, caras[t].lo)
+        out[k].hi = mayor(out[k].hi, caras[t].hi)
+        out[k].caras.push(caras[t])
+    }
+    out
+}
+
+/// Lo que separa a dos cajas; cero si se tocan.
+priv fn aparte(alo: motor.V3, ahi: motor.V3, blo: motor.V3, bhi: motor.V3) -> f64 { mayor(mayor(alo.sub(bhi), blo.sub(ahi)), motor.v3(0.0, 0.0, 0.0)).len() }
+
+/// Las caras que quedan a menos de `h` de una caja: las demás no pueden tocarla.
+priv fn Bulto.cerca_de(b: Bulto, lo: motor.V3, hi: motor.V3, h: f64) -> Vec<Cara3> {
+    let out: Vec<Cara3> = []
+    for c in b.caras { if aparte(c.lo, c.hi, lo, hi) <= h { out.push(c) } }
+    out
+}
+
+/// Cuánto se mete `una` en `otra`: el punto más hondo de sus esquinas y de los tramos de sus lados que quedan adentro.
+priv fn Bulto.hondo_en(una: Bulto, otra: Bulto, h: f64) -> motor.V3 {
+    let peor = motor.v3(0.0, 0.0, 0.0)
+    let cerca = una.cerca_de(otra.lo, otra.hi, 0.0)
+    let prueba: Vec<motor.V3> = []
+    for s in cerca {
+        for (a, b) in [(s.a, s.b), (s.b, s.c), (s.c, s.a)] {
+            prueba.push(a)
+            // Dónde corta el lado a la otra pieza: entre dos cortes puede ir por dentro aunque sus puntas queden fuera.
+            let cortes: Vec<f64> = [0.0, 1.0]
+            let lo = menor(a, b)
+            let hi = mayor(a, b)
+            for t in otra.caras { if aparte(t.lo, t.hi, lo, hi) == 0.0 { if t.corte(a, b) is .Some(u) { cortes.push(u) } } }
+            if cortes.len() == 2 { continue }
+            for i in 1..cortes.len() { let k = i; while k > 0 && cortes[k] < cortes[k - 1] { cortes.swap(k, k - 1); k -= 1 } }
+            for i in 1..cortes.len() { prueba.push(a.add(b.sub(a).mul((cortes[i] + cortes[i - 1]) * 0.5))) }
+        }
+    }
+    for p in prueba {
+        if p.x <= otra.lo.x || p.y <= otra.lo.y || p.z <= otra.lo.z || p.x >= otra.hi.x || p.y >= otra.hi.y || p.z >= otra.hi.z { continue }
+        // Primero lo barato: si ya queda a ras, no importa de qué lado esté.
+        let sale = motor.v3(1.0e30, 0.0, 0.0)
+        for t in otra.caras { if aparte(t.lo, t.hi, p, p) < sale.len() { let d = t.cerca(p).sub(p); if d.len() < sale.len() { sale = d } } }
+        if sale.len() <= std.f64.max(h, peor.len()) || !dentro(otra.caras, p) { continue }
+        peor = sale
+    }
+    peor
+}
+
+/// Cuánto se enciman y hacia dónde sacar a `a`.
+fn encimado(a: Bulto, b: Bulto, h: f64) -> motor.V3 {
+    if aparte(a.lo, a.hi, b.lo, b.hi) > 0.0 { return motor.v3(0.0, 0.0, 0.0) }
+    // Entre dos cuerpos sin huecos hay una cuenta exacta; con ella tampoco se escapan dos cajas a ras, sin una sola esquina adentro.
+    let ra = a.rumbos()
+    let rb = b.rumbos()
+    if ra.lados.len() * rb.lados.len() <= 4096 && ra.lados.len() > 0 && rb.lados.len() > 0 { return salida(a, ra, b, rb) }
+    let x = a.hondo_en(b, h)
+    let y = b.hondo_en(a, h).mul(-1.0)
+    let out = if x.len() >= y.len() { x } else { y }
+    // Con las caras a ras tampoco hay esquinas adentro: se prueba también el centro de lo que comparten.
+    let p = mayor(a.lo, b.lo).add(menor(a.hi, b.hi)).mul(0.5)
+    if out.len() > h || !dentro(a.caras, p) || !dentro(b.caras, p) { return out }
+    let sale = motor.v3(1.0e30, 0.0, 0.0)
+    for t in b.caras { let d = t.cerca(p).sub(p); if d.len() < sale.len() { sale = d } }
+    if sale.len() > out.len() { sale } else { out }
+}
+
+/// Hacia dónde miran las caras y por dónde van los lados de un cuerpo convexo, sin repetir. Vacío si tiene huecos o entrantes.
+struct Rumbos { caras: Vec<motor.V3> = [], lados: Vec<motor.V3> = [], puntos: Vec<motor.V3> = [] }
+
+fn Bulto.rumbos(b: Bulto) -> Rumbos {
+    let out = Rumbos {}
+    let fino = 1.0e-5 * (1.0 + b.hi.sub(b.lo).len())
+    for t in b.caras {
+        for p in [t.a, t.b, t.c] { let ya = false; for q in out.puntos { if q.sub(p).len() <= fino { ya = true; break } }; if !ya { out.puntos.push(p) } }
+        // Más puntos que los de una parte: no vale la pena, se mide de la otra forma.
+        if out.puntos.len() > 256 { return Rumbos {} }
+        let n = t.b.sub(t.a).cross(t.c.sub(t.a))
+        if n.len() < 1.0e-12 { continue }
+        let _ = sin_repetir(mut out.caras, n.unit())
+    }
+    for t in b.caras {
+        let n = t.b.sub(t.a).cross(t.c.sub(t.a))
+        if n.len() < 1.0e-12 { continue }
+        for p in out.puntos { if p.sub(t.a).dot(n.unit()) > fino * 10.0 { return Rumbos {} } }
+        for l in [t.b.sub(t.a), t.c.sub(t.b), t.a.sub(t.c)] { if l.len() > fino { let _ = sin_repetir(mut out.lados, l.unit()) } }
+    }
+    out
+}
+priv fn sin_repetir(mut a: Vec<motor.V3>, n: motor.V3) -> bool {
+    for q in a { if std.f64.abs(q.dot(n)) > 0.999999 { return false } }
+    a.push(n)
+    true
+}
+
+/// Lo mínimo que hay que mover `a` para que deje de encimarse con `b`; cero si ya hay un plano entre las dos.
+priv fn salida(a: Bulto, ra: Rumbos, b: Bulto, rb: Rumbos) -> motor.V3 {
+    let ejes: Vec<motor.V3> = []
+    for n in ra.caras { ejes.push(n) }
+    for n in rb.caras { ejes.push(n) }
+    for p in ra.lados { for q in rb.lados { let n = p.cross(q); if n.len() > 1.0e-6 { ejes.push(n.unit()) } } }
+    let menos = motor.v3(1.0e30, 0.0, 0.0)
+    for n in ejes {
+        let (a0, a1) = alcance(ra.puntos, n)
+        let (b0, b1) = alcance(rb.puntos, n)
+        let sube = b1 - a0
+        let baja = a1 - b0
+        if sube <= 0.0 || baja <= 0.0 { return motor.v3(0.0, 0.0, 0.0) }
+        let d = if sube < baja { n.mul(sube) } else { n.mul(0.0 - baja) }
+        if d.len() < menos.len() { menos = d }
+    }
+    menos
+}
+priv fn alcance(ps: Vec<motor.V3>, n: motor.V3) -> (f64, f64) {
+    let lo: f64 = 1.0e30
+    let hi: f64 = -1.0e30
+    for p in ps { let d = p.dot(n); lo = std.f64.min(lo, d); hi = std.f64.max(hi, d) }
+    (lo, hi)
+}
+
+/// Si quedan a `h` o menos, o una dentro de la otra.
+fn se_tocan(a: Bulto, b: Bulto, h: f64) -> bool {
+    if aparte(a.lo, a.hi, b.lo, b.hi) > h { return false }
+    let ca = a.cerca_de(b.lo, b.hi, h)
+    let cb = b.cerca_de(a.lo, a.hi, h)
+    for s in ca { for t in cb {
+        if aparte(s.lo, s.hi, t.lo, t.hi) > h { continue }
+        if roce(s, t) <= h { return true }
+    } }
+    dentro(b.caras, a.caras[0].a) || dentro(a.caras, b.caras[0].a)
+}
+
+struct Encimado { una: u64, otra: u64, cuanto: motor.V3, segundo: f64 }
+struct EnElAire { cosa: u64, cuantos: u64, otras: u64, segundo: f64 }
+struct Acomodo { encimados: Vec<Encimado> = [], aire: Vec<EnElAire> = [] }
+
+/// El modo de cada pieza y a cuál va unida.
+priv fn Imagen.apoyo_de(m: Imagen, nombre: str) -> (str, str) {
+    for p in m.revision.piezas { if p.pieza == nombre { return (p.modo.clone(), p.a.clone()) } }
+    if m.revision.apoyo.len() > 0 { return (m.revision.apoyo.clone(), "") }
+    (if m.ambiente == "espacio" { "flota" } else { "automatico" }, "")
+}
+
+/// Revisa la escena en varios momentos de la toma. Solo vuelve a medir lo que se movió entre uno y otro.
+fn Imagen.acomodo(m: Imagen, e: Escena, t: escena.Toma, fuera: Vec<u64> = []) -> Acomodo {
+    let out = Acomodo {}
+    let n = e.cosas.len()
+    let h = m.revision.holgura
+    let modos: Vec<str> = []
+    // Las piezas soldadas entre sí comparten grupo.
+    let grupo: Vec<u32> = []
+    for i in 0..n { grupo.push(i.to_u32()) }
+    let suelta: Vec<bool> = []
+    for i in 0..n {
+        let (modo, a) = m.apoyo_de(e.cosas[i].nombre)
+        let j = e.cual(a)
+        suelta.push(modo == "unida" && a.len() == 0)
+        if modo == "unida" && j < n { let x = raiz_de(mut grupo, i.to_u32()); let y = raiz_de(mut grupo, j.to_u32()); grupo[x.to_u64()] = y }
+        modos.push(modo)
+    }
+    let de: Vec<(Vec<u64>, u64)> = []
+    // Una pieza que hace de cielo envuelve a las demás: no choca con nada ni sostiene.
+    for i in 0..n { if fuera.contains(i) { de.push(([], 0)) } else { de.push(e.cosas[i].cuerpos()) } }
+    let antes: Vec<escena.Lugar> = []
+    let bultos: Vec<Vec<Bulto>> = []
+    // Qué cuerpos de cada par de piezas se tocan: se guarda y solo cambia si una se movió respecto a la otra.
+    let toques: Vec<Vec<(u64, u64)>> = []
+    for _ in 0..n * n { toques.push([]) }
+    let peor: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let vistas: Vec<u64> = []
+    let juntas = t.unidas()
+    for k in 0..MOMENTOS {
+        let segundo = t.segundos * k.to_f64() / (MOMENTOS - 1).to_f64()
+        let ls = t.en(segundo).piezas
+        if k > 0 && ls == antes { continue }
+        for i in 0..n { if k == 0 { bultos.push(bultos_de(e, i, de[i].0, de[i].1, ls[i])) } else if ls[i] != antes[i] { bultos[i] = bultos_de(e, i, de[i].0, de[i].1, ls[i]) } }
+        for i in 0..n { for j in i..n {
+            // Dos piezas que viajan juntas siguen igual entre sí.
+            if k > 0 && ((ls[i] == antes[i] && ls[j] == antes[j]) || (ls[i] == ls[j] && antes[i] == antes[j])) { continue }
+            let nuevos: Vec<(u64, u64)> = []
+            let mide = i != j && m.revision.choques && !suelta[i] && !suelta[j] && raiz_de(mut grupo, i.to_u32()) != raiz_de(mut grupo, j.to_u32()) && !m.revision.callado(e.cosas[i].nombre, e.cosas[j].nombre)
+            for a in 0..bultos[i].len() { for b in (if i == j { a + 1 } else { 0 })..bultos[j].len() {
+                if aparte(bultos[i][a].lo, bultos[i][a].hi, bultos[j][b].lo, bultos[j][b].hi) > h { continue }
+                if !se_tocan(bultos[i][a], bultos[j][b], h) { continue }
+                nuevos.push((a, b))
+                if !mide { continue }
+                let d = encimado(bultos[i][a], bultos[j][b], h)
+                if d.len() <= h { continue }
+                if peor.lookup(i * n + j) is .Some(q) {
+                    if d.len() > out.encimados[q].cuanto.len() { out.encimados[q].cuanto = d; out.encimados[q].segundo = segundo }
+                } else { let _ = peor.insert(i * n + j, out.encimados.len()); out.encimados.push(Encimado { una: i, otra: j, cuanto: d, segundo }) }
+            } }
+            toques[i * n + j] = nuevos
+        } }
+        antes = ls.clone()
+        // Quién se sostiene: lo que llega, de pieza en pieza, hasta lo más bajo de la escena o hasta algo que flota a propósito.
+        let base: Vec<u64> = []
+        let todos: u64 = 0
+        for i in 0..n { base.push(todos); todos += bultos[i].len() }
+        let padre: Vec<u32> = []
+        for i in 0..todos { padre.push(i.to_u32()) }
+        for i in 0..n { for j in i..n { for (a, b) in toques[i * n + j] {
+            let x = raiz_de(mut padre, (base[i] + a).to_u32())
+            let y = raiz_de(mut padre, (base[j] + b).to_u32())
+            padre[x.to_u64()] = y
+        } } }
+        // Una junta también sostiene, aunque las piezas no se toquen.
+        for (i, j) in juntas {
+            if i >= n || j >= n || bultos[i].len() == 0 || bultos[j].len() == 0 { continue }
+            let x = raiz_de(mut padre, base[i].to_u32())
+            let y = raiz_de(mut padre, base[j].to_u32())
+            padre[x.to_u64()] = y
+        }
+        let firme = std.Vec.filled<bool>(todos, false)
+        let fondo: f64 = 1.0e30
+        let abajo: u64 = 0
+        for i in 0..n { for b in 0..bultos[i].len() { if bultos[i][b].lo.z < fondo { fondo = bultos[i][b].lo.z; abajo = base[i] + b } } }
+        if todos > 0 { firme[raiz_de(mut padre, abajo.to_u32()).to_u64()] = true }
+        for i in 0..n { if modos[i] != "automatico" { for b in 0..bultos[i].len() { firme[raiz_de(mut padre, (base[i] + b).to_u32()).to_u64()] = true } } }
+        // Un aviso por conjunto, con el nombre de su pieza más grande.
+        let quien: std.Map<u64, (u64, f64)> = std.Map.new<u64, (u64, f64)>()
+        let cuantas: std.Map<u64, Vec<u64>> = std.Map.new<u64, Vec<u64>>()
+        for i in 0..n { for b in 0..bultos[i].len() {
+            let r = raiz_de(mut padre, (base[i] + b).to_u32()).to_u64()
+            if firme[r] || m.revision.callado(e.cosas[i].nombre, "") { continue }
+            let mide = bultos[i][b].hi.sub(bultos[i][b].lo).len()
+            let gana = if quien.lookup(r) is .Some((_, otro)) { mide > otro } else { true }
+            if gana { let _ = quien.insert(r, (i, mide)) }
+            let lista = cuantas.lookup(r) ?? []
+            if !lista.contains(i) { lista.push(i) }
+            let _ = cuantas.insert(r, lista)
+        } }
+        for r in 0..todos {
+            let .Some((i, _)) = quien.lookup(r) else { continue }
+            let otras = (cuantas.lookup(r) ?? []).len() - 1
+            let ya = false
+            for q in 0..out.aire.len() { if out.aire[q].cosa == i { ya = true; if out.aire[q].segundo == segundo { out.aire[q].cuantos += 1 } } }
+            if !ya { out.aire.push(EnElAire { cosa: i, cuantos: 1, otras, segundo }) }
+        }
+    }
+    out
+}
+
+fn mm(x: f64) -> str { proyecto.cifra(std.f64.round(x * 100.0) / 100.0 + 0.0) }
+
+/// Lo mismo en palabras, agrupado por causa y empezando por lo peor.
+fn Imagen.acomodo_mal(m: Imagen, e: Escena, t: escena.Toma, cielos: Vec<u64> = []) -> Vec<Aviso> {
+    if m.revision.cuando == "apagada" { return [] }
+    let out: Vec<Aviso> = []
+    let a = m.acomodo(e, t, cielos)
+    let cajas = e.cajas()
+    for i in 1..a.encimados.len() { let k = i; while k > 0 && a.encimados[k].cuanto.len() > a.encimados[k - 1].cuanto.len() { a.encimados.swap(k, k - 1); k -= 1 } }
+    for x in a.encimados {
+        // Se mueve la más chica: es la que se acomoda junto a la otra.
+        let chica = cajas[x.una].alto.sub(cajas[x.una].bajo).len() <= cajas[x.otra].alto.sub(cajas[x.otra].bajo).len()
+        let (una, otra) = if chica { (e.cosas[x.una].nombre.clone(), e.cosas[x.otra].nombre.clone()) } else { (e.cosas[x.otra].nombre.clone(), e.cosas[x.una].nombre.clone()) }
+        let v = x.cuanto.mul(if chica { 1.0 } else { -1.0 })
+        out.push(Aviso { regla: "choque", que: "«$una» y «$otra» se enciman ${mm(x.cuanto.len())} mm en el segundo ${mm(x.segundo)}", arreglo: "mueve «$una» ${mm(v.x)}, ${mm(v.y)}, ${mm(v.z)}, o márcalas unidas si van pegadas" })
+    }
+    for x in a.aire {
+        let que = "«${e.cosas[x.cosa].nombre}»${if x.cuantos > 1 { " tiene ${x.cuantos} partes que no tocan" } else if x.otras > 0 { " y ${x.otras} más no tocan" } else { " no toca" }} nada que llegue al piso, en el segundo ${mm(x.segundo)}"
+        out.push(Aviso { regla: "apoyo", que, arreglo: "acércala a su apoyo, o márcala flota si es a propósito" })
+    }
+    out
+}
+
+/// Lo mínimo que hay que mover una pieza al empezar la toma para que deje de encimarse o, si está en el aire, para que toque a la más cercana.
+fn Imagen.asentar(m: Imagen, e: Escena, t: escena.Toma, i: u64) -> motor.V3 {
+    let ls = t.en(0.0).piezas
+    let n = e.cosas.len()
+    let h = m.revision.holgura
+    let cuerpos: Vec<Vec<Bulto>> = []
+    for j in 0..n { let (de, cuantos) = e.cosas[j].cuerpos(); cuerpos.push(bultos_de(e, j, de, cuantos, ls[j])) }
+    let va = motor.v3(0.0, 0.0, 0.0)
+    // Al salir de una puede entrar en otra: se repite hasta quedar libre.
+    for _ in 0..12u64 {
+        let peor = motor.v3(0.0, 0.0, 0.0)
+        for j in 0..n {
+            if j == i || !m.puede_chocar(e, i, j) { continue }
+            for a in cuerpos[i] { for b in cuerpos[j] { let d = encimado(a.movido(va), b, h); if d.len() > peor.len() { peor = d } } }
+        }
+        if peor.len() <= h { break }
+        va = va.add(peor)
+    }
+    if va.len() > 0.0 { return va }
+    let mejor = Separa { lejos: 1.0e30, hacia: motor.v3(0.0, 0.0, 0.0) }
+    for a in cuerpos[i] { for j in 0..n { if j == i { continue }
+        for b in cuerpos[j] {
+            if aparte(a.lo, a.hi, b.lo, b.hi) >= mejor.lejos { continue }
+            let d = separacion(a.caras, b.caras)
+            if d.lejos < mejor.lejos { mejor = d }
+        }
+    } }
+    if mejor.lejos > h && mejor.lejos < 1.0e29 { mejor.hacia } else { motor.v3(0.0, 0.0, 0.0) }
+}
+priv fn Bulto.movido(b: Bulto, v: motor.V3) -> Bulto {
+    let out = Bulto { cosa: b.cosa, caras: [], lo: b.lo.add(v), hi: b.hi.add(v) }
+    for c in b.caras { out.caras.push(Cara3 { a: c.a.add(v), b: c.b.add(v), c: c.c.add(v), lo: c.lo.add(v), hi: c.hi.add(v) }) }
+    out
+}
+priv fn Imagen.puede_chocar(m: Imagen, e: Escena, i: u64, j: u64) -> bool {
+    let (una, otra) = (e.cosas[i].nombre.clone(), e.cosas[j].nombre.clone())
+    let (x, a) = m.apoyo_de(una)
+    let (y, b) = m.apoyo_de(otra)
+    !(x == "unida" && (a.len() == 0 || a == otra)) && !(y == "unida" && (b.len() == 0 || b == una)) && !m.revision.callado(una, otra)
+}
+
+/// Corre una talla o una figura del proyecto. Contesta `false` si no es ninguna de las dos.
+fn Datos.correr_pieza(mut d: Datos, nombre: str, v: motor.V3) -> bool {
+    for k in 0..d.tallas.len() { if d.tallas[k].nombre == nombre { d.tallas[k].x += v.x; d.tallas[k].y += v.y; d.tallas[k].z += v.z; return true } }
+    for k in 0..d.figuras.len() { if d.figuras[k].nombre == nombre { d.figuras[k].x += v.x; d.figuras[k].y += v.y; d.figuras[k].z += v.z; return true } }
+    false
+}
+
+/// `Pieza=flota`, `Pieza=automatico`, `Pieza=unida` o `Pieza=unida:Otra`.
+fn Revision.apoyar(mut r: Revision, e: Escena, orden: str) fails { Falla } {
+    let p = std.text.split(orden, "=")
+    if p.len() != 2 { fail Falla { por: "--apoyo se escribe Pieza=flota, Pieza=automatico o Pieza=unida:Otra" } }
+    let q = std.text.split(p[1], ":")
+    let s = Sosten { pieza: p[0].clone(), modo: q[0].clone(), a: if q.len() > 1 { q[1].clone() } else { "" } }
+    if e.cual(s.pieza) == e.cosas.len() || (s.a.len() > 0 && e.cual(s.a) == e.cosas.len()) { fail Falla { por: "no hay una pieza «${if e.cual(s.pieza) == e.cosas.len() { s.pieza.clone() } else { s.a.clone() }}»" } }
+    let otros: Vec<Sosten> = []
+    for x in r.piezas { if x.pieza != s.pieza { otros.push(x.clone()) } }
+    if s.modo != "automatico" || r.apoyo.len() > 0 { otros.push(s) }
+    r.piezas = otros
+    r.revisar("revision")?
+}
+
+/// Calla o devuelve el aviso de una pieza, o el choque de un par escrito `Una,Otra`.
+fn Revision.callar(mut r: Revision, cual: str, si: bool) {
+    let p = std.text.split(cual, ",")
+    let par = p.len() > 1
+    let otros: Vec<Vec<str>> = []
+    for c in r.callados {
+        let igual = if par { c.len() == 2 && ((c[0] == p[0] && c[1] == p[1]) || (c[0] == p[1] && c[1] == p[0])) } else { c.len() == 1 && c[0] == p[0] }
+        if !igual { otros.push(c.clone()) }
+    }
+    if si { otros.push(if par { [p[0].clone(), p[1].clone()] } else { [p[0].clone()] }) }
+    r.callados = otros
+}
