@@ -1,0 +1,662 @@
+/// Funde o corta una parte contra la malla que ya hay. Solo cambia la región cercana.
+namespace escultura
+
+const NODOS: u64 = 1800000
+/// Celda de la región contra el lado pedido de los triángulos.
+const CELDA_J: f64 = 1.5
+
+priv fn dos_j(v: f64) -> str {
+    let s = std.text.fmt_f64_fixed(v, 2)
+    if s == "-0.00" { "0.00" } else { s }
+}
+priv fn lugar_j(p: motor.V3) -> str { "(${dos_j(p.x)}, ${dos_j(p.y)}, ${dos_j(p.z)})" }
+
+priv fn amplia(lo: motor.V3, hi: motor.V3, r: f64) -> (motor.V3, motor.V3) {
+    let d = motor.v3(r, r, r)
+    (lo.sub(d), hi.add(d))
+}
+priv fn toca_caja(a: motor.V3, b: motor.V3, c: motor.V3, d: motor.V3) -> bool {
+    a.x <= d.x && c.x <= b.x && a.y <= d.y && c.y <= b.y && a.z <= d.z && c.z <= b.z
+}
+priv fn en_caja(p: motor.V3, lo: motor.V3, hi: motor.V3) -> bool {
+    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
+}
+
+/// Distancia de un punto a un triángulo y el pie.
+priv fn pie_j(p: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> motor.V3 {
+    let n = area(a, b, c)
+    let nn = n.dot(n)
+    if nn > 0.0 {
+        let x = p.sub(n.mul(n.dot(p.sub(a)) / nn))
+        if b.sub(a).cross(x.sub(a)).dot(n) >= 0.0 && c.sub(b).cross(x.sub(b)).dot(n) >= 0.0 && a.sub(c).cross(x.sub(c)).dot(n) >= 0.0 { return x }
+    }
+    let mejor = pie_lado(p, a, b)
+    let q = pie_lado(p, b, c)
+    let r = pie_lado(p, c, a)
+    let m = if q.sub(p).dot(q.sub(p)) < mejor.sub(p).dot(mejor.sub(p)) { q } else { mejor }
+    if r.sub(p).dot(r.sub(p)) < m.sub(p).dot(m.sub(p)) { r } else { m }
+}
+priv fn pie_lado(p: motor.V3, a: motor.V3, b: motor.V3) -> motor.V3 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    if l2 > 0.0 { a.add(d.mul(std.f64.clamp(p.sub(a).dot(d) / l2, 0.0, 1.0))) } else { a }
+}
+
+/// Distancias en una cuadrícula alrededor de la parte. `cual` guarda el triángulo más cercano.
+priv struct Reja {
+    lo: motor.V3 = motor.v3(0.0, 0.0, 0.0)
+    paso: f64 = 1.0
+    nx: u64 = 1
+    ny: u64 = 1
+    nz: u64 = 1
+    d: Vec<f64> = []
+    cual: Vec<u32> = []
+}
+
+@inline priv fn nodo_j(r: Reja, x: u64, y: u64, z: u64) -> u64 { (z * r.ny + y) * r.nx + x }
+priv fn punto_j(r: Reja, x: u64, y: u64, z: u64) -> motor.V3 {
+    r.lo.add(motor.v3(x.to_f64() * r.paso, y.to_f64() * r.paso, z.to_f64() * r.paso))
+}
+
+/// Nodos entre `a` y `b` en un eje: el primero y uno después del último.
+priv fn tramo_j(a: f64, b: f64, lo: f64, paso: f64, n: u64) -> (u64, u64) {
+    let i = std.f64.ceil((a - lo) / paso)
+    let j = std.f64.floor((b - lo) / paso)
+    if j < 0.0 || i > (n - 1).to_f64() || j < i { return (0, 0) }
+    (std.f64.max(i, 0.0).to_u64(), std.f64.min(j, (n - 1).to_f64()).to_u64() + 1)
+}
+
+/// De qué lado de la arista queda el punto, visto a lo largo de X. Las dos caras de una arista contestan lo contrario.
+priv fn lado_j(a: motor.V3, b: motor.V3, y: f64, z: f64) -> bool {
+    let voltea = a.y > b.y || (a.y == b.y && a.z > b.z)
+    let p = if voltea { b } else { a }
+    let q = if voltea { a } else { b }
+    let v = (q.y - p.y) * (z - p.z) - (q.z - p.z) * (y - p.y)
+    (v >= 0.0) != voltea
+}
+
+@derive(Copy)
+priv struct CorteX { x: f64, giro: i64, sigue: u32 }
+
+/// Distancia con signo a una malla cerrada, exacta hasta `banda` y con tope después.
+priv fn medir_reja(mut r: Reja, pts: Vec<motor.V3>, idx: Vec<u32>, banda: f64) {
+    let n = r.nx * r.ny * r.nz
+    r.d = std.Vec.filled<f64>(n, banda)
+    r.cual = std.Vec.filled<u32>(n, NADA)
+    let filas = std.Vec.filled<u32>(r.ny * r.nz, 0u32)
+    let cortes: Vec<CorteX> = []
+    for t in 0..idx.len() / 3 {
+        let a = pts[idx[t * 3].to_u64()]
+        let b = pts[idx[t * 3 + 1].to_u64()]
+        let c = pts[idx[t * 3 + 2].to_u64()]
+        let lo = a.low(b).low(c)
+        let hi = a.high(b).high(c)
+        let u = area(a, b, c)
+        let (fy0, fy1) = tramo_j(lo.y, hi.y, r.lo.y, r.paso, r.ny)
+        let (fz0, fz1) = tramo_j(lo.z, hi.z, r.lo.z, r.paso, r.nz)
+        for z in fz0..fz1 { for y in fy0..fy1 {
+            let p = punto_j(r, 0, y, z)
+            let s = lado_j(a, b, p.y, p.z)
+            if s != lado_j(b, c, p.y, p.z) || s != lado_j(c, a, p.y, p.z) { continue }
+            let x = if u.x == 0.0 { a.x } else { a.x - (u.y * (p.y - a.y) + u.z * (p.z - a.z)) / u.x }
+            let k = z * r.ny + y
+            cortes.push(CorteX { x: std.f64.clamp(x, lo.x, hi.x), giro: if s { 1i64 } else { -1i64 }, sigue: filas[k] })
+            filas[k] = cortes.len().to_u32()
+        } }
+        let (x0, x1) = tramo_j(lo.x - banda, hi.x + banda, r.lo.x, r.paso, r.nx)
+        let (y0, y1) = tramo_j(lo.y - banda, hi.y + banda, r.lo.y, r.paso, r.ny)
+        let (z0, z1) = tramo_j(lo.z - banda, hi.z + banda, r.lo.z, r.paso, r.nz)
+        let normal = u.unit()
+        for z in z0..z1 { for y in y0..y1 { for x in x0..x1 {
+            let k = nodo_j(r, x, y, z)
+            let p = punto_j(r, x, y, z)
+            if std.f64.abs(p.sub(a).dot(normal)) >= r.d[k] { continue }
+            let d = pie_j(p, a, b, c).sub(p).len()
+            if d < r.d[k] { r.d[k] = d; r.cual[k] = t.to_u32() }
+        } } }
+    }
+    for z in 0..r.nz { for y in 0..r.ny {
+        let k = filas[z * r.ny + y]
+        if k == 0u32 { continue }
+        for x in 0..r.nx {
+            let px = r.lo.x + x.to_f64() * r.paso
+            let giros = 0i64
+            let i = k.to_u64()
+            while i > 0 {
+                let c = cortes[i - 1]
+                if c.x > px { giros += c.giro }
+                i = c.sigue.to_u64()
+            }
+            if giros > 0i64 { let q = nodo_j(r, x, y, z); let v = r.d[q]; r.d[q] = -v }
+        }
+    } }
+}
+
+/// El valor entre los ocho nodos. Fuera de la cuadrícula está lejos.
+priv fn valor_j(r: Reja, p: motor.V3) -> f64 {
+    let q = p.sub(r.lo).mul(1.0 / r.paso)
+    if q.x < 0.0 || q.y < 0.0 || q.z < 0.0 { return 1.0e30 }
+    let x = q.x.to_u64()
+    let y = q.y.to_u64()
+    let z = q.z.to_u64()
+    if x + 1 >= r.nx || y + 1 >= r.ny || z + 1 >= r.nz { return 1.0e30 }
+    let fx = q.x - x.to_f64()
+    let fy = q.y - y.to_f64()
+    let fz = q.z - z.to_f64()
+    let s = 0.0f64
+    for i in 0..8u64 {
+        let e = esquina_j(i)
+        let peso = (if e.x > 0.0 { fx } else { 1.0 - fx }) * (if e.y > 0.0 { fy } else { 1.0 - fy }) * (if e.z > 0.0 { fz } else { 1.0 - fz })
+        s += peso * r.d[nodo_j(r, x + i % 2, y + i / 2 % 2, z + i / 4)]
+    }
+    s
+}
+
+/// El triángulo de la base más cercano a un punto de la región.
+priv fn vecino_j(r: Reja, p: motor.V3) -> u32 {
+    let q = p.sub(r.lo).mul(1.0 / r.paso).add(motor.v3(0.5, 0.5, 0.5))
+    if q.x < 0.0 || q.y < 0.0 || q.z < 0.0 { return NADA }
+    let x = q.x.to_u64()
+    let y = q.y.to_u64()
+    let z = q.z.to_u64()
+    if x >= r.nx || y >= r.ny || z >= r.nz { return NADA }
+    r.cual[nodo_j(r, x, y, z)]
+}
+
+priv fn caja_cruda_j(c: Cruda) -> (motor.V3, motor.V3) {
+    if c.pts.len() == 0 { return (cero(), cero()) }
+    let lo = c.pts[0]
+    let hi = lo
+    for p in c.pts { lo = lo.low(p); hi = hi.high(p) }
+    (lo, hi)
+}
+
+@derive(Copy)
+priv struct NodoJ { p: motor.V3, d: f64 }
+
+@derive(Copy)
+priv struct CorteJ { clave: motor.V3, sigue: u32 }
+
+priv struct Marcha {
+    cabeza: Vec<u32> = []
+    cortes: Vec<CorteJ> = []
+    pts: Vec<motor.V3> = []
+    idx: Vec<u32> = []
+}
+
+priv fn cruce_j(mut g: Marcha, a: NodoJ, b: NodoJ) -> u32 {
+    let clave = a.p.add(b.p)
+    let hash = motor.revuelve(motor.order_key(clave.x)) ^ motor.revuelve(motor.order_key(clave.y) ^ 31u64) ^ motor.revuelve(motor.order_key(clave.z) ^ 71u64)
+    let k = hash % g.cabeza.len()
+    let sigue = g.cabeza[k]
+    let i = sigue.to_u64()
+    while i > 0 {
+        let c = g.cortes[i - 1]
+        if c.clave == clave { return (i - 1).to_u32() }
+        i = c.sigue.to_u64()
+    }
+    let den = a.d - b.d
+    let t = if den == 0.0 { 0.5 } else { std.f64.clamp(a.d / den, 0.01, 0.99) }
+    let p = a.p.add(b.p.sub(a.p).mul(t))
+    g.cortes.push(CorteJ { clave, sigue })
+    g.cabeza[k] = g.cortes.len().to_u32()
+    g.pts.push(p)
+    (g.pts.len() - 1).to_u32()
+}
+
+priv fn emitir_j(mut g: Marcha, a: u32, b: u32, c: u32, fuera: motor.V3) {
+    let p = g.pts[a.to_u64()]
+    let q = g.pts[b.to_u64()]
+    let r = g.pts[c.to_u64()]
+    if !(area(p, q, r).len() > 0.0) { return }
+    if area(p, q, r).dot(fuera) > 0.0 { g.idx.push(a); g.idx.push(b); g.idx.push(c) }
+    else { g.idx.push(a); g.idx.push(c); g.idx.push(b) }
+}
+
+priv fn tetra_j(mut g: Marcha, nodos: [NodoJ; 4]) {
+    let dentro = nodos
+    let fuera = nodos
+    let n: u64 = 0
+    let m: u64 = 0
+    for p in nodos {
+        if p.d < 0.0 { dentro[n] = p; n += 1 } else { fuera[m] = p; m += 1 }
+    }
+    if n == 0 || m == 0 { return }
+    let dir = fuera[0].p.sub(dentro[0].p)
+    let a = cruce_j(mut g, dentro[0], fuera[0])
+    if n == 1 {
+        let b = cruce_j(mut g, dentro[0], fuera[1])
+        let c = cruce_j(mut g, dentro[0], fuera[2])
+        emitir_j(mut g, a, b, c, dir)
+    } else if m == 1 {
+        let b = cruce_j(mut g, dentro[1], fuera[0])
+        let c = cruce_j(mut g, dentro[2], fuera[0])
+        emitir_j(mut g, a, b, c, dir)
+    } else {
+        let b = cruce_j(mut g, dentro[0], fuera[1])
+        let c = cruce_j(mut g, dentro[1], fuera[1])
+        let d = cruce_j(mut g, dentro[1], fuera[0])
+        emitir_j(mut g, a, b, c, dir)
+        emitir_j(mut g, a, c, d, dir)
+    }
+}
+
+priv fn esquina_j(i: u64) -> motor.V3 { motor.v3((i % 2).to_f64(), ((i / 2) % 2).to_f64(), (i / 4).to_f64()) }
+
+/// La superficie que resulta dentro de la cuadrícula. Cada triángulo queda en su tetraedro, así que no se cruza.
+priv fn marchar(r: Reja) -> Marcha {
+    let g = Marcha { cabeza: std.Vec.filled<u32>(std.num.min(r.d.len(), 1048576u64) + 1, 0u32) }
+    let vacio = NodoJ { p: cero(), d: 0.0 }
+    for z in 0..r.nz - 1 { for y in 0..r.ny - 1 { for x in 0..r.nx - 1 {
+        let n: u64 = 0
+        for i in 0..8u64 { if r.d[nodo_j(r, x + i % 2, y + i / 2 % 2, z + i / 4)] < 0.0 { n += 1 } }
+        if n == 0 || n == 8 { continue }
+        let v: [NodoJ; 8] = [vacio, vacio, vacio, vacio, vacio, vacio, vacio, vacio]
+        for i in 0..8u64 {
+            let ix = x + i % 2
+            let iy = y + i / 2 % 2
+            let iz = z + i / 4
+            v[i] = NodoJ { p: punto_j(r, ix, iy, iz), d: r.d[nodo_j(r, ix, iy, iz)] }
+        }
+        for i in [1u64, 2u64, 4u64] {
+            for j in [1u64, 2u64, 4u64] {
+                if i != j { tetra_j(mut g, [v[0], v[i], v[i + j], v[7]]) }
+            }
+        }
+    } } }
+    move g
+}
+
+/// La arista pareja de cada una; NADA en un borde.
+priv fn parejas_j(v: Vec<u32>) -> Vec<u32> {
+    let lista: Vec<motor.Ranked> = []
+    lista.reserve(v.len())
+    for e in 0..v.len() {
+        let a = v[e].to_u64()
+        let b = v[sig(e)].to_u64()
+        lista.push(motor.Ranked { key: (std.num.min(a, b) << 32u64) | std.num.max(a, b), id: e.to_u32() })
+    }
+    lista.sort_unstable_by({ a, b => a.key.cmp(b.key) })
+    let par = std.Vec.filled<u32>(v.len(), NADA)
+    let i: u64 = 0
+    while i < lista.len() {
+        let j = i + 1
+        while j < lista.len() && lista[j].key == lista[i].key { j += 1 }
+        if j == i + 2 {
+            par[lista[i].id.to_u64()] = lista[i + 1].id
+            par[lista[i + 1].id.to_u64()] = lista[i].id
+        }
+        i = j
+    }
+    move par
+}
+
+@inline priv fn orilla_j(par: Vec<u32>, vive: Vec<bool>, e: u64) -> bool { par[e] == NADA || !vive[par[e].to_u64() / 3] }
+
+/// Quita dientes y puntas compartidas hasta que cada borde sea un anillo sencillo.
+priv fn recortar_j(v: Vec<u32>, par: Vec<u32>, puntos: u64, mut vive: Vec<bool>) {
+    loop {
+        let cambio = false
+        for f in 0..vive.len() {
+            if !vive[f] { continue }
+            let n: u64 = 0
+            for k in 0..3u64 { if orilla_j(par, vive, f * 3 + k) { n += 1 } }
+            if n >= 2 { vive[f] = false; cambio = true }
+        }
+        if cambio { continue }
+        let sale = std.Vec.filled<u8>(puntos, 0u8)
+        for e in 0..v.len() {
+            if vive[e / 3] && orilla_j(par, vive, e) && sale[v[e].to_u64()] < 2u8 { sale[v[e].to_u64()] += 1u8 }
+        }
+        for f in 0..vive.len() {
+            if !vive[f] { continue }
+            for k in 0..3u64 { if sale[v[f * 3 + k].to_u64()] >= 2u8 { vive[f] = false; cambio = true } }
+        }
+        if !cambio { return }
+    }
+}
+
+/// Los bordes de las caras vivas, en el sentido de sus caras.
+priv fn anillos_j(v: Vec<u32>, par: Vec<u32>, puntos: u64, vive: Vec<bool>) -> Vec<Vec<u32>> {
+    let sigue = std.Vec.filled<u32>(puntos, NADA)
+    for e in 0..v.len() { if vive[e / 3] && orilla_j(par, vive, e) { sigue[v[e].to_u64()] = v[sig(e)] } }
+    let out: Vec<Vec<u32>> = []
+    for i in 0..puntos {
+        if sigue[i] == NADA { continue }
+        let an: Vec<u32> = []
+        let k = i
+        while sigue[k] != NADA {
+            an.push(k.to_u32())
+            let otro_k = sigue[k].to_u64()
+            sigue[k] = NADA
+            k = otro_k
+        }
+        out.push(an)
+    }
+    move out
+}
+
+priv fn normales_j(m: Malla, an: Vec<u32>, suma: Vec<motor.V3>) -> Vec<motor.V3> {
+    let _ = m
+    let out: Vec<motor.V3> = []
+    for i in an { out.push(suma[i.to_u64()].unit()) }
+    move out
+}
+
+priv fn costo_j(a: motor.V3, b: motor.V3, c: motor.V3, n: motor.V3, diagonal: f64, castigo: f64) -> f64 {
+    let u = area(a, b, c)
+    let l = u.len()
+    if !(l > 1.0e-9 * castigo) { return diagonal + castigo * 4.0 }
+    diagonal + if u.dot(n) < 0.3 * l { castigo } else { 0.0 }
+}
+
+/// Cose dos anillos con la tira de diagonales más cortas que no se dobla.
+priv fn coser_tira(mut m: Malla, h0: Vec<u32>, p0: Vec<u32>, suma: Vec<motor.V3>, castigo: f64) -> bool {
+    let nh = h0.len()
+    let np = p0.len()
+    if nh < 3 || np < 3 || (nh + 1) * (np + 1) > 16000000u64 { return false }
+    let ih: u64 = 0
+    let ip: u64 = 0
+    let mejor = 1.0e30
+    for i in 0..nh { for j in 0..np {
+        let d = pos(m, h0[i].to_u64()).sub(pos(m, p0[j].to_u64())).len()
+        if d < mejor { mejor = d; ih = i; ip = j }
+    } }
+    // El borde del parche corre al revés que el del hueco.
+    let h: Vec<u32> = []
+    let p: Vec<u32> = []
+    for i in 0..nh + 1 { h.push(h0[(ih + i) % nh]) }
+    for j in 0..np + 1 { p.push(p0[(ip + np * 2 - j) % np]) }
+    let nh_n = normales_j(m, h, suma)
+    let np_n = normales_j(m, p, suma)
+    let ancho = np + 1
+    let costo = std.Vec.filled<f64>((nh + 1) * ancho, 1.0e300)
+    let viene = std.Vec.filled<bool>((nh + 1) * ancho, false)
+    costo[0] = 0.0
+    for i in 0..nh + 1 { for j in 0..np + 1 {
+        if i == 0 && j == 0 { continue }
+        let a = pos(m, h[i].to_u64())
+        let b = pos(m, p[j].to_u64())
+        let r = a.sub(b)
+        let diag = r.dot(r)
+        let c1 = 1.0e300
+        let c2 = 1.0e300
+        if i > 0 { c1 = costo[(i - 1) * ancho + j] + costo_j(a, pos(m, h[i - 1].to_u64()), b, nh_n[i].add(np_n[j]).unit(), diag, castigo) }
+        if j > 0 { c2 = costo[i * ancho + j - 1] + costo_j(pos(m, p[j - 1].to_u64()), b, a, nh_n[i].add(np_n[j]).unit(), diag, castigo) }
+        costo[i * ancho + j] = std.f64.min(c1, c2)
+        viene[i * ancho + j] = c1 <= c2
+    } }
+    let i = nh
+    let j = np
+    while i > 0 || j > 0 {
+        if viene[i * ancho + j] { triangulo(mut m, h[i], h[i - 1], p[j], 0u32); i -= 1 }
+        else { triangulo(mut m, p[j - 1], p[j], h[i], 0u32); j -= 1 }
+    }
+    true
+}
+
+priv fn cerca_anillo(m: Malla, a: Vec<u32>, b: Vec<u32>) -> f64 {
+    let paso = std.num.max(1, a.len() / 16)
+    let s = 0.0f64
+    let i: u64 = 0
+    while i < a.len() {
+        let d = 1.0e30
+        for k in b { d = std.f64.min(d, pos(m, a[i].to_u64()).sub(pos(m, k.to_u64())).len()) }
+        s += d
+        i += paso
+    }
+    s
+}
+
+/// Los datos de un juntar ya medidos.
+priv struct Oficio { base: Reja, otra: Reja, junta: Reja, suave: f64 }
+
+/// Deja las caras de fuera, pone el parche y cose los bordes. Los puntos de fuera no se mueven.
+priv fn injertar(m: Malla, o: Oficio, g: Marcha, holgado: f64, tope: u64) -> Malla fails { Falla } {
+    let paso = o.junta.paso
+    let r2 = o.suave + paso
+    let r1 = r2 + paso * holgado
+    let lejos_v: Vec<bool> = []
+    for p in m.p { lejos_v.push(valor_j(o.otra, largo(p)) >= r1) }
+    let queda: Vec<bool> = []
+    for f in 0..m.zona.len() { queda.push(lejos_v[vert(m, f * 3)] && lejos_v[vert(m, f * 3 + 1)] && lejos_v[vert(m, f * 3 + 2)]) }
+    recortar_j(m.v, m.par, m.p.len(), mut queda)
+    let cerca_v: Vec<bool> = []
+    for p in g.pts { cerca_v.push(valor_j(o.otra, p) < r2) }
+    let vive: Vec<bool> = []
+    for f in 0..g.idx.len() / 3 { vive.push(cerca_v[g.idx[f * 3].to_u64()] && cerca_v[g.idx[f * 3 + 1].to_u64()] && cerca_v[g.idx[f * 3 + 2].to_u64()]) }
+    let par = parejas_j(g.idx)
+    recortar_j(g.idx, par, g.pts.len(), mut vive)
+
+    let nueva = Malla {}
+    let hay_marca = m.marca.len() > 0
+    let mapa = std.Vec.filled<u32>(m.p.len(), NADA)
+    let usa = std.Vec.filled<bool>(m.p.len(), false)
+    for f in 0..queda.len() { if queda[f] { for k in 0..3u64 { usa[vert(m, f * 3 + k)] = true } } }
+    for i in 0..usa.len() { if usa[i] { mapa[i] = punto(mut nueva, pos(m, i)) } }
+    for f in 0..queda.len() {
+        if !queda[f] { continue }
+        triangulo(mut nueva, mapa[vert(m, f * 3)], mapa[vert(m, f * 3 + 1)], mapa[vert(m, f * 3 + 2)], m.zona[f])
+        if hay_marca { nueva.marca.push(m.marca[f]) }
+    }
+    let caras_fuera = nueva.zona.len()
+    let mapa_g = std.Vec.filled<u32>(g.pts.len(), NADA)
+    for f in 0..vive.len() {
+        if !vive[f] { continue }
+        for k in 0..3u64 {
+            let i = g.idx[f * 3 + k].to_u64()
+            if mapa_g[i] == NADA { mapa_g[i] = punto(mut nueva, g.pts[i]) }
+        }
+        triangulo(mut nueva, mapa_g[g.idx[f * 3].to_u64()], mapa_g[g.idx[f * 3 + 1].to_u64()], mapa_g[g.idx[f * 3 + 2].to_u64()], 0u32)
+    }
+    if nueva.zona.len() == 0 { fail Falla { por: "no queda nada de la pieza" } }
+    if nueva.zona.len() > tope { fail Falla { por: "juntar pide ${nueva.zona.len()} triángulos, tope $tope; sube detalle o tope" } }
+
+    let hueco = anillos_j(m.v, m.par, m.p.len(), queda)
+    let parche = anillos_j(g.idx, par, g.pts.len(), vive)
+    if hueco.len() != parche.len() { fail Falla { por: "el borde de la región no casa; prueba con otro detalle" } }
+    for i in 0..hueco.len() { for k in 0..hueco[i].len() { let x = mapa[hueco[i][k].to_u64()]; hueco[i][k] = x } }
+    for i in 0..parche.len() { for k in 0..parche[i].len() { let x = mapa_g[parche[i][k].to_u64()]; parche[i][k] = x } }
+    let suma = std.Vec.filled<motor.V3>(nueva.p.len(), cero())
+    for f in 0..nueva.zona.len() {
+        let u = cara(nueva, f * 3).unit()
+        for k in 0..3u64 { let i = vert(nueva, f * 3 + k); suma[i] = suma[i].add(u) }
+    }
+    let usado = std.Vec.filled<bool>(parche.len(), false)
+    for h in hueco {
+        let mejor: u64 = 0
+        let dist = 1.0e300
+        for i in 0..parche.len() {
+            if usado[i] { continue }
+            let d = cerca_anillo(nueva, h, parche[i])
+            if d < dist { dist = d; mejor = i }
+        }
+        usado[mejor] = true
+        if !coser_tira(mut nueva, h, parche[mejor], suma, paso * paso * 1000.0) { fail Falla { por: "el borde de la región es demasiado largo; sube detalle" } }
+    }
+    for f in caras_fuera..nueva.zona.len() {
+        let c = centro_cara(nueva, f)
+        let de = if std.f64.abs(valor_j(o.base, c)) <= std.f64.abs(valor_j(o.otra, c)) { vecino_j(o.base, c) } else { NADA }
+        if de != NADA { nueva.zona[f] = m.zona[de.to_u64()] }
+        if hay_marca { nueva.marca.push(if de != NADA { m.marca[de.to_u64()] } else { 0u32 }) }
+    }
+    try { coser(mut nueva)? } catch { f => fail Falla { por: "la región no cerró: ${f.por}" } }
+    let tris: Vec<u64> = []
+    let _ = cruces_de(nueva, mut tris)
+    for t in tris { if t >= caras_fuera { fail Falla { por: "la malla se cruzaría en ${lugar_j(centro_cara(nueva, t))}" } } }
+    move nueva
+}
+
+priv fn volumen_j(m: Malla) -> f64 {
+    if m.p.len() == 0 { return 0.0 }
+    let o = pos(m, 0)
+    let sum = 0.0f64
+    for i in 0..m.zona.len() {
+        let a = en(m, i * 3).sub(o)
+        let b = en(m, i * 3 + 1).sub(o)
+        let c = en(m, i * 3 + 2).sub(o)
+        sum += a.dot(b.cross(c))
+    }
+    sum / 6.0
+}
+
+/// Centro del lugar que dejó un juntar, para `en=`.
+fn centro_junta(t: Trazo) -> motor.V3 { if t.centro.len() == 3 { vector(t.centro) } else { cero() } }
+
+/// Si la cara pertenece al lugar que dejó ese juntar.
+fn cara_junta(m: Malla, t: Trazo, f: u64) -> bool {
+    let c = centro_cara(m, f)
+    let l = std.f64.max(en(m, f * 3).sub(c).len(), std.f64.max(en(m, f * 3 + 1).sub(c).len(), en(m, f * 3 + 2).sub(c).len()))
+    let margen = t.fusion() * 0.5 + l * 0.5 + 0.05
+    if t.forma.len > 0 { return std.f64.abs(distancia(forma(t.parte()), c)) <= margen }
+    if t.centro.len() != 3 || t.radios.len() != 3 { return false }
+    let q = c.sub(vector(t.centro))
+    std.f64.abs(q.x) <= t.radios[0] + margen && std.f64.abs(q.y) <= t.radios[1] + margen && std.f64.abs(q.z) <= t.radios[2] + margen
+}
+
+/// Lo que separa a la parte de la base, por los pies de unos puntos de la parte.
+priv fn separa_j(m: Malla, de_forma: bool, f: Forma, otra: Cruda, lo: motor.V3, hi: motor.V3) -> f64 {
+    let s: Vec<motor.V3> = []
+    if de_forma && f.capsula { for i in 0..17u64 { s.push(f.c.add(f.eje.mul(i.to_f64() / 16.0))) } }
+    else if de_forma {
+        s.push(f.c)
+        for i in 0..27u64 {
+            let q = motor.v3((i % 3).to_f64(), (i / 3 % 3).to_f64(), (i / 9).to_f64()).mul(0.5)
+            s.push(motor.v3(lo.x + (hi.x - lo.x) * q.x, lo.y + (hi.y - lo.y) * q.y, lo.z + (hi.z - lo.z) * q.z))
+        }
+    } else {
+        let paso = std.num.max(1, otra.pts.len() / 256)
+        let i: u64 = 0
+        while i < otra.pts.len() { s.push(otra.pts[i]); i += paso }
+    }
+    let mejor = 1.0e30
+    for t in 0..m.zona.len() {
+        let a = en(m, t * 3)
+        let b = en(m, t * 3 + 1)
+        let c = en(m, t * 3 + 2)
+        for p in s {
+            let q = pie_j(p, a, b, c)
+            let d = if de_forma { distancia(f, q) } else { q.sub(p).len() }
+            if d < mejor { mejor = d }
+        }
+    }
+    std.f64.max(mejor, 0.0)
+}
+
+/// El lado con que se hace la región: el pedido, o el de la pieza ahí sin que la parte ni el canto queden toscos.
+priv fn lado_region(m: Malla, t: Trazo, lo: motor.V3, hi: motor.V3) -> f64 {
+    if t.detalle > 0.0 { return std.f64.max(t.detalle, 0.01) }
+    let s = 0.0f64
+    let n: u64 = 0
+    for f in 0..m.zona.len() {
+        if !en_caja(centro_cara(m, f), lo, hi) { continue }
+        s += std.f64.sqrt(cara(m, f * 3).len())
+        n += 1
+    }
+    let d = hi.sub(lo)
+    let lado = std.f64.min(d.x, std.f64.min(d.y, d.z)) / 10.0
+    if n > 0 { lado = std.f64.min(lado, s / n.to_f64()) }
+    if t.fusion() > 0.0 { lado = std.f64.min(lado, std.f64.max(t.fusion() / 3.0, lado * 0.4)) }
+    std.f64.max(lado, 0.01)
+}
+
+fn aplicar_juntar(mut m: Malla, mut h: Cambio, mut w: Trabajo, e: Escrita, t: Trazo, tope: u64) -> Huella fails { Falla } {
+    let _ = e
+    let suave = t.fusion()
+    let quita = t.modo == "quitar"
+    let de_forma = t.forma.len > 0
+    let f = forma(if de_forma { t.parte() } else { Parte { nombre: "junta", forma: "bola", centro: [0.0, 0.0, 0.0], radios: [1.0, 1.0, 1.0], giro: [], hasta: [] } })
+    let otra = if de_forma { Cruda {} } else { Cruda.de_texto(t.malla)? }
+    if !de_forma && otra.idx.len() < 12 { fail Falla { por: "la otra pieza no es una malla cerrada" } }
+    let (plo, phi) = if de_forma { caja_parte(t.parte()) } else { caja_cruda_j(otra) }
+    let lado = lado_region(m, t, plo, phi)
+    let paso = lado * CELDA_J
+    let mide = phi.sub(plo)
+    let cuantos = 0.0f64
+    loop {
+        let extra = (suave + paso * 6.0) * 2.0
+        cuantos = ((mide.x + extra) / paso) * ((mide.y + extra) / paso) * ((mide.z + extra) / paso)
+        if cuantos < NODOS.to_f64() * 0.9 { break }
+        if t.detalle > 0.0 { fail Falla { por: "la región pide ${cuantos.to_u64()} nodos, tope $NODOS; sube detalle" } }
+        paso *= 1.15
+    }
+    let borde = suave + paso * 5.0
+    let (lo0, hi) = amplia(plo, phi, borde)
+    // Un corrimiento pequeño evita que los nodos caigan justo en caras y aristas.
+    let lo = lo0.sub(motor.v3(paso * 0.0137, paso * 0.0271, paso * 0.0419))
+
+    // Donde la base es más tosca que la región se parten sus aristas, sin cambiar su forma.
+    let fina = copia_malla(m)
+    let centros: Vec<motor.V3> = []
+    let caja_r = hi.sub(lo)
+    let corto_r = std.f64.max(std.f64.min(caja_r.x, std.f64.min(caja_r.y, caja_r.z)), paso)
+    let ejes: [u64; 3] = [0u64, 0u64, 0u64]
+    let celda = corto_r
+    loop {
+        ejes = [std.f64.ceil(caja_r.x / celda).to_u64(), std.f64.ceil(caja_r.y / celda).to_u64(), std.f64.ceil(caja_r.z / celda).to_u64()]
+        if ejes[0] * ejes[1] * ejes[2] <= 64 { break }
+        celda *= 1.3
+    }
+    let trozo = motor.v3(caja_r.x / ejes[0].to_f64(), caja_r.y / ejes[1].to_f64(), caja_r.z / ejes[2].to_f64())
+    for z in 0..ejes[2] { for y in 0..ejes[1] { for x in 0..ejes[0] {
+        centros.push(lo.add(motor.v3((x.to_f64() + 0.5) * trozo.x, (y.to_f64() + 0.5) * trozo.y, (z.to_f64() + 0.5) * trozo.z)))
+    } } }
+    let toscas: Vec<u64> = []
+    for c in 0..m.zona.len() {
+        let a = en(m, c * 3)
+        let b = en(m, c * 3 + 1)
+        let d = en(m, c * 3 + 2)
+        if toca_caja(a.low(b).low(d), a.high(b).high(d), lo, hi) { toscas.push(c) }
+    }
+    let nota = Cambio {}
+    if !refinar_reflejos(mut fina, mut nota, toscas, centros, trozo.len() * 0.5, paso * 1.6, tope) {
+        fail Falla { por: "juntar pasa del tope de $tope triángulos; sube detalle o tope" }
+    }
+
+    let malos: Vec<u64> = []
+    let _ = cruces_de(fina, mut malos)
+    for c in malos { if en_caja(centro_cara(fina, c), lo, hi) { fail Falla { por: "la base se cruza en ${lugar_j(centro_cara(fina, c))}; usa antes esculpir limpiar" } } }
+
+    let vacia = Reja { lo, paso, nx: std.f64.ceil(caja_r.x / paso).to_u64() + 1, ny: std.f64.ceil(caja_r.y / paso).to_u64() + 1, nz: std.f64.ceil(caja_r.z / paso).to_u64() + 1 }
+    let base = Reja { lo, paso, nx: vacia.nx, ny: vacia.ny, nz: vacia.nz }
+    let pts: Vec<motor.V3> = []
+    for p in fina.p { pts.push(largo(p)) }
+    medir_reja(mut base, pts, fina.v, suave + paso * 3.0)
+    let parte = Reja { lo, paso, nx: vacia.nx, ny: vacia.ny, nz: vacia.nz }
+    if de_forma {
+        parte.d.reserve(base.d.len())
+        for z in 0..parte.nz { for y in 0..parte.ny { for x in 0..parte.nx { parte.d.push(distancia(f, punto_j(parte, x, y, z))) } } }
+    } else { medir_reja(mut parte, otra.pts, otra.idx, borde + paso) }
+    let toca = false
+    let sale = false
+    let junta = Reja { lo, paso, nx: vacia.nx, ny: vacia.ny, nz: vacia.nz }
+    junta.d.reserve(base.d.len())
+    for i in 0..base.d.len() {
+        let a = base.d[i]
+        let b = parte.d[i]
+        if a < 0.0 && b < 0.0 { toca = true }
+        let d = if quita { -suave_junta(-a, b, suave) } else { suave_junta(a, b, suave) }
+        if a >= 0.0 && d < 0.0 { sale = true }
+        // Ningún nodo queda justo en la superficie.
+        junta.d.push(if d >= 0.0 && d < paso * 1.0e-6 { paso * 1.0e-6 } else { d })
+    }
+    if !toca {
+        let aire = separa_j(m, de_forma, f, otra, plo, phi)
+        if quita || aire >= suave * 0.5 { fail Falla { por: "la parte no toca la pieza; está a ${dos_j(aire)} mm" } }
+    }
+    if !quita && !sale { fail Falla { por: "la parte ya queda dentro de la pieza; no agrega nada" } }
+    let g = marchar(junta)
+    let oficio = Oficio { base: move base, otra: move parte, junta: move junta, suave }
+
+    let por = ""
+    for holgado in [1.0f64, 1.7f64, 2.6f64] {
+        let nueva = try { injertar(fina, oficio, g, holgado, tope)? } catch { x => { if por.len == 0 { por = x.por.clone() }; continue } }
+        if !(volumen_j(nueva) > 0.0) { fail Falla { por: "no queda nada de la pieza" } }
+        let antes_c = m.zona.len()
+        let antes_p = m.p.len()
+        cambiar_malla(mut m, mut h, move nueva)
+        w.dicho = if quita { "cortó" } else { "fundió" }
+        return Huella { movidos: if m.p.len() > antes_p { m.p.len() - antes_p } else { 1 }, nuevos: if m.zona.len() > antes_c { m.zona.len() - antes_c } else { 0 } }
+    }
+    fail Falla { por: "no se pudo juntar: $por" }
+}

@@ -1,0 +1,636 @@
+namespace esqueleto
+
+/// Dónde está la meta en un segundo. Entre dos citas va en línea recta; antes y después se queda quieta.
+@derive(Copy)
+pub struct Cita { pub segundo: f64, pub lugar: motor.V3 }
+
+/// En todas las órdenes, la pista manda sobre el lugar fijo si tiene citas.
+pub struct Meta { pub punta: u64, pub lugar: motor.V3 = O, pub pista: Vec<Cita> = [] }
+/// lados sustituye a lado en coordenadas del mundo. plano gira la solución
+/// alrededor de la recta base-punta, en grados, si lo permiten los topes.
+pub struct Dos {
+    pub punta: u64, pub lado: motor.V3 = O, pub lados: Vec<Cita> = []
+    pub meta: motor.V3 = O, pub pista: Vec<Cita> = [], pub plano: f64 = 0.0
+}
+/// Con `suave`, la meta pasa por sus citas sin frenar en vez de ir en línea recta. `lado` es hacia dónde se curva;
+/// sin él, hacia donde ya se curvaba.
+pub struct Cadena { pub punta: u64, pub tramos: u64, pub lado: motor.V3 = O, pub meta: motor.V3 = O, pub pista: Vec<Cita> = [], pub suave: bool = false, pub plano: f64 = 0.0 }
+pub struct Mirar { pub id: u64, pub eje: motor.V3, pub meta: motor.V3 = O, pub pista: Vec<Cita> = [] }
+
+/// Frecuencia natural en rad/s y razón de amortiguamiento.
+@derive(Copy)
+pub struct Resorte { pub punta: u64, pub tramos: u64, pub frecuencia: f64, pub amortigua: f64 }
+
+pub struct Plan {
+    pub marcha: Vec<Meta> = [], pub dos: Vec<Dos> = [], pub cadenas: Vec<Cadena> = []
+    pub miradas: Vec<Mirar> = [], pub resortes: Vec<Resorte> = []
+}
+
+/// Una orden con sus juntas ya buscadas, de la base a la punta. Mirar solo lleva una.
+struct Orden {
+    id: u64, ruta: Vec<u64>, eje: motor.V3 = O, meta: motor.V3 = O, pista: Vec<Cita> = [], suave: bool = false
+    libre: PasoLibre = PasoLibre {}
+    lados: Vec<Cita> = [], plano: f64 = 0.0
+}
+
+/// Cada paso va de padre a hijo, así que no importa en qué orden se escribió.
+struct Listo { dos: Vec<Orden> = [], cadenas: Vec<Orden> = [], miradas: Vec<Orden> = [], resortes: Vec<Orden> = [] }
+
+fn revisar(id: u64, meta: motor.V3, pista: Vec<Cita>) fails { Falla } {
+    if !finito(meta) { fail Falla { por: "meta no finita en $id" } }
+    for k in 0..pista.len() {
+        if !finito(pista[k].lugar) || !std.f64.is_finite(pista[k].segundo) { fail Falla { por: "meta no finita en $id" } }
+        if k > 0 && pista[k].segundo <= pista[k - 1].segundo { fail Falla { por: "metas repetidas o desordenadas en $id" } }
+    }
+}
+
+priv fn Plan.destino(plan: Plan, id: u64, meta: motor.V3, pista: Vec<Cita>) -> (motor.V3, Vec<Cita>) fails { Falla } {
+    revisar(id, meta, pista)?
+    for m in plan.marcha { if m.punta == id { return (m.lugar, m.pista.clone()) } }
+    (meta, pista.clone())
+}
+
+/// De b a c con sus vecinas a y d. En h va lo que dura cada tramo; el de una orilla dura cero.
+priv fn corre(a: f64, b: f64, c: f64, d: f64, h: motor.V3, u: f64) -> f64 {
+    if b == c { return b }
+    let k = h.y / (c - b)
+    let m = if h.x > 0.0 { cuesta(a, b, c, h.x, h.y) * k } else { 0.0 }
+    let n = if h.z > 0.0 { cuesta(b, c, d, h.y, h.z) * k } else { 0.0 }
+    b + (c - b) * pasa(u, m, n)
+}
+
+fn Orden.donde(o: Orden, s: f64) -> motor.V3 { interpolar(o.pista, s, o.meta, o.suave) }
+
+fn interpolar(v: Vec<Cita>, s: f64, fijo: motor.V3, suave: bool) -> motor.V3 {
+    if v.len() == 0 { return fijo }
+    let i: u64 = 0
+    let j = v.len() - 1
+    if s <= v[i].segundo { return v[i].lugar }
+    if s >= v[j].segundo { return v[j].lugar }
+    while i + 1 < j {
+        let k = (i + j) / 2
+        if v[k].segundo <= s { i = k } else { j = k }
+    }
+    let u = (s - v[i].segundo) / (v[j].segundo - v[i].segundo)
+    let (b, c) = (v[i].lugar, v[j].lugar)
+    if !suave { return b.mul(1.0 - u).add(c.mul(u)) }
+    let (a, d) = (if i > 0 { v[i - 1] } else { v[i] }, if j + 1 < v.len() { v[j + 1] } else { v[j] })
+    let h = motor.v3(v[i].segundo - a.segundo, v[j].segundo - v[i].segundo, d.segundo - v[j].segundo)
+    let (p, q) = (a.lugar, d.lugar)
+    motor.v3(corre(p.x, b.x, c.x, q.x, h, u), corre(p.y, b.y, c.y, q.y, h, u), corre(p.z, b.z, c.z, q.z, h, u))
+}
+
+priv fn ocupar(mut usadas: Vec<u64>, i: u64, id: u64) fails { Falla } {
+    if usadas.contains(i) { fail Falla { por: "dos órdenes en el mismo paso para $id" } }
+    usadas.push(i)
+}
+
+/// Se reservan las juntas que giran, incluida la base.
+fn Arbol.ruta(a: Arbol, punta: u64, n: u64, mut usadas: Vec<u64>) -> Vec<u64> fails { Falla } {
+    if n == 0 { fail Falla { por: "sin tramos en $punta" } }
+    let i = a.indice(punta)?
+    let v: Vec<u64> = [i]
+    for _ in 0..n {
+        let j = a.padres[i]
+        if j == i { fail Falla { por: "faltan tramos para $punta" } }
+        ocupar(mut usadas, j, a.juntas[j].id)?
+        v.push(j)
+        i = j
+    }
+    v.reverse()
+    v
+}
+
+priv fn Arbol.formar(a: Arbol, v: Vec<Orden>) -> Vec<Orden> {
+    let puestos: Vec<u64> = []
+    for o in v { puestos.push(a.puesto[o.ruta[0]]) }
+    puestos.sort()
+    let r: Vec<Orden> = []
+    for x in puestos { for o in v { if a.puesto[o.ruta[0]] == x { r.push(o.clone()) } } }
+    r
+}
+
+fn Arbol.preparar(a: Arbol, plan: Plan) -> Listo fails { Falla } {
+    let usadas: Vec<u64> = []
+    for m in plan.marcha {
+        revisar(m.punta, m.lugar, m.pista)?
+        ocupar(mut usadas, a.indice(m.punta)?, m.punta)?
+    }
+    usadas.clear()
+    let dos: Vec<Orden> = []
+    for d in plan.dos {
+        if !finito(d.lado) { fail Falla { por: "lado no finito" } }
+        revisar(d.punta, d.lado, d.lados)?
+        if !std.f64.is_finite(d.plano) { fail Falla { por: "plano no finito" } }
+        let (meta, pista) = plan.destino(d.punta, d.meta, d.pista)?
+        dos.push(Orden { id: d.punta, ruta: a.ruta(d.punta, 2, mut usadas)?, eje: d.lado, lados: d.lados.clone(), plano: d.plano, meta, pista })
+    }
+    usadas.clear()
+    let cadenas: Vec<Orden> = []
+    for c in plan.cadenas {
+        let (meta, pista) = plan.destino(c.punta, c.meta, c.pista)?
+        if !finito(c.lado) { fail Falla { por: "lado no finito" } }
+        if !std.f64.is_finite(c.plano) { fail Falla { por: "plano no finito" } }
+        cadenas.push(Orden { id: c.punta, ruta: a.ruta(c.punta, c.tramos, mut usadas)?, eje: c.lado, meta, pista, suave: c.suave, plano: c.plano })
+    }
+    usadas.clear()
+    let miradas: Vec<Orden> = []
+    for m in plan.miradas {
+        revisar(m.id, m.meta, m.pista)?
+        if !finito(m.eje) || m.eje.len() == 0.0 { fail Falla { por: "eje inválido al mirar en ${m.id}" } }
+        let i = a.indice(m.id)?
+        ocupar(mut usadas, i, m.id)?
+        miradas.push(Orden { id: m.id, ruta: [i], eje: m.eje, meta: m.meta, pista: m.pista.clone() })
+    }
+    usadas.clear()
+    let resortes: Vec<Orden> = []
+    for r in plan.resortes {
+        resortes.push(Orden { id: r.punta, ruta: a.ruta(r.punta, r.tramos, mut usadas)?, libre: libre(r)? })
+    }
+    Listo { dos: a.formar(dos), cadenas: a.formar(cadenas), miradas: a.formar(miradas), resortes: a.formar(resortes) }
+}
+
+priv fn largo(p: Pose, i: u64) -> f64 fails { Falla } {
+    let d = p.local[i].lugar.len()
+    if d <= 1.0e-12 || !std.f64.is_finite(d) { fail Falla { por: "tramo sin largo válido en el índice $i" } }
+    d
+}
+
+priv fn Ejes.bisagra(e: Ejes) -> motor.V3 {
+    if e.min == O && e.max == O { return O }
+    let fijo_x = e.min.x == 0.0 && e.max.x == 0.0
+    let fijo_y = e.min.y == 0.0 && e.max.y == 0.0
+    let fijo_z = e.min.z == 0.0 && e.max.z == 0.0
+    if fijo_x && fijo_y { return motor.v3(0.0, 0.0, 1.0) }
+    if fijo_x && fijo_z { return Y }
+    if fijo_y && fijo_z { return X }
+    O
+}
+
+/// El ángulo permitido que más acerca u hacia v al girar sobre un solo eje.
+priv fn busca(eje: motor.V3, u: motor.V3, v: motor.V3, min: f64, max: f64, actual: f64) -> f64 {
+    let (a, b) = (eje.cross(u), eje.cross(v))
+    if a.len() < 1.0e-12 || b.len() < 1.0e-12 { return actual }
+    tope(std.f64.atan2(eje.dot(a.cross(b)), a.dot(b)) / RAD, min, max)
+}
+
+/// De un ángulo donde ningún eje mejora solo se sale probando desde otros.
+priv fn Ejes.apuntar_bien(e: Ejes, inicio: motor.V3, u: motor.V3, v: motor.V3) -> motor.V3 {
+    let mejor = e.apuntar(inicio, u, v)
+    let bien = grados(mejor).girar(u).dot(v)
+    for x in [0.0f64, 90.0, -90.0] { for y in [0.0f64, 90.0, -90.0] {
+        if bien > 1.0 - 1.0e-12 { return mejor }
+        let d = e.apuntar(e.topes(motor.v3(corta(inicio.x + x), corta(inicio.y + y), inicio.z)), u, v)
+        let ahora = grados(d).girar(u).dot(v)
+        if ahora > bien + 1.0e-9 { mejor = d; bien = ahora }
+    } }
+    mejor
+}
+
+/// Con dos o tres ejes limitados, ajusta uno por uno hasta que u apunte a v.
+priv fn Ejes.apuntar(e: Ejes, inicio: motor.V3, u: motor.V3, v: motor.V3) -> motor.V3 {
+    let d = inicio
+    let antes = grados(d).girar(u).dot(v)
+    for _ in 0..VUELTAS {
+        if antes > 1.0 - 1.0e-15 { break }
+        let (x, y) = (grados(motor.v3(d.x, 0.0, 0.0)), grados(motor.v3(0.0, d.y, 0.0)))
+        d.z = busca(motor.v3(0.0, 0.0, 1.0), y.girar(x.girar(u)), v, e.min.z, e.max.z, d.z)
+        let w = grados(motor.v3(0.0, 0.0, d.z)).inverso().girar(v)
+        d.y = busca(Y, x.girar(u), w, e.min.y, e.max.y, d.y)
+        d.x = busca(X, u, grados(motor.v3(0.0, d.y, 0.0)).inverso().girar(w), e.min.x, e.max.x, d.x)
+        let ahora = grados(d).girar(u).dot(v)
+        if ahora <= antes + 1.0e-15 { break }
+        antes = ahora
+    }
+    d
+}
+
+/// El giro de la junta en reposo sobre su padre como está ahora.
+fn Arbol.base(a: Arbol, p: Pose, i: u64) -> Giro {
+    let j = a.padres[i]
+    if i == j { a.locales[i].giro } else { p.mundo[j].giro.por(a.locales[i].giro) }
+}
+
+priv fn Arbol.poner(a: Arbol, mut p: Pose, i: u64, r: Giro) {
+    p.local[i].giro = a.locales[i].giro.por(r)
+    a.mover(mut p, i)
+}
+
+priv fn Arbol.orientar(a: Arbol, mut p: Pose, i: u64, de: motor.V3, hacia: motor.V3, a_fondo: bool = false) {
+    if de.len() < 1.0e-12 || hacia.len() < 1.0e-12 { return }
+    let q = a.base(p, i).inverso()
+    let e = a.juntas[i].ejes
+    let libre = q.por(entre(de, hacia).por(p.mundo[i].giro))
+    if e == (Ejes {}) { a.poner(mut p, i, libre); return }
+    let u = p.mundo[i].giro.inverso().girar(de).unit()
+    let v = q.girar(hacia).unit()
+    let eje = e.bisagra()
+    if eje == O {
+        a.poner(mut p, i, grados(if a_fondo { e.apuntar_bien(e.angulos(libre), u, v) } else { e.apuntar(e.angulos(libre), u, v) }))
+    } else if eje.cross(u).len() >= 1.0e-12 && eje.cross(v).len() >= 1.0e-12 {
+        a.poner(mut p, i, grados(eje.mul(busca(eje, u, v, e.min.dot(eje), e.max.dot(eje), 0.0))))
+    }
+}
+
+priv fn Arbol.dirigir(a: Arbol, mut p: Pose, i: u64, j: u64, meta: motor.V3) {
+    let b = p.mundo[i].lugar
+    a.orientar(mut p, i, p.mundo[j].lugar.sub(b), meta.sub(b))
+}
+
+/// Gira la junta sobre un eje del mundo hasta donde dejen sus topes.
+priv fn Arbol.torcer(a: Arbol, mut p: Pose, i: u64, eje: motor.V3, angulo: f64) {
+    let g = Giro { w: std.f64.cos(angulo * 0.5), v: eje.mul(std.f64.sin(angulo * 0.5)) }
+    let r = a.base(p, i).inverso().por(g.por(p.mundo[i].giro))
+    a.poner(mut p, i, a.juntas[i].ejes.limitar(r))
+}
+
+/// Lo que hace falta para doblar dos tramos con una bisagra.
+@derive(Copy)
+priv struct Codo { i: u64, j: u64, k: u64, hacia: motor.V3, lado: motor.V3, eje: motor.V3, primero: f64, ref: motor.V3 = O }
+
+/// Dobla el codo a un ángulo y gira la base para que la punta quede hacia la meta y el codo hacia su lado.
+priv fn Arbol.plegar(a: Arbol, mut p: Pose, c: Codo, angulo: f64) -> motor.V3 {
+    let g = a.locales[c.j].giro
+    let e = a.juntas[c.j].ejes
+    p.local[c.j].giro = g.por(grados(c.eje.mul(tope(angulo / RAD, e.min.dot(c.eje), e.max.dot(c.eje)))))
+    let m = p.local[c.j].lugar.add(p.local[c.j].giro.girar(p.local[c.k].lugar))
+    let q = a.base(p, c.i).por(a.locales[c.i].giro.inverso().por(p.local[c.i].giro))
+    if m.len() < 1.0e-12 { a.mover(mut p, c.i); return O }
+    q = entre(q.girar(m), c.hacia).por(q)
+    // Casi estirado, el codo no dice hacia dónde dobla: se usa el de la prueba.
+    let u = m.unit()
+    let codo = p.local[c.j].lugar.sub(u.mul(u.dot(p.local[c.j].lugar)))
+    if codo.len() < c.primero * 1.0e-6 { codo = c.ref.sub(u.mul(u.dot(c.ref))) }
+    let h = q.girar(codo)
+    if h.len() > 0.0 {
+        let t = std.f64.atan2(c.hacia.dot(h.cross(c.lado)), h.dot(c.lado)) * 0.5
+        q = Giro { w: std.f64.cos(t), v: c.hacia.mul(std.f64.sin(t)) }.por(q)
+    }
+    a.poner(mut p, c.i, a.juntas[c.i].ejes.limitar(a.base(p, c.i).inverso().por(q)))
+    codo
+}
+
+/// Si los topes de la base estorban, base y codo se reparten lo que falta.
+priv fn Arbol.repartir(a: Arbol, mut p: Pose, c: Codo, fin: motor.V3) -> f64 {
+    let falta = p.mundo[c.k].lugar.sub(fin).len()
+    for _ in 0..VUELTAS {
+        if falta <= TOL { break }
+        let (gi, gj) = (p.local[c.i].giro, p.local[c.j].giro)
+        a.dirigir(mut p, c.j, c.k, fin)
+        a.dirigir(mut p, c.i, c.k, fin)
+        let mm = p.mundo[c.k].lugar.sub(fin).len()
+        if mm > falta - 1.0e-6 {
+            if mm > falta { p.local[c.i].giro = gi; p.local[c.j].giro = gj; a.mover(mut p, c.i) }
+            break
+        }
+        falta = mm
+    }
+    falta
+}
+
+priv fn Arbol.doblar(a: Arbol, mut p: Pose, v: Vec<u64>, meta: motor.V3, lado: motor.V3) -> f64 fails { Falla } {
+    let (i, j, k) = (v[0], v[1], v[2])
+    let (u, w) = (largo(p, j)?, largo(p, k)?)
+    let b = p.mundo[i].lugar
+    let r = meta.sub(b)
+    let d = std.f64.clamp(r.len(), std.f64.abs(u - w), u + w)
+    let e = if r.len() > 0.0 { r.unit() } else { p.mundo[j].lugar.sub(b).unit() }
+    let n = lado.sub(e.mul(e.dot(lado)))
+    if n.len() < 1.0e-12 { n = normal(e) }
+    n = n.unit()
+    let eje = a.juntas[j].ejes.bisagra()
+    // El largo de la base a la punta según el codo es una onda: centro es donde más se estira.
+    let uno = a.locales[j].giro.inverso().girar(p.local[j].lugar)
+    let dos = p.local[k].lugar
+    let plano = uno.sub(eje.mul(eje.dot(uno)))
+    let (x, y) = (plano.dot(dos), plano.dot(eje.cross(dos)))
+    let onda = std.f64.sqrt(x * x + y * y)
+    if eje == O || onda < 1.0e-9 * u * w {
+        let x = if d == 0.0 { 0.0f64 } else { (d * d + (u - w) * (u + w)) / (2.0 * d) }
+        let y = std.f64.sqrt(motor.most(0.0, u * u - x * x))
+        a.dirigir(mut p, i, j, b.add(e.mul(x)).add(n.mul(y)))
+        a.dirigir(mut p, j, k, b.add(e.mul(d)))
+        return p.mundo[k].lugar.sub(meta).len()
+    }
+    let fijo = eje.dot(uno) * eje.dot(dos)
+    let centro = std.f64.atan2(y, x)
+    let s = std.f64.clamp(((d * d - u * u - w * w) * 0.5 - fijo) / onda, -1.0, 1.0)
+    let abre = std.f64.atan2(std.f64.sqrt(1.0 - s * s), s)
+    // Hay dos sentidos. Estirado empatan, así que se eligen con el codo un poco doblado y no saltan al estirarse.
+    let prueba = motor.most(abre, 5.0 * RAD)
+    let largo = std.f64.sqrt(motor.most(0.0, u * u + w * w + 2.0 * (fijo + onda * std.f64.cos(prueba))))
+    let antes = p.local[i].giro
+    let quieto = p.mundo[i].giro
+    let c = Codo { i, j, k, hacia: e, lado: n, eje, primero: u }
+    let gana = (0.0f64, O, 1.0e300f64, 0.0f64, 0.0f64)
+    for sentido in [1.0f64, -1.0] {
+        p.local[i].giro = antes
+        let ref = a.plegar(mut p, c, centro + sentido * prueba)
+        let mm = a.repartir(mut p, c, b.add(e.mul(largo)))
+        let hacia = p.mundo[j].lugar.sub(b).dot(n)
+        let igual = quieto.igual(p.mundo[i].giro)
+        let mejor = if std.f64.abs(mm - gana.2) > 1.0e-4 { mm < gana.2 } else if std.f64.abs(hacia - gana.3) > 1.0e-6 * u { hacia > gana.3 } else { igual > gana.4 }
+        if mejor { gana = (sentido, ref, mm, hacia, igual) }
+    }
+    p.local[i].giro = antes
+    c.ref = gana.1
+    let _ = a.plegar(mut p, c, centro + gana.0 * abre)
+    let _ = a.repartir(mut p, c, b.add(e.mul(d)))
+    p.mundo[k].lugar.sub(meta).len()
+}
+
+priv const VUELTAS: u64 = 64
+priv const TOL: f64 = 0.00001
+
+/// Curva una cadena recta hacia donde dejan sus bisagras, para que pueda doblar. Una bisagra a lo largo de la cadena solo la tuerce.
+priv fn Arbol.curvar(a: Arbol, mut p: Pose, v: Vec<u64>, recta: motor.V3) {
+    let n = v.len() - 1
+    let ejes: Vec<motor.V3> = []
+    for k in 0..n {
+        let e = a.juntas[v[k]].ejes
+        let b = e.bisagra()
+        if b == O { continue }
+        let w = p.mundo[v[k]].giro.girar(b).mul(if e.max.dot(b) > 0.0 { 1.0 } else { -1.0 })
+        if w.cross(recta).len() > 0.1 { ejes.push(w); break }
+    }
+    let u = normal(recta)
+    let w = recta.cross(u)
+    for x in [u, w, u.mul(-1.0), w.mul(-1.0)] { ejes.push(x) }
+    let antes: Vec<Giro> = []
+    for k in 0..n { antes.push(p.local[v[k]].giro) }
+    let paso = motor.least(20.0, 180.0 / n.to_f64()) * RAD
+    let base = p.mundo[v[0]].lugar
+    for eje in ejes {
+        for k in 0..n { a.torcer(mut p, v[k], eje, paso) }
+        let d = p.mundo[v[n]].lugar.sub(base).unit()
+        for k in 1..n { if p.mundo[v[k]].lugar.sub(base).cross(d).len() > TOL { return } }
+        for k in 0..n { p.local[v[k]].giro = antes[k] }
+        a.mover(mut p, v[0])
+    }
+}
+
+priv fn Arbol.cadena(a: Arbol, mut p: Pose, v: Vec<u64>, meta: motor.V3, inicio: Vec<Marco>) -> f64 fails { Falla } {
+    let n = v.len() - 1
+    let largos: Vec<f64> = []
+    let total = 0.0
+    for k in 0..n {
+        p.local[v[k]].giro = inicio[v[k]].giro
+        let d = largo(p, v[k + 1])?
+        largos.push(d)
+        total += d
+    }
+    a.mover(mut p, v[0])
+    let r = meta.sub(p.mundo[v[0]].lugar)
+    if r.len() >= total {
+        for k in 0..n { a.dirigir(mut p, v[k], v[k + 1], meta) }
+        // Si los topes no la dejan estirarse hacia la meta, sigue como con cualquier otra.
+        let mm = p.mundo[v[n]].lugar.sub(meta).len()
+        if mm <= r.len() - total + TOL { return mm }
+        for k in 0..n { p.local[v[k]].giro = inicio[v[k]].giro }
+        a.mover(mut p, v[0])
+    }
+    let puntos: Vec<motor.V3> = []
+    for i in v { puntos.push(p.mundo[i].lugar) }
+    let falta = puntos[n].sub(meta).len()
+    if falta <= TOL { return falta }
+    let mejor: Vec<Giro> = []
+    for i in v { mejor.push(p.local[i].giro) }
+    let eje = if r.len() > 0.0 { r.unit() } else { puntos[1].sub(puntos[0]).unit() }
+    let recta = true
+    for q in puntos { if q.sub(puntos[0]).cross(eje).len() > TOL { recta = false } }
+    if recta && n > 1 {
+        a.curvar(mut p, v, eje)
+        for k in 0..n + 1 { puntos[k] = p.mundo[v[k]].lugar }
+    }
+    let quietas: u64 = 0
+    for _ in 0..VUELTAS {
+        if falta <= TOL || quietas == 8 { break }
+        puntos[n] = meta
+        // De vuelta se fija la punta. De ida se fija la base y se limita cada giro.
+        for h in 1..n {
+            let k = n - h
+            let d = puntos[k].sub(puntos[k + 1])
+            if d.len() < 1.0e-12 { d = normal(eje) }
+            puntos[k] = puntos[k + 1].add(d.unit().mul(largos[k]))
+        }
+        for k in 0..n {
+            a.dirigir(mut p, v[k], v[k + 1], puntos[k + 1])
+            puntos[k + 1] = p.mundo[v[k + 1]].lugar
+        }
+        let d = puntos[n].sub(meta).len()
+        quietas = if d < falta * 0.999 { 0 } else { quietas + 1 }
+        if d < falta { falta = d; for k in 0..n { mejor[k] = p.local[v[k]].giro } }
+    }
+    // Con bisagras en otro plano lo anterior se atora. Entonces cada junta, de la punta a la base, apunta la punta a la meta.
+    quietas = 0
+    for _ in 0..VUELTAS {
+        if falta <= TOL || quietas == 8 { break }
+        for h in 0..n {
+            let i = v[n - 1 - h]
+            let b = p.mundo[i].lugar
+            a.orientar(mut p, i, p.mundo[v[n]].lugar.sub(b), meta.sub(b))
+        }
+        let d = p.mundo[v[n]].lugar.sub(meta).len()
+        quietas = if d < falta * 0.999 { 0 } else { quietas + 1 }
+        if d < falta { falta = d; for k in 0..n { mejor[k] = p.local[v[k]].giro } }
+    }
+    for k in 0..n { p.local[v[k]].giro = mejor[k] }
+    a.mover(mut p, v[0])
+    falta
+}
+
+/// Grados que faltan para que la cadena se curve hacia `lado`, vista a lo largo de la recta de la base a la punta.
+priv fn Arbol.ladeo(a: Arbol, p: Pose, v: Vec<u64>, lado: motor.V3) -> f64 {
+    let b = p.mundo[v[0]].lugar
+    let eje = p.mundo[v[v.len() - 1]].lugar.sub(b).unit()
+    let n = lado.sub(eje.mul(eje.dot(lado)))
+    let c = O
+    for k in 1..v.len() - 1 { let d = p.mundo[v[k]].lugar.sub(b); c = c.add(d.sub(eje.mul(eje.dot(d)))) }
+    if eje == O || n.len() < 1.0e-9 || c.len() < 1.0e-9 { return 0.0 }
+    std.f64.atan2(c.cross(n).dot(eje), c.dot(n)) / RAD
+}
+
+/// Recortar este giro cambiaría el apoyo. Si no cabe, gira hasta donde dejan los topes.
+fn Arbol.plano(a: Arbol, mut p: Pose, v: Vec<u64>, angulo: f64) {
+    if angulo == 0.0 { return }
+    let i = v[0]
+    let eje = p.mundo[v[v.len() - 1]].lugar.sub(p.mundo[i].lugar).unit()
+    if eje == O { return }
+    let (e, inv, g) = (a.juntas[i].ejes, a.base(p, i).inverso(), p.mundo[i].giro)
+    let (si, no) = (0.0f64, angulo)
+    if e.permite(inv.por(en_eje(eje, angulo).por(g))) { si = angulo } else {
+        for _ in 0..24u64 {
+            let h = (si + no) * 0.5
+            if e.permite(inv.por(en_eje(eje, h).por(g))) { si = h } else { no = h }
+        }
+    }
+    if si != 0.0 { a.poner(mut p, i, inv.por(en_eje(eje, si).por(g))) }
+}
+
+priv fn Arbol.previa(a: Arbol, mut p: Pose, s: f64, plan: Listo, avisa: bool) fails { Falla } {
+    a.directo(mut p, s, avisa)
+    let inicio = if plan.cadenas.len() > 0 { p.local.clone() } else { [] }
+    for o in plan.dos {
+        let mm = a.doblar(mut p, o.ruta, o.donde(s), interpolar(o.lados, s, o.eje, false))?
+        a.plano(mut p, o.ruta, o.plano)
+        if avisa { p.faltas.push(Falta { paso: .Dos, id: o.id, mm }) }
+    }
+    for o in plan.cadenas {
+        let mm = a.cadena(mut p, o.ruta, o.donde(s), inicio)?
+        a.plano(mut p, o.ruta, a.ladeo(p, o.ruta, o.eje))
+        a.plano(mut p, o.ruta, o.plano)
+        if avisa { p.faltas.push(Falta { paso: .Cadena, id: o.id, mm }) }
+    }
+    for o in plan.miradas {
+        let i = o.ruta[0]
+        let r = o.donde(s).sub(p.mundo[i].lugar)
+        a.orientar(mut p, i, p.mundo[i].giro.girar(o.eje), r, true)
+        if !avisa { continue }
+        // Encima de la meta no hay hacia dónde mirar: se queda como estaba y cuenta como lo peor.
+        let e = p.mundo[i].giro.girar(o.eje)
+        let g = if r.len() < 1.0e-12 { 180.0 } else { std.f64.atan2(e.cross(r).len(), e.dot(r)) / RAD }
+        p.faltas.push(Falta { paso: .Mirar, id: o.id, grados: g })
+    }
+}
+
+priv const MUESTRAS: u64 = 480
+priv const DT: f64 = 1.0 / 240.0
+
+/// Solución homogénea de x'' + 2 b x' + w² x = 0.
+@derive(Copy)
+priv struct PasoLibre { c: f64 = 0.0, h: f64 = 0.0, b: f64 = 0.0, w2: f64 = 1.0 }
+
+priv fn libre(r: Resorte) -> PasoLibre fails { Falla } {
+    let w = r.frecuencia
+    let b = w * r.amortigua
+    if w <= 0.0 || w * w == 0.0 || b < 0.0 || !std.f64.is_finite(w * w + b * b) { fail Falla { por: "resorte inválido" } }
+    let g = std.f64.sqrt(std.f64.abs(w * w - b * b))
+    let c = std.f64.exp(-b * DT)
+    let h = DT * c
+    if g > 0.0 && b < w {
+        h = c * std.f64.sin(g * DT) / g
+        c *= std.f64.cos(g * DT)
+    } else if g > 0.0 {
+        let lento = std.f64.exp(-w * w * DT / (b + g))
+        let rapido = std.f64.exp(-(b + g) * DT)
+        c = (lento + rapido) * 0.5
+        h = (lento - rapido) * 0.5 / g
+    }
+    PasoLibre { c, h, b, w2: w * w }
+}
+
+/// Lo que mueve a los resortes: sus juntas, los padres y las órdenes que giran alguna de ellas.
+priv fn Arbol.recorte(a: Arbol, plan: Listo) -> (Arbol, Listo) {
+    let usa = std.Vec.filled<bool>(a.padres.len(), false)
+    // Girar una punta no la mueve: solo cuentan las órdenes que giran a alguno de sus padres.
+    let gira = usa.clone()
+    for o in plan.resortes { a.marcar(mut usa, mut gira, o.ruta) }
+    let sigue = true
+    while sigue {
+        sigue = false
+        for o in plan.dos { if o.gira(gira) && a.marcar(mut usa, mut gira, o.ruta) { sigue = true } }
+        for o in plan.cadenas { if o.gira(gira) && a.marcar(mut usa, mut gira, o.ruta) { sigue = true } }
+        for o in plan.miradas { if o.gira(gira) && a.marcar(mut usa, mut gira, o.ruta) { sigue = true } }
+    }
+    let (b, nuevo) = a.parte(usa)
+    (b, Listo {
+        dos: pasar(plan.dos, gira, nuevo), cadenas: pasar(plan.cadenas, gira, nuevo)
+        miradas: pasar(plan.miradas, gira, nuevo), resortes: pasar(plan.resortes, gira, nuevo)
+    })
+}
+
+/// Marca la punta y todos sus padres. Dice si algo cambió.
+priv fn Arbol.marcar(a: Arbol, mut usa: Vec<bool>, mut gira: Vec<bool>, ruta: Vec<u64>) -> bool {
+    let i = ruta[ruta.len() - 1]
+    let cambio = !usa[i]
+    usa[i] = true
+    while a.padres[i] != i {
+        i = a.padres[i]
+        if gira[i] { break }
+        usa[i] = true
+        gira[i] = true
+        cambio = true
+    }
+    cambio
+}
+
+priv fn Orden.gira(o: Orden, usa: Vec<bool>) -> bool {
+    let n = if o.ruta.len() == 1 { 1 } else { o.ruta.len() - 1 }
+    for k in 0..n { if usa[o.ruta[k]] { return true } }
+    false
+}
+
+priv fn pasar(v: Vec<Orden>, usa: Vec<bool>, nuevo: Vec<u64>) -> Vec<Orden> {
+    let r: Vec<Orden> = []
+    for o in v {
+        if !o.gira(usa) { continue }
+        let n = o.clone()
+        for k in 0..n.ruta.len() { n.ruta[k] = nuevo[n.ruta[k]] }
+        r.push(n)
+    }
+    r
+}
+
+/// Dónde deja cada resorte sus juntas. El pasado se recorre una vez para todos.
+/// La base se mira cada 1/240 s: lo que vaya y vuelva entre dos miradas no se siente.
+/// Para una base lineal, la solución particular es base - 2 b velocidad / w².
+priv fn Arbol.historia(a: Arbol, s: f64, todo: Listo) -> Vec<Vec<motor.V3>> fails { Falla } {
+    let (b, plan) = a.recorte(todo)
+    let p = b.quieta()
+    b.previa(mut p, s - MUESTRAS.to_f64() * DT, plan, false)?
+    let base: Vec<Vec<motor.V3>> = []
+    let vel: Vec<Vec<motor.V3>> = []
+    for o in plan.resortes {
+        let v: Vec<motor.V3> = []
+        for i in o.ruta { v.push(p.mundo[i].lugar) }
+        base.push(v)
+        vel.push(std.Vec.filled<motor.V3>(o.ruta.len(), O))
+    }
+    let x = base.clone()
+    for k in 1..MUESTRAS + 1 {
+        b.previa(mut p, s - (MUESTRAS - k).to_f64() * DT, plan, false)?
+        for h in 0..plan.resortes.len() {
+            let f = plan.resortes[h].libre
+            for j in 1..base[h].len() {
+                let q = p.mundo[plan.resortes[h].ruta[j]].lugar
+                let u = q.sub(base[h][j]).mul(1.0 / DT)
+                let atraso = u.mul(2.0 * f.b / f.w2)
+                let y = x[h][j].sub(base[h][j]).add(atraso)
+                let z = vel[h][j].sub(u)
+                x[h][j] = q.sub(atraso).add(y.mul(f.c + f.b * f.h)).add(z.mul(f.h))
+                vel[h][j] = u.add(z.mul(f.c - f.b * f.h)).sub(y.mul(f.w2 * f.h))
+                base[h][j] = q
+            }
+        }
+    }
+    x
+}
+
+pub fn Arbol.pose(a: Arbol, segundo: f64, plan: Plan = Plan {}) -> Pose fails { Falla } {
+    if !std.f64.is_finite(segundo) { fail Falla { por: "segundo no finito" } }
+    a.resolver(segundo, a.preparar(plan)?)?
+}
+
+fn Arbol.resolver(a: Arbol, segundo: f64, listo: Listo) -> Pose fails { Falla } {
+    let p = a.quieta()
+    a.previa(mut p, segundo, listo, true)?
+    if listo.resortes.len() > 0 {
+        let x = a.historia(segundo, listo)?
+        for h in 0..x.len() {
+            let v = listo.resortes[h].ruta
+            for j in 1..v.len() {
+                let _ = largo(p, v[j])?
+                a.dirigir(mut p, v[j - 1], v[j], x[h][j])
+            }
+            let n = v.len() - 1
+            p.faltas.push(Falta { paso: .Resorte, id: listo.resortes[h].id, mm: p.mundo[v[n]].lugar.sub(x[h][n]).len() })
+        }
+    }
+    for m in p.mundo {
+        if !finito(m.lugar) || !finito(m.giro.v) || !std.f64.is_finite(m.giro.w) { fail Falla { por: "pose no finita" } }
+    }
+    for f in p.faltas {
+        if !std.f64.is_finite(f.mm) || !std.f64.is_finite(f.grados) { fail Falla { por: "desviación no finita" } }
+    }
+    p
+}

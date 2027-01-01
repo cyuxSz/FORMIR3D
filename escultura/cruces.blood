@@ -1,0 +1,237 @@
+/// Alisa los pliegues donde la piel de una malla cerrada se atraviesa, sin tocar lo demás.
+namespace escultura
+
+/// Vueltas por pliegue. Cada tres, el parche crece un anillo.
+const VUELTAS_CRUCE: u64 = 12
+/// Un parche no pasa de esta cantidad de puntos ni de esta parte de su cuerpo.
+const PARCHE_PUNTOS: u64 = 4000
+const PARCHE_PARTE: u64 = 8
+/// Ningún punto se mueve más que esta parte del tamaño de su cuerpo.
+const PARCHE_CORRE: f64 = 0.05
+
+/// Un par de caras de dos cuerpos metidos.
+@derive(Copy)
+priv struct Encime { a: u32, b: u32, t: u32, u: u32 }
+
+priv struct Pliegues {
+    cajas: Vec<Caja> = []
+    g: RejillaBase = RejillaBase {}
+    /// Lugar de cada cara en el árbol.
+    sitio: Vec<u32> = []
+    /// De qué cuerpo es cada punto.
+    cuerpo: Vec<u32> = []
+    /// Caras que ya venían metidas en otro cuerpo.
+    ajena: Vec<bool> = []
+}
+
+/// Comparten un punto o se tocan justo en él: eso es contacto, no cruce.
+priv fn comparten_sitio(c: Cruda, a: u64, b: u64) -> bool {
+    for i in 0..3u64 { for j in 0..3u64 {
+        if c.idx[a * 3 + i] == c.idx[b * 3 + j] || en_cruda(c, a * 3 + i) == en_cruda(c, b * 3 + j) { return true }
+    } }
+    false
+}
+
+/// Con quién se cruza la cara `t`. `solo_mayores` cuenta cada par una vez.
+priv fn cruces_cara(s: Pliegues, c: Cruda, t: u64, solo_mayores: bool, mut ids: Vec<u64>, mut con: Vec<u64>) {
+    con.clear()
+    buscar_cajas(s.g, s.cajas[t], mut ids)
+    let a = tri_crudo(c, t)
+    for u in ids {
+        if u == t || (solo_mayores && u < t) || !cajas_vecinas(s.cajas[t], s.cajas[u]) || comparten_sitio(c, t, u) { continue }
+        let b = tri_crudo(c, u)
+        if tris_cruzan(a[0], a[1], a[2], b[0], b[1], b[2]).is_some() { con.push(u) }
+    }
+}
+
+/// Pone al día la caja de una cara. Las del árbol solo crecen: pueden sobrar, nunca faltar.
+priv fn mover_caja(mut s: Pliegues, c: Cruda, t: u64) {
+    let b = caja_cruda(tri_crudo(c, t))
+    s.cajas[t] = b
+    let j = s.sitio[t].to_u64()
+    let i: u64 = 0
+    while i < s.g.celdas.len() {
+        let z = s.g.celdas[i]
+        if j < z.desde || j >= z.hasta { i = z.salto; continue }
+        s.g.celdas[i].caja = Caja { lo: z.caja.lo.low(b.lo), hi: z.caja.hi.high(b.hi) }
+        i += 1
+        if i == z.salto { break }
+    }
+}
+
+/// Deshace los pliegues chicos. Lo que no cede queda como estaba y se nombra en los avisos.
+fn alisar_cruces(mut c: Cruda, mut r: Reparo, vueltas: u64) {
+    let nt = c.idx.len() / 3
+    let s = Pliegues {}
+    s.cajas.reserve(nt)
+    for t in 0..nt { s.cajas.push(caja_cruda(tri_crudo(c, t))) }
+    armar_rejilla(mut s.g, s.cajas)
+    let ids: Vec<u64> = []
+    let con: Vec<u64> = []
+    let pares: Vec<(u64, u64)> = []
+    for t in 0..nt {
+        cruces_cara(s, c, t, true, mut ids, mut con)
+        for u in con { pares.push((t, u)) }
+    }
+    if pares.len() == 0 { return }
+    s.sitio = std.Vec.filled<u32>(nt, 0u32)
+    for j in 0..nt { s.sitio[s.g.orden[j].id.to_u64()] = j.to_u32() }
+    for i in 0..c.pts.len() { s.cuerpo.push(i.to_u32()) }
+    for e in 0..c.idx.len() {
+        let a = raiz_de(mut s.cuerpo, c.idx[e])
+        let b = raiz_de(mut s.cuerpo, c.idx[sig(e)])
+        if a != b { s.cuerpo[std.num.max(a, b).to_u64()] = std.num.min(a, b) }
+    }
+    let tam = std.Vec.filled<u64>(c.pts.len(), 0u64)
+    let caja_de = std.Vec.filled<Caja>(c.pts.len(), vacia())
+    for i in 0..c.pts.len() {
+        let k = raiz_de(mut s.cuerpo, i.to_u32())
+        s.cuerpo[i] = k
+        tam[k.to_u64()] += 1
+        caja_de[k.to_u64()].lo = caja_de[k.to_u64()].lo.low(c.pts[i])
+        caja_de[k.to_u64()].hi = caja_de[k.to_u64()].hi.high(c.pts[i])
+    }
+    // Las caras de cada punto, seguidas.
+    let desde = std.Vec.filled<u32>(c.pts.len() + 1, 0u32)
+    for i in c.idx { desde[i.to_u64() + 1] += 1u32 }
+    for i in 0..c.pts.len() { desde[i + 1] += desde[i] }
+    let lleva = desde.clone()
+    let caras = std.Vec.filled<u32>(c.idx.len(), 0u32)
+    for e in 0..c.idx.len() { let i = c.idx[e].to_u64(); caras[lleva[i].to_u64()] = (e / 3).to_u32(); lleva[i] += 1u32 }
+    // Un pliegue junta los pares que se tocan. Dos cuerpos metidos no se alisan: se abrirían uno del otro.
+    s.ajena = std.Vec.filled<bool>(nt, false)
+    let grupo: Vec<u32> = []
+    for i in 0..c.pts.len() { grupo.push(i.to_u32()) }
+    let propias: Vec<(u64, u64)> = []
+    let encimes: Vec<Encime> = []
+    for (t, u) in pares {
+        let a = s.cuerpo[c.idx[t * 3].to_u64()]
+        let b = s.cuerpo[c.idx[u * 3].to_u64()]
+        if a != b {
+            s.ajena[t] = true
+            s.ajena[u] = true
+            encimes.push(Encime { a: std.num.min(a, b), b: std.num.max(a, b), t: t.to_u32(), u: u.to_u32() })
+            continue
+        }
+        propias.push((t, u))
+        for i in [c.idx[t * 3 + 1], c.idx[t * 3 + 2], c.idx[u * 3], c.idx[u * 3 + 1], c.idx[u * 3 + 2]] {
+            let x = raiz_de(mut grupo, c.idx[t * 3])
+            let y = raiz_de(mut grupo, i)
+            if x != y { grupo[std.num.max(x, y).to_u64()] = std.num.min(x, y) }
+        }
+    }
+    let orden: Vec<motor.Ranked> = []
+    for k in 0..propias.len() { let (t, _) = propias[k]; orden.push(motor.Ranked { key: raiz_de(mut grupo, c.idx[t * 3]).to_u64(), id: k.to_u32() }) }
+    orden.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
+    let marca = std.Vec.filled<u32>(c.pts.len(), 0u32)
+    let vista_cara = std.Vec.filled<u32>(nt, 0u32)
+    let turno: u32 = 0u32
+    let quedan: Vec<Senal> = []
+    let i: u64 = 0
+    while i < orden.len() {
+        let j = i
+        let semillas: Vec<u64> = []
+        while j < orden.len() && orden[j].key == orden[i].key { let (t, u) = propias[orden[j].id.to_u64()]; semillas.push(t); semillas.push(u); j += 1 }
+        i = j
+        // El arreglo de un vecino pudo haberlo resuelto ya.
+        let sigue = false
+        for t in semillas { cruces_cara(s, c, t, false, mut ids, mut con); if con.len() > 0 { sigue = true; break } }
+        if !sigue { r.pliegues += 1; continue }
+        let malo = vacia()
+        for t in semillas { malo.lo = malo.lo.low(s.cajas[t].lo); malo.hi = malo.hi.high(s.cajas[t].hi) }
+        let k = s.cuerpo[c.idx[semillas[0] * 3].to_u64()].to_u64()
+        let tope = std.num.min(PARCHE_PUNTOS, tam[k] / PARCHE_PARTE)
+        let corre = lado_caja(caja_de[k]) * PARCHE_CORRE
+        let tocados: Vec<(u64, motor.V3)> = []
+        turno += 1u32
+        let listo = false
+        for vuelta_ in 0..vueltas {
+            // El parche: los puntos de las caras cruzadas y sus anillos.
+            turno += 1u32
+            let zona: Vec<u64> = []
+            for t in semillas { for e in t * 3..t * 3 + 3 { let v = c.idx[e].to_u64(); if marca[v] != turno { marca[v] = turno; zona.push(v) } } }
+            let de: u64 = 0
+            for _ in 0..1 + vuelta_ / 3 {
+                let hasta = zona.len()
+                if hasta > tope { break }
+                for q in de..hasta { for w in desde[zona[q]].to_u64()..desde[zona[q] + 1].to_u64() {
+                    for e in 0..3u64 { let v = c.idx[caras[w].to_u64() * 3 + e].to_u64(); if marca[v] != turno { marca[v] = turno; zona.push(v) } }
+                } }
+                de = hasta
+            }
+            if zona.len() > tope { break }
+            for v in zona { tocados.push((v, c.pts[v])) }
+            for _ in 0..4u64 {
+                let nuevos: Vec<motor.V3> = []
+                for v in zona {
+                    // En una piel cerrada cada vecino sale dos veces, una por cara: el promedio no cambia.
+                    let suma = cero()
+                    let n = 0.0f64
+                    for w in desde[v].to_u64()..desde[v + 1].to_u64() { for e in 0..3u64 {
+                        let o = c.idx[caras[w].to_u64() * 3 + e].to_u64()
+                        if o != v { suma = suma.add(c.pts[o]); n += 1.0 }
+                    } }
+                    nuevos.push(c.pts[v].add(suma.mul(1.0 / n).sub(c.pts[v]).mul(0.6)))
+                }
+                for q in 0..zona.len() { c.pts[zona[q]] = nuevos[q] }
+            }
+            turno += 1u32
+            let movidas: Vec<u64> = []
+            for v in zona { for w in desde[v].to_u64()..desde[v + 1].to_u64() {
+                let t = caras[w].to_u64()
+                if vista_cara[t] != turno { vista_cara[t] = turno; movidas.push(t); mover_caja(mut s, c, t) }
+            } }
+            semillas.clear()
+            let bien = true
+            for t in movidas {
+                let q = tri_crudo(c, t)
+                if !(area(q[0], q[1], q[2]).len() > 0.0) { bien = false; break }
+                cruces_cara(s, c, t, false, mut ids, mut con)
+                let malos = false
+                for u in con {
+                    let propio = s.cuerpo[c.idx[t * 3].to_u64()] == s.cuerpo[c.idx[u * 3].to_u64()]
+                    if propio { semillas.push(u) }
+                    // Entre dos cuerpos solo estorba un cruce que antes no estaba.
+                    if propio || !s.ajena[t] || !s.ajena[u] { malos = true }
+                }
+                if malos { semillas.push(t) }
+            }
+            if !bien { break }
+            if semillas.len() == 0 { listo = true; break }
+        }
+        // Cada punto entra varias veces; la primera es su lugar de origen.
+        if listo {
+            turno += 1u32
+            for (v, p) in tocados {
+                if marca[v] == turno { continue }
+                marca[v] = turno
+                if c.pts[v].sub(p).len() > corre { listo = false; break }
+            }
+        }
+        if listo { r.pliegues += 1; continue }
+        let n = tocados.len()
+        while n > 0 { n -= 1; let (v, p) = tocados[n]; c.pts[v] = p }
+        turno += 1u32
+        for (v, _) in tocados { for w in desde[v].to_u64()..desde[v + 1].to_u64() {
+            let t = caras[w].to_u64()
+            if vista_cara[t] != turno { vista_cara[t] = turno; mover_caja(mut s, c, t) }
+        } }
+        quedan.push(Senal { mide: lado_caja(malo), donde: centro_caja(malo) })
+    }
+    r.cruces = quedan.len()
+    if quedan.len() > 0 { r.avisos.push("la piel se atraviesa y no se pudo alisar sin deformarla: ${nombrar_grandes(mut quedan)}") }
+    encimes.sort_unstable_by({ x, y => x.a.cmp(y.a).then(x.b.cmp(y.b)).then(x.t.cmp(y.t)).then(x.u.cmp(y.u)) })
+    let cuerpos: Vec<Senal> = []
+    let h: u64 = 0
+    while h < encimes.len() {
+        let z = vacia()
+        let x = encimes[h]
+        while h < encimes.len() && encimes[h].a == x.a && encimes[h].b == x.b {
+            for t in [encimes[h].t.to_u64(), encimes[h].u.to_u64()] { z.lo = z.lo.low(s.cajas[t].lo); z.hi = z.hi.high(s.cajas[t].hi) }
+            h += 1
+        }
+        cuerpos.push(Senal { mide: lado_caja(z), donde: centro_caja(z) })
+    }
+    r.metidos = cuerpos.len()
+    if cuerpos.len() > 0 { r.avisos.push("cuerpos metidos uno en otro, quedan igual: ${nombrar_grandes(mut cuerpos)}") }
+}

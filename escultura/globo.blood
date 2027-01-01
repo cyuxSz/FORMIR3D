@@ -1,0 +1,487 @@
+/// Inflar una zona con la orilla fija y apartar la piel que se mete en otra pieza.
+namespace escultura
+
+/// Qué parte del grosor puede hundirse la piel.
+const HONDO: f64 = 0.45
+const MANCHA: u64 = 60000
+
+/// Una malla lista para lanzarle rayos y buscar su lugar más cercano.
+struct Rayos { c: Cruda = Cruda {}, g: RejillaBase = RejillaBase {} }
+
+fn Rayos.de(move c: Cruda) -> Rayos {
+    let cajas: Vec<Caja> = []
+    for t in 0..c.idx.len() / 3 { cajas.push(caja_cruda(tri_crudo(c, t))) }
+    let g = RejillaBase {}
+    if cajas.len() > 0 { armar_rejilla(mut g, cajas) }
+    Rayos { c: move c, g: move g }
+}
+
+fn Rayos.de_malla(m: Malla) -> Rayos {
+    let c = Cruda {}
+    for i in 0..m.p.len() { c.pts.push(pos(m, i)) }
+    for i in m.v { c.idx.push(i) }
+    Rayos.de(move c)
+}
+
+/// A qué distancia toca el rayo la primera cara, más allá de `desde`.
+fn Rayos.golpe(r: Rayos, origen: motor.V3, d: motor.V3, desde: f64) -> Option<f64> {
+    let mejor = NUNCA
+    let i: u64 = 0
+    while i < r.g.celdas.len() {
+        let celda = r.g.celdas[i]
+        let (x0, x1) = franja(origen.x, d.x, celda.caja.lo.x, celda.caja.hi.x, desde, mejor)
+        let (y0, y1) = franja(origen.y, d.y, celda.caja.lo.y, celda.caja.hi.y, x0, x1)
+        let (z0, z1) = franja(origen.z, d.z, celda.caja.lo.z, celda.caja.hi.z, y0, y1)
+        if x0 > x1 || y0 > y1 || z0 > z1 { i = celda.salto; continue }
+        i += 1
+        if i != celda.salto { continue }
+        for j in celda.desde..celda.hasta {
+            let q = tri_crudo(r.c, r.g.orden[j].id.to_u64())
+            let u = q[1].sub(q[0])
+            let v = q[2].sub(q[0])
+            let p = d.cross(v)
+            let det = u.dot(p)
+            if det == 0.0 { continue }
+            let s = origen.sub(q[0])
+            let x = s.dot(p) / det
+            if x < -0.000001 || x > 1.000001 { continue }
+            let k = s.cross(u)
+            let y = d.dot(k) / det
+            if y < -0.000001 || x + y > 1.000001 { continue }
+            let w = v.dot(k) / det
+            if w > desde && w < mejor { mejor = w }
+        }
+    }
+    if mejor == NUNCA { .None } else { .Some(mejor) }
+}
+
+/// Lo más cercano a `p`, hasta `tope`, y si `p` queda del lado de adentro.
+fn Rayos.cerca(r: Rayos, p: motor.V3, tope: f64) -> Option<(motor.V3, bool)> {
+    let mejor = tope
+    let q = cero()
+    let mira = cero()
+    let hay = false
+    let sola = Caja { lo: p, hi: p }
+    let i: u64 = 0
+    while i < r.g.celdas.len() {
+        let celda = r.g.celdas[i]
+        if separa(sola, celda.caja) > mejor { i = celda.salto; continue }
+        i += 1
+        if i != celda.salto { continue }
+        for j in celda.desde..celda.hasta {
+            let t = tri_crudo(r.c, r.g.orden[j].id.to_u64())
+            let n = area(t[0], t[1], t[2]).unit()
+            let x = pie_tri(p, t)
+            let d = x.sub(p).len()
+            let pizca = 1.0e-9 * (1.0 + mejor)
+            // En una arista mandan juntas las caras que la comparten.
+            if hay && std.f64.abs(d - mejor) <= pizca { mira = mira.add(n); continue }
+            if d < mejor || (!hay && d <= mejor) { mejor = d; q = x; mira = n; hay = true }
+        }
+    }
+    if hay { .Some((q, p.sub(q).dot(mira) < 0.0)) } else { .None }
+}
+
+/// Las direcciones de la piel sin sus arrugas. `ids` son los que están puestos en `w`.
+fn normales_suaves(m: Malla, w: Trabajo, ids: Vec<u64>, vueltas: u64) -> Vec<motor.V3> {
+    let n = ids.len()
+    let out: Vec<motor.V3> = []
+    for v in ids { out.push(normal_punto(m, v)) }
+    let suave = std.Vec.filled<motor.V3>(n, cero())
+    for _ in 0..vueltas {
+        for k in 0..n {
+            let e0 = m.inicio[ids[k]].to_u64()
+            let e = e0
+            let sum = out[k]
+            loop {
+                let v = vert(m, sig(e))
+                if w.pos_vuelta[v] == w.pos_turno { sum = sum.add(out[w.pos_p[v].to_u64()]) }
+                e = vuelta(m, e)
+                if e == e0 { break }
+            }
+            suave[k] = sum.unit()
+        }
+        for k in 0..n { out[k] = suave[k] }
+    }
+    out
+}
+
+/// Los puntos que el trazo puede mover: todas sus caras están dentro y ninguna es de `salvo`.
+fn poner_ids(m: Malla, mut w: Trabajo, quietas: Quietas) -> Vec<u64> {
+    let tp = vuelta_puntos(mut w, m.p.len())
+    let tpos = vuelta_pos(mut w, m.p.len())
+    let ids: Vec<u64> = []
+    for f in 0..m.zona.len() {
+        if !cara_dentro_w(w, f) { continue }
+        for k in 0..3u64 {
+            let v = vert(m, f * 3 + k)
+            if w.marca_p[v] == tp { continue }
+            w.marca_p[v] = tp
+            if !vertice_dentro(m, w, v) || toca_quieta(m, v, quietas) { continue }
+            w.pos_vuelta[v] = tpos
+            w.pos_p[v] = ids.len().to_u32()
+            ids.push(v)
+        }
+    }
+    ids
+}
+
+fn area_punto(m: Malla, v: u64) -> f64 {
+    let e0 = m.inicio[v].to_u64()
+    let e = e0
+    let s = 0.0f64
+    loop {
+        s += cara(m, e).len()
+        e = vuelta(m, e)
+        if e == e0 { return s / 6.0 }
+    }
+}
+
+priv fn cotan(m: Malla, e: u64) -> f64 {
+    let o = en(m, ant(e))
+    let a = en(m, e).sub(o)
+    let b = en(m, sig(e)).sub(o)
+    let s = a.cross(b).len()
+    if s > 0.0 { a.dot(b) / s } else { 0.0 }
+}
+
+/// La altura de una película inflada, de 0 en la orilla a 1 en lo más alto.
+fn pelicula(m: Malla, w: Trabajo, ids: Vec<u64>) -> Vec<f64> fails { Falla } {
+    let n = ids.len()
+    let desde: Vec<u64> = [0u64]
+    let vecino: Vec<u32> = []
+    let peso: Vec<f64> = []
+    let diag: Vec<f64> = []
+    let carga: Vec<f64> = []
+    let llega = std.Vec.filled<bool>(n, false)
+    let cola: Vec<u64> = []
+    for k in 0..n {
+        let v = ids[k]
+        let e0 = m.inicio[v].to_u64()
+        let e = e0
+        let suma = 0.0f64
+        loop {
+            // Con triángulos muy abiertos el peso saldría negativo y la película bajaría de la orilla.
+            let c = std.f64.max(0.5 * (cotan(m, e) + cotan(m, otro(m, e))), 0.01)
+            suma += c
+            let nb = vert(m, sig(e))
+            if w.pos_vuelta[nb] == w.pos_turno { vecino.push(w.pos_p[nb]); peso.push(c) }
+            else if !llega[k] { llega[k] = true; cola.push(k) }
+            e = vuelta(m, e)
+            if e == e0 { break }
+        }
+        diag.push(suma)
+        desde.push(vecino.len())
+        carga.push(area_punto(m, v))
+    }
+    let i: u64 = 0
+    while i < cola.len() {
+        for j in desde[cola[i]]..desde[cola[i] + 1] {
+            let k = vecino[j].to_u64()
+            if !llega[k] { llega[k] = true; cola.push(k) }
+        }
+        i += 1
+    }
+    if cola.len() < n { fail Falla { por: "domo necesita una zona con orilla y esa da toda la vuelta; nombra una parte con zona Tapa Pieza crece=LUGAR radio=30" } }
+    // Gradientes conjugados con la diagonal.
+    let h = std.Vec.filled<f64>(n, 0.0)
+    let r = carga.clone()
+    let z: Vec<f64> = []
+    let rz = 0.0f64
+    for k in 0..n { z.push(r[k] / diag[k]); rz += r[k] * z[k] }
+    let p = z.clone()
+    let ap = std.Vec.filled<f64>(n, 0.0)
+    let meta = rz * 1.0e-14
+    let vueltas = 200 + 8 * std.f64.sqrt(n.to_f64()).to_u64()
+    for _ in 0..vueltas {
+        if !(rz > meta) { break }
+        let pap = 0.0f64
+        for k in 0..n {
+            let s = diag[k] * p[k]
+            for j in desde[k]..desde[k + 1] { s -= peso[j] * p[vecino[j].to_u64()] }
+            ap[k] = s
+            pap += s * p[k]
+        }
+        if !(pap > 0.0) { break }
+        let a = rz / pap
+        let nuevo = 0.0f64
+        for k in 0..n {
+            h[k] += a * p[k]
+            r[k] -= a * ap[k]
+            z[k] = r[k] / diag[k]
+            nuevo += r[k] * z[k]
+        }
+        let b = nuevo / rz
+        rz = nuevo
+        for k in 0..n { p[k] = z[k] + b * p[k] }
+    }
+    let alto = 0.0f64
+    for x in h { alto = std.f64.max(alto, x) }
+    if !(alto > 0.0) { fail Falla { por: "la zona es demasiado chica para domo; hazla más grande o baja detalle" } }
+    for k in 0..n { h[k] = std.f64.sqrt(std.f64.clamp(h[k] / alto, 0.0, 1.0)) }
+    h
+}
+
+/// Cuánto puede hundirse cada punto sin acercarse demasiado a la cara de enfrente.
+fn hondura(m: Malla, rayos: Rayos, ids: Vec<u64>, dirs: Vec<motor.V3>, eps: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0..ids.len() {
+        out.push(if rayos.golpe(pos(m, ids[k]), dirs[k].mul(-1.0), eps * 10.0) is .Some(d) { HONDO * d } else { NUNCA })
+    }
+    out
+}
+
+/// Lleva los puntos a su lugar en pasos cortos y dice cuánto se movió el que más.
+priv fn llevar(mut m: Malla, mut h: Cambio, mut w: Trabajo, ids: Vec<u64>, desp: Vec<motor.V3>, lado: f64, ejes: Ejes, eps: f64, turno: u32, mut movidos: u64) -> f64 {
+    let mayor = 0.0f64
+    let antes: Vec<motor.V3> = []
+    for k in 0..ids.len() { antes.push(pos(m, ids[k])); mayor = std.f64.max(mayor, desp[k].len()) }
+    let pasos = std.num.clamp(std.f64.ceil(mayor / std.f64.max(lado, 1.0e-6)).to_u64(), 1u64, 256u64)
+    let trozo: Vec<motor.V3> = []
+    for d in desp { trozo.push(d.mul(1.0 / pasos.to_f64())) }
+    for _ in 0..pasos { aplicar_paso(mut m, mut h, mut w, ids, trozo, ejes, eps, turno, mut movidos) }
+    let alto = 0.0f64
+    for k in 0..ids.len() { alto = std.f64.max(alto, pos(m, ids[k]).sub(antes[k]).len()) }
+    alto
+}
+
+priv fn afinar(mut m: Malla, mut h: Cambio, mut w: Trabajo, caras: Vec<u64>, detalle: f64, tope: u64) fails { Falla } {
+    if !(detalle > 0.0) || caras.len() == 0 { return }
+    if !refinar_en(mut m, mut h, caras, [], 0.0, detalle, tope, w.dentro) {
+        if h.caras > 0 { restaurar(mut m, h) }
+        fail Falla { por: aviso_tope(m, caras, cero(), 0.0, 0u32, detalle, tope) }
+    }
+    alargar_dentro(mut w, m)
+}
+
+priv fn milimetros(x: f64) -> str {
+    let s = std.text.fmt_f64_fixed(x, 2)
+    if std.text.ends_with(s, ".00") { s[0..s.len - 3].clone() } else { s }
+}
+
+fn aplicar_domo(mut m: Malla, mut h: Cambio, mut w: Trabajo, t: Trazo, quietas: Quietas, tope: u64) -> Huella fails { Falla } {
+    let antes = m.zona.len()
+    let eps = 1.0e-6 * tamano_malla(m)
+    let caras: Vec<u64> = []
+    for f in 0..m.zona.len() { if cara_dentro_w(w, f) { caras.push(f) } }
+    afinar(mut m, mut h, mut w, caras, t.detalle, tope)?
+    let ids = poner_ids(m, mut w, quietas)
+    if ids.len() == 0 {
+        if h.caras > 0 { restaurar(mut m, h) }
+        fail Falla { por: "la zona es demasiado chica para domo; hazla más grande o usa detalle=" }
+    }
+    let alto = try { pelicula(m, w, ids)? } catch { f => {
+        if h.caras > 0 { restaurar(mut m, h) }
+        fail Falla { por: f.por }
+    } }
+    let dirs = normales_suaves(m, w, ids, 16)
+    let limite: Vec<f64> = if t.domo < 0.0 { hondura(m, Rayos.de_malla(m), ids, dirs, eps) } else { [] }
+    let desp: Vec<motor.V3> = []
+    for k in 0..ids.len() {
+        let x = t.domo * alto[k]
+        if limite.len() > 0 { x = std.f64.max(x, -limite[k]) }
+        desp.push(dirs[k].mul(x))
+    }
+    let turno = vuelta_guardado(mut w, m.p.len())
+    let movidos: u64 = 0
+    let lado = promedio_lado(m, ids)
+    let real = llevar(mut m, mut h, mut w, ids, desp, lado, ejes_sim(t.simetria), eps, turno, mut movidos)
+    w.dicho = "domo ${milimetros(real)} mm, orilla quieta"
+    if real < 0.97 * std.f64.abs(t.domo) { w.dicho.push(if limite.len() > 0 { "; el grosor no deja más" } else { "; pediste ${milimetros(t.domo)}, usa detalle= o menos domo" }) }
+    Huella { movidos, nuevos: m.zona.len() - antes }
+}
+
+/// Lo que la otra pieza deja cerca de esta: su piel, su caja y hasta dónde se buscó. Todo en las coordenadas de esta.
+pub struct Mancha { pub texto: str = "", pub caja: Vec<Vec<f64>> = [], pub alcance: f64 = 0.0 }
+
+pub fn mancha_de(a: motor.Mesh, b: motor.Mesh) -> Mancha fails { Falla } {
+    let (alo, ahi) = a.bounds()
+    let (blo, bhi) = b.bounds()
+    let lo = alo.high(blo)
+    let hi = ahi.low(bhi)
+    let d = hi.sub(lo)
+    if !(d.x > 0.0 && d.y > 0.0 && d.z > 0.0) { fail Falla { por: "las piezas no se encuentran; acércalas con mover hasta que se metan un poco" } }
+    let mayor = bhi.sub(blo).len()
+    let alcance = 1.5 * std.f64.min(d.x, std.f64.min(d.y, d.z)) + 0.01 * ahi.sub(alo).len()
+    let zona = caja_amplia(Caja { lo, hi }, alcance)
+    let tris: Vec<u32> = []
+    b.triangles(mut tris)
+    let c = Cruda {}
+    let todas = false
+    loop {
+        let lugar = std.Vec.filled<u32>(b.pts.len(), NADA)
+        c = Cruda {}
+        for t in 0..tris.len() / 3 {
+            let q = [b.pts[tris[t * 3].to_u64()], b.pts[tris[t * 3 + 1].to_u64()], b.pts[tris[t * 3 + 2].to_u64()]]
+            if !todas && !cajas_vecinas(caja_cruda(q), zona) { continue }
+            for k in 0..3u64 {
+                let i = tris[t * 3 + k].to_u64()
+                if lugar[i] == NADA { lugar[i] = c.pts.len().to_u32(); c.pts.push(q[k]) }
+                c.idx.push(lugar[i])
+            }
+        }
+        // Con menos de cuatro caras no se puede guardar sola.
+        if c.idx.len() >= 12 || todas { break }
+        todas = true
+    }
+    if c.idx.len() > MANCHA * 3 { fail Falla { por: "la otra pieza tiene ${c.idx.len() / 3} triángulos junto al contacto y caben $MANCHA; súbele detalle= para dejarla más ligera" } }
+    Mancha { texto: c.a_texto(mayor), caja: [[blo.x, blo.y, blo.z], [bhi.x, bhi.y, bhi.z]], alcance }
+}
+
+priv fn cabe_punto(p: motor.V3, lo: motor.V3, hi: motor.V3) -> bool { p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z }
+
+/// Hacia dónde sale cada punto que quedó dentro de la otra pieza; cero en los demás.
+priv fn salidas(m: Malla, ids: Vec<u64>, otra: Rayos, lo: motor.V3, hi: motor.V3, alcance: f64, eps: f64) -> (Vec<motor.V3>, u64) {
+    let out = std.Vec.filled<motor.V3>(ids.len(), cero())
+    let n: u64 = 0
+    for k in 0..ids.len() {
+        let p = pos(m, ids[k])
+        if !cabe_punto(p, lo, hi) { continue }
+        if otra.cerca(p, alcance) is .Some((q, dentro)) {
+            if dentro && q.sub(p).len() > eps { out[k] = q.sub(p); n += 1 }
+        }
+    }
+    (move out, n)
+}
+
+/// La distancia por la piel a los puntos de `semillas`, hasta `tope`.
+priv fn lejania(m: Malla, w: Trabajo, ids: Vec<u64>, semillas: Vec<bool>, tope: f64) -> Vec<f64> {
+    let dist = std.Vec.filled<f64>(ids.len(), tope)
+    let cola: Vec<u64> = []
+    for k in 0..ids.len() { if semillas[k] { dist[k] = 0.0; cola.push(k) } }
+    let i: u64 = 0
+    while i < cola.len() {
+        let k = cola[i]
+        i += 1
+        let u = ids[k]
+        let e0 = m.inicio[u].to_u64()
+        let e = e0
+        loop {
+            let v = vert(m, sig(e))
+            if w.pos_vuelta[v] == w.pos_turno {
+                let j = w.pos_p[v].to_u64()
+                let d = dist[k] + pos(m, v).sub(pos(m, u)).len()
+                if d < dist[j] - 1.0e-9 { dist[j] = d; cola.push(j) }
+            }
+            e = vuelta(m, e)
+            if e == e0 { break }
+        }
+    }
+    dist
+}
+
+fn aplicar_contacto(mut m: Malla, mut h: Cambio, mut w: Trabajo, t: Trazo, quietas: Quietas, tope: u64) -> Huella fails { Falla } {
+    let antes = m.zona.len()
+    let eps = 1.0e-6 * tamano_malla(m)
+    let otra = Rayos.de(Cruda.de_texto(t.toca)?)
+    let lo = vector(t.puntos[0])
+    let hi = vector(t.puntos[1])
+    // La piel guardada lleva la precisión de una malla importada.
+    let roce = std.f64.max(eps, hi.sub(lo).len() * 0.00001)
+    let ids = poner_ids(m, mut w, quietas)
+    let (sale, n) = salidas(m, ids, otra, lo, hi, t.radio, roce)
+    w.dicho = "no se mete en ${t.contra}"
+    if n == 0 { return Huella {} }
+    if t.detalle > 0.0 {
+        let cerca = std.Vec.filled<bool>(ids.len(), false)
+        for k in 0..ids.len() { cerca[k] = sale[k].len() > 0.0 }
+        let lejos = lejania(m, w, ids, cerca, t.radio + 4.0 * promedio_lado(m, ids))
+        let caras: Vec<u64> = []
+        for f in 0..m.zona.len() {
+            if !cara_dentro_w(w, f) { continue }
+            let toca = false
+            for k in 0..3u64 {
+                let v = vert(m, f * 3 + k)
+                if w.pos_vuelta[v] == w.pos_turno && lejos[w.pos_p[v].to_u64()] < t.radio + 3.9 * promedio_lado(m, [v]) { toca = true }
+            }
+            if toca { caras.push(f) }
+        }
+        afinar(mut m, mut h, mut w, caras, t.detalle, tope)?
+        ids = poner_ids(m, mut w, quietas)
+        let (otra_vez, cuantos) = salidas(m, ids, otra, lo, hi, t.radio, roce)
+        sale = otra_vez
+        n = cuantos
+    }
+    let dirs = normales_suaves(m, w, ids, 4)
+    let limite = hondura(m, Rayos.de_malla(m), ids, dirs, eps)
+    let dentro = std.Vec.filled<bool>(ids.len(), false)
+    let sup = 0.0f64
+    for k in 0..ids.len() { if sale[k].len() > 0.0 { dentro[k] = true; sup += area_punto(m, ids[k]) } }
+    let ejes = ejes_sim("")
+    let turno = vuelta_guardado(mut w, m.p.len())
+    let movidos: u64 = 0
+    let lado = promedio_lado(m, ids)
+    let v0 = volumen_malla(m)
+    let partida: Vec<motor.V3> = []
+    for v in ids { partida.push(pos(m, v)) }
+    // Donde la piel se dobla varios puntos llegan juntos y se frenan para no voltear sus caras: se acercan en varias vueltas.
+    for vuelta_n in 0..10u64 {
+        if vuelta_n > 0 {
+            let (otra_vez, cuantos) = salidas(m, ids, otra, lo, hi, t.radio, roce)
+            if cuantos == 0 { break }
+            sale = otra_vez
+        }
+        for k in 0..ids.len() {
+            let l = sale[k].len()
+            if !(l > 0.0) { continue }
+            let queda = std.f64.max(limite[k] - pos(m, ids[k]).sub(partida[k]).len(), 0.0)
+            if l > queda { sale[k] = sale[k].mul(queda / l) }
+        }
+        let _ = llevar(mut m, mut h, mut w, ids, sale, lado, ejes, eps, turno, mut movidos)
+    }
+    let mayor = 0.0f64
+    for k in 0..ids.len() { mayor = std.f64.max(mayor, pos(m, ids[k]).sub(partida[k]).len()) }
+    let perdido = std.f64.max(v0 - volumen_malla(m), 0.0)
+    let meta = t.fuerza * perdido
+    let puesto = 0.0f64
+    if meta > 0.0 {
+        // La piel de alrededor crece como un rodete: nada en el contacto, lo más a un tercio y nada al final.
+        let ancho = std.f64.max(0.6 * std.f64.sqrt(sup / 3.141592653589793), 4.0 * lado)
+        let lejos = lejania(m, w, ids, dentro, ancho)
+        let forma: Vec<f64> = []
+        for k in 0..ids.len() { let x = lejos[k] / ancho; forma.push(if dentro[k] || x >= 1.0 { 0.0 } else { 6.75 * x * (1.0 - x) * (1.0 - x) }) }
+        for _ in 0..4u64 {
+            let falta = meta - puesto
+            if !(falta > 0.01 * meta) { break }
+            let hacia = normales_suaves(m, w, ids, 4)
+            let libre: Vec<f64> = []
+            let areas: Vec<f64> = []
+            let cabe = 0.0f64
+            for k in 0..ids.len() {
+                let x = 0.0f64
+                if forma[k] > 0.0 {
+                    let p = pos(m, ids[k])
+                    x = 0.5 * ancho * forma[k]
+                    if otra.golpe(p, hacia[k], 0.0) is .Some(d) { x = std.f64.min(x, 0.5 * d) }
+                }
+                libre.push(x)
+                areas.push(area_punto(m, ids[k]))
+                cabe += x * areas[k]
+            }
+            // El alto que reparte justo lo que falta, sin pasar de lo que cabe en cada punto.
+            let a = 0.0f64
+            let b = ancho
+            for _ in 0..50u64 {
+                let c = 0.5 * (a + b)
+                let suma = 0.0f64
+                for k in 0..ids.len() { suma += areas[k] * std.f64.min(libre[k], c * forma[k]) }
+                if suma < falta { a = c } else { b = c }
+            }
+            if !(cabe > 0.0) { break }
+            let desp: Vec<motor.V3> = []
+            for k in 0..ids.len() { desp.push(hacia[k].mul(std.f64.min(libre[k], b * forma[k]))) }
+            let v1 = volumen_malla(m)
+            let _ = llevar(mut m, mut h, mut w, ids, desp, lado, ejes, eps, turno, mut movidos)
+            let gano = volumen_malla(m) - v1
+            if !(gano > 0.0) { break }
+            puesto += gano
+        }
+    }
+    let (resto, _) = salidas(m, ids, otra, lo, hi, t.radio, roce)
+    let queda = 0.0f64
+    for d in resto { queda = std.f64.max(queda, d.len()) }
+    w.dicho = "contacto con ${t.contra}: $n puntos, hasta ${milimetros(mayor)} mm"
+    if meta > 0.0 { w.dicho.push("; alrededor creció ${milimetros(100.0 * puesto / perdido)} % de lo hundido") }
+    if queda >= 0.05 { w.dicho.push("; quedan ${milimetros(queda)} mm metidos; usa detalle= o sepáralas") }
+    Huella { movidos, nuevos: m.zona.len() - antes }
+}
