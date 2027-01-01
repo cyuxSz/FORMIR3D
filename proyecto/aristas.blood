@@ -1,0 +1,135 @@
+/// Nombres de arista que se pueden volver a leer en el proyecto.
+namespace proyecto
+
+pub fn Pieza.arista(a: Pieza, texto: str) -> Arista fails { Falla } {
+    let lados = std.text.split(texto, "|")
+    if lados.len() != 2 { fail Falla.PasoMalo { por: "escribe dos caras separadas por |" } }
+    Arista { a: a.cara(lados[0])?, b: a.cara(lados[1])? }
+}
+
+/// Usa el id cuando el nombre no se podría copiar en una orden.
+pub fn Pieza.etiqueta(a: Pieza, c: Cara) -> str {
+    let id = c.texto()
+    let .Some(i) = a.buscar(c.paso) else { return id }
+    let nombre = a.pasos[i].nombre
+    if nombre.len == 0 || std.text.starts_with(nombre, "#") { return id }
+    for sep in [" ", "'", ";", "|", "\n", "\r", "\t"] { if std.text.contains(nombre, sep) { return id } }
+    for s in a.pasos { if s.id != c.paso && s.nombre == nombre { return id } }
+    let prefijo = "#${c.paso}"
+    "$nombre${id[prefijo.len..id.len]}"
+}
+
+pub fn Pieza.referencia(a: Pieza, e: Arista) -> str { "${a.etiqueta(e.a)}|${a.etiqueta(e.b)}" }
+
+priv fn ubicada(c: Cara, origen: motor.V3) -> motor.Pick {
+    let k = c.pick()
+    if k.at is .Some(q) { k.at = .Some(q.add(origen)) }
+    k
+}
+
+/// Todas las aristas que separan esas dos caras, estén donde estén.
+pub fn Arista.iguales(e: Arista) -> Arista {
+    let out = e.clone()
+    out.a.punto = .None
+    out.b.punto = .None
+    out.a.varias = .Todas
+    out.b.varias = .Avisar
+    out
+}
+
+/// La ventana tiene todas las piezas en su lugar. La terminal las construye en el origen.
+pub fn Arista.indice(e: Arista, t: motor.Topo, origen: motor.V3) -> Option<u64> {
+    let v = try { e.indices(t, origen)? } catch { _ => return .None }
+    if v.len() == 1 { .Some(v[0]) } else { .None }
+}
+
+/// Lo que pide la arista entera, lo diga uno de sus lados o los dos. Nada si se contradicen.
+pub fn Arista.pide(e: Arista) -> Option<(Varias, Option<motor.V3>)> {
+    if e.a.varias == .Avisar && e.b.varias == .Avisar { return .Some((.Avisar, .None)) }
+    if e.b.varias == .Avisar { return .Some((e.a.varias, e.a.punto)) }
+    if e.a.varias != .Avisar && (e.a.varias != e.b.varias || e.a.punto != e.b.punto) { return .None }
+    .Some((e.b.varias, e.b.punto))
+}
+
+/// Las aristas de la malla que elige: una, o varias con `@todas`.
+pub fn Arista.indices(e: Arista, t: motor.Topo, origen: motor.V3) -> Vec<u64> fails { motor.CutError } {
+    let k = motor.EdgePick { a: ubicada(e.a, origen), b: ubicada(e.b, origen) }
+    let .Some((varias, punto)) = e.pide() else { fail motor.CutError.RefAmbiguous }
+    if varias == .Todas { return t.edges_like(k)? }
+    if punto is .Some(p) { return [t.edge_near(k, p.add(origen))?] }
+    [t.edge(k)?]
+}
+
+priv fn Cara.indices(c: Cara, t: motor.Topo) -> Vec<u64> fails { motor.CutError } {
+    if c.varias == .Todas { return t.faces_like(c.pick())? }
+    if c.varias == .Cerca { if c.punto is .Some(p) { return [t.face_near(c.pick(), p)?] } }
+    [t.face(c.pick())?]
+}
+
+/// Lo que trabaja un acabado. Con `@todas` o `@cerca` se resuelve en la pieza de ese momento, sin repetir ninguna.
+priv fn elecciones(m: motor.Mesh, s: Paso) -> (Vec<motor.EdgePick>, Vec<motor.Pick>) fails { motor.CutError } {
+    let aristas: Vec<motor.EdgePick> = []
+    let caras: Vec<motor.Pick> = []
+    let busca = false
+    for e in s.aristas { if e.a.varias != .Avisar || e.b.varias != .Avisar { busca = true } }
+    for c in s.caras { if c.varias != .Avisar { busca = true } }
+    if !busca {
+        for e in s.aristas { aristas.push(motor.EdgePick { a: e.a.pick(), b: e.b.pick() }) }
+        for c in s.caras { caras.push(c.pick()) }
+        return (aristas, caras)
+    }
+    let t = motor.Topo.of(m)?
+    let vistas: Vec<u64> = []
+    for e in s.aristas { for i in e.indices(t, motor.v3(0.0, 0.0, 0.0))? { if !vistas.contains(i) { vistas.push(i); aristas.push(t.name_edge(i)?) } } }
+    vistas.clear()
+    for c in s.caras { for i in c.indices(t)? { if !vistas.contains(i) { vistas.push(i); caras.push(t.name_face(i)?) } } }
+    (aristas, caras)
+}
+
+priv fn Pieza.superficie(a: Pieza, t: motor.Topo, i: u64, origen: motor.V3) -> Option<Cara> {
+    let q = t.patches[i]
+    let paso = q.tag.op.to_u64()
+    let .Some(j) = a.buscar(paso) else { return .None }
+    let s = a.pasos[j]
+    let parte = q.tag.part.to_u64()
+    let c = Cara { paso, lado: .Curva }
+    if s.tipo == "boceto" && parte >= 2 {
+        c.lado = .Tramo
+        c.tramo = parte - 1
+        c.trazo = true
+    } else if (s.tipo == "barra" || s.tipo == "torneado") && parte >= 2 && parte <= s.cuantos() {
+        c.lado = .Tramo
+        c.tramo = parte - 1
+    } else if q.tag.kind == .Flat {
+        let .Some(lado) = lado_de(q.dir) else { return .None }
+        c.lado = lado
+    }
+    let unica = try { t.face(c.pick())? == i } catch { _ => false }
+    if !unica {
+        c.punto = .Some(q.at.sub(origen))
+        let sirve = try { t.face(ubicada(c, origen))? == i } catch { _ => false }
+        if !sirve { return .None }
+    }
+    .Some(c)
+}
+
+/// Las caras de una pieza girada, como si estuviera derecha y en el origen.
+pub fn Pieza.enderezar(a: Pieza, t: motor.Topo, origen: motor.V3) -> motor.Topo {
+    let e = a.ejes()
+    t.desde(e[0], e[1], e[2], origen, a.escala)
+}
+
+pub fn Pieza.nombrar(a: Pieza, t: motor.Topo, i: u64, origen: motor.V3) -> Option<Arista> {
+    if i >= t.edges.len() { return .None }
+    let borde = t.edges[i]
+    if a.torcida() {
+        // Sus caras se nombran derechas. Solo se endereza si la arista es suya.
+        if a.buscar(t.patches[borde.a].tag.op.to_u64()).is_none() { return .None }
+        return a.derecha().nombrar(a.enderezar(t, origen), i, motor.v3(0.0, 0.0, 0.0))
+    }
+    let .Some(uno) = a.superficie(t, borde.a, origen) else { return .None }
+    let .Some(dos) = a.superficie(t, borde.b, origen) else { return .None }
+    let e = Arista { a: uno, b: dos }
+    if e.indice(t, origen) != .Some(i) { return .None }
+    .Some(e)
+}

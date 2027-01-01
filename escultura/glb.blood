@@ -1,0 +1,134 @@
+/// Lee las mallas de un GLB. Solo su forma: ni colores, ni huesos, ni nada que se ejecute.
+namespace escultura
+
+const PESO_GLB: u64 = 134217728
+
+@derive(Eq, Show, std.Json)
+priv struct GltfVista { @std.Json(rename: "byteOffset") desde: u64 = 0, @std.Json(rename: "byteLength") mide: u64 = 0, @std.Json(rename: "byteStride") salto: u64 = 0, buffer: u64 = 0 }
+@derive(Eq, Show, std.Json)
+priv struct GltfDatos {
+    @std.Json(rename: "bufferView") vista: Option<u64> = .None, @std.Json(rename: "byteOffset") desde: u64 = 0
+    @std.Json(rename: "componentType") tipo: u64 = 0, count: u64 = 0, @std.Json(rename: "type") forma: str = "", sparse: Option<std.json.Value> = .None
+}
+@derive(Eq, Show, std.Json)
+priv struct GltfTrozo { @std.Json(rename: "attributes") datos: std.Map<str, u64>, indices: Option<u64> = .None, mode: u64 = 4 }
+@derive(Eq, Show, std.Json)
+priv struct GltfMalla { @std.Json(rename: "primitives") trozos: Vec<GltfTrozo> = [] }
+@derive(Eq, Show, std.Json)
+priv struct GltfNodo { mesh: Option<u64> = .None, children: Vec<u64> = [], matrix: Vec<f64> = [], translation: Vec<f64> = [], rotation: Vec<f64> = [], scale: Vec<f64> = [] }
+@derive(Eq, Show, std.Json)
+priv struct GltfBolsa { uri: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+priv struct Gltf {
+    @std.Json(rename: "buffers") bolsas: Vec<GltfBolsa> = []
+    @std.Json(rename: "bufferViews") vistas: Vec<GltfVista> = [], @std.Json(rename: "accessors") datos: Vec<GltfDatos> = []
+    @std.Json(rename: "meshes") mallas: Vec<GltfMalla> = [], @std.Json(rename: "nodes") nodos: Vec<GltfNodo> = []
+    @std.Json(rename: "extensionsRequired") exige: Vec<str> = []
+}
+
+/// Tres ejes y un origen.
+@derive(Copy)
+priv struct Marco { x: motor.V3, y: motor.V3, z: motor.V3, o: motor.V3 }
+priv fn Marco.lleva(m: Marco, p: motor.V3) -> motor.V3 { m.x.mul(p.x).add(m.y.mul(p.y)).add(m.z.mul(p.z)).add(m.o) }
+
+priv fn marco_de(n: GltfNodo) -> Marco {
+    if n.matrix.len() == 16 {
+        let a = n.matrix
+        return Marco { x: motor.v3(a[0], a[1], a[2]), y: motor.v3(a[4], a[5], a[6]), z: motor.v3(a[8], a[9], a[10]), o: motor.v3(a[12], a[13], a[14]) }
+    }
+    let k = if n.scale.len() == 3 { vector(n.scale) } else { motor.v3(1.0, 1.0, 1.0) }
+    let q: Vec<f64> = if n.rotation.len() == 4 { n.rotation.clone() } else { [0.0f64, 0.0f64, 0.0f64, 1.0f64] }
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    Marco {
+        x: motor.v3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)).mul(k.x)
+        y: motor.v3(2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)).mul(k.y)
+        z: motor.v3(2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)).mul(k.z)
+        o: if n.translation.len() == 3 { vector(n.translation) } else { cero() }
+    }
+}
+
+priv fn rota(por: str) -> Falla { Falla { por: "el GLB $por" } }
+
+/// Dónde empieza un dato y cada cuánto se repite. Revisa que todo quepa.
+priv fn tramo_glb(g: Gltf, bin: u64, i: u64, forma: str, mide: u64) -> (u64, u64) fails { Falla } {
+    if i >= g.datos.len() { fail rota("está dañado") }
+    let a = g.datos[i]
+    let .Some(k) = a.vista else { fail rota("trae datos que no se pueden leer") }
+    if a.sparse.is_some() || a.forma != forma || k >= g.vistas.len() { fail rota("trae datos que no se pueden leer") }
+    let v = g.vistas[k]
+    let salto = if v.salto > 0 { v.salto } else { mide }
+    if v.buffer != 0 || a.count == 0 || a.count > 6000000 || salto > 4096 || salto < mide || v.desde > bin || v.mide > bin - v.desde || a.desde > v.mide || (a.count - 1) * salto + mide > v.mide - a.desde { fail rota("está dañado") }
+    (v.desde + a.desde, salto)
+}
+
+/// Las mallas de un GLB juntas, en sus medidas y con Y arriba.
+pub fn Cruda.de_glb(b: [u8]) -> Cruda fails { Falla } {
+    if b.len() > PESO_GLB { fail rota("pesa más de 128 MB") }
+    if b.len() < 28 || std.bytes.load_u32_le(b, 0) != 1179937895u32 || std.bytes.load_u32_le(b, 4) != 2u32 { fail rota("no se reconoce; exporta como glTF binario 2.0") }
+    let nj = std.bytes.load_u32_le(b, 12).to_u64()
+    if std.bytes.load_u32_le(b, 16) != 1313821514u32 || nj > b.len() - 28 { fail rota("está dañado") }
+    let g = try { std.json.decode_bytes<Gltf>(b[20..20 + nj])? } catch { _ => fail rota("tiene una descripción que no se entiende") }
+    // Todo va dentro del archivo: nada se abre ni se baja de otra parte.
+    for x in g.bolsas { if x.uri.is_some() { fail rota("pide otro archivo; expórtalo con todo dentro") } }
+    if g.exige.len() > 0 { fail rota("usa ${g.exige[0]}; expórtalo sin compresión") }
+    let nb = std.bytes.load_u32_le(b, 20 + nj).to_u64()
+    if std.bytes.load_u32_le(b, 24 + nj) != 5130562u32 || nb > b.len() - 28 - nj { fail rota("está dañado") }
+    let bin = b[28 + nj..28 + nj + nb]
+    let hijo = std.Vec.filled<bool>(g.nodos.len(), false)
+    for n in g.nodos { for k in n.children { if k >= g.nodos.len() { fail rota("está dañado") }; hijo[k] = true } }
+    let cola: Vec<(u64, Marco)> = []
+    let raiz = Marco { x: motor.v3(1.0, 0.0, 0.0), y: motor.v3(0.0, 1.0, 0.0), z: motor.v3(0.0, 0.0, 1.0), o: cero() }
+    for i in 0..g.nodos.len() { if !hijo[i] { cola.push((i, raiz)) } }
+    let c = Cruda {}
+    let vueltas: u64 = 0
+    while cola.len() > 0 {
+        let (i, arriba) = cola[cola.len() - 1]
+        cola.truncate(cola.len() - 1)
+        vueltas += 1
+        if vueltas > 100000 { fail rota("tiene demasiados nodos") }
+        let propio = marco_de(g.nodos[i])
+        let m = Marco { x: arriba.lleva(propio.x).sub(arriba.o), y: arriba.lleva(propio.y).sub(arriba.o), z: arriba.lleva(propio.z).sub(arriba.o), o: arriba.lleva(propio.o) }
+        for k in g.nodos[i].children { cola.push((k, m)) }
+        let .Some(im) = g.nodos[i].mesh else { continue }
+        if im >= g.mallas.len() { fail rota("está dañado") }
+        // Un nodo reflejado voltea sus caras.
+        let espejo = m.x.cross(m.y).dot(m.z) < 0.0
+        for t in g.mallas[im].trozos {
+            if t.mode != 4 { continue }
+            let ip = try { t.datos.get("POSITION")? } catch { _ => continue }
+            let (d, s) = tramo_glb(g, bin.len(), ip, "VEC3", 12)?
+            if g.datos[ip].tipo != 5126 { fail rota("trae puntos comprimidos; expórtalo sin compresión") }
+            let base = c.pts.len()
+            let np = g.datos[ip].count
+            if np > TOPE_MAYOR * 3 - std.num.min(base, TOPE_MAYOR * 3) { fail rota("tiene demasiados puntos") }
+            for k in 0..np {
+                let q = d + k * s
+                c.pts.push(m.lleva(motor.v3(real_glb(bin, q), real_glb(bin, q + 4), real_glb(bin, q + 8))))
+            }
+            let lista: Vec<u32> = []
+            if t.indices is .Some(ii) {
+                let tipo = if ii < g.datos.len() { g.datos[ii].tipo } else { 0u64 }
+                let ancho: u64 = if tipo == 5125 { 4 } else if tipo == 5123 { 2 } else if tipo == 5121 { 1 } else { fail rota("está dañado") }
+                let (e, salto) = tramo_glb(g, bin.len(), ii, "SCALAR", ancho)?
+                for k in 0..g.datos[ii].count {
+                    let v: u64 = 0
+                    for j in 0..ancho { v += bin[e + k * salto + j].to_u64() << (j * 8) }
+                    if v >= np { fail rota("está dañado") }
+                    lista.push((base + v).to_u32())
+                }
+            } else { for k in 0..np { lista.push((base + k).to_u32()) } }
+            for k in 0..lista.len() / 3 {
+                c.idx.push(lista[k * 3])
+                c.idx.push(lista[k * 3 + (if espejo { 2u64 } else { 1u64 })])
+                c.idx.push(lista[k * 3 + (if espejo { 1u64 } else { 2u64 })])
+            }
+            if c.idx.len() > TOPE_MAYOR * 3 { fail rota("tiene más de $TOPE_MAYOR triángulos") }
+        }
+    }
+    if c.idx.len() == 0 { fail rota("no trae triángulos") }
+    c
+}
+priv fn real_glb(b: [u8], i: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(b, i)).to_f64() }

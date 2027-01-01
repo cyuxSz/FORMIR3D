@@ -1,0 +1,536 @@
+namespace esqueleto_tests
+
+/// Tangente de 15 grados.
+priv const RAMPA: f64 = 0.2679491924311227
+
+/// Un cuerpo de prueba. La raíz es la junta 0 y cada id es su índice.
+priv struct Maqueta { juntas: Vec<esqueleto.Junta>, c: esqueleto.Caminata, z: f64 }
+
+priv fn maqueta(z: f64, paso: f64, alto: f64) -> Maqueta {
+    let juntas: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0, lugar: motor.v3(0.0, 0.0, z) }]
+    Maqueta { juntas, c: esqueleto.Caminata { raiz: 0, paso, alto, vaiven: 2.0 }, z }
+}
+
+/// Cuelga una pata por sus puntos, medidos desde la raíz.
+priv fn colgar(mut q: Maqueta, puntos: Vec<motor.V3>, fase: f64, lado: motor.V3, radio: f64) {
+    let radios: Vec<f64> = []
+    let padre: u64 = 0
+    let antes = CERO
+    for k in 0..puntos.len() {
+        let id = q.juntas.len()
+        q.juntas.push(esqueleto.Junta { id, padre: .Some(padre), lugar: puntos[k].sub(antes) })
+        padre = id
+        antes = puntos[k]
+        if k > 0 { radios.push(radio) }
+    }
+    q.c.patas.push(esqueleto.Pata { punta: padre, tramos: puntos.len() - 1, fase, lado, radios })
+}
+
+priv fn ir(mut q: Maqueta, s: f64, x: f64, y: f64, sube: f64, giro: f64) {
+    q.c.recorrido.push(esqueleto.Hito { segundo: s, lugar: motor.v3(x, y, q.z + sube), giro })
+}
+
+priv fn marchar(q: Maqueta) -> esqueleto.Marcha fails { esqueleto.Falla } {
+    esqueleto.armar(q.juntas)?.caminar(q.c)?
+}
+
+priv fn bicho(n: u64) -> Maqueta {
+    let q = maqueta(40.0, 20.0, 10.0)
+    for i in 0..n {
+        let x = ((i / 2).to_f64() - (n.to_f64() * 0.5 - 1.0) * 0.5) * 30.0
+        let y: f64 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let puntos: Vec<motor.V3> = [motor.v3(x, 10.0 * y, 0.0), motor.v3(x, 35.0 * y, 5.0), motor.v3(x, 45.0 * y, -40.0)]
+        colgar(mut q, puntos, ((i / 2 + i % 2) % 2).to_f64() * 0.5, motor.v3(0.0, y, 1.0), 0.0)
+    }
+    q
+}
+
+priv fn recto(n: u64) -> Maqueta {
+    let q = bicho(n)
+    ir(mut q, 0.0, 0.0, 0.0, 0.0, 0.0)
+    ir(mut q, 3.0, 120.0, 0.0, 0.0, 0.0)
+    q
+}
+
+@derive(Copy)
+priv struct Huellas { resbala: f64 = 0.0, hundidos: u64 = 0, salto: f64 = 0.0, limite: f64 = 0.0, falta: f64 = 0.0, pasos: u64 = 0, aire: u64 = 0, sube: f64 = 0.0 }
+
+priv fn faltante(p: esqueleto.Pose) -> f64 {
+    let peor = 0.0
+    for f in p.faltas { peor = motor.most(peor, f.mm) }
+    peor
+}
+
+priv fn parado(a: esqueleto.Hito, b: esqueleto.Hito) -> bool { a.lugar == b.lugar && a.giro == b.giro }
+
+/// Recorre la marcha a 240 muestras por segundo sobre un suelo que sube `cuesta` por mm en X.
+/// `error` corre un solo apoyo medido.
+priv fn pisar(q: Maqueta, m: esqueleto.Marcha, cuesta: f64, error: f64) -> Huellas fails { esqueleto.Falla } {
+    let r = Huellas {}
+    let n = q.c.patas.len()
+    let v = q.c.recorrido.clone()
+    let reposo = esqueleto.armar(q.juntas)?.pose(0.0)?
+    let brazo = 0.0
+    let holgura: f64 = 1.0e-9
+    for b in q.c.patas {
+        let d = reposo.mundo[b.punta].lugar.sub(reposo.mundo[0].lugar)
+        brazo = motor.most(brazo, motor.v3(d.x, d.y, 0.0).len())
+        // La cadena se detiene a una cienmilésima de la meta.
+        if b.tramos > 2 { holgura = 0.001 }
+    }
+    let rapido = 0.0
+    for k in 1..v.len() {
+        let d = v[k].lugar.sub(v[k - 1].lugar).len() + std.f64.abs(v[k].giro - v[k - 1].giro) * 0.017453292519943295 * brazo
+        rapido = motor.most(rapido, d / (v[k].segundo - v[k - 1].segundo))
+    }
+    // La punta cruza un ciclo entero en la parte que vuela, con un pico de casi el doble, y además sube.
+    r.limite = 2.0 * rapido * (2.0 + 1.5 * q.c.alto / q.c.paso) / (1.0 - q.c.pisa) / 240.0
+    let fin = v[v.len() - 1].segundo
+    let antes = m.pose(0.0)?
+    let fijo: Vec<motor.V3> = []
+    for b in q.c.patas { fijo.push(antes.mundo[b.punta].lugar) }
+    let vuelta = std.Vec.filled<u64>(n, 0)
+    let medidos: u64 = 0
+    for k in 0..std.f64.ceil(fin * 240.0).to_u64() + 1 {
+        let s = motor.least(k.to_f64() / 240.0, fin)
+        let p = m.pose(s)?
+        r.falta = motor.most(r.falta, faltante(p))
+        r.sube = motor.most(r.sube, p.mundo[0].lugar.z - q.z - p.mundo[0].lugar.x * cuesta)
+        let abajo: u64 = 0
+        for i in 0..n {
+            let punta = q.c.patas[i].punta
+            let primera = punta - q.c.patas[i].tramos + 1
+            for j in primera..punta { r.salto = motor.most(r.salto, p.mundo[j].lugar.sub(antes.mundo[j].lugar).len()) }
+            let a = m.apoyo(i, s)
+            let pie = p.mundo[punta].lugar
+            if pie.z < pie.x * cuesta - holgura { r.hundidos += 1 }
+            if !a.pisa { continue }
+            abajo += 1
+            if vuelta[i] != a.vuelta { vuelta[i] = a.vuelta; fijo[i] = pie }
+            if medidos == 100 { pie.y += error }
+            medidos += 1
+            r.resbala = motor.most(r.resbala, motor.most(pie.sub(fijo[i]).len(), pie.sub(a.lugar).len()))
+            assert std.f64.abs(a.lugar.z - a.lugar.x * cuesta) < 1.0e-9
+        }
+        if abajo == 0 { r.aire += 1 }
+        antes = p
+    }
+    for i in 0..n { r.pasos += m.apoyo(i, fin).vuelta }
+    // En cada parada todas las puntas están abajo y como en reposo.
+    for k in 0..v.len() {
+        if k > 0 && k + 1 < v.len() && !parado(v[k - 1], v[k]) && !parado(v[k], v[k + 1]) { continue }
+        let g = v[k].giro * 0.017453292519943295
+        for i in 0..n {
+            let a = m.apoyo(i, v[k].segundo)
+            let d = reposo.mundo[q.c.patas[i].punta].lugar.sub(reposo.mundo[0].lugar)
+            let x = v[k].lugar.x + d.x * std.f64.cos(g) - d.y * std.f64.sin(g)
+            let y = v[k].lugar.y + d.x * std.f64.sin(g) + d.y * std.f64.cos(g)
+            assert a.pisa && a.lugar.sub(motor.v3(x, y, x * cuesta)).len() < 1.0e-6
+        }
+    }
+    r
+}
+
+priv fn aprobar(nombre: str, r: Huellas) needs { std.sys.Stdio } {
+    contar("$nombre: pasos=${r.pasos}, resbalón=${r.resbala} mm, bajo el suelo=${r.hundidos}, salto=${r.salto} de ${r.limite} mm, falta=${r.falta} mm, en el aire=${r.aire}, sube=${r.sube} mm")
+    assert r.pasos > 0 && r.resbala < 0.01 && r.hundidos == 0 && r.salto < r.limite && r.falta < 0.01
+}
+
+test "de una a ocho patas en plano, rampa de 15 grados, media vuelta y con paradas" {
+    provide { std.sys.SystemStdio } {
+        for n in [1u64, 2u64, 4u64, 6u64, 8u64] {
+            let pisa: f64 = if n == 1 { 0.4 } else { 0.6 }
+            let q = recto(n)
+            q.c.pisa = pisa
+            let r = pisar(q, marchar(q)?, 0.0, 0.0)?
+            aprobar("$n patas en plano", r)
+            assert r.sube > 1.9 && r.sube < 2.01
+            if n == 1 { assert r.aire > 240 } else { assert r.aire == 0 }
+
+            let cuesta = bicho(n)
+            cuesta.c.pisa = pisa
+            ir(mut cuesta, 0.0, 0.0, 0.0, 0.0, 0.0)
+            ir(mut cuesta, 3.0, 120.0, 0.0, 120.0 * RAMPA, 0.0)
+            let normal = motor.v3(-RAMPA, 0.0, 1.0)
+            cuesta.c.suelo.push(esqueleto.Suelo { normal })
+            cuesta.c.suelo.push(esqueleto.Suelo { punto: motor.v3(100.0, 0.0, 100.0 * RAMPA), normal })
+            aprobar("$n patas en rampa", pisar(cuesta, marchar(cuesta)?, RAMPA, 0.0)?)
+
+            let vuelta = bicho(n)
+            vuelta.c.pisa = pisa
+            ir(mut vuelta, 0.0, 0.0, 0.0, 0.0, 0.0)
+            ir(mut vuelta, 3.0, 0.0, 0.0, 0.0, 180.0)
+            let m = marchar(vuelta)?
+            aprobar("$n patas girando 180°", pisar(vuelta, m, 0.0, 0.0)?)
+            assert m.pose(3.0)?.mundo[0].giro.girar(DIEZ).x < -9.999
+
+            let pausa = bicho(n)
+            pausa.c.pisa = pisa
+            for (s, x) in [(0.0f64, 0.0f64), (0.5f64, 0.0f64), (2.0f64, 60.0f64), (2.5f64, 60.0f64), (4.0f64, 120.0f64), (4.5f64, 120.0f64)] {
+                ir(mut pausa, s, x, 0.0, 0.0, 0.0)
+            }
+            aprobar("$n patas con paradas", pisar(pausa, marchar(pausa)?, 0.0, 0.0)?)
+        }
+    }
+}
+
+test "un resbalón provocado de 30 mm se detecta" {
+    provide { std.sys.SystemStdio } {
+        let q = recto(2)
+        let m = marchar(q)?
+        let bien = pisar(q, m, 0.0, 0.0)?.resbala
+        let mal = pisar(q, m, 0.0, 30.0)?.resbala
+        contar("Resbalón en mm, sano=$bien, provocado=$mal")
+        assert bien < 0.01 && std.f64.abs(mal - 30.0) < 1.0e-6
+    }
+}
+
+priv fn ola(p: motor.V3) -> f64 { 3.0 * std.f64.sin(p.x * 0.08) }
+
+test "el apoyo cae bajo el cuerpo a medio apoyo, el vuelo no golpea y el suelo puede ser una función" {
+    provide { std.sys.SystemStdio } {
+        let q = recto(2)
+        let m = marchar(q)?
+        // Busca el segundo apoyo de la primera pata.
+        let (llega, sale) = (0.0f64, 0.0f64)
+        for k in 0..30001u64 {
+            let s = k.to_f64() / 10000.0
+            let a = m.apoyo(0, s)
+            if a.pisa && a.vuelta == 1 {
+                if llega == 0.0 { llega = s }
+                sale = s
+            }
+        }
+        let a = m.apoyo(0, llega)
+        let centro = m.pose((llega + sale) * 0.5)?.mundo[0].lugar.x
+        let despega = m.apoyo(0, sale + 0.0005).lugar.sub(a.lugar).len()
+        let posa = m.apoyo(0, llega - 0.0005).lugar.sub(a.lugar).len()
+        contar("Apoyo en x=${a.lugar.x}, cuerpo a medio apoyo en x=$centro; a 0.5 ms de despegar=$despega mm y de posar=$posa mm")
+        assert sale > llega && std.f64.abs(a.lugar.x - centro) < 2.0
+        assert despega < 0.01 && posa < 0.01
+
+        let o = recto(4)
+        let escala = 1.0
+        let w = esqueleto.armar(o.juntas)?.caminar_sobre(o.c, |p: motor.V3| -> f64 { escala * ola(p) })?
+        let (error, cima) = (0.0f64, 0.0f64)
+        for k in 0..721u64 {
+            let s = k.to_f64() / 240.0
+            let p = w.pose(s)?
+            for i in 0..4u64 {
+                let b = w.apoyo(i, s)
+                let pie = p.mundo[o.c.patas[i].punta].lugar
+                assert pie.z > ola(pie) - 0.01
+                if b.pisa { error = motor.most(error, std.f64.abs(pie.z - ola(pie))); cima = motor.most(cima, pie.z) }
+            }
+        }
+        contar("Suelo por función, error de apoyo=$error mm, apoyo más alto=$cima mm")
+        assert error < 1.0e-6 && cima > 1.0
+    }
+}
+
+priv fn escalon(x: f64, en: f64, alto: f64) -> f64 { if x >= en { alto } else { 0.0 } }
+
+test "un escalón pegado a la huella no se atraviesa, ni al subir ni al bajar" {
+    provide { std.sys.SystemStdio } {
+        let q = recto(2)
+        q.c.alto = 0.0
+        let plano = marchar(q)?
+        let pisa = 0.0
+        for k in 0..3001u64 { let a = plano.apoyo(0, k.to_f64() / 1000.0); if a.pisa && a.vuelta == 1 { pisa = a.lugar.x; break } }
+        assert pisa > 5.0
+        for (en, alto) in [(pisa + 0.05, 20.0f64), (pisa - 0.05, 20.0f64), (pisa + 0.05, -20.0f64), (pisa - 0.05, -20.0f64), (pisa * 0.5, 20.0f64)] {
+            let w = esqueleto.armar(q.juntas)?.caminar_sobre(q.c, |p: motor.V3| -> f64 { escalon(p.x, en, alto) })?
+            let (hunde, brinco) = (0.0f64, 0.0f64)
+            for i in 0..2u64 {
+                let antes = w.apoyo(i, 0.0).lugar
+                for k in 0..6001u64 {
+                    let a = w.apoyo(i, k.to_f64() / 2000.0).lugar
+                    hunde = motor.most(hunde, escalon(a.x, en, alto) - a.z)
+                    brinco = motor.most(brinco, a.sub(antes).len())
+                    antes = a
+                }
+            }
+            contar("Escalón de $alto mm en x=$en, se hunde $hunde mm, avanza hasta $brinco mm cada 0.5 ms")
+            assert hunde < 1.0e-6 && brinco < 1.0
+        }
+    }
+}
+
+test "un suelo por puntos sirve muy lejos de ellos" {
+    provide { std.sys.SystemStdio } {
+        let q = recto(2)
+        q.c.suelo.push(esqueleto.Suelo {})
+        q.c.suelo.push(esqueleto.Suelo { punto: DIEZ })
+        for k in 0..2u64 { q.c.recorrido[k].lugar.x += 1.0e80 }
+        let z = marchar(q)?.apoyo(0, 1.5).lugar.z
+        contar("Suelo de dos puntos a 1e80 mm, altura=$z")
+        assert std.f64.abs(z) < 20.0
+    }
+}
+
+test "la raíz sigue su recorrido aunque se mueva lo que la carga" {
+    provide { std.sys.SystemStdio } {
+        // Despacio y girando, media vuelta en 1/120 s, y con una clave muy lejana.
+        for (fin, giro) in [(4.0f64, motor.v3(0.0, 30.0, 90.0)), (1.0f64 / 120.0, motor.v3(0.0, 180.0, 0.0)), (10000.0f64, motor.v3(0.0, 0.0, 90.0))] {
+            let q = recto(2)
+            let sin = marchar(q)?
+            let lugares: Vec<esqueleto.Cita> = [esqueleto.Cita { segundo: 0.0, lugar: CERO }, esqueleto.Cita { segundo: fin, lugar: motor.v3(100.0, 30.0, 10.0) }]
+            let claves: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0 }, esqueleto.Clave { segundo: fin, giro }]
+            q.juntas[0].padre = .Some(99)
+            q.juntas.push(esqueleto.Junta { id: 99, lugares, claves })
+            let m = marchar(q)?
+            let peor = 0.0
+            for k in 0..1201u64 {
+                let s = k.to_f64() / 240.0
+                let (a, b) = (sin.pose(s)?, m.pose(s)?)
+                for j in 0..7u64 { peor = motor.most(peor, a.mundo[j].lugar.sub(b.mundo[j].lugar).len()) }
+            }
+            contar("Carga que acaba de moverse en el segundo $fin, el cuerpo se aparta $peor mm")
+            assert peor < 1.0e-6
+        }
+    }
+}
+
+test "una pata de tres tramos camina con cadena junto a una de dos" {
+    provide { std.sys.SystemStdio } {
+        let q = maqueta(60.0, 15.0, 8.0)
+        let tres: Vec<motor.V3> = [motor.v3(0.0, 15.0, 0.0), motor.v3(15.0, 15.0, -20.0), motor.v3(-5.0, 15.0, -45.0), motor.v3(5.0, 15.0, -60.0)]
+        let dos: Vec<motor.V3> = [motor.v3(0.0, -15.0, 0.0), motor.v3(25.0, -15.0, -30.0), motor.v3(0.0, -15.0, -60.0)]
+        colgar(mut q, tres, 0.0, CERO, 0.0)
+        colgar(mut q, dos, 0.5, DIEZ, 0.0)
+        ir(mut q, 0.0, 0.0, 0.0, 0.0, 0.0)
+        ir(mut q, 3.0, 90.0, 0.0, 0.0, 20.0)
+        let m = marchar(q)?
+        let plan = m.plan(1.3)
+        contar("Plan con ${plan.cadenas.len()} cadena de ${plan.cadenas[0].tramos} tramos y ${plan.dos.len()} de dos")
+        assert plan.cadenas.len() == 1 && plan.cadenas[0].tramos == 3 && plan.dos.len() == 1 && plan.marcha.len() == 2
+        assert bits(m.arbol.pose(1.3, plan)?) == bits(m.pose(1.3)?)
+        aprobar("Tres y dos tramos", pisar(q, m, 0.0, 0.0)?)
+    }
+}
+
+test "una cadena se curva hacia el lado pedido y el lado gira con el cuerpo" {
+    provide { std.sys.SystemStdio } {
+        for lado in [motor.v3(1.0, 0.0, 0.0), motor.v3(-1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0)] {
+            let q = maqueta(60.0, 15.0, 8.0)
+            let tres: Vec<motor.V3> = [motor.v3(0.0, 15.0, 0.0), motor.v3(15.0, 15.0, -20.0), motor.v3(12.0, 15.0, -45.0), motor.v3(0.0, 15.0, -60.0)]
+            colgar(mut q, tres, 0.0, lado, 0.0)
+            q.c.pisa = 0.4
+            ir(mut q, 0.0, 0.0, 0.0, 0.0, 0.0)
+            ir(mut q, 3.0, 60.0, 0.0, 0.0, 90.0)
+            let m = marchar(q)?
+            for (s, x, y) in [(0.0f64, lado.x, lado.y), (3.0f64, -lado.y, lado.x)] {
+                let p = m.pose(s)?
+                let codo = p.mundo[2].lugar.add(p.mundo[3].lugar).mul(0.5).sub(p.mundo[1].lugar)
+                contar("Lado $lado en el segundo $s, curva hacia $codo")
+                assert codo.x * x + codo.y * y > 5.0 && std.f64.abs(codo.x * y - codo.y * x) < 0.01
+            }
+            aprobar("Cadena con lado", pisar(q, m, 0.0, 0.0)?)
+        }
+    }
+}
+
+test "fuera de alcance baja el cuerpo antes de mover un pie y avisa lo que falta" {
+    provide { std.sys.SystemStdio } {
+        let q = recto(2)
+        q.c.vaiven = 0.0
+        q.c.recorrido.clear()
+        ir(mut q, 0.0, 0.0, 0.0, 30.0, 0.0)
+        ir(mut q, 3.0, 80.0, 0.0, 30.0, 0.0)
+        let m = marchar(q)?
+        let bajo = 70.0 - m.pose(0.0)?.mundo[0].lugar.z
+        contar("30 mm más alto, el cuerpo baja $bajo mm")
+        assert bajo > 5.0
+        aprobar("Cuerpo que cede", pisar(q, m, 0.0, 0.0)?)
+        for k in 0..2u64 { q.c.recorrido[k].lugar = q.c.recorrido[k].lugar.add(motor.v3(0.0, 0.0, 120.0)) }
+        let lejos = marchar(q)?
+        let p = lejos.pose(0.0)?
+        let falta = faltante(p)
+        contar("150 mm más alto, el cuerpo baja ${190.0 - p.mundo[0].lugar.z} mm y faltan $falta mm")
+        assert p.mundo[0].lugar.z < 190.0 && falta > 10.0
+        assert std.f64.abs(p.mundo[3].lugar.sub(lejos.apoyo(0, 0.0).lugar).len() - falta) < 1.0e-6
+    }
+}
+
+test "una junta lleva pista de lugares y dos tramos pista de lado" {
+    provide { std.sys.SystemStdio } {
+        let lugares: Vec<esqueleto.Cita> = [esqueleto.Cita { segundo: 0.0, lugar: CERO }, esqueleto.Cita { segundo: 1.0, lugar: DIEZ }]
+        let claves: Vec<esqueleto.Clave> = [esqueleto.Clave { segundo: 0.0 }, esqueleto.Clave { segundo: 1.0, giro: motor.v3(0.0, 0.0, 90.0) }]
+        let juntas: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0, claves, lugares },
+            esqueleto.Junta { id: 1, padre: .Some(0) },
+            esqueleto.Junta { id: 2, padre: .Some(1), lugar: DIEZ },
+            esqueleto.Junta { id: 3, padre: .Some(2), lugar: DIEZ }]
+        let a = esqueleto.armar(juntas)?
+        let lados: Vec<esqueleto.Cita> = [esqueleto.Cita { segundo: 0.0, lugar: motor.v3(0.0, 1.0, 0.0) }, esqueleto.Cita { segundo: 1.0, lugar: motor.v3(0.0, 0.0, 1.0) }]
+        let plan = esqueleto.Plan {}
+        plan.dos.push(esqueleto.Dos { punta: 3, lados, meta: motor.v3(15.0, 0.0, 0.0) })
+        let p = a.pose(0.5, plan)?
+        let codo = p.mundo[2].lugar.sub(p.mundo[1].lugar)
+        let frente = p.mundo[0].giro.girar(DIEZ)
+        contar("Pistas a 0.5 s, raíz=${p.mundo[0].lugar}, frente=$frente, codo=$codo")
+        assert p.mundo[0].lugar.sub(motor.v3(5.0, 0.0, 0.0)).len() < 1.0e-9
+        assert std.f64.abs(frente.x - frente.y) < 1.0e-9
+        assert codo.y > 1.0 && std.f64.abs(codo.y - codo.z) < 1.0e-9
+        assert p.mundo[3].lugar.sub(motor.v3(15.0, 0.0, 0.0)).len() < 1.0e-9
+    }
+}
+
+/// Dos patas cuyos primeros tramos se cruzan: 22 mm de encime.
+priv fn cruzadas() -> Maqueta {
+    let q = maqueta(200.0, 30.0, 20.0)
+    for i in 0..2u64 {
+        let s: f64 = if i == 0 { 1.0 } else { -1.0 }
+        let puntos: Vec<motor.V3> = [motor.v3(75.0 * s, 0.0, 0.0), motor.v3(-5.0 * s, 70.0, -100.0), motor.v3(75.0 * s, 0.0, -200.0)]
+        colgar(mut q, puntos, i.to_f64() * 0.5, motor.v3(-80.0 * s, 70.0, 0.0), 11.0)
+    }
+    q
+}
+
+/// La misma pose sin separar.
+priv fn sin_separar(m: esqueleto.Marcha, s: f64) -> esqueleto.Pose fails { esqueleto.Falla } {
+    let plan = m.plan(s)
+    for i in 0..plan.dos.len() { plan.dos[i].plano = 0.0 }
+    for i in 0..plan.cadenas.len() { plan.cadenas[i].plano = 0.0 }
+    m.arbol.pose(s, plan)?
+}
+
+test "separar quita 22 mm de encime girando el plano, sin mover pies ni cuerpo" {
+    provide { std.sys.SystemStdio } {
+        let q = cruzadas()
+        ir(mut q, 0.0, 0.0, 0.0, 0.0, 0.0)
+        ir(mut q, 3.0, 0.0, 120.0, 0.0, 0.0)
+        let m = marchar(q)?
+        let (antes, luego, movido, giro, brinco) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let previo = m.plan(0.0)
+        for k in 0..721u64 {
+            let s = k.to_f64() / 240.0
+            let plan = m.plan(s)
+            for i in 0..2u64 {
+                giro = motor.most(giro, std.f64.abs(plan.dos[i].plano))
+                brinco = motor.most(brinco, std.f64.abs(plan.dos[i].plano - previo.dos[i].plano))
+            }
+            previo = plan
+            let p = m.pose(s)?
+            luego = motor.most(luego, m.encime(p))
+            if k % 24 != 0 { continue }
+            let crudo = sin_separar(m, s)?
+            antes = motor.most(antes, m.encime(crudo))
+            for j in [0u64, 1u64, 3u64, 4u64, 6u64] { movido = motor.most(movido, p.mundo[j].lugar.sub(crudo.mundo[j].lugar).len()) }
+        }
+        contar("Cruce, encime de $antes a $luego mm, giro hasta $giro°, $brinco° por muestra, pies y cuerpo movidos $movido mm")
+        assert std.f64.abs(antes - 22.0) < 0.01 && luego < 0.01 && m.queda < 0.01
+        assert movido < 1.0e-9 && giro > 1.0 && giro < 45.0 && brinco < 1.0
+        aprobar("Cruzadas", pisar(q, m, 0.0, 0.0)?)
+
+        // Con topes de 2 grados no alcanza y avisa cuánto queda.
+        let corta = cruzadas()
+        corta.juntas[1].ejes = bisagra(2.0)
+        corta.juntas[4].ejes = bisagra(2.0)
+        let t = marchar(corta)?
+        let crudo = t.encime(sin_separar(t, 0.0)?)
+        let queda = t.encime(t.pose(0.0)?)
+        contar("Con topes de 2°, encime de $crudo a $queda mm, aviso=${t.queda} mm")
+        assert std.f64.abs(crudo - 22.0) < 0.01 && queda > 10.0 && queda < 21.0 && std.f64.abs(t.queda - queda) < 0.01
+    }
+}
+
+test "un plano que no cabe gira hasta el tope y no se descarta" {
+    provide { std.sys.SystemStdio } {
+        let e = esqueleto.Ejes { min: motor.v3(-30.0, -180.0, -180.0), max: motor.v3(30.0, 180.0, 180.0) }
+        let juntas: Vec<esqueleto.Junta> = [esqueleto.Junta { id: 0, ejes: e }, esqueleto.Junta { id: 1, padre: .Some(0), lugar: DIEZ }, esqueleto.Junta { id: 2, padre: .Some(1), lugar: DIEZ }]
+        let a = esqueleto.armar(juntas)?
+        let antes = CERO
+        for k in 0..61u64 {
+            let p = a.pose(0.0, esqueleto.Plan { dos: [esqueleto.Dos { punta: 2, lado: motor.v3(0.0, 1.0, 0.0), meta: motor.v3(15.0, 0.0, 0.0), plano: k.to_f64() }] })?
+            let codo = p.mundo[1].lugar
+            assert p.mundo[2].lugar.sub(motor.v3(15.0, 0.0, 0.0)).len() < 1.0e-9
+            if k > 0 { assert codo.sub(antes).len() < 0.13 }
+            antes = codo
+        }
+        let g = std.f64.atan2(antes.z, antes.y) / 0.017453292519943295
+        contar("Plano de 60° con topes de 30°, gira $g°")
+        assert g > 29.0 && g < 60.0
+    }
+}
+
+test "muchas patas juntas con topes no dan saltos ni suben el peor encime" {
+    provide { std.sys.SystemStdio } {
+        for (n, tope) in [(6u64, 60.0f64), (6u64, 75.0f64), (8u64, 90.0f64)] {
+            let q = recto(n)
+            for i in 0..n {
+                q.c.patas[i].radios = [4.0, 4.0]
+                q.juntas[1 + i * 3].ejes = esqueleto.Ejes { min: motor.v3(-tope, -tope, -tope), max: motor.v3(tope, tope, tope) }
+                q.c.patas[i].lado.x = if i % 4 < 2 { 1.0 } else { -1.0 }
+            }
+            let m = marchar(q)?
+            let r = pisar(q, m, 0.0, 0.0)?
+            let (antes, luego) = (0.0f64, 0.0f64)
+            for k in 0..721u64 {
+                let s = k.to_f64() / 240.0
+                antes = motor.most(antes, m.encime(sin_separar(m, s)?))
+                luego = motor.most(luego, m.encime(m.pose(s)?))
+            }
+            contar("$n patas juntas, encime de $antes a $luego mm, aviso=${m.queda} mm")
+            aprobar("$n patas juntas con topes de $tope°", r)
+            assert antes > 1.0 && luego < antes + 0.05 && luego < m.queda + 0.1
+        }
+    }
+}
+
+test "separar aparta una pata de una cápsula del cuerpo, con dos y con tres tramos" {
+    provide { std.sys.SystemStdio } {
+        for n in [2u64, 3u64] {
+            let q = maqueta(200.0, 30.0, 20.0)
+            let puntos: Vec<motor.V3> = [CERO]
+            if n == 2 { puntos.push(motor.v3(0.0, 100.0, -100.0)) } else {
+                puntos.push(motor.v3(0.0, 100.0, -60.0))
+                puntos.push(motor.v3(0.0, 100.0, -140.0))
+            }
+            puntos.push(motor.v3(0.0, 0.0, -200.0))
+            colgar(mut q, puntos, 0.0, motor.v3(0.0, 1.0, 0.0), 10.0)
+            q.c.capsulas.push(esqueleto.Capsula { id: 0, desde: motor.v3(30.0, 100.0, -100.0), hasta: motor.v3(30.0, 100.0, -60.0), radio: 42.0 })
+            let m = marchar(q)?
+            let (crudo, p) = (sin_separar(m, 0.0)?, m.pose(0.0)?)
+            let (antes, luego) = (m.encime(crudo), m.encime(p))
+            contar("Cápsula y $n tramos, encime de $antes a $luego mm, codo corrido ${p.mundo[2].lugar.sub(crudo.mundo[2].lugar).len()} mm")
+            assert std.f64.abs(antes - 22.0) < 0.01 && luego < 0.01 && m.queda < 0.01
+            assert p.mundo[n + 1].lugar.sub(crudo.mundo[n + 1].lugar).len() < 1.0e-9
+        }
+    }
+}
+
+test "pedir la marcha en otro orden conserva cada bit" {
+    provide { std.sys.SystemStdio } {
+        let q = cruzadas()
+        let tres: Vec<motor.V3> = [motor.v3(0.0, -150.0, 0.0), motor.v3(50.0, -150.0, -70.0), motor.v3(-15.0, -150.0, -150.0), motor.v3(15.0, -150.0, -200.0)]
+        colgar(mut q, tres, 0.25, CERO, 5.0)
+        ir(mut q, 0.0, 0.0, 0.0, 0.0, 0.0)
+        ir(mut q, 3.0, 0.0, 120.0, 0.0, 30.0)
+        let m = marchar(q)?
+        let tiempos: [f64; 6] = [0.0, 0.137, 1.02, 1.777, 2.5, 3.0]
+        let ida: Vec<Vec<u64>> = []
+        for s in tiempos { ida.push(bits(m.pose(s)?)) }
+        let otra = marchar(q)?
+        for i in [5u64, 2u64, 0u64, 4u64, 1u64, 3u64] {
+            assert bits(m.pose(tiempos[i])?) == ida[i]
+            assert bits(otra.pose(tiempos[i])?) == ida[i]
+            assert bits(m.arbol.pose(tiempos[i], m.plan(tiempos[i]))?) == ida[i]
+        }
+        contar("Orden de la marcha, 6 segundos de ${ida[0].len() * 64} bits")
+    }
+}
+
+test "una pose de seis patas cuesta menos de 0.2 ms" {
+    provide { std.sys.SystemStdio } {
+        let m = marchar(recto(6))?
+        let mejor = 1.0e300
+        let suma = 0.0
+        for _ in 0..5u64 {
+            let t = std.perf.now_ns()
+            for k in 0..200u64 { suma += m.pose(k.to_f64() * 0.015)?.mundo[2].lugar.x }
+            mejor = motor.least(mejor, (std.perf.now_ns() - t).to_f64() / 200000000.0)
+        }
+        contar("Pose de seis patas, $mejor ms (suma=$suma)")
+        assert mejor < 0.2
+    }
+}

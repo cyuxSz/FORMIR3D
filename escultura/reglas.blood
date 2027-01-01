@@ -1,0 +1,894 @@
+/// Zonas y líneas con nombre: se resuelven sobre la malla y viajan con las caras.
+namespace escultura
+
+/// Lo ya resuelto: combinaciones por cara y líneas listas para un trazo.
+struct Vivas {
+    combos: Vec<u64> = []
+    zonas: Vec<str> = []
+    lineas: Vec<LineaViva> = []
+}
+
+struct LineaViva {
+    nombre: str = ""
+    pts: Vec<motor.V3> = []
+    cerrada: bool = false
+}
+
+struct MedidaZona {
+    sup: f64 = 0.0
+    bajo: motor.V3 = motor.v3(0.0, 0.0, 0.0)
+    alto: motor.V3 = motor.v3(0.0, 0.0, 0.0)
+    centro: motor.V3 = motor.v3(0.0, 0.0, 0.0)
+    hay: bool = false
+}
+
+const LEJOS_PIEL: f64 = 0.05
+
+fn vivas_vacias() -> Vivas { Vivas { combos: [0u64], zonas: [], lineas: [] } }
+
+fn tamano_de(m: Malla) -> f64 {
+    if m.p.len() == 0 { return 1.0 }
+    let lo = pos(m, 0)
+    let hi = lo
+    for i in 1..m.p.len() {
+        let q = pos(m, i)
+        lo = lo.low(q)
+        hi = hi.high(q)
+    }
+    std.f64.max(hi.sub(lo).len(), 1.0e-6)
+}
+
+fn centro_cara(m: Malla, f: u64) -> motor.V3 {
+    en(m, f * 3).add(en(m, f * 3 + 1)).add(en(m, f * 3 + 2)).mul(1.0 / 3.0)
+}
+
+fn eje_de(s: str) -> u64 {
+    if s == "x" { 0 } else if s == "y" { 1 } else { 2 }
+}
+
+fn coord(p: motor.V3, eje: u64) -> f64 {
+    if eje == 0 { p.x } else if eje == 1 { p.y } else { p.z }
+}
+
+fn con_coord(p: motor.V3, eje: u64, v: f64) -> motor.V3 {
+    if eje == 0 { motor.v3(v, p.y, p.z) } else if eje == 1 { motor.v3(p.x, v, p.z) } else { motor.v3(p.x, p.y, v) }
+}
+
+fn lado_hacia(texto: str) -> motor.V3 fails { Falla } {
+    try { senalar.lado(texto)? } catch { f => fail Falla { por: f.por } }
+}
+
+fn activar_marca(mut m: Malla) {
+    if m.marca.len() == 0 { m.marca = std.Vec.filled<u32>(m.zona.len(), 0u32) }
+}
+
+fn combo_de(mut v: Vivas, bits: u64) -> u32 {
+    for i in 0..v.combos.len() { if v.combos[i] == bits { return i.to_u32() } }
+    v.combos.push(bits)
+    (v.combos.len() - 1).to_u32()
+}
+
+fn bits_cara(m: Malla, v: Vivas, f: u64) -> u64 {
+    if m.marca.len() == 0 { return 0 }
+    let c = m.marca[f].to_u64()
+    if c >= v.combos.len() { 0 } else { v.combos[c] }
+}
+
+fn cara_en_bit(m: Malla, v: Vivas, f: u64, bit: u64) -> bool {
+    (bits_cara(m, v, f) & (1u64 << bit)) != 0
+}
+
+fn poner_bit(mut m: Malla, mut v: Vivas, f: u64, bit: u64) {
+    let bits = bits_cara(m, v, f) | (1u64 << bit)
+    m.marca[f] = combo_de(mut v, bits)
+}
+
+fn punto_regla(e: Escrita, v: Vivas, m: Malla, p: Vec<f64>, ancla: str) -> motor.V3 fails { Falla } {
+    let q = vector(p)
+    if ancla.len == 0 { return q }
+    if e.zona(ancla) is .Some(i) { return q.add(vector(e.partes[i].centro)) }
+    if e.junta(ancla) is .Some(i) { return q.add(centro_junta(e.trazos[i])) }
+    q.add(centro_marca(m, v, e, ancla)?)
+}
+
+fn centro_marca(m: Malla, v: Vivas, e: Escrita, nombre: str) -> motor.V3 fails { Falla } {
+    let .Some(bit) = e.marca(nombre) else { fail Falla { por: "no hay una zona «$nombre»" } }
+    let s = cero()
+    let w = 0.0f64
+    for f in 0..m.zona.len() {
+        if !cara_en_bit(m, v, f, bit) { continue }
+        let a = 0.5 * cara(m, f * 3).len()
+        s = s.add(centro_cara(m, f).mul(a))
+        w += a
+    }
+    if !(w > 0.0) { fail Falla { por: "la zona «$nombre» no tiene caras" } }
+    s.mul(1.0 / w)
+}
+
+fn cara_cerca(m: Malla, p: motor.V3) -> u64 {
+    let best: u64 = 0
+    let d2 = 1.0e300
+    for f in 0..m.zona.len() {
+        let c = centro_cara(m, f)
+        let v = c.sub(p)
+        let l2 = v.dot(v)
+        if l2 < d2 - 1.0e-18 || (std.f64.abs(l2 - d2) <= 1.0e-18 && f < best) { d2 = l2; best = f }
+    }
+    best
+}
+
+fn dist_piel(m: Malla, p: motor.V3) -> f64 {
+    let d = 1.0e300
+    for f in 0..m.zona.len() {
+        d = std.f64.min(d, dist_punto_tri(p, en(m, f * 3), en(m, f * 3 + 1), en(m, f * 3 + 2)))
+    }
+    d
+}
+
+fn dist_seg(p: motor.V3, a: motor.V3, b: motor.V3) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    let t = if l2 > 0.0 { std.f64.clamp(p.sub(a).dot(d) / l2, 0.0, 1.0) } else { 0.0 }
+    p.sub(a.add(d.mul(t))).len()
+}
+
+fn lejos_de_piel(m: Malla, p: motor.V3) -> bool {
+    dist_piel(m, p) > LEJOS_PIEL * tamano_de(m)
+}
+
+fn usos_de(e: Escrita, nombre: str) -> str {
+    let u: Vec<str> = []
+    for t in e.trazos {
+        if t.zona == nombre || t.dentro == nombre || t.por == nombre || t.sigue == nombre { u.push("#${t.id}") }
+        for s in t.salvo { if cubre(s, nombre) { u.push("#${t.id}") } }
+    }
+    for r in e.reglas {
+        if r.nombre == nombre { continue }
+        if r.dentro == nombre || r.ancla == nombre || r.cerca_ancla == nombre { u.push("«${r.nombre}»") }
+        if r.entre.len > 0 { for n in std.text.split(r.entre, ",") { if n == nombre { u.push("«${r.nombre}»") } } }
+    }
+    if u.len() == 0 { "" } else { " La usan ${std.text.join(u, ", ")}." }
+}
+
+fn huerfana(e: Escrita, r: Regla, causa: str) -> Falla {
+    Falla { por: "la regla «${r.nombre}» quedó huérfana: $causa.${usos_de(e, r.nombre)}" }
+}
+
+@derive(Copy)
+struct PasoMonton { d: f64, f: u32 }
+
+struct Monton { d: Vec<f64> = [], f: Vec<u32> = [] }
+
+fn Monton.meter(mut h: Monton, d: f64, f: u32) {
+    h.d.push(d)
+    h.f.push(f)
+    let i = h.d.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h.d[p] < h.d[i] || (h.d[p] == h.d[i] && h.f[p] <= h.f[i]) { break }
+        let td = h.d[p]; h.d[p] = h.d[i]; h.d[i] = td
+        let tf = h.f[p]; h.f[p] = h.f[i]; h.f[i] = tf
+        i = p
+    }
+}
+
+fn Monton.sacar(mut h: Monton) -> PasoMonton {
+    let out = PasoMonton { d: h.d[0], f: h.f[0] }
+    let n = h.d.len() - 1
+    h.d[0] = h.d[n]
+    h.f[0] = h.f[n]
+    h.d.truncate(n)
+    h.f.truncate(n)
+    let i: u64 = 0
+    loop {
+        let a = i * 2 + 1
+        if a >= h.d.len() { break }
+        let b = a + 1
+        let m = if b < h.d.len() && (h.d[b] < h.d[a] || (h.d[b] == h.d[a] && h.f[b] < h.f[a])) { b } else { a }
+        if h.d[i] < h.d[m] || (h.d[i] == h.d[m] && h.f[i] <= h.f[m]) { break }
+        let td = h.d[i]; h.d[i] = h.d[m]; h.d[m] = td
+        let tf = h.f[i]; h.f[i] = h.f[m]; h.f[m] = tf
+        i = m
+    }
+    out
+}
+
+fn vecina(m: Malla, f: u64, k: u64) -> u64 { otro(m, f * 3 + k) / 3 }
+
+fn largo_arista(m: Malla, e: u64) -> f64 { en(m, sig(e)).sub(en(m, e)).len() }
+
+fn concava(m: Malla, e: u64) -> f64 {
+    let n1 = cara(m, e).unit()
+    let n2 = cara(m, otro(m, e)).unit()
+    let d = n1.dot(n2)
+    if d >= 0.98 { return 0.0 }
+    // El lado de la materia: si al avanzar la normal se aleja, es cóncavo.
+    let a = en(m, e)
+    let b = en(m, sig(e))
+    let c1 = centro_cara(m, e / 3)
+    let c2 = centro_cara(m, otro(m, e) / 3)
+    let cruz = b.sub(a).cross(c2.sub(c1))
+    if cruz.dot(n1.add(n2)) < 0.0 { std.f64.max(0.0, 1.0 - d) } else { 0.0 }
+}
+
+fn crecer_radio(m: Malla, semilla: u64, radio: f64) -> Vec<bool> {
+    let n = m.zona.len()
+    let dist = std.Vec.filled<f64>(n, 1.0e300)
+    let visto = std.Vec.filled<bool>(n, false)
+    let h = Monton {}
+    dist[semilla] = 0.0
+    h.meter(0.0, semilla.to_u32())
+    while h.d.len() > 0 {
+        let p = h.sacar()
+        let f = p.f.to_u64()
+        if visto[f] { continue }
+        visto[f] = true
+        if p.d > radio { continue }
+        let c0 = centro_cara(m, f)
+        for k in 0..3u64 {
+            let g = vecina(m, f, k)
+            let nd = p.d + centro_cara(m, g).sub(c0).len()
+            if nd < dist[g] - 1.0e-12 {
+                dist[g] = nd
+                if nd <= radio { h.meter(nd, g.to_u32()) }
+            }
+        }
+    }
+    let out = std.Vec.filled<bool>(n, false)
+    for f in 0..n { if dist[f] <= radio { out[f] = true } }
+    out
+}
+
+fn crecer_cuello(m: Malla, semilla: u64, tope: f64) -> Vec<bool> fails { Falla } {
+    let n = m.zona.len()
+    let costo = std.Vec.filled<f64>(n, 1.0e300)
+    let geo = std.Vec.filled<f64>(n, 1.0e300)
+    let visto = std.Vec.filled<bool>(n, false)
+    let orden: Vec<u64> = []
+    let h = Monton {}
+    costo[semilla] = 0.0
+    geo[semilla] = 0.0
+    h.meter(0.0, semilla.to_u32())
+    while h.d.len() > 0 {
+        let p = h.sacar()
+        let f = p.f.to_u64()
+        if visto[f] { continue }
+        if tope > 0.0 && geo[f] > tope { continue }
+        visto[f] = true
+        orden.push(f)
+        let c0 = centro_cara(m, f)
+        for k in 0..3u64 {
+            let e = f * 3 + k
+            let g = otro(m, e) / 3
+            let paso = centro_cara(m, g).sub(c0).len()
+            let ng = geo[f] + paso
+            let nc = costo[f] + paso * (1.0 + 6.0 * concava(m, e))
+            if tope > 0.0 && ng > tope { continue }
+            if nc < costo[g] - 1.0e-12 {
+                costo[g] = nc
+                geo[g] = ng
+                h.meter(nc, g.to_u32())
+            }
+        }
+    }
+    if orden.len() < 3 { fail Falla { por: "no hay un cuello claro; usa radio=" } }
+    let dentro = std.Vec.filled<bool>(n, false)
+    let frente: Vec<f64> = []
+    let cuando: Vec<f64> = []
+    let largo = 0.0f64
+    for f in orden {
+        dentro[f] = true
+        for k in 0..3u64 {
+            let e = f * 3 + k
+            let g = otro(m, e) / 3
+            let l = largo_arista(m, e)
+            if dentro[g] { largo -= l } else { largo += l }
+        }
+        frente.push(std.f64.max(largo, 0.0))
+        cuando.push(costo[f])
+    }
+    let corte = corte_cuello(suave_frente(frente))?
+    let lim = cuando[corte]
+    let out = std.Vec.filled<bool>(n, false)
+    for f in 0..n { if visto[f] && costo[f] <= lim + 1.0e-12 { out[f] = true } }
+    out
+}
+
+fn suave_frente(frente: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..frente.len() {
+        let a = if i > 1 { i - 2 } else { 0 }
+        let b = std.num.min(frente.len() - 1, i + 2)
+        let s = 0.0f64
+        let n: u64 = 0
+        for k in a..b + 1 { s += frente[k]; n += 1 }
+        out.push(s / n.to_f64())
+    }
+    out
+}
+
+fn corte_cuello(frente: Vec<f64>) -> u64 fails { Falla } {
+    if frente.len() < 8 { fail Falla { por: "no hay un cuello claro; usa radio=" } }
+    let i_max: u64 = 0
+    let vmax = frente[0]
+    let subio = false
+    for i in 1..frente.len() {
+        if frente[i] > vmax + 1.0e-9 { vmax = frente[i]; i_max = i; subio = true }
+        else if subio && frente[i] < vmax * 0.98 { break }
+    }
+    if !subio || i_max + 3 >= frente.len() { fail Falla { por: "no hay un cuello claro; usa radio=" } }
+    let i_min = i_max
+    let vmin = frente[i_max]
+    let bajo = false
+    for i in i_max + 1..frente.len() {
+        if frente[i] < vmin - 1.0e-9 { vmin = frente[i]; i_min = i; bajo = true }
+        else if bajo && frente[i] > vmin * 1.08 && vmin < vmax * 0.82 { return i_min }
+    }
+    fail Falla { por: "no hay un cuello claro; usa radio=" }
+}
+
+fn aplicar_bits(mut m: Malla, mut v: Vivas, cuales: Vec<bool>, bit: u64) {
+    activar_marca(mut m)
+    for f in 0..m.zona.len() { if cuales[f] { poner_bit(mut m, mut v, f, bit) } }
+}
+
+fn contar_bits(cuales: Vec<bool>) -> u64 {
+    let n: u64 = 0
+    for x in cuales { if x { n += 1 } }
+    n
+}
+
+fn zona_entera(cuales: Vec<bool>) -> bool {
+    for x in cuales { if !x { return false } }
+    true
+}
+
+@derive(Copy)
+struct CortePto { p: motor.V3, a: u32, b: u32 }
+
+fn clave_corte(a: u32, b: u32) -> u64 { (std.num.min(a.to_u64(), b.to_u64()) << 32u64) | std.num.max(a.to_u64(), b.to_u64()) }
+
+fn corte_de_arista(m: Malla, e: u64, eje: u64, mm: f64, eps: f64) -> Option<CortePto> {
+    let ia = vert(m, e)
+    let ib = vert(m, sig(e))
+    let pa = pos(m, ia)
+    let pb = pos(m, ib)
+    let da = coord(pa, eje) - mm
+    let db = coord(pb, eje) - mm
+    let a_en = std.f64.abs(da) <= eps
+    let b_en = std.f64.abs(db) <= eps
+    if a_en && b_en { return .None }
+    if a_en { return .Some(CortePto { p: con_coord(pa, eje, mm), a: ia.to_u32(), b: ia.to_u32() }) }
+    if b_en { return .Some(CortePto { p: con_coord(pb, eje, mm), a: ib.to_u32(), b: ib.to_u32() }) }
+    if da * db < 0.0 {
+        let t = da / (da - db)
+        let q = pa.add(pb.sub(pa).mul(t))
+        return .Some(CortePto { p: con_coord(q, eje, mm), a: std.num.min(ia, ib).to_u32(), b: std.num.max(ia, ib).to_u32() })
+    }
+    .None
+}
+
+fn corte_plano(m: Malla, eje: u64, mm: f64) -> Vec<Vec<CortePto>> fails { Falla } {
+    let eps = 1.0e-9 * tamano_de(m)
+    let pts: Vec<CortePto> = []
+    let de_clave: Vec<motor.Ranked> = []
+    for e in 0..m.v.len() {
+        if otro(m, e) < e { continue }
+        let .Some(p) = corte_de_arista(m, e, eje, mm, eps) else { continue }
+        de_clave.push(motor.Ranked { key: clave_corte(p.a, p.b), id: pts.len().to_u32() })
+        pts.push(p)
+    }
+    if pts.len() == 0 { fail Falla { por: "el plano ya no toca la pieza" } }
+    de_clave.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
+    let uniq: Vec<CortePto> = []
+    let claves: Vec<u64> = []
+    for r in de_clave {
+        if claves.len() > 0 && claves[claves.len() - 1] == r.key { continue }
+        claves.push(r.key)
+        uniq.push(pts[r.id.to_u64()])
+    }
+    encadenar_corte(m, uniq, claves, eje, mm, eps)?
+}
+
+fn busca_clave(claves: Vec<u64>, key: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = claves.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if claves[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < claves.len() && claves[lo] == key { .Some(lo) } else { .None }
+}
+
+fn corte_en_lado(m: Malla, e: u64, eje: u64, mm: f64, eps: f64, claves: Vec<u64>) -> Option<u64> {
+    let .Some(p) = corte_de_arista(m, e, eje, mm, eps) else {
+        // Arista entera en el plano: no aporta un punto interior; los vértices salen de otras aristas.
+        return .None
+    }
+    busca_clave(claves, clave_corte(p.a, p.b))
+}
+
+fn encadenar_corte(m: Malla, pts: Vec<CortePto>, claves: Vec<u64>, eje: u64, mm: f64, eps: f64) -> Vec<Vec<CortePto>> fails { Falla } {
+    let n = pts.len()
+    let vecinos: Vec<Vec<u64>> = []
+    for _ in 0..n { vecinos.push([]) }
+    for f in 0..m.zona.len() {
+        let ids: Vec<u64> = []
+        for k in 0..3u64 {
+            if corte_en_lado(m, f * 3 + k, eje, mm, eps, claves) is .Some(i) {
+                if !ids.contains(i) { ids.push(i) }
+            }
+        }
+        if ids.len() < 2 { continue }
+        for i in 0..ids.len() {
+            for j in i + 1..ids.len() {
+                let u = ids[i]
+                let v = ids[j]
+                if !vecinos[u].contains(v) { vecinos[u].push(v); vecinos[v].push(u) }
+            }
+        }
+    }
+    let usado = std.Vec.filled<bool>(n, false)
+    let cadenas: Vec<Vec<CortePto>> = []
+    for pasada in 0..2u64 {
+        for s in 0..n {
+            if usado[s] { continue }
+            if pasada == 0 && vecinos[s].len() == 2 { continue }
+            let cad: Vec<CortePto> = []
+            let cur = s
+            let prev: Option<u64> = .None
+            loop {
+                usado[cur] = true
+                cad.push(pts[cur])
+                let sig: Option<u64> = .None
+                for v in vecinos[cur] {
+                    if prev is .Some(p) && v == p { continue }
+                    if usado[v] { continue }
+                    if sig.is_none() || v < (sig ?? 0) { sig = .Some(v) }
+                }
+                let .Some(nx) = sig else { break }
+                prev = .Some(cur)
+                cur = nx
+            }
+            if cad.len() >= 3 {
+                let une = false
+                for v in vecinos[cur] { if v == s { une = true } }
+                if une { cad.push(pts[s]) }
+            }
+            if cad.len() > 1 { cadenas.push(cad) }
+        }
+    }
+    if cadenas.len() == 0 { fail Falla { por: "el plano ya no toca la pieza" } }
+    cadenas
+}
+
+fn cerrada_cad(c: Vec<CortePto>, m: Malla) -> bool {
+    if c.len() < 4 { return false }
+    let a = c[0]
+    let b = c[c.len() - 1]
+    a.p.sub(b.p).len() <= 1.0e-6 * tamano_de(m) || (a.a == b.a && a.b == b.b)
+}
+
+fn remuestrear(pts: Vec<motor.V3>, cerrada: bool, cada: f64, eje: Option<u64>, mm: f64) -> Vec<motor.V3> {
+    if pts.len() == 0 { return pts.clone() }
+    let camino = pts.clone()
+    if cerrada && camino[0].sub(camino[camino.len() - 1]).len() > 1.0e-12 { camino.push(camino[0]) }
+    let out: Vec<motor.V3> = [camino[0]]
+    let falta = cada
+    for i in 1..camino.len() {
+        let a = camino[i - 1]
+        let b = camino[i]
+        let d = b.sub(a)
+        let l = d.len()
+        if !(l > 0.0) { continue }
+        let s = 0.0f64
+        while falta <= l - s + 1.0e-12 {
+            s += falta
+            let q = a.add(d.mul(s / l))
+            if eje is .Some(e) { q = con_coord(q, e, mm) }
+            out.push(q)
+            falta = cada
+        }
+        falta -= l - s
+    }
+    if !cerrada {
+        let last = camino[camino.len() - 1]
+        if out[out.len() - 1].sub(last).len() > 1.0e-9 { out.push(last) }
+    } else if out.len() > 1 && out[0].sub(out[out.len() - 1]).len() > 1.0e-9 {
+        out.push(out[0])
+    }
+    out
+}
+
+fn pts_de(c: Vec<CortePto>) -> Vec<motor.V3> {
+    let v: Vec<motor.V3> = []
+    for p in c { v.push(p.p) }
+    v
+}
+
+fn largo_pts(pts: Vec<motor.V3>) -> f64 {
+    let s = 0.0f64
+    for i in 1..pts.len() { s += pts[i].sub(pts[i - 1]).len() }
+    s
+}
+
+fn dist_a_linea(pts: Vec<motor.V3>, p: motor.V3) -> f64 {
+    let d = 1.0e300
+    for i in 1..pts.len() { d = std.f64.min(d, dist_seg(p, pts[i - 1], pts[i])) }
+    if pts.len() == 1 { d = pts[0].sub(p).len() }
+    d
+}
+
+fn elegir_cual(cads: Vec<Vec<motor.V3>>, cerca: Option<motor.V3>, e: Escrita, r: Regla) -> u64 fails { Falla } {
+    if cads.len() == 0 { fail huerfana(e, r, "el plano ya no toca la pieza") }
+    if cads.len() == 1 { return 0 }
+    let .Some(p) = cerca else { fail huerfana(e, r, "hay ${cads.len()} líneas; usa cerca=LUGAR") }
+    let best: u64 = 0
+    let d = dist_a_linea(cads[0], p)
+    for i in 1..cads.len() {
+        let di = dist_a_linea(cads[i], p)
+        if di < d - 1.0e-12 || (std.f64.abs(di - d) <= 1.0e-12 && i < best) { d = di; best = i }
+    }
+    best
+}
+
+fn dist_punto_tri(p: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> f64 {
+    let n = area(a, b, c)
+    let nn = n.dot(n)
+    if nn > 0.0 {
+        let q = p.sub(n.mul(p.sub(a).dot(n) / nn))
+        if b.sub(a).cross(q.sub(a)).dot(n) >= 0.0 && c.sub(b).cross(q.sub(b)).dot(n) >= 0.0 && a.sub(c).cross(q.sub(c)).dot(n) >= 0.0 {
+            return p.sub(q).len()
+        }
+    }
+    std.f64.min(dist_seg(p, a, b), std.f64.min(dist_seg(p, b, c), dist_seg(p, c, a)))
+}
+
+fn eje_celda(x: f64, lo: f64, paso: f64) -> i64 { std.f64.floor((x - lo) / paso).to_i64() }
+
+fn hash_celda(ix: i64, iy: i64, iz: i64) -> u64 {
+    let a = std.num.max(ix + 2, 0i64).to_u64() * 73856093u64
+    let b = std.num.max(iy + 2, 0i64).to_u64() * 19349663u64
+    let c = std.num.max(iz + 2, 0i64).to_u64() * 83492791u64
+    a ^ b ^ c
+}
+
+fn llenar_dentro(m: Malla, pts: Vec<motor.V3>, hacia: motor.V3) -> Vec<bool> fails { Falla } {
+    let n = m.zona.len()
+    let holgura = 0.51 * lado_medio(m)
+    let muro = std.Vec.filled<bool>(n, false)
+    if n == 0 || pts.len() == 0 { fail Falla { por: "la línea no deja un lado" } }
+    let lo = pos(m, 0)
+    for i in 1..m.p.len() { lo = lo.low(pos(m, i)) }
+    let paso = std.f64.max(holgura * 2.0, 1.0e-6)
+    let cubos: u64 = 1
+    while cubos < n { cubos *= 2 }
+    let cabeza = std.Vec.filled<u32>(cubos, 4294967295u32)
+    let sigue = std.Vec.filled<u32>(n, 4294967295u32)
+    let cx = std.Vec.filled<i64>(n, 0i64)
+    let cy = std.Vec.filled<i64>(n, 0i64)
+    let cz = std.Vec.filled<i64>(n, 0i64)
+    for f in 0..n {
+        let c = centro_cara(m, f)
+        cx[f] = eje_celda(c.x, lo.x, paso)
+        cy[f] = eje_celda(c.y, lo.y, paso)
+        cz[f] = eje_celda(c.z, lo.z, paso)
+        let h = hash_celda(cx[f], cy[f], cz[f]) % cubos
+        sigue[f] = cabeza[h]
+        cabeza[h] = f.to_u32()
+    }
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = if i + 1 < pts.len() { pts[i + 1] } else { pts[i] }
+        let largo = b.sub(a).len()
+        let pasos = std.num.max(1u64, std.f64.ceil(largo / holgura).to_u64())
+        for s in 0..pasos + 1 {
+            let q = a.add(b.sub(a).mul(s.to_f64() / pasos.to_f64()))
+            let ix = eje_celda(q.x, lo.x, paso)
+            let iy = eje_celda(q.y, lo.y, paso)
+            let iz = eje_celda(q.z, lo.z, paso)
+            for dz in 0..3u64 {
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let tx = ix + dz.to_i64() - 1
+                        let ty = iy + dy.to_i64() - 1
+                        let tz = iz + dx.to_i64() - 1
+                        let f0 = cabeza[hash_celda(tx, ty, tz) % cubos]
+                        while f0 != 4294967295u32 {
+                            let f = f0.to_u64()
+                            if cx[f] == tx && cy[f] == ty && cz[f] == tz && dist_punto_tri(q, en(m, f * 3), en(m, f * 3 + 1), en(m, f * 3 + 2)) <= holgura { muro[f] = true }
+                            f0 = sigue[f]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let origen = cero()
+    for p in pts { origen = origen.add(p) }
+    if pts.len() > 0 { origen = origen.mul(1.0 / pts.len().to_f64()) }
+    let semilla: Option<u64> = .None
+    let mejor = -1.0e300
+    for f in 0..n {
+        if muro[f] { continue }
+        let s = centro_cara(m, f).sub(origen).dot(hacia)
+        if s > mejor { mejor = s; semilla = .Some(f) }
+    }
+    let .Some(s0) = semilla else { fail Falla { por: "la línea no deja un lado" } }
+    let out = std.Vec.filled<bool>(n, false)
+    let pila: Vec<u64> = [s0]
+    out[s0] = true
+    while pila.len() > 0 {
+        let f = pila[pila.len() - 1]
+        pila.truncate(pila.len() - 1)
+        for k in 0..3u64 {
+            let g = vecina(m, f, k)
+            if out[g] || muro[g] { continue }
+            out[g] = true
+            pila.push(g)
+        }
+    }
+    for f in 0..n {
+        if !muro[f] { continue }
+        if centro_cara(m, f).sub(origen).dot(hacia) >= 0.0 { out[f] = true }
+    }
+    out
+}
+
+fn lado_medio(m: Malla) -> f64 {
+    let s = 0.0f64
+    let n: u64 = 0
+    for f in 0..m.zona.len() {
+        for k in 0..3u64 { s += largo_arista(m, f * 3 + k); n += 1 }
+    }
+    if n > 0 { s / n.to_f64() } else { 1.0 }
+}
+
+fn en_zona_nombre(m: Malla, v: Vivas, e: Escrita, f: u64, nombre: str) -> bool {
+    if e.zona(nombre) is .Some(i) { return m.zona[f] == (i + 1).to_u32() }
+    if e.marca(nombre) is .Some(bit) { return cara_en_bit(m, v, f, bit) }
+    if e.junta(nombre) is .Some(i) { return cara_junta(m, e.trazos[i], f) }
+    false
+}
+
+/// Sigue la frontera desde `v` hasta que se acabe o llegue a `fin`. Marca lo que recorre.
+fn seguir_frontera(m: Malla, es: Vec<bool>, mut usada: Vec<bool>, desde: u64, fin: u64, mut cad: Vec<motor.V3>) -> bool {
+    let v = desde
+    loop {
+        let e0 = m.inicio[v].to_u64()
+        let e = e0
+        let sigue: Option<u64> = .None
+        loop {
+            if es[e] && !usada[e] { sigue = .Some(e); break }
+            e = vuelta(m, e)
+            if e == e0 { break }
+        }
+        let .Some(x) = sigue else { return false }
+        usada[x] = true
+        usada[otro(m, x)] = true
+        v = vert(m, sig(x))
+        cad.push(pos(m, v))
+        if v == fin { return true }
+    }
+}
+
+fn frontera(m: Malla, v: Vivas, e: Escrita, a: str, b: str) -> Vec<Vec<motor.V3>> {
+    let n = m.v.len()
+    let en_a = mascara_nombre(m, v, e, a)
+    let en_b = mascara_nombre(m, v, e, b)
+    let es = std.Vec.filled<bool>(n, false)
+    for x in 0..n {
+        let f = x / 3
+        let g = otro(m, x) / 3
+        es[x] = (en_a[f] && en_b[g]) || (en_b[f] && en_a[g])
+    }
+    let usada = std.Vec.filled<bool>(n, false)
+    let cadenas: Vec<Vec<motor.V3>> = []
+    for x in 0..n {
+        if !es[x] || usada[x] { continue }
+        usada[x] = true
+        usada[otro(m, x)] = true
+        let ini = vert(m, x)
+        let v1 = vert(m, sig(x))
+        let cad: Vec<motor.V3> = [pos(m, ini), pos(m, v1)]
+        if !seguir_frontera(m, es, mut usada, v1, ini, mut cad) {
+            // Empezó a media línea abierta: falta el otro lado.
+            let antes: Vec<motor.V3> = []
+            let _ = seguir_frontera(m, es, mut usada, ini, v1, mut antes)
+            let toda: Vec<motor.V3> = []
+            for k in 0..antes.len() { toda.push(antes[antes.len() - 1 - k]) }
+            for p in cad { toda.push(p) }
+            cad = toda
+        }
+        cadenas.push(cad)
+    }
+    cadenas
+}
+
+fn pegar_cerca(m: Malla, p: motor.V3, desde: u64) -> motor.V3 {
+    let v = caminar(m, desde, p)
+    let mejor = pegar_malla_cara(m, p, m.inicio[v].to_u64() / 3)
+    let d = mejor.sub(p).len()
+    let e0 = m.inicio[v].to_u64()
+    let e = e0
+    loop {
+        let q = pegar_malla_cara(m, p, e / 3)
+        if q.sub(p).len() < d { d = q.sub(p).len(); mejor = q }
+        e = vuelta(m, e)
+        if e == e0 { break }
+    }
+    mejor
+}
+
+fn pegar_malla_cara(m: Malla, p: motor.V3, f: u64) -> motor.V3 {
+    let a = en(m, f * 3)
+    let b = en(m, f * 3 + 1)
+    let c = en(m, f * 3 + 2)
+    let n = area(a, b, c)
+    let nn = n.dot(n)
+    if nn > 0.0 {
+        let q = p.sub(n.mul(p.sub(a).dot(n) / nn))
+        if b.sub(a).cross(q.sub(a)).dot(n) >= 0.0 && c.sub(b).cross(q.sub(b)).dot(n) >= 0.0 && a.sub(c).cross(q.sub(c)).dot(n) >= 0.0 {
+            return q
+        }
+    }
+    let d1 = dist_seg(p, a, b)
+    let d2 = dist_seg(p, b, c)
+    let d3 = dist_seg(p, c, a)
+    if d1 <= d2 && d1 <= d3 { return proy_seg(p, a, b) }
+    if d2 <= d3 { return proy_seg(p, b, c) }
+    proy_seg(p, c, a)
+}
+
+fn camino_lugares(m: Malla, lugares: Vec<motor.V3>) -> Vec<motor.V3> fails { Falla } {
+    if lugares.len() < 2 { fail Falla { por: "por= lleva al menos dos lugares" } }
+    let out: Vec<motor.V3> = [lugares[0]]
+    let desde = vert(m, cara_cerca(m, lugares[0]) * 3)
+    for i in 1..lugares.len() {
+        let a = out[out.len() - 1]
+        let b = lugares[i]
+        let pasos = std.num.max(1u64, std.f64.ceil(b.sub(a).len() / std.f64.max(lado_medio(m), 1.0e-6)).to_u64())
+        for k in 1..pasos {
+            let t = k.to_f64() / pasos.to_f64()
+            let q = a.add(b.sub(a).mul(t))
+            let p = pegar_cerca(m, q, desde)
+            out.push(p)
+            desde = caminar(m, desde, p)
+        }
+        let p = pegar_cerca(m, b, desde)
+        out.push(p)
+        desde = caminar(m, desde, p)
+    }
+    out
+}
+
+fn pegar_malla(m: Malla, p: motor.V3) -> motor.V3 {
+    let f = cara_cerca(m, p)
+    let a = en(m, f * 3)
+    let b = en(m, f * 3 + 1)
+    let c = en(m, f * 3 + 2)
+    let n = area(a, b, c)
+    let nn = n.dot(n)
+    if nn > 0.0 {
+        let q = p.sub(n.mul(p.sub(a).dot(n) / nn))
+        if b.sub(a).cross(q.sub(a)).dot(n) >= 0.0 && c.sub(b).cross(q.sub(b)).dot(n) >= 0.0 && a.sub(c).cross(q.sub(c)).dot(n) >= 0.0 {
+            return q
+        }
+    }
+    let d1 = dist_seg(p, a, b)
+    let d2 = dist_seg(p, b, c)
+    let d3 = dist_seg(p, c, a)
+    if d1 <= d2 && d1 <= d3 { return proy_seg(p, a, b) }
+    if d2 <= d3 { return proy_seg(p, b, c) }
+    proy_seg(p, c, a)
+}
+
+fn proy_seg(p: motor.V3, a: motor.V3, b: motor.V3) -> motor.V3 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    let t = if l2 > 0.0 { std.f64.clamp(p.sub(a).dot(d) / l2, 0.0, 1.0) } else { 0.0 }
+    a.add(d.mul(t))
+}
+
+fn medida_zona(m: Malla, v: Vivas, bit: u64) -> MedidaZona {
+    let r = MedidaZona {}
+    let s = cero()
+    for f in 0..m.zona.len() {
+        if !cara_en_bit(m, v, f, bit) { continue }
+        let a = 0.5 * cara(m, f * 3).len()
+        r.sup += a
+        s = s.add(centro_cara(m, f).mul(a))
+        for k in 0..3u64 {
+            let q = en(m, f * 3 + k)
+            if !r.hay { r.bajo = q; r.alto = q; r.hay = true }
+            r.bajo = r.bajo.low(q)
+            r.alto = r.alto.high(q)
+        }
+    }
+    if r.sup > 0.0 { r.centro = s.mul(1.0 / r.sup) }
+    r
+}
+
+fn resolver_regla(mut m: Malla, mut v: Vivas, e: Escrita, r: Regla) fails { Falla } {
+    if r.clase == "linea" {
+        let cerca: Option<motor.V3> = if r.cerca.len() == 3 { .Some(punto_regla(e, v, m, r.cerca, r.cerca_ancla)?) } else { .None }
+        if cerca is .Some(p) && lejos_de_piel(m, p) { fail huerfana(e, r, "el lugar quedó lejos de la piel") }
+        let pts: Vec<motor.V3> = []
+        let cerrada = false
+        if r.corte.len > 0 {
+            let c = std.text.split(r.corte, ",")
+            let eje = eje_de(c[0])
+            let mm = try { std.json.decode<f64>(c[1])? } catch { _ => fail huerfana(e, r, "el plano ya no toca la pieza") }
+            let cads = try { corte_plano(m, eje, mm)? } catch { _ => fail huerfana(e, r, "el plano ya no toca la pieza") }
+            let listas: Vec<Vec<motor.V3>> = []
+            let cerrs: Vec<bool> = []
+            for cad in cads {
+                listas.push(pts_de(cad))
+                cerrs.push(cerrada_cad(cad, m))
+            }
+            if listas.len() > 1 && cerca.is_none() { fail huerfana(e, r, "hay ${listas.len()} líneas; usa cerca=LUGAR") }
+            let cual = elegir_cual(listas, cerca, e, r)?
+            pts = listas[cual].clone()
+            cerrada = cerrs[cual]
+            pts = remuestrear(pts, cerrada, std.f64.max(lado_medio(m), 0.5), .Some(eje), mm)
+        } else if r.por.len() > 0 {
+            let lugares: Vec<motor.V3> = []
+            for p in r.por {
+                let q = punto_regla(e, v, m, p, r.ancla)?
+                if lejos_de_piel(m, q) { fail huerfana(e, r, "el lugar quedó lejos de la piel") }
+                lugares.push(pegar_malla(m, q))
+            }
+            pts = camino_lugares(m, lugares)?
+            cerrada = pts.len() > 3 && pts[0].sub(pts[pts.len() - 1]).len() < lado_medio(m)
+        } else {
+            let ab = std.text.split(r.entre, ",")
+            let cads = frontera(m, v, e, ab[0], ab[1])
+            if cads.len() == 0 { fail huerfana(e, r, "ya no hay frontera entre ${ab[0]} y ${ab[1]}") }
+            if cads.len() > 1 && cerca.is_none() { fail huerfana(e, r, "hay ${cads.len()} líneas; usa cerca=LUGAR") }
+            pts = cads[elegir_cual(cads, cerca, e, r)?].clone()
+            cerrada = pts.len() > 3 && pts[0].sub(pts[pts.len() - 1]).len() < 1.0e-6 * tamano_de(m)
+            pts = remuestrear(pts, cerrada, std.f64.max(lado_medio(m), 0.5), .None, 0.0)
+        }
+        if pts.len() < 2 { fail huerfana(e, r, "la línea quedó vacía") }
+        v.lineas.push(LineaViva { nombre: r.nombre.clone(), pts, cerrada })
+        return
+    }
+    let bit = v.zonas.len()
+    v.zonas.push(r.nombre.clone())
+    let cuales = std.Vec.filled<bool>(m.zona.len(), false)
+    if r.crece.len() > 0 {
+        let p = punto_regla(e, v, m, r.crece, r.ancla)?
+        if lejos_de_piel(m, p) { fail huerfana(e, r, "el lugar quedó lejos de la piel") }
+        let sem = cara_cerca(m, pegar_malla(m, p))
+        if r.hasta == "cuello" {
+            cuales = try { crecer_cuello(m, sem, r.radio)? } catch { f => fail huerfana(e, r, f.por) }
+        } else {
+            cuales = crecer_radio(m, sem, r.radio)
+        }
+    } else {
+        let .Some(li) = linea_viva(v, r.dentro) else { fail huerfana(e, r, "falta la línea «${r.dentro}»") }
+        if !v.lineas[li].cerrada { fail huerfana(e, r, "la línea «${r.dentro}» ya no está cerrada") }
+        cuales = llenar_dentro(m, v.lineas[li].pts, lado_hacia(r.hacia)?)?
+    }
+    let n = contar_bits(cuales)
+    if n == 0 { fail huerfana(e, r, "la zona sale vacía") }
+    if zona_entera(cuales) { fail huerfana(e, r, "la zona abarca toda la pieza") }
+    aplicar_bits(mut m, mut v, cuales, bit)
+}
+
+fn linea_viva(v: Vivas, nombre: str) -> Option<u64> {
+    for i in 0..v.lineas.len() { if v.lineas[i].nombre == nombre { return .Some(i) } }
+    .None
+}
+
+fn texto_medida(m: Malla, v: Vivas, e: Escrita, nombre: str) -> str fails { Falla } {
+    if e.marca(nombre) is .Some(bit) {
+        let z = medida_zona(m, v, bit)
+        if !z.hay { fail Falla { por: "la zona «$nombre» no tiene caras" } }
+        let cm2 = z.sup / 100.0
+        return "zona $nombre · ${std.text.fmt_f64_fixed(cm2, 2)} cm² · caja ${senalar.coordenada(z.bajo)} a ${senalar.coordenada(z.alto)} mm · centro ${senalar.coordenada(z.centro)}"
+    }
+    let .Some(i) = linea_viva(v, nombre) else { fail Falla { por: "no hay «$nombre»" } }
+    let l = v.lineas[i]
+    "linea $nombre · ${if l.cerrada { "cerrada" } else { "abierta" }} · ${std.text.fmt_f64_fixed(largo_pts(l.pts), 1)} mm"
+}
