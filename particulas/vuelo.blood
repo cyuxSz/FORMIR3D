@@ -1,0 +1,235 @@
+namespace particulas
+
+const RAD: f64 = 0.017453292519943295
+
+/// Coseno y seno en el octante más cercano. La misma serie en cada sistema.
+fn vuelta(grados: f64) -> (f64, f64) {
+    let cuarto = std.f64.floor(grados / 90.0 + 0.5)
+    let x = (grados - 90.0 * cuarto) * RAD
+    let q = cuarto - 4.0 * std.f64.floor(cuarto * 0.25)
+    let c = 1.0f64
+    let s = x
+    let a = 1.0f64
+    let b = x
+    for i in 1..9u64 {
+        let n = 2.0 * i.to_f64()
+        a *= -x * x / (n * (n - 1.0))
+        b *= -x * x / (n * (n + 1.0))
+        c += a
+        s += b
+    }
+    if q == 1.0 { return (-s, c) }
+    if q == 2.0 { return (-c, -s) }
+    if q == 3.0 { return (s, -c) }
+    (c, s)
+}
+
+/// exp(-x) con el argumento reducido por mitades.
+priv fn queda(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    if x >= 746.0 { return 0.0 }
+    let r = x
+    let veces = 0u64
+    while r > 0.125 { r *= 0.5; veces += 1 }
+    let a = 1.0f64
+    for i in 0..12u64 { a = 1.0 - r * a / (12.0 - i.to_f64()) }
+    for i in 0..veces { a *= a }
+    a
+}
+
+/// Integral del giro con freno y velocidad al final, relativas al viento.
+priv fn aire(e: Emision, v: motor.V3, t: f64, f: f64, distancia: f64) -> (motor.V3, motor.V3) {
+    if e.remolino == 0.0 {
+        let plano = motor.v3(v.x, v.y, 0.0)
+        return (plano.mul(distancia).add(e.viento.mul(t)), plano.mul(f).add(e.viento))
+    }
+    let x = e.freno * t
+    let y = e.remolino * t * RAD
+    let d = x * x + y * y
+    let a = 1.0f64
+    let b = 0.0f64
+    let c = 1.0f64
+    let s = 0.0f64
+    if d < 0.0001 {
+        // Cerca de cero la serie evita restar dos números casi iguales.
+        for i in 0..7u64 {
+            let n = 8.0 - i.to_f64()
+            let real = 1.0 - (x * a + y * b) / n
+            b = (y * a - x * b) / n
+            a = real
+        }
+        c = 1.0 - x * a - y * b
+        s = y * a - x * b
+    } else {
+        let (co, se) = vuelta(e.remolino * t)
+        c = f * co
+        s = f * se
+        a = (x * (1.0 - c) + y * s) / d
+        b = (y * (1.0 - c) - x * s) / d
+    }
+    let avanza = motor.v3(a * v.x - b * v.y, b * v.x + a * v.y, 0.0)
+    let sigue = motor.v3(c * v.x - s * v.y, s * v.x + c * v.y, 0.0)
+    (avanza.add(e.viento).mul(t), sigue.add(e.viento))
+}
+
+/// Cada salto dura la misma fracción del anterior. Suma bloques de 1, 2, 4... saltos.
+priv fn saltos(v: f64, g: f64, r: f64, t: f64) -> (f64, f64) {
+    if v == 0.0 { return (0.0, 0.0) }
+    let u = t
+    let sale = v
+    if 2.0 * v <= g * t {
+        let periodo = 2.0 * v / g
+        if periodo <= 0.0 || periodo <= t * (1.0 - r) { return (0.0, 0.0) }
+        if r == 1.0 {
+            let ciclos = t / periodo
+            if ciclos >= 9007199254740992.0 { return (0.0, 0.0) }
+            u = std.f64.max(0.0, t - periodo * std.f64.floor(ciclos))
+        } else {
+            let duracion = [0.0f64; 60]
+            let factor = [0.0f64; 60]
+            let n = 0u64
+            let dura = periodo
+            let razon = r
+            while n < 60 && dura <= t {
+                duracion[n] = dura
+                factor[n] = razon
+                n += 1
+                dura *= 1.0 + razon
+                razon *= razon
+            }
+            let escala = 1.0f64
+            while n > 0 {
+                n -= 1
+                let tramo = duracion[n] * escala
+                if tramo <= u { u -= tramo; escala *= factor[n] }
+            }
+            sale *= escala
+        }
+    }
+    (std.f64.max(0.0, u * (sale - 0.5 * g * u)), sale - g * u)
+}
+
+/// Primera y segunda integrales de exp(-k t). Cerca de cero se evita la cancelación.
+priv fn integrales(k: f64, t: f64, f: f64) -> (f64, f64) {
+    if k == 0.0 { return (t, 0.5 * t * t) }
+    let x = k * t
+    if x < 0.125 {
+        let a = 1.0f64
+        for i in 0..10u64 { a = 1.0 - x * a / (12.0 - i.to_f64()) }
+        let b = 0.5 * a
+        return (t * (1.0 - x * b), t * t * b)
+    }
+    let d = (1.0 - f) / k
+    (d, (t - d) / k)
+}
+
+/// Busca el impacto en la rama descendente y reinicia la misma ley de vuelo.
+priv fn rebotes(k: f64, g: f64, r: f64, h: f64, v: f64, tiempo: f64) -> (f64, f64) {
+    let t = tiempo
+    let alto = h
+    let sale = v
+    let n = 0u64
+    while true {
+        let fin = t
+        if alto == 0.0 { fin = std.f64.min(fin, 2.0 * std.f64.max(sale, 0.0) / g) }
+        let inicio = 0.0f64
+        let u = fin
+        // Newton desde arriba en tiempo, con bisección si se sale del intervalo.
+        for i in 0..64u64 {
+            let f = queda(k * u)
+            let (d, b) = integrales(k, u, f)
+            let z = alto + sale * d - g * b
+            let vz = sale * f - g * d
+            if z == 0.0 || u == 0.0 { break }
+            if z > 0.0 { inicio = u } else { fin = u }
+            let nuevo = if vz < 0.0 { u - z / vz } else { inicio }
+            if nuevo == u { break }
+            u = if nuevo > inicio && nuevo < fin { nuevo } else { (inicio + fin) * 0.5 }
+        }
+        let f = queda(k * u)
+        let (d, _) = integrales(k, u, f)
+        sale = (g * d - sale * f) * r
+        alto = 0.0
+        if sale <= 0.0 || 2.0 * sale <= g * (t - u) * (1.0 - r) { return (0.0, 0.0) }
+        t -= u
+        let queda_aire = queda(k * t)
+        let (avanza, cae) = integrales(k, t, queda_aire)
+        let z = sale * avanza - g * cae
+        if z > 0.0 || t == 0.0 { return (z, sale * queda_aire - g * avanza) }
+        n += 1
+        // En una cola casi elástica, cada salto corto pierde 2 k v² / (3 g).
+        // Integra esa pérdida entre saltos para no recorrer millones de impactos.
+        if n >= 512 && k * sale < 0.003 * g {
+            let (escala, _) = integrales(k / 3.0, t, queda(k * t / 3.0))
+            let factor = queda(k * t / 3.0)
+            if factor == 0.0 { return (0.0, 0.0) }
+            let (altura, velocidad) = saltos(sale, g, r, escala / factor)
+            return (altura * factor * factor, velocidad * factor)
+        }
+    }
+    (0.0, 0.0)
+}
+
+priv fn altura(e: Emision, z: f64, v: f64, f: f64, d: f64, b: f64, t: f64) -> (f64, f64) {
+    let g = e.gravedad
+    let avance = v * d - g * b
+    let vz = v * f - g * d
+    let .Some(s) = e.suelo else { return (z + avance, vz) }
+    let h = std.f64.max(z - s.z, 0.0)
+    let libre = h + avance
+    if libre > 0.0 || vz > 0.0 { return (std.f64.max(s.z, z + avance), vz) }
+    if s.rebote == 0.0 { return (s.z, 0.0) }
+    if g == 0.0 { return (s.z - libre * s.rebote, -vz * s.rebote) }
+    if d == 0.0 { return (s.z, -v * s.rebote) }
+    if e.freno > 0.0 {
+        let (alto, sube) = rebotes(e.freno, g, s.rebote, h, v, t)
+        return (s.z + alto, sube)
+    }
+    let golpe = std.f64.sqrt(v * v + 2.0 * g * h)
+    if golpe == 0.0 { return (s.z, 0.0) }
+    let llega = if v < 0.0 { 2.0 * h / (golpe - v) } else { (golpe + v) / g }
+    let (alto, sube) = saltos(golpe * s.rebote, g, s.rebote, std.f64.max(0.0, t - llega))
+    (s.z + alto, sube)
+}
+
+fn vuelo(e: Emision, p: motor.V3, v: motor.V3, t: f64) -> (motor.V3, motor.V3) {
+    let f = queda(e.freno * t)
+    let (d, b) = integrales(e.freno, t, f)
+    let (avance, w) = aire(e, v, t, f, d)
+    let (z, vz) = altura(e, p.z, v.z, f, d, b, t)
+    (motor.v3(p.x + avance.x, p.y + avance.y, z), motor.v3(w.x, w.y, vz))
+}
+
+/// Si `queda` está activo, se detiene donde toca el suelo y deja de girar.
+fn vuelo_en(e: Emision, p: motor.V3, v: motor.V3, t: f64) -> (motor.V3, motor.V3, f64) {
+    if !e.queda {
+        let (lugar, vel) = vuelo(e, p, v, t)
+        return (lugar, vel, t)
+    }
+    let .Some(s) = e.suelo else {
+        let (lugar, vel) = vuelo(e, p, v, t)
+        return (lugar, vel, t)
+    }
+    let f = queda(e.freno * t)
+    let (d, b) = integrales(e.freno, t, f)
+    let g = e.gravedad
+    let h = std.f64.max(p.z - s.z, 0.0)
+    let libre = h + v.z * d - g * b
+    let vz = v.z * f - g * d
+    if libre > 0.0 || vz > 0.0 {
+        let (avance, w) = aire(e, v, t, f, d)
+        return (motor.v3(p.x + avance.x, p.y + avance.y, std.f64.max(s.z, p.z + v.z * d - g * b)), motor.v3(w.x, w.y, vz), t)
+    }
+    let lo = 0.0
+    let hi = t
+    for _ in 0..40u64 {
+        let m = 0.5 * (lo + hi)
+        let fm = queda(e.freno * m)
+        let (dm, bm) = integrales(e.freno, m, fm)
+        if h + v.z * dm - g * bm > 0.0 { lo = m } else { hi = m }
+    }
+    let fc = queda(e.freno * lo)
+    let (dc, _) = integrales(e.freno, lo, fc)
+    let (avance, _) = aire(e, v, lo, fc, dc)
+    (motor.v3(p.x + avance.x, p.y + avance.y, s.z), motor.v3(0.0, 0.0, 0.0), lo)
+}

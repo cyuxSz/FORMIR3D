@@ -1,0 +1,201 @@
+namespace procesos
+
+pub struct Receta {
+    pub dibujo: Dibujo = Dibujo.Normal
+    pub material: Acabado
+    pub pasos: Vec<Paso>
+    pub medias: Vec<Media> = []
+    pub semilla: u64 = 0
+    /// Solo una receta escrita como texto: sus pasos listos, y cuántos del principio bastan para la altura. El último es la salida.
+    pub grafo: Vec<Operacion> = []
+    pub altos: u64 = 0
+    /// Si su altura mueve la superficie de verdad y no solo la luz.
+    pub mueve: bool = false
+    /// Si lo que se borra de lejos se promedia en los pasos que no son rectos.
+    pub promedia: bool = true
+}
+
+/// Un recubrimiento sustituye al anterior.
+fn cubrir(e: Estado, paso: Paso, f: f64) -> Estado {
+    let d = std.f64.max(0.0, paso.profundidad) * f
+    if d == 0.0 { return e }
+    let r = e
+    if e.capa == Capa.Base { r.base = e.visible }
+    r.altura += d - e.cubierta - e.fondo
+    r.fondo = d * 0.25
+    r.cubierta = d - r.fondo
+    r.capa = Capa.Pintura
+    let metal: f64 = 0.0
+    if paso.tipo == Tipo.Anodizado {
+        r.capa = Capa.Anodizado
+        metal = 0.65
+    }
+    r.visible = mezclar(r.base, Acabado { color: paso.tinta, metal, aspereza: 0.38 }, f)
+    r
+}
+
+fn quitar(e: Estado, d: f64) -> Estado {
+    let r = e
+    r.altura -= d
+    r.cubierta = std.f64.max(0.0, e.cubierta - d)
+    r.fondo = std.f64.max(0.0, e.fondo - std.f64.max(0.0, d - e.cubierta))
+    if r.cubierta > 0.0 { return r }
+    if r.fondo > 0.0 {
+        r.capa = Capa.Imprimacion
+        r.visible = Acabado { color: motor.v3(0.32, 0.19, 0.12), metal: 0.0, aspereza: 0.69 }
+    } else if e.capa != Capa.Base {
+        r.capa = Capa.Base
+        r.visible = e.base
+    }
+    r
+}
+
+fn desnudo(e: Estado) -> bool { e.capa == Capa.Base && e.base.metal > 0.5 }
+
+fn dosis(p: Punto, paso: Paso) -> f64 {
+    if paso.tipo == Tipo.Pintura || paso.tipo == Tipo.Anodizado { return unidad(paso.fuerza) }
+    let f = unidad(paso.fuerza) * filtro(paso.ancho, p.pixel)
+    // La fuerza ya incluye el uso. Aun si se cruzan dos rayas y un golpe, esperan al filo.
+    if p.dibujo == Dibujo.Pintura && (paso.tipo == Tipo.Raya || paso.tipo == Tipo.Golpe) {
+        f *= curva((f - 0.56) / 0.31)
+    }
+    f
+}
+
+/// Aporte de óxido desde la pendiente superior, de 0 a 1.
+pub fn aplicar(e: Estado, p: Punto, paso: Paso, semilla: u64, aporte: f64 = 0.0) -> Estado {
+    let f = dosis(p, paso)
+    if f == 0.0 { return e }
+    let t = paso.tipo
+    if t == Tipo.Pintura || t == Tipo.Anodizado { return cubrir(e, paso, f) }
+    if t == Tipo.Oxido && !desnudo(e) { return e }
+    if t == Tipo.Polvo && p.normal.dot(p.arriba) <= 0.0 { return e }
+    let r = e
+    r.trabajo += 1
+    let h = intensidad(p, paso, semilla ^ paso.sal)
+    let m = f * h
+    if t == Tipo.Oxido { m = f * unidad(curva((h - 0.42) * 2.0) + unidad(aporte)) }
+    if m == 0.0 { return r }
+    let d = m * std.f64.max(0.0, paso.profundidad)
+    let a = e.visible
+    if t == Tipo.Oxido || t == Tipo.Polvo {
+        r.altura += d
+        r.visible = mezclar(a, Acabado { color: paso.tinta, metal: 0.0, aspereza: 0.91 }, m)
+        if t == Tipo.Oxido {
+            r.capa = Capa.Oxido
+            r.cubierta = d
+        }
+    } else if t == Tipo.Grasa || t == Tipo.Huella || t == Tipo.Roce {
+        if t == Tipo.Roce { r = quitar(r, d) } else { r.altura += d }
+        let superficie = r.visible
+        r.visible = mezclar(superficie, Acabado { color: superficie.color.mul(0.96), metal: superficie.metal, aspereza: 0.08 }, m)
+    } else {
+        r = quitar(r, d)
+        let b = r.visible
+        let tono: f64 = if t == Tipo.Veta { 0.38 } else { 0.86 }
+        let rugosa: f64 = if t == Tipo.Fundido { 0.94 } else { 0.57 }
+        r.visible = mezclar(b, Acabado { color: b.color.mul(tono), metal: b.metal, aspereza: rugosa }, m)
+        if r.capa == Capa.Base { r.base = r.visible }
+    }
+    r
+}
+
+/// Las gotas que llegan al mismo punto comparten la historia ya calculada.
+priv struct Origen { posicion: motor.V3, fin: u64, libre: bool }
+
+priv fn descubierto(receta: Receta, q: Punto, fin: u64, mut vistos: Vec<Origen>) -> (bool, u64) {
+    for o in vistos {
+        if o.fin == fin && o.posicion == q.posicion { return (o.libre, 0u64) }
+    }
+    let e = iniciar(receta.material)
+    for j in 0..fin { e = avanzar(receta, q, j, e, mut vistos) }
+    let libre = desnudo(e)
+    vistos.push(Origen { posicion: q.posicion, fin, libre })
+    (libre, e.trabajo)
+}
+
+/// Reconstruye el metal descubierto sobre el plano tangente local.
+priv fn escurrir(receta: Receta, p: Punto, fin: u64, e: Estado, mut vistos: Vec<Origen>) -> (f64, u64) {
+    let n = p.normal.unit()
+    let arriba = p.arriba.unit()
+    let cuesta = arriba.sub(n.mul(n.dot(arriba)))
+    let paso = receta.pasos[fin]
+    if cuesta.len() < 0.001 || !desnudo(e) || dosis(p, paso) == 0.0 { return (0.0, 0u64) }
+    // Hasta el primer máximo hay que comprobar también los tramos de aporte cero.
+    let gotas: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ultimo: u64 = 0
+    let direccion = cuesta.unit()
+    for i in 0..6u64 {
+        let k = (i + 1).to_f64()
+        let q = p
+        q.posicion = p.posicion.add(direccion.mul(paso.ancho * k * 0.5))
+        let h = intensidad(q, paso, receta.semilla ^ paso.sal)
+        gotas[i] = curva((h - 0.42) * 2.0) * (1.0 - k / 7.0)
+        if gotas[i] > gotas[ultimo] { ultimo = i }
+    }
+    if gotas[ultimo] == 0.0 { return (0.0, 6u64) }
+    // El último recubrimiento sustituye al resto. Un depósito anterior
+    // puede cambiar el metal de la base y requiere la historia completa.
+    let inicio: u64 = 0
+    let espesor = 0.0
+    let completa = false
+    for j in 0..fin {
+        let t = receta.pasos[j]
+        if t.tipo == Tipo.Oxido || t.tipo == Tipo.Polvo { completa = true }
+        if t.tipo == Tipo.Pintura || t.tipo == Tipo.Anodizado {
+            let d = std.f64.max(0.0, t.profundidad) * dosis(p, t)
+            if d > 0.0 { inicio = j + 1; espesor = d }
+        }
+    }
+    let aporte: f64 = 0.0
+    let trabajo: u64 = 6
+    let hasta = ultimo + 1
+    for i in 0..hasta {
+        let q = p
+        q.posicion = p.posicion.add(direccion.mul(paso.ancho * (i + 1).to_f64() * 0.5))
+        if completa {
+            let (libre, costo) = descubierto(receta, q, fin, mut vistos)
+            trabajo += costo
+            if !libre { break }
+        } else if espesor > 0.0 {
+            let fondo = espesor * 0.25
+            let cubierta = espesor - fondo
+            for j in inicio..fin {
+                let t = receta.pasos[j]
+                if t.tipo == Tipo.Grasa || t.tipo == Tipo.Huella || t.tipo == Tipo.Pintura || t.tipo == Tipo.Anodizado { continue }
+                let f = dosis(q, t)
+                if f == 0.0 || t.profundidad <= 0.0 { continue }
+                trabajo += 1
+                let d = f * intensidad(q, t, receta.semilla ^ t.sal) * t.profundidad
+                fondo = std.f64.max(0.0, fondo - std.f64.max(0.0, d - cubierta))
+                cubierta = std.f64.max(0.0, cubierta - d)
+                if cubierta == 0.0 && fondo == 0.0 { break }
+            }
+            if cubierta > 0.0 || fondo > 0.0 { break }
+        }
+        aporte = std.f64.max(aporte, gotas[i])
+    }
+    (aporte * cuesta.len(), trabajo)
+}
+
+fn siguiente(receta: Receta, p: Punto, i: u64, e: Estado) -> Estado {
+    let vistos: Vec<Origen> = []
+    avanzar(receta, p, i, e, mut vistos)
+}
+
+priv fn avanzar(receta: Receta, p: Punto, i: u64, e: Estado, mut vistos: Vec<Origen>) -> Estado {
+    let paso = receta.pasos[i]
+    if paso.tipo != Tipo.Oxido { return aplicar(e, p, paso, receta.semilla) }
+    let (aporte, trabajo) = escurrir(receta, p, i, e, mut vistos)
+    let r = aplicar(e, p, paso, receta.semilla, aporte)
+    r.trabajo += trabajo
+    r
+}
+
+pub fn evaluar(receta: Receta, p: Punto) -> Estado {
+    let e = iniciar(receta.material)
+    for i in 0..receta.pasos.len() {
+        e = siguiente(receta, p, i, e)
+    }
+    e
+}

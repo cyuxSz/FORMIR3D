@@ -1,0 +1,1366 @@
+namespace motor
+
+@derive(Copy)
+struct Limites {
+    bajo: V3,
+    alto: V3,
+}
+
+fn envolver(p: V3, q: V3) -> Limites {
+    Limites {
+        bajo: v3(p.x.min(q.x), p.y.min(q.y), p.z.min(q.z)),
+        alto: v3(p.x.max(q.x), p.y.max(q.y), p.z.max(q.z)),
+    }
+}
+
+fn ampliar(a: Limites, b: Limites) -> Limites {
+    Limites { bajo: envolver(a.bajo, b.bajo).bajo, alto: envolver(a.alto, b.alto).alto }
+}
+
+fn coinciden(a: Limites, b: Limites, e: f64) -> bool {
+    a.alto.x + e >= b.bajo.x && b.alto.x + e >= a.bajo.x &&
+    a.alto.y + e >= b.bajo.y && b.alto.y + e >= a.bajo.y &&
+    a.alto.z + e >= b.bajo.z && b.alto.z + e >= a.bajo.z
+}
+
+fn componente(p: V3, k: u64) -> f64 {
+    if k == 0 { p.x } else if k == 1 { p.y } else { p.z }
+}
+
+fn dominante(p: V3) -> u64 {
+    if p.x.abs() >= p.y.abs().max(p.z.abs()) { 0 }
+    else if p.y.abs() >= p.z.abs() { 1 } else { 2 }
+}
+
+fn mayor_abs(p: V3) -> f64 { p.x.abs().max(p.y.abs()).max(p.z.abs()) }
+
+fn comparar_real(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@derive(Copy)
+struct Rama {
+    caja: Limites,
+    desde: u64,
+    hasta: u64,
+    salto: u64,
+}
+
+struct IndiceEspacial {
+    orden: Vec<u64> = [],
+    ramas: Vec<Rama> = [],
+}
+
+// En preorden, un solo salto descarta todo el subárbol.
+priv fn ramificar(mut ar: IndiceEspacial, cajas: Vec<Limites>, i: u64, fin: u64) {
+    let caja = cajas[ar.orden[i]]
+    for j in (i + 1)..fin { caja = ampliar(caja, cajas[ar.orden[j]]) }
+    let pos = ar.ramas.len()
+    ar.ramas.push(Rama { caja, desde: i, hasta: fin, salto: pos + 1 })
+    if fin - i <= 6 { return }
+    let eje = dominante(caja.alto.sub(caja.bajo))
+    let medio = componente(caja.alto, eje) + componente(caja.bajo, eje)
+    let k = i
+    for j in i..fin {
+        let c = cajas[ar.orden[j]]
+        if componente(c.bajo, eje) + componente(c.alto, eje) < medio {
+            ar.orden.swap(j, k)
+            k += 1
+        }
+    }
+    if k - i <= (fin - i) / 16 || fin - k <= (fin - i) / 16 {
+        k = i + (fin - i) / 2
+    }
+    ramificar(mut ar, cajas, i, k)
+    ramificar(mut ar, cajas, k, fin)
+    let salto = ar.ramas.len()
+    ar.ramas[pos].salto = salto
+}
+
+fn indexar_cajas(cajas: Vec<Limites>) -> IndiceEspacial {
+    let ar = IndiceEspacial {}
+    for i in 0..cajas.len() { ar.orden.push(i) }
+    if !cajas.is_empty() { ramificar(mut ar, cajas, 0, cajas.len()) }
+    ar
+}
+
+fn inicio_cara(m: Mesh, f: u64) -> u64 {
+    if f == 0 { 0 } else { m.ends[f - 1].to_u64() }
+}
+
+fn punto_cara(m: Mesh, i: u64) -> V3 { m.pts[m.idx[i].to_u64()] }
+
+fn vector_cara(m: Mesh, f: u64) -> V3 {
+    let i = inicio_cara(m, f)
+    let p = punto_cara(m, i)
+    let s = v3(0.0, 0.0, 0.0)
+    for j in (i + 2)..m.ends[f].to_u64() {
+        s = s.add(punto_cara(m, j - 1).sub(p).cross(punto_cara(m, j).sub(p)))
+    }
+    s
+}
+
+priv fn llave_arista(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+priv fn cerrada(m: Mesh) -> bool {
+    if m.tags.len() != m.ends.len() { return false }
+    let aristas: Set<u64> = Set.new()
+    let i = 0u64
+    for fin in m.ends {
+        let j = fin.to_u64()
+        if j < i + 3 || j > m.idx.len() { return false }
+        let a = m.idx[j - 1]
+        for k in i..j {
+            let b = m.idx[k]
+            if b.to_u64() >= m.pts.len() || a == b || !aristas.insert(llave_arista(a, b)) {
+                return false
+            }
+            a = b
+        }
+        i = j
+    }
+    if i != m.idx.len() { return false }
+    for par in aristas.items_view() {
+        if !aristas.contains((par >> 32) | ((par & 4294967295u64) << 32)) { return false }
+    }
+    true
+}
+
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct CeldaCorte { x: i64, y: i64, z: i64 }
+
+priv struct Soldadura {
+    paso: f64,
+    puntos: Vec<V3> = [],
+    cabeza: Map<CeldaCorte, u64>,
+    anterior: Vec<u64> = [],
+}
+
+priv fn celda_corte(p: V3, ancho: f64) -> CeldaCorte {
+    CeldaCorte { x: (p.x / ancho).floor().to_i64(), y: (p.y / ancho).floor().to_i64(), z: (p.z / ancho).floor().to_i64() }
+}
+
+priv fn registrar_punto(mut s: Soldadura, p: V3, i: u64) {
+    let celda = celda_corte(p, s.paso * 2.0f64)
+    let ant = s.cabeza.get(celda) ?? 0u64
+    s.anterior.push(ant)
+    s.cabeza.insert(celda, i + 1)
+}
+
+priv fn soldar(mut s: Soldadura, p: V3) -> u64 {
+    let n = s.puntos.len()
+    let mejor = n
+    let d2 = s.paso * s.paso
+    if n < 32 {
+        for i in 0..n {
+            let d = p.sub(s.puntos[i])
+            let v = d.dot(d)
+            if v < d2 {
+                d2 = v
+                mejor = i
+            }
+        }
+    } else {
+        let margen = v3(s.paso, s.paso, s.paso)
+        let inf = celda_corte(p.sub(margen), s.paso * 2.0f64)
+        let sup = celda_corte(p.add(margen), s.paso * 2.0f64)
+        for x in inf.x..=sup.x {
+            for y in inf.y..=sup.y {
+                for z in inf.z..=sup.z {
+                    let celda = CeldaCorte { x, y, z }
+                    let k = s.cabeza.get(celda) ?? 0u64
+                    while k != 0 {
+                        let i = k - 1
+                        let d = p.sub(s.puntos[i])
+                        let v = d.dot(d)
+                        if v < d2 {
+                            mejor = i
+                            d2 = v
+                        }
+                        k = s.anterior[i]
+                    }
+                }
+            }
+        }
+    }
+    if mejor < n { return mejor }
+    s.puntos.push(p)
+    if n == 31 {
+        for i in 0..32u64 {
+            let q = s.puntos[i]
+            registrar_punto(mut s, q, i)
+        }
+    } else if n >= 32 { registrar_punto(mut s, p, n) }
+    n
+}
+
+@derive(Copy)
+priv struct PlanoCorte { origen: V3, n: V3 }
+
+priv struct Superficie {
+    planos: Vec<PlanoCorte> = [],
+    cajas: Vec<Limites> = [],
+    ar: IndiceEspacial,
+}
+
+priv fn superficie(m: Mesh) -> Superficie fails { CutError } {
+    let s = Superficie { ar: IndiceEspacial {} }
+    for f in 0..m.ends.len() {
+        let i = inicio_cara(m, f)
+        let p = punto_cara(m, i)
+        let caja = envolver(p, p)
+        for j in (i + 1)..m.ends[f].to_u64() {
+            let q = punto_cara(m, j)
+            caja = ampliar(caja, envolver(q, q))
+        }
+        let n = vector_cara(m, f)
+        if !(n.len() > 0.0) { fail .NotClosed }
+        s.planos.push(PlanoCorte { origen: p, n: n.unit() })
+        s.cajas.push(caja)
+    }
+    compartir_planos(m, mut s)
+    s.ar = indexar_cajas(s.cajas)
+    s
+}
+
+// Una cara muy delgada mide mal su dirección. Las vecinas que caen en el
+// mismo plano usan todas el de la mayor.
+priv fn compartir_planos(m: Mesh, mut s: Superficie) {
+    let n = m.ends.len()
+    if n == 0 { return }
+    let e = precision_corte(limites_malla(m))
+    let duenas = duenas_aristas(m)
+    let orden: Vec<u64> = []
+    let areas: Vec<f64> = []
+    for f in 0..n {
+        orden.push(f)
+        areas.push(vector_cara(m, f).len())
+    }
+    orden.sort_by { a, b => comparar_real(areas[b], areas[a]).then(a.cmp(b)) }
+    let listas = Vec.filled(n, false)
+    for f in orden {
+        if listas[f] { continue }
+        listas[f] = true
+        let pl = s.planos[f]
+        let cola: Vec<u64> = [f]
+        let i = 0u64
+        while i < cola.len() {
+            let h = cola[i]
+            i += 1
+            let a = m.idx[m.ends[h].to_u64() - 1]
+            for j in inicio_cara(m, h)..m.ends[h].to_u64() {
+                let b = m.idx[j]
+                let g = duenas.get(llave_arista(b, a)) ?? n
+                a = b
+                if g == n || listas[g] || !(s.planos[g].n.dot(pl.n) > 0.5) || !cara_en_plano(m, g, pl, e) { continue }
+                s.planos[g] = pl
+                listas[g] = true
+                cola.push(g)
+            }
+        }
+    }
+}
+
+priv fn duenas_aristas(m: Mesh) -> Map<u64, u64> {
+    let duenas: Map<u64, u64> = Map.new()
+    for f in 0..m.ends.len() {
+        let a = m.idx[m.ends[f].to_u64() - 1]
+        for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+            let b = m.idx[j]
+            duenas.insert(llave_arista(a, b), f)
+            a = b
+        }
+    }
+    duenas
+}
+
+priv fn cara_en_plano(m: Mesh, f: u64, pl: PlanoCorte, e: f64) -> bool {
+    for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+        if distancia_plano(pl, punto_cara(m, j)).abs() > e { return false }
+    }
+    true
+}
+
+priv fn distancia_plano(pl: PlanoCorte, p: V3) -> f64 {
+    let d = p.sub(pl.origen)
+    let x = d.x * pl.n.x
+    let y = d.y * pl.n.y
+    let z = d.z * pl.n.z
+    let s = (x + y) + z
+    if s.abs() > (x.abs() + y.abs() + z.abs()) * 0.000000000000001f64 { return s }
+    if x == 0.0 && y == 0.0 && z == 0.0 { return 0.0 }
+    let partes: Vec<f64> = []
+    sumar_producto(mut partes, d.x, pl.n.x)
+    sumar_producto(mut partes, d.y, pl.n.y)
+    sumar_producto(mut partes, d.z, pl.n.z)
+    partes[partes.len() - 1]
+}
+
+priv fn interpolar_corte(a: V3, b: V3, da: f64, db: f64) -> V3 {
+    if da.abs() <= db.abs() { a.add(b.sub(a).mul(da / (da - db))) }
+    else { b.add(a.sub(b).mul(db / (db - da))) }
+}
+
+// Los cruces ya calculados. Con caras casi paralelas, cada cara obtiene el
+// mismo cruce con un error mayor que la costura: vale el primero que esté
+// sobre la misma recta y el mismo plano.
+priv struct Cruces { nodos: Soldadura, e: f64 }
+
+priv struct Candidato { cual: u64, lejos: f64 }
+
+priv fn mirar_cruce(s: Soldadura, i: u64, q: V3, a: V3, v: V3, largo: f64, margen: f64, pl: PlanoCorte, mut c: Candidato) {
+    let p = s.puntos[i]
+    let x = p.sub(q).len()
+    if x > c.lejos || (x == c.lejos && c.cual < i) { return }
+    if p.sub(a).cross(v).len() > margen * largo { return }
+    if distancia_plano(pl, p).abs() > margen { return }
+    c.cual = i
+    c.lejos = x
+}
+
+priv fn cruzar(mut cr: Cruces, a: V3, b: V3, da: f64, db: f64, pl: PlanoCorte) -> V3 {
+    let q = interpolar_corte(a, b, da, db)
+    let v = b.sub(a)
+    let largo = v.len()
+    let paso = cr.nodos.paso
+    let margen = 4.0f64 * cr.e
+    let n = cr.nodos.puntos.len()
+    let c = Candidato { cual: n, lejos: paso.max(8.0f64 * cr.e * largo / (da - db).abs()) }
+    if n < 32 || c.lejos > paso * 8.0f64 {
+        for i in 0..n { mirar_cruce(cr.nodos, i, q, a, v, largo, margen, pl, mut c) }
+    } else {
+        let borde = v3(c.lejos, c.lejos, c.lejos)
+        let inf = celda_corte(q.sub(borde), paso * 2.0f64)
+        let sup = celda_corte(q.add(borde), paso * 2.0f64)
+        for x in inf.x..=sup.x {
+            for y in inf.y..=sup.y {
+                for z in inf.z..=sup.z {
+                    let celda = CeldaCorte { x, y, z }
+                    let k = cr.nodos.cabeza.get(celda) ?? 0u64
+                    while k != 0 {
+                        mirar_cruce(cr.nodos, k - 1, q, a, v, largo, margen, pl, mut c)
+                        k = cr.nodos.anterior[k - 1]
+                    }
+                }
+            }
+        }
+    }
+    if c.cual < n { return cr.nodos.puntos[c.cual] }
+    cr.nodos.puntos.push(q)
+    registrar_punto(mut cr.nodos, q, n)
+    q
+}
+
+priv fn rayo_caja(p: V3, d: V3, c: Limites, e: f64) -> bool {
+    let t = 0.0f64
+    let fin = std.f64.MAX
+    for j in 0..3u64 {
+        let a = (componente(c.bajo, j) - componente(p, j) - e) / componente(d, j)
+        let b = (componente(c.alto, j) - componente(p, j) + e) / componente(d, j)
+        t = t.max(a.min(b))
+        fin = fin.min(a.max(b))
+        if t > fin { return false }
+    }
+    true
+}
+
+priv enum Sitio { Fuera, Dentro, Mismo, Opuesto, Dudoso }
+
+priv fn lanzar(p: V3, n: V3, d: V3, m: Mesh, s: Superficie, e: f64) -> Sitio {
+    let k = 0u64
+    let saldo = 0i64
+    while k < s.ar.ramas.len() {
+        let rama = s.ar.ramas[k]
+        k += 1
+        if !rayo_caja(p, d, rama.caja, e) {
+            k = rama.salto
+            continue
+        }
+        if k != rama.salto { continue }
+        for h in rama.desde..rama.hasta {
+            let f = s.ar.orden[h]
+            if !rayo_caja(p, d, s.cajas[f], e) { continue }
+            let pl = s.planos[f]
+            let den = pl.n.dot(d)
+            let alt = distancia_plano(pl, p)
+            if den.abs() < 0.00000000000001f64 {
+                if alt.abs() <= e { return .Dudoso }
+                continue
+            }
+            let cerca = alt.abs() <= e
+            let t = -alt / den
+            if !cerca && t < 0.0 { continue }
+            let q = if cerca { p } else { p.add(d.mul(t)) }
+            let fin = m.ends[f].to_u64()
+            let a = punto_cara(m, fin - 1)
+            let toca = true
+            let borde = false
+            for j in inicio_cara(m, f)..fin {
+                let b = punto_cara(m, j)
+                let v = b.sub(a)
+                let lado = v.cross(q.sub(a)).dot(pl.n)
+                let margen = e * v.len()
+                if lado < -margen {
+                    toca = false
+                    break
+                }
+                if lado <= margen { borde = true }
+                a = b
+            }
+            if !toca { continue }
+            if borde { return .Dudoso }
+            if cerca {
+                if n.cross(pl.n).len() > 0.0000001f64 { return .Dudoso }
+                if n.dot(pl.n) > 0.0 { return .Mismo }
+                return .Opuesto
+            }
+            if den > 0.0 { saldo += 1 } else { saldo -= 1 }
+        }
+    }
+    if saldo == 0 { .Fuera } else if saldo == 1 { .Dentro } else { .Dudoso }
+}
+
+priv fn conservar(p: V3, n: V3, m: Mesh, s: Superficie, e: f64, op: Op, segunda: bool) -> bool fails { CutError } {
+    for i in 0..9u64 {
+        let t = i.to_f64()
+        let d = v3(0.837451f64 - t * 0.239574f64, 0.376921f64 + t * t * 0.021669f64, 0.513243f64 - t * 0.191183f64)
+        match lanzar(p, n, d, m, s, e) {
+            .Fuera => return op == .Join || (op == .Cut && !segunda),
+            .Dentro => return op == .Common || (op == .Cut && segunda),
+            .Mismo => return !segunda && op != .Cut,
+            .Opuesto => return !segunda && op == .Cut,
+            .Dudoso => {},
+        }
+    }
+    fail .NotClosed
+}
+
+
+@derive(Copy)
+priv struct MarcaBorde { lado: u64, t: f64, id: u64 }
+
+@derive(Copy)
+priv struct PasoCara { a: u64, b: u64, previo: u64 }
+
+priv struct RedCara {
+    nodos: Soldadura,
+    marcas: Vec<MarcaBorde> = [],
+    pasos: Vec<PasoCara> = [],
+    primer: Vec<u64> = [],
+}
+
+priv fn conectar(mut red: RedCara, a: u64, b: u64) {
+    if a == b { return }
+    while red.primer.len() <= a { red.primer.push(0) }
+    let inicial = red.primer[a]
+    let k = inicial
+    while k != 0 {
+        let paso = red.pasos[k - 1]
+        if paso.b == b { return }
+        k = paso.previo
+    }
+    red.pasos.push(PasoCara { a, b, previo: inicial })
+    red.primer[a] = red.pasos.len()
+}
+
+priv fn seccionar(mut red: RedCara, mut cr: Cruces, cara: Vec<V3>, n: V3, p: V3, q: V3, e: f64) {
+    let a = p
+    let b = q
+    let c = cara[cara.len() - 1]
+    for v in cara {
+        let normal = n.cross(v.sub(c))
+        let da = a.sub(c).dot(normal)
+        let db = b.sub(c).dot(normal)
+        let margen = e * normal.len()
+        if da < -margen && db < -margen { return }
+        if da < -margen {
+            a = if db <= margen { b } else { cruzar(mut cr, a, b, da, db, PlanoCorte { origen: c, n: normal.unit() }) }
+        } else if db < -margen {
+            b = if da <= margen { a } else { cruzar(mut cr, a, b, da, db, PlanoCorte { origen: c, n: normal.unit() }) }
+        }
+        c = v
+    }
+    let ia = soldar(mut red.nodos, a)
+    let ib = soldar(mut red.nodos, b)
+    let borde = false
+    for i in 0..cara.len() {
+        let u = cara[i]
+        let v = cara[(i + 1) % cara.len()].sub(u)
+        let normal = n.cross(v)
+        let margen = e * normal.len() * 2.0f64
+        let ta = a.sub(u).dot(normal).abs() <= margen
+        let tb = b.sub(u).dot(normal).abs() <= margen
+        if ta && tb { borde = true }
+        let da = a.sub(u).dot(v)
+        let db = b.sub(u).dot(v)
+        if ta && ia >= cara.len() && da > 0.0 && da < v.dot(v) {
+            red.marcas.push(MarcaBorde { lado: i, t: da, id: ia })
+        }
+        if tb && ib >= cara.len() && db > 0.0 && db < v.dot(v) {
+            red.marcas.push(MarcaBorde { lado: i, t: db, id: ib })
+        }
+    }
+    if !borde && ia != ib {
+        conectar(mut red, ia, ib)
+        conectar(mut red, ib, ia)
+    }
+}
+
+priv fn trazar(mut red: RedCara, mut cr: Cruces, cara: Vec<V3>, pl: PlanoCorte, m: Mesh, f: u64, e: f64) {
+    let fin = m.ends[f].to_u64()
+    let a = punto_cara(m, fin - 1)
+    let da = distancia_plano(pl, a)
+    let inicio = a
+    let extremo = a
+    let cuantos = 0u64
+    let en_plano = false
+    for i in inicio_cara(m, f)..fin {
+        let b = punto_cara(m, i)
+        let db = distancia_plano(pl, b)
+        if da.abs() <= e && db.abs() <= e {
+            seccionar(mut red, mut cr, cara, pl.n, a, b, e)
+            en_plano = true
+        } else if db.abs() <= e || (da < -e && db > e) || (da > e && db < -e) {
+            let q = if db.abs() <= e { b } else { cruzar(mut cr, a, b, da, db, pl) }
+            if cuantos == 0 { inicio = q }
+            extremo = q
+            cuantos += 1
+        }
+        a = b
+        da = db
+    }
+    if !en_plano && cuantos > 0 { seccionar(mut red, mut cr, cara, pl.n, inicio, extremo, e) }
+}
+
+// Una tangencia interior puede terminar en mitad de la cara.
+// Extendemos la partición hasta vértices visibles, sin mover el contacto.
+priv fn unir_extremos(mut red: RedCara, l: u64, n: V3) fails { CutError } {
+    for i in l..red.primer.len() {
+        let k = red.primer[i]
+        if k == 0 || red.pasos[k - 1].previo != 0 { continue }
+        let otro = red.pasos[k - 1].b
+        let vuelta = red.primer[otro]
+        while vuelta != 0 && red.pasos[vuelta - 1].b != i {
+            vuelta = red.pasos[vuelta - 1].previo
+        }
+        if vuelta == 0 { continue }
+        let p = red.nodos.puntos[i]
+        let a = proyectar_plano(p, n)
+        let mejor = l
+        let distancia = std.f64.MAX
+        for j in 0..l {
+            if j == otro { continue }
+            let q = red.nodos.puntos[j]
+            let d = q.sub(p).len()
+            if d >= distancia { continue }
+            let b = proyectar_plano(q, n)
+            let libre = true
+            for paso in red.pasos {
+                if paso.a == i || paso.b == i || paso.a == j || paso.b == j { continue }
+                let c = proyectar_plano(red.nodos.puntos[paso.a], n)
+                let v = proyectar_plano(red.nodos.puntos[paso.b], n)
+                if corta2(a, b, c, v) {
+                    libre = false
+                    break
+                }
+            }
+            if libre {
+                mejor = j
+                distancia = d
+            }
+        }
+        if mejor == l { fail .NotClosed }
+        conectar(mut red, i, mejor)
+        conectar(mut red, mejor, i)
+    }
+}
+
+priv fn cerrar_borde(mut red: RedCara, l: u64) {
+    red.marcas.sort_by { a, b => a.lado.cmp(b.lado).then(comparar_real(a.t, b.t)).then(a.id.cmp(b.id)) }
+    let j = 0u64
+    for i in 0..l {
+        let a = i
+        while j < red.marcas.len() && red.marcas[j].lado == i {
+            let b = red.marcas[j].id
+            conectar(mut red, a, b)
+            a = b
+            j += 1
+        }
+        conectar(mut red, a, (i + 1) % l)
+    }
+}
+
+// Primera salida en sentido horario desde la arista de vuelta.
+priv fn siguiente_paso(red: RedCara, paso: PasoCara, n: V3) -> u64 fails { CutError } {
+    if paso.b >= red.primer.len() { fail .NotClosed }
+    let p = red.nodos.puntos[paso.b]
+    let origen = proyectar_plano(p, n)
+    let refv = proyectar_plano(red.nodos.puntos[paso.a], n)
+    let mejor = red.pasos.len()
+    let dir = refv
+    let mitad = false
+    let k = red.primer[paso.b]
+    while k != 0 {
+        let j = k - 1
+        let s = red.pasos[j]
+        k = s.previo
+        if s.b == paso.a { continue }
+        let v = proyectar_plano(red.nodos.puntos[s.b], n)
+        let segunda = orientar(origen, refv, v) > 0.0
+        if mejor == red.pasos.len() || (mitad && !segunda) ||
+            (mitad == segunda && orientar(origen, dir, v) > 0.0) {
+            mejor = j
+            dir = v
+            mitad = segunda
+        }
+    }
+    if mejor == red.pasos.len() { fail .NotClosed }
+    mejor
+}
+
+priv fn indice_pasos(red: RedCara) -> IndiceEspacial {
+    if red.pasos.len() < 96 { return IndiceEspacial {} }
+    let cajas: Vec<Limites> = []
+    for paso in red.pasos {
+        cajas.push(envolver(red.nodos.puntos[paso.a], red.nodos.puntos[paso.b]))
+    }
+    indexar_cajas(cajas)
+}
+
+priv fn limitar_muestra(red: RedCara, paso: PasoCara, p: V3, e: f64, libre: f64) -> f64 {
+    let u = red.nodos.puntos[paso.a]
+    let v = red.nodos.puntos[paso.b].sub(u)
+    let w = p.sub(u)
+    let t = (w.dot(v) / v.dot(v)).min(1.0).max(0.0)
+    let d = w.sub(v.mul(t))
+    let d2 = d.dot(d)
+    if d2 > e * e && d2 < libre * libre { d2.sqrt() } else { libre }
+}
+
+priv fn muestra_izquierda(red: RedCara, ar: IndiceEspacial, ciclo: Vec<V3>, n: V3, e: f64) -> V3 fails { CutError } {
+    let a = ciclo[ciclo.len() - 1]
+    let largo = 0.0f64
+    let p = a
+    let dir = n
+    for b in ciclo {
+        let v = b.sub(a)
+        let d = v.len()
+        if d > largo {
+            largo = d
+            p = a.add(v.mul(0.5))
+            dir = n.cross(v).unit()
+        }
+        a = b
+    }
+    let libre = largo * 0.25f64
+    if ar.ramas.is_empty() {
+        for paso in red.pasos { libre = limitar_muestra(red, paso, p, e, libre) }
+    } else {
+        let k = 0u64
+        let caja = envolver(p, p)
+        while k < ar.ramas.len() {
+            let rama = ar.ramas[k]
+            k += 1
+            if !coinciden(caja, rama.caja, libre) {
+                k = rama.salto
+                continue
+            }
+            if k != rama.salto { continue }
+            for h in rama.desde..rama.hasta {
+                libre = limitar_muestra(red, red.pasos[ar.orden[h]], p, e, libre)
+            }
+        }
+    }
+    if libre <= e * 2.0f64 { fail .NotClosed }
+    p.add(dir.mul(libre * 0.5f64))
+}
+
+priv fn procesar_cara(m: Mesh, s: Superficie, f: u64, otro: Mesh, t: Superficie,
+    e: f64, op: Op, segunda: bool, mut cr: Cruces, mut salida: Soup) fails { CutError } {
+    let pl = s.planos[f]
+    let caja = s.cajas[f]
+    let cara: Vec<V3> = []
+    let red = RedCara { nodos: Soldadura { paso: 4.0f64 * e, cabeza: Map.new() } }
+    for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+        let p = punto_cara(m, j)
+        if soldar(mut red.nodos, p) != cara.len() { fail .NotClosed }
+        cara.push(p)
+    }
+    let k = 0u64
+    while k < t.ar.ramas.len() {
+        let rama = t.ar.ramas[k]
+        k += 1
+        if !coinciden(caja, rama.caja, e) {
+            k = rama.salto
+            continue
+        }
+        if k != rama.salto { continue }
+        for h in rama.desde..rama.hasta {
+            let g = t.ar.orden[h]
+            if coinciden(caja, t.cajas[g], e) { trazar(mut red, mut cr, cara, pl, otro, g, e) }
+        }
+    }
+    let invertir = segunda && op == .Cut
+    if red.pasos.is_empty() && red.marcas.is_empty() {
+        let suma = v3(0.0, 0.0, 0.0)
+        for p in cara { suma = suma.add(p.sub(pl.origen)) }
+        let q = pl.origen.add(suma.mul(1.0f64 / cara.len().to_f64()))
+        if conservar(q, pl.n, otro, t, e, op, segunda)? {
+            if invertir { cara.reverse() }
+            for p in cara { salida.pts.push(p) }
+            salida.ends.push(salida.pts.len().to_u32())
+            salida.tags.push(m.tags[f])
+        }
+        return
+    }
+    cerrar_borde(mut red, cara.len())
+    unir_extremos(mut red, cara.len(), pl.n)?
+    let ar = indice_pasos(red)
+    let visitado = Vec.filled(red.pasos.len(), false)
+    let regiones: Vec<Vec<V3>> = []
+    for i in 0..red.pasos.len() {
+        if visitado[i] { continue }
+        let ciclo: Vec<V3> = []
+        let j = i
+        while !visitado[j] {
+            visitado[j] = true
+            let paso = red.pasos[j]
+            ciclo.push(red.nodos.puntos[paso.a])
+            j = siguiente_paso(red, paso, pl.n)?
+        }
+        if j != i || ciclo.len() < 3 { fail .NotClosed }
+        let p = muestra_izquierda(red, ar, ciclo, pl.n, e)?
+        if conservar(p, pl.n, otro, t, e, op, segunda)? { regiones.push(move ciclo) }
+    }
+    if !rellenar_regiones(regiones, pl.n, invertir, false, mut salida) { fail .NotClosed }
+    while salida.tags.len() < salida.ends.len() { salida.tags.push(m.tags[f]) }
+}
+
+
+// Dos cuerpos que se tocan en una arista la comparten entre cuatro caras o más. Cada cara se queda con la vecina que tiene al otro
+// lado de su material, y los puntos de la arista se repiten para que cada cuerpo tenga los suyos. No mueve nada.
+priv fn separar_cuerpos(m: Mesh) -> Mesh fails { CutError } {
+    if m.tags.len() != m.ends.len() { fail .NotClosed }
+    let fin_previo = 0u64
+    for fin in m.ends {
+        if fin.to_u64() < fin_previo + 3 { fail .NotClosed }
+        fin_previo = fin.to_u64()
+    }
+    if fin_previo != m.idx.len() { fail .NotClosed }
+    for i in m.idx { if i.to_u64() >= m.pts.len() { fail .NotClosed } }
+    let total = m.idx.len()
+    let sig: Vec<u64> = std.Vec.with_capacity<u64>(total)
+    let cara: Vec<u64> = std.Vec.with_capacity<u64>(total)
+    let ultima: Map<u64, u64> = Map.new()
+    let previa = Vec.filled(total, 0u64)
+    for f in 0..m.ends.len() {
+        let i = inicio_cara(m, f)
+        let fin = m.ends[f].to_u64()
+        for j in i..fin {
+            let k = if j + 1 < fin { j + 1 } else { i }
+            if m.idx[j] == m.idx[k] { fail .NotClosed }
+            sig.push(k)
+            cara.push(f)
+            let llave = llave_arista(m.idx[j], m.idx[k])
+            previa[j] = ultima.get(llave) ?? 0u64
+            ultima.insert(llave, j + 1)
+        }
+    }
+    let usada = Vec.filled(total, false)
+    let pareja = Vec.filled(total, 0u64)
+    let padres: Vec<u64> = []
+    for j in 0..total { padres.push(j) }
+    for j in 0..total {
+        let a = m.idx[j]
+        let b = m.idx[sig[j]]
+        let k = ultima.get(llave_arista(b, a)) ?? 0u64
+        if k == 0 { fail .NotClosed }
+        let elegida = k - 1
+        if previa[elegida] != 0 {
+            let d = m.pts[b.to_u64()].sub(m.pts[a.to_u64()]).unit()
+            let n = vector_cara(m, cara[j]).unit()
+            let w = n.cross(d)
+            let menor = 7.0f64
+            while k != 0 {
+                let x = k - 1
+                let q = d.cross(vector_cara(m, cara[x]).unit())
+                let giro = std.f64.atan2(-q.dot(n), q.dot(w))
+                if giro <= 0.0 { giro += 6.283185307179586f64 }
+                if giro < menor {
+                    menor = giro
+                    elegida = x
+                }
+                k = previa[x]
+            }
+        }
+        if usada[elegida] { fail .NotClosed }
+        usada[elegida] = true
+        pareja[j] = elegida
+        for (u, v) in [(j, sig[elegida]), (sig[j], elegida)] {
+            let r = raiz_corte(mut padres, u)
+            let t = raiz_corte(mut padres, v)
+            padres[t] = r
+        }
+    }
+    let r = Mesh {}
+    let lugar = Vec.filled(total, 0u32)
+    let nuevo: Vec<u32> = std.Vec.with_capacity<u32>(total)
+    for j in 0..total {
+        let k = raiz_corte(mut padres, j)
+        if lugar[k] == 0 {
+            r.pts.push(m.pts[m.idx[j].to_u64()])
+            lugar[k] = r.pts.len().to_u32()
+        }
+        nuevo.push(lugar[k] - 1)
+    }
+    // Un hueco que roza la pared por dentro deja dos aristas entre los mismos dos puntos: cada una lleva el suyo a la mitad.
+    let veces: Map<u64, u64> = Map.new()
+    for j in 0..total {
+        let llave = llave_arista(nuevo[j], nuevo[sig[j]])
+        veces.insert(llave, (veces.get(llave) ?? 0u64) + 1)
+    }
+    let medio = Vec.filled(total, 0u32)
+    for f in 0..m.ends.len() {
+        for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+            r.idx.push(nuevo[j])
+            if (veces.get(llave_arista(nuevo[j], nuevo[sig[j]])) ?? 0u64) < 2 { continue }
+            let k = std.num.min(j, pareja[j])
+            if medio[k] == 0 {
+                r.pts.push(r.pts[nuevo[j].to_u64()].add(r.pts[nuevo[sig[j]].to_u64()]).mul(0.5f64))
+                medio[k] = r.pts.len().to_u32()
+            }
+            r.idx.push(medio[k] - 1)
+        }
+        r.ends.push(r.idx.len().to_u32())
+        r.tags.push(m.tags[f])
+    }
+    if !cerrada(r) { fail .NotClosed }
+    r
+}
+
+priv fn coser(sopa: Soup, paso: f64, e: f64) -> Mesh fails { CutError } {
+    let s = Soldadura { paso, cabeza: Map.new() }
+    let m = Mesh {}
+    let inicio = 0u64
+    for f in 0..sopa.ends.len() {
+        let fin = sopa.ends[f].to_u64()
+        let base = m.idx.len()
+        let original = v3(0.0, 0.0, 0.0)
+        let p = sopa.pts[inicio]
+        for j in inicio..fin {
+            let i = soldar(mut s, sopa.pts[j]).to_u32()
+            if m.idx.len() == base || m.idx[m.idx.len() - 1] != i { m.idx.push(i) }
+            if j >= inicio + 2 {
+                original = original.add(sopa.pts[j - 1].sub(p).cross(sopa.pts[j].sub(p)))
+            }
+        }
+        inicio = fin
+        let l = m.idx.len()
+        if l > base + 1 && m.idx[base] == m.idx[l - 1] { m.idx.truncate(l - 1) }
+        if m.idx.len() < base + 3 {
+            m.idx.truncate(base)
+            continue
+        }
+        let hasta = m.idx.len()
+        let a = s.puntos[m.idx[base].to_u64()]
+        let normal = v3(0.0, 0.0, 0.0)
+        for j in (base + 2)..hasta {
+            let b = s.puntos[m.idx[j - 1].to_u64()]
+            let c = s.puntos[m.idx[j].to_u64()]
+            normal = normal.add(b.sub(a).cross(c.sub(a)))
+        }
+        if !(normal.dot(original) > 0.0) { fail .NotClosed }
+        let n = normal.unit()
+        let margen = 8.0f64 * e
+        for j in base..hasta {
+            let b = s.puntos[m.idx[j].to_u64()]
+            let sig = if j + 1 < hasta { j + 1 } else { base }
+            let ant = if j == base { hasta - 1 } else { j - 1 }
+            let c = s.puntos[m.idx[sig].to_u64()]
+            let d = s.puntos[m.idx[ant].to_u64()]
+            if n.dot(b.sub(a)).abs() > margen { fail .NotClosed }
+            let u = b.sub(d)
+            let v = c.sub(b)
+            if u.cross(v).dot(n) < -margen * (u.len() + v.len()) { fail .NotClosed }
+        }
+        m.ends.push(hasta.to_u32())
+        m.tags.push(sopa.tags[f])
+    }
+    let mapa = Vec.filled(s.puntos.len(), 0u32)
+    for i in 0..m.idx.len() {
+        let k = m.idx[i].to_u64()
+        if mapa[k] == 0 {
+            m.pts.push(s.puntos[k])
+            mapa[k] = m.pts.len().to_u32()
+        }
+        m.idx[i] = mapa[k] - 1
+    }
+    if cerrada(m) { m } else { separar_cuerpos(m)? }
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct LlavePunto { x: u64, y: u64, z: u64 }
+
+priv fn llave_punto(p: V3) -> LlavePunto { LlavePunto { x: p.x.to_bits(), y: p.y.to_bits(), z: p.z.to_bits() } }
+
+@derive(Copy)
+priv struct Salida { grupo: u64, hacia: u64, previo: u64 }
+
+priv struct Parche { caras: Vec<u64> = [], n: V3, borde: Vec<(u64, u64)> = [], lazos: Vec<Vec<u64>> = [], simple: bool = true }
+
+priv fn fuera_de_recta(p: V3, a: V3, d: V3, e: f64) -> bool { p.sub(a).cross(d).len() > 4.0f64 * e * d.len() }
+
+priv fn anotar(mut r: Mesh, m: Mesh, v: u64, mut lugar: Vec<u32>) {
+    if lugar[v] == 0 {
+        r.pts.push(m.pts[v])
+        lugar[v] = r.pts.len().to_u32()
+    }
+    r.idx.push(lugar[v] - 1)
+}
+
+// Junta las caras vecinas de un mismo plano que se partieron y quita los
+// puntos nuevos que sobran en una recta. Si algo no queda bien, no cambia nada.
+priv fn alisar(m: Mesh, a: Mesh, b: Mesh, e: f64) -> Mesh {
+    let n = m.ends.len()
+    if n == 0 { return m.clone() }
+    let viejos: Set<LlavePunto> = Set.new()
+    for p in a.pts { viejos.insert(llave_punto(p)) }
+    for p in b.pts { viejos.insert(llave_punto(p)) }
+    let nuevo: Vec<bool> = []
+    for p in m.pts { nuevo.push(!viejos.contains(llave_punto(p))) }
+    let duenas = duenas_aristas(m)
+    let grupo = Vec.filled(n, n)
+    let parches: Vec<Parche> = []
+    for f in 0..n {
+        if grupo[f] != n { continue }
+        let g = parches.len()
+        let pl = PlanoCorte { origen: punto_cara(m, inicio_cara(m, f)), n: vector_cara(m, f).unit() }
+        let cola: Vec<u64> = [f]
+        grupo[f] = g
+        let i = 0u64
+        while i < cola.len() {
+            let h = cola[i]
+            i += 1
+            let u = m.idx[m.ends[h].to_u64() - 1]
+            for j in inicio_cara(m, h)..m.ends[h].to_u64() {
+                let v = m.idx[j]
+                let k = duenas.get(llave_arista(v, u)) ?? n
+                u = v
+                if k == n || grupo[k] != n || m.tags[k] != m.tags[f] || m.tags[k].bend != m.tags[f].bend || m.tags[k].zonas != m.tags[f].zonas { continue }
+                if !(vector_cara(m, k).dot(pl.n) > 0.0) || !cara_en_plano(m, k, pl, 4.0f64 * e) { continue }
+                grupo[k] = g
+                cola.push(k)
+            }
+        }
+        parches.push(Parche { caras: move cola, n: pl.n })
+    }
+    // Por cada punto, los bordes entre parches que salen de él.
+    let total = m.pts.len()
+    let salidas: Vec<Salida> = []
+    let primera = Vec.filled(total, 0u64)
+    for g in 0..parches.len() {
+        let borde: Vec<(u64, u64)> = []
+        for f in parches[g].caras {
+            let u = m.idx[m.ends[f].to_u64() - 1]
+            for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+                let v = m.idx[j]
+                let k = duenas.get(llave_arista(v, u)) ?? n
+                if k == n { return m.clone() }
+                if grupo[k] != g {
+                    let i = u.to_u64()
+                    borde.push((i, v.to_u64()))
+                    salidas.push(Salida { grupo: g, hacia: v.to_u64(), previo: primera[i] })
+                    primera[i] = salidas.len()
+                }
+                u = v
+            }
+        }
+        parches[g].borde = move borde
+    }
+    let queda = Vec.filled(total, true)
+    for i in 0..total {
+        if !nuevo[i] || primera[i] == 0 { continue }
+        let x = salidas[primera[i] - 1]
+        if x.previo == 0 { continue }
+        let y = salidas[x.previo - 1]
+        if y.previo != 0 || x.hacia == y.hacia { continue }
+        let p = m.pts[std.num.min(x.hacia, y.hacia)]
+        let r = m.pts[std.num.max(x.hacia, y.hacia)]
+        let q = m.pts[i]
+        let d = r.sub(p)
+        queda[i] = fuera_de_recta(q, p, d, e) || q.sub(p).dot(d) <= 0.0 || r.sub(q).dot(d) <= 0.0
+    }
+    for g in 0..parches.len() {
+        let sigue: Map<u64, u64> = Map.new()
+        let simple = true
+        for (u, v) in parches[g].borde {
+            if sigue.contains(u) { simple = false; break }
+            sigue.insert(u, v)
+        }
+        parches[g].simple = simple
+        if !simple {
+            for (u, _) in parches[g].borde { queda[u] = true }
+            continue
+        }
+        let visto: Set<u64> = Set.new()
+        let lazos: Vec<Vec<u64>> = []
+        for (u, _) in parches[g].borde {
+            let lazo: Vec<u64> = []
+            let v = u
+            while visto.insert(v) {
+                lazo.push(v)
+                v = sigue.get(v) ?? u
+            }
+            if lazo.len() > 0 { lazos.push(move lazo) }
+        }
+        parches[g].lazos = move lazos
+    }
+    // Una fila larga de puntos quitados también debe quedar sobre su recta.
+    for g in 0..parches.len() {
+        for lazo in parches[g].lazos {
+            let l = lazo.len()
+            let fijos: Vec<u64> = []
+            for i in 0..l { if queda[lazo[i]] { fijos.push(i) } }
+            if fijos.len() < 3 {
+                for v in lazo { queda[v] = true }
+                continue
+            }
+            for t in 0..fijos.len() {
+                let i = fijos[t]
+                let j = if t + 1 < fijos.len() { fijos[t + 1] } else { fijos[0] + l }
+                let p = m.pts[lazo[i]]
+                let d = m.pts[lazo[j % l]].sub(p)
+                let mal = false
+                for k in (i + 1)..j { if fuera_de_recta(m.pts[lazo[k % l]], p, d, e) { mal = true } }
+                if mal { for k in (i + 1)..j { queda[lazo[k % l]] = true } }
+            }
+        }
+    }
+    let r = Mesh {}
+    let lugar = Vec.filled(total, 0u32)
+    for g in 0..parches.len() {
+        let tag = m.tags[parches[g].caras[0]]
+        let cambia = false
+        if parches[g].simple {
+            for lazo in parches[g].lazos { for v in lazo { if !queda[v] { cambia = true } } }
+            if parches[g].caras.len() > 1 {
+                for f in parches[g].caras { for j in inicio_cara(m, f)..m.ends[f].to_u64() { if nuevo[m.idx[j].to_u64()] { cambia = true } } }
+            }
+        }
+        if !cambia {
+            for f in parches[g].caras {
+                for j in inicio_cara(m, f)..m.ends[f].to_u64() { anotar(mut r, m, m.idx[j].to_u64(), mut lugar) }
+                r.ends.push(r.idx.len().to_u32())
+                r.tags.push(tag)
+            }
+            continue
+        }
+        let quien: Map<LlavePunto, u64> = Map.new()
+        let regiones: Vec<Vec<V3>> = []
+        for lazo in parches[g].lazos {
+            let c: Vec<V3> = []
+            for v in lazo {
+                if !queda[v] { continue }
+                quien.insert(llave_punto(m.pts[v]), v)
+                c.push(m.pts[v])
+            }
+            regiones.push(move c)
+        }
+        let sopa = Soup {}
+        if !rellenar_regiones(regiones, parches[g].n, false, false, mut sopa) { return m.clone() }
+        let k = 0u64
+        for fin in sopa.ends {
+            while k < fin.to_u64() {
+                anotar(mut r, m, quien.get(llave_punto(sopa.pts[k])) ?? 0u64, mut lugar)
+                k += 1
+            }
+            r.ends.push(r.idx.len().to_u32())
+            r.tags.push(tag)
+        }
+    }
+    if cerrada(r) { r } else { m.clone() }
+}
+
+priv fn volumen_sextuple(m: Mesh) -> f64 {
+    if m.idx.is_empty() { return 0.0 }
+    let o = punto_cara(m, 0)
+    let s = 0.0f64
+    let error = 0.0f64
+    for f in 0..m.ends.len() {
+        let d = punto_cara(m, inicio_cara(m, f)).sub(o)
+        let v = vector_cara(m, f).dot(d) - error
+        let t = s + v
+        error = (t - s) - v
+        s = t
+    }
+    s
+}
+
+priv fn raiz_corte(mut padres: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while padres[k] != k {
+        let sig = padres[padres[k]]
+        padres[k] = sig
+        k = sig
+    }
+    k
+}
+
+// Una muestra por envolvente, incluidas las paredes de cavidades.
+priv fn revisar_sentido(m: Mesh, e: f64) -> Vec<PlanoCorte> fails { CutError } {
+    let muestras: Vec<PlanoCorte> = []
+    if m.ends.is_empty() { return muestras }
+    let aristas: Map<u64, u64> = Map.new()
+    let padres: Vec<u64> = []
+    for f in 0..m.ends.len() {
+        padres.push(f)
+        let a = m.idx[m.ends[f].to_u64() - 1]
+        for j in inicio_cara(m, f)..m.ends[f].to_u64() {
+            let b = m.idx[j]
+            if aristas.lookup(llave_arista(b, a)) is .Some(g) {
+                let r = raiz_corte(mut padres, g)
+                let t = raiz_corte(mut padres, f)
+                padres[t] = r
+            } else { aristas.insert(llave_arista(a, b), f) }
+            a = b
+        }
+    }
+    let s = superficie(m)?
+    let elegidas = Vec.filled(padres.len(), 0u64)
+    let mayor = Vec.filled(padres.len(), 0.0f64)
+    for f in 0..padres.len() {
+        let r = raiz_corte(mut padres, f)
+        let area = vector_cara(m, f).len()
+        if area > mayor[r] {
+            mayor[r] = area
+            elegidas[r] = f
+        }
+    }
+    for r in 0..padres.len() {
+        if mayor[r] == 0.0 { continue }
+        let f = elegidas[r]
+        let pl = s.planos[f]
+        let i = inicio_cara(m, f)
+        let fin = m.ends[f].to_u64()
+        let suma = v3(0.0, 0.0, 0.0)
+        for j in i..fin { suma = suma.add(punto_cara(m, j).sub(pl.origen)) }
+        let p = pl.origen.add(suma.mul(1.0f64 / (fin - i).to_f64()))
+        let v = pl.n.mul(16.0f64 * e)
+        if !conservar(p.add(v), pl.n, m, s, e, .Join, true)? { fail .NotClosed }
+        if !conservar(p.sub(v), pl.n, m, s, e, .Common, true)? { fail .NotClosed }
+        muestras.push(PlanoCorte { origen: p, n: pl.n })
+    }
+    muestras
+}
+
+priv fn material_en(p: V3, n: V3, a: Mesh, sa: Superficie, b: Mesh, sb: Superficie, op: Op, e: f64) -> bool fails { CutError } {
+    let en_a = conservar(p, n, a, sa, e, .Common, true)?
+    let en_b = conservar(p, n, b, sb, e, .Common, true)?
+    match op {
+        .Join => en_a || en_b,
+        .Cut => en_a && !en_b,
+        .Common => en_a && en_b,
+    }
+}
+
+priv fn limites_malla(m: Mesh) -> Limites {
+    let p = if m.idx.is_empty() { v3(0.0, 0.0, 0.0) } else { punto_cara(m, 0) }
+    let caja = envolver(p, p)
+    for i in m.idx {
+        let q = m.pts[i.to_u64()]
+        caja = ampliar(caja, envolver(q, q))
+    }
+    caja
+}
+
+priv fn escala_corte(c: Limites) -> f64 { mayor_abs(c.alto.sub(c.bajo)) }
+
+priv fn precision_corte(c: Limites) -> f64 {
+    escala_corte(c) * 0.00000000000002f64 +
+    mayor_abs(c.alto).max(mayor_abs(c.bajo)) * 0.000000000000008f64
+}
+
+priv fn anexar_malla(mut destino: Mesh, m: Mesh) {
+    let base = destino.pts.len().to_u32()
+    let inicio = destino.idx.len().to_u32()
+    destino.pts.append_copy(m.pts)
+    destino.tags.append_copy(m.tags)
+    for i in m.idx { destino.idx.push(base + i) }
+    for fin in m.ends { destino.ends.push(inicio + fin) }
+}
+
+priv fn registrar_ops(m: Mesh, id: u64, mut tabla: Map<u32, u64>) fails { CutError } {
+    for t in m.tags {
+        if t.op == 0 { continue }
+        if tabla.lookup(t.op) is .Some(otra) {
+            if otra != id { fail .RepeatedOp }
+        } else { tabla.insert(t.op, id) }
+    }
+}
+
+priv fn validar_entrada(m: Mesh) fails { CutError } {
+    for p in m.pts {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() { fail .NotClosed }
+    }
+    if !m.idx.is_empty() {
+        if !(volumen_sextuple(m) > 0.0) { fail .NotClosed }
+        let _ = revisar_sentido(m, precision_corte(limites_malla(m)))?
+    }
+}
+
+// Primero con la tolerancia más fina. Si no cierra, dos veces más con una mayor, siempre muy por debajo de lo que se suelda al
+// coser: dos paredes casi iguales desvían su cruce más que el redondeo de los números. Cada intento se comprueba igual.
+priv fn operar(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+    for holgura in [1.0f64, 32.0, 1024.0] {
+        let r: Option<Mesh> = try { .Some(operar_con(a, b, op, holgura)?) } catch { x => { if x != .NotClosed { fail x }; .None } }
+        if r is .Some(m) { return m.clone_flat() }
+    }
+    fail .NotClosed
+}
+
+priv fn operar_con(a: Mesh, b: Mesh, op: Op, holgura: f64) -> Mesh fails { CutError } {
+    if a.ends.is_empty() || b.ends.is_empty() {
+        if op == .Common { return Mesh {} }
+        if op == .Join && a.ends.is_empty() { return b.clone() }
+        return a.clone()
+    }
+    let ca = limites_malla(a)
+    let cb = limites_malla(b)
+    let e = precision_corte(ca).max(precision_corte(cb)) * holgura
+    let paso = escala_corte(ca).max(escala_corte(cb)) * 0.0000001f64
+    if !coinciden(ca, cb, paso) {
+        if op == .Common { return Mesh {} }
+        let r = a.clone()
+        if op == .Join { anexar_malla(mut r, b) }
+        return r
+    }
+    let sa = superficie(a)?
+    let sb = superficie(b)?
+    let sopa = Soup {}
+    let cr = Cruces { nodos: Soldadura { paso, cabeza: Map.new() }, e }
+    for f in 0..a.ends.len() { if op == .Common && !coinciden(sa.cajas[f], cb, paso) { continue }; procesar_cara(a, sa, f, b, sb, e, op, false, mut cr, mut sopa)? }
+    for f in 0..b.ends.len() { if op == .Common && !coinciden(sb.cajas[f], ca, paso) { continue }; procesar_cara(b, sb, f, a, sa, e, op, true, mut cr, mut sopa)? }
+    let r = alisar(coser(sopa, paso, e)?, a, b, e)
+    let va = volumen_sextuple(a)
+    let vb = volumen_sextuple(b)
+    let v = volumen_sextuple(r)
+    let margen = (va + vb) * 0.000000001f64
+    if !r.idx.is_empty() && !(v > 0.0) { fail .NotClosed }
+    if op == .Join && (v + margen < va.max(vb) || v > va + vb + margen) { fail .NotClosed }
+    if op == .Cut && (v > va + margen || v + margen < va - vb) { fail .NotClosed }
+    if op == .Common && v > va.min(vb) + margen { fail .NotClosed }
+    let muestras = revisar_sentido(r, e)?
+    for pl in muestras {
+        let d = pl.n.mul(16.0f64 * e)
+        if material_en(pl.origen.add(d), pl.n, a, sa, b, sb, op, e)? { fail .NotClosed }
+        if !material_en(pl.origen.sub(d), pl.n, a, sa, b, sb, op, e)? { fail .NotClosed }
+    }
+    r
+}
+
+/// `operar` y cuánto se movió `b` para que la pieza cerrara, en milímetros. Solo se mueve si en su sitio no cierra: una cienmilésima
+/// de su tamaño.
+priv fn operar_o_mover(a: Mesh, b: Mesh, op: Op) -> (Mesh, f64) fails { CutError } {
+    let r: Option<Mesh> = try { .Some(operar(a, b, op)?) } catch { e => { if e != .NotClosed { fail e }; .None } }
+    if r is .Some(m) { return (m.clone_flat(), 0.0) }
+    let c = limites_malla(b)
+    let k = 0.00001f64 * c.alto.sub(c.bajo).len()
+    let paso = v3(0.31 * k, 0.57 * k, 0.76 * k)
+    let otra = b.clone_flat()
+    otra.move_by(paso)
+    (operar(a, otra, op)?, paso.len())
+}
+
+/// Lo mismo que `combine`, y cuánto hubo que mover `b`; casi siempre 0.
+pub fn combine_moved(a: Mesh, b: Mesh, op: Op) -> (Mesh, f64) fails { CutError } {
+    if !cerrada(a) { return combine_moved(separar_cuerpos(a)?, b, op)? }
+    if !cerrada(b) { return combine_moved(a, separar_cuerpos(b)?, op)? }
+    let tabla: Map<u32, u64> = Map.new()
+    registrar_ops(a, 0, mut tabla)?
+    registrar_ops(b, 1, mut tabla)?
+    validar_entrada(a)?
+    validar_entrada(b)?
+    operar_o_mover(a, b, op)?
+}
+
+pub fn combine(a: Mesh, b: Mesh, op: Op) -> Mesh fails { CutError } {
+    let (m, _) = combine_moved(a, b, op)?
+    m
+}
+
+priv fn cruza_lote(ar: IndiceEspacial, cajas: Vec<Limites>, tools: Vec<Mesh>, inicio: u64, i: u64, paso: f64) -> bool {
+    let k = 0u64
+    while k < ar.ramas.len() {
+        let rama = ar.ramas[k]
+        k += 1
+        if !coinciden(cajas[i], rama.caja, paso) {
+            k = rama.salto
+            continue
+        }
+        if k != rama.salto { continue }
+        for h in rama.desde..rama.hasta {
+            let j = ar.orden[h]
+            if j < inicio || j >= i || tools[j].ends.is_empty() { continue }
+            if coinciden(cajas[i], cajas[j], paso) { return true }
+        }
+    }
+    false
+}
+
+pub fn combine_all(a: Mesh, tools: Vec<Mesh>, op: Op) -> Mesh fails { CutError } {
+    if !cerrada(a) { return combine_all(separar_cuerpos(a)?, tools, op)? }
+    for i in 0..tools.len() {
+        if cerrada(tools[i]) { continue }
+        let separadas: Vec<Mesh> = []
+        for m in tools {
+            if cerrada(m) { separadas.push(m.clone_flat()) } else { separadas.push(separar_cuerpos(m)?) }
+        }
+        return combine_all(a, separadas, op)?
+    }
+    let tabla: Map<u32, u64> = Map.new()
+    registrar_ops(a, 0, mut tabla)?
+    // Las herramientas de un lote pueden ser copias de la misma operación.
+    for m in tools { registrar_ops(m, 1, mut tabla)? }
+    validar_entrada(a)?
+    let cajas: Vec<Limites> = []
+    for m in tools {
+        validar_entrada(m)?
+        cajas.push(limites_malla(m))
+    }
+    let actual = a.clone()
+    if op == .Common {
+        let caja = limites_malla(a)
+        for i in 0..tools.len() {
+            if tools[i].ends.is_empty() || !coinciden(caja, cajas[i], 0.0) { return Mesh {} }
+            caja = Limites { bajo: envolver(caja.bajo, cajas[i].bajo).alto, alto: envolver(caja.alto, cajas[i].alto).bajo }
+        }
+        for m in tools {
+            if actual.ends.is_empty() { break }
+            let (r, _) = operar_o_mover(actual, m, op)?
+            actual = r
+        }
+        return actual
+    }
+    let ar = indexar_cajas(cajas)
+    let total = limites_malla(a)
+    for c in cajas { total = ampliar(total, c) }
+    let paso = escala_corte(total) * 0.0000001f64
+    let lote = Mesh {}
+    let inicio = 0u64
+    for i in 0..tools.len() {
+        if tools[i].ends.is_empty() { continue }
+        if cruza_lote(ar, cajas, tools, inicio, i, paso) {
+            let (r, _) = operar_o_mover(actual, lote, op)?
+            actual = r
+            lote = Mesh {}
+            inicio = i
+        }
+        anexar_malla(mut lote, tools[i])
+    }
+    if lote.ends.is_empty() { return actual }
+    let (r, _) = operar_o_mover(actual, lote, op)?
+    r
+}

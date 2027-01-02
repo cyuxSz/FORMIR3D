@@ -1,7 +1,7 @@
 /// Vectores, mallas planas en memoria, formas básicas y revisión.
 namespace motor
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct V3 { pub x: f64, pub y: f64, pub z: f64 }
 
 @derive(Copy)
@@ -37,11 +37,24 @@ pub enum Kind { Flat, Round }
 
 /// De qué operación salió una cara, qué superficie de esa operación es y si es plana o curva.
 /// La operación 0 es "sin nombre". Los cortes conservan esta marca en cada cara que sobrevive.
-@derive(Copy, Eq, Show)
-pub struct Tag { pub op: u32 = 0u32, pub part: u32 = 0u32, pub kind: Kind = Kind.Flat }
+@derive(Copy, Show)
+pub struct Tag {
+    pub op: u32 = 0u32, pub part: u32 = 0u32, pub kind: Kind = Kind.Flat
+    /// En el costado plano de una curva, cambia de un tramo al siguiente: los cortes no juntan tramos distintos, para que una
+    /// imagen pueda doblar en ellos. Es la misma superficie, así que no cuenta al comparar.
+    pub bend: u8 = 0u8
+    /// Las primeras 16 zonas marcadas de una escultura que tocan esta cara, un bit por zona. Tampoco cuenta al comparar, pero
+    /// no se juntan caras de zonas distintas.
+    pub zonas: u16 = 0u16
+}
+
+impl std.Eq for Tag {
+    fn eq(a: Self, b: Self) -> bool { a.op == b.op && a.part == b.part && a.kind == b.kind }
+}
 
 /// Caras convexas guardadas en listas planas, sin una reserva de memoria por cara.
 /// La cara `f` usa `idx[from(f)..ends[f]]`, en sentido antihorario vista desde fuera.
+@derive(Eq, Show)
 pub struct Mesh {
     pub pts: Vec<V3> = []
     pub idx: Vec<u32> = []
@@ -290,12 +303,18 @@ pub fn Mesh.clone_flat(m: Mesh) -> Mesh { Mesh { pts: m.pts.clone(), idx: m.idx.
 
 /// Volumen con signo; positivo si las caras miran hacia fuera.
 pub fn Mesh.volume(m: Mesh) -> f64 {
+    // Un origen por superficie evita restar volúmenes enormes al trasladar piezas pequeñas.
+    let up = grupos_sueltos(m.pts.len())
+    for f in 0..m.faces() {
+        let a = m.from(f)
+        for i in a + 1..m.to(f) { juntar_grupos(mut up, m.idx[a], m.idx[i]) }
+    }
     let sum: f64 = 0.0
-    let a: u64 = 0
-    for e in m.ends {
-        let b = e.to_u64()
-        for i in a + 1..b - 1 { sum += m.at(a).dot(m.at(i).cross(m.at(i + 1))) }
-        a = b
+    for f in 0..m.faces() {
+        let a = m.from(f)
+        let o = m.pts[cabeza_de(mut up, m.idx[a]).to_u64()]
+        let p = m.at(a).sub(o)
+        for i in a + 1..m.to(f) - 1 { sum += p.dot(m.at(i).sub(o).cross(m.at(i + 1).sub(o))) }
     }
     sum / 6.0
 }
@@ -329,7 +348,9 @@ pub fn cylinder(r: f64, h: f64, segs: u64) -> Mesh { lathe([P2 { x: r, y: h / 2.
 
 /// Cuerpo de revolución macizo sobre z: cada paso es (radio, altura), de arriba hacia abajo.
 /// Superficies: 0 abajo, 1 arriba y desde 2 los pasos en orden.
-pub fn lathe(steps: Vec<P2>, segs: u64) -> Mesh {
+pub fn lathe(steps: Vec<P2>, segs: u64) -> Mesh { torno(steps, segs, false) }
+
+priv fn torno(steps: Vec<P2>, segs: u64, cerrado: bool) -> Mesh {
     let s = Soup {}
     let rings: Vec<Vec<V3>> = []
     for t in steps {
@@ -341,10 +362,12 @@ pub fn lathe(steps: Vec<P2>, segs: u64) -> Mesh {
         rings.push(move ring)
     }
     let last = rings.len() - 1
-    s.face(rings[0], false)
-    s.surface(1, .Flat)
-    s.face(rings[last], true)
-    s.surface(0, .Flat)
+    if !cerrado {
+        s.face(rings[0], false)
+        s.surface(1, .Flat)
+        s.face(rings[last], true)
+        s.surface(0, .Flat)
+    }
     for k in 0..last {
         for i in 0..segs { let j = (i + 1) % segs; s.quad(rings[k + 1][i], rings[k + 1][j], rings[k][j], rings[k][i]) }
         s.surface(k + 2, if steps[k].y == steps[k + 1].y { .Flat } else { .Round })
@@ -394,10 +417,23 @@ pub fn round_box(l: f64, w: f64, h: f64, r: f64, segs: u64) -> Mesh {
     s.weld((l + w + h) * 0.000000001)
 }
 
-/// Bytes de un STL binario.
-pub fn Mesh.to_stl(m: Mesh) -> Vec<u8> {
+/// Bytes de un STL binario. Falla con las mismas mallas que el 3MF y si sus números de 32 bits deformarían la pieza.
+pub fn Mesh.to_stl(m: Mesh) -> Vec<u8> fails { CutError } {
+    let r = try { m.preparar(.Stl)? } catch { f => fail f.error }
+    stl_listo(r.m)
+}
+
+fn stl_listo(m: Mesh) -> Vec<u8> {
+    let all: Vec<u32> = []
+    m.triangles(mut all)
+    // Dos puntos que quedan iguales al redondear dejan un triángulo sin área; sin él la malla sigue cerrada.
     let tris: Vec<u32> = []
-    m.triangles(mut tris)
+    for t in 0..all.len() / 3 {
+        let a = all[t * 3]
+        let b = all[t * 3 + 1]
+        let c = all[t * 3 + 2]
+        if !(m.same_f32(a, b) || m.same_f32(b, c) || m.same_f32(c, a)) { tris.push(a); tris.push(b); tris.push(c) }
+    }
     let n = tris.len() / 3
     let out: Vec<u8> = std.Vec.with_capacity<u8>(84 + 50 * n)
     for _ in 0..80u64 { out.push(0u8) }
@@ -423,48 +459,4 @@ priv fn put32(mut out: Vec<u8>, x: u32) {
     out.push(((x >> 8u32) & 255u32).to_u8())
     out.push(((x >> 16u32) & 255u32).to_u8())
     out.push(((x >> 24u32) & 255u32).to_u8())
-}
-
-priv fn flat_at(m: Mesh, r: Vec<u32>, i: u64) -> bool {
-    let k = r.len()
-    let q = m.pts[r[i].to_u64()]
-    let e1 = q.sub(m.pts[r[(i + k - 1) % k].to_u64()])
-    let e2 = m.pts[r[(i + 1) % k].to_u64()].sub(q)
-    e1.cross(e2).len() <= 0.0000001 * most(e1.dot(e1), e2.dot(e2))
-}
-
-/// Triángulos de todas las caras. Corta primero la esquina más abierta para no dejar triángulos
-/// sin área donde hay varios puntos en línea.
-pub fn Mesh.triangles(m: Mesh, mut out: Vec<u32>) {
-    let r: Vec<u32> = []
-    let a: u64 = 0
-    for e in m.ends {
-        let b = e.to_u64()
-        r.clear()
-        for i in a..b { r.push(m.idx[i]) }
-        a = b
-        while r.len() > 3 {
-            let k = r.len()
-            let best: f64 = -1.0
-            let at: u64 = 0
-            for i in 0..k {
-                let p = m.pts[r[(i + k - 1) % k].to_u64()]
-                let q = m.pts[r[i].to_u64()]
-                let s = m.pts[r[(i + 1) % k].to_u64()]
-                let e1 = q.sub(p)
-                let e2 = s.sub(q)
-                let e3 = p.sub(s)
-                let long = most(e1.dot(e1), most(e2.dot(e2), e3.dot(e3)))
-                let q2 = e1.cross(e2).len() / long
-                // Junto a un punto en línea primero: si no, al final quedarían solo puntos en línea.
-                let near = q2 > 0.0000001 && (flat_at(m, r, (i + 1) % k) || flat_at(m, r, (i + k - 1) % k))
-                let score = if near { q2 + 10.0 } else { q2 }
-                if score > best { best = score; at = i }
-            }
-            out.push(r[(at + k - 1) % k]); out.push(r[at]); out.push(r[(at + 1) % k])
-            for i in at..k - 1 { r[i] = r[i + 1] }
-            r.truncate(k - 1)
-        }
-        out.push(r[0]); out.push(r[1]); out.push(r[2])
-    }
 }

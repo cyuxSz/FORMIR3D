@@ -1,0 +1,212 @@
+/// Bisel y redondeo de un borde cuyas paredes no tienen la misma inclinación: el de una tapa con un lado en rampa o el de un
+/// agujero ladeado. Cada tramo lleva su propia sección y en cada esquina se encuentran las de sus dos vecinos, a la misma altura.
+namespace motor
+
+/// La sección de un tramo: a la altura `t[k]` el acabado va `x[k]` hacia dentro de la cara. Más allá del último sigue la pared, que se
+/// corre `lean` por milímetro.
+priv struct Slope { lean: f64, x: Vec<f64> = [], t: Vec<f64> = [] }
+
+@inline priv fn Slope.foot(s: Slope) -> f64 { s.t[s.t.len() - 1] }
+
+priv fn Slope.at(s: Slope, h: f64) -> f64 {
+    if h >= s.foot() { return s.lean * h }
+    let k: u64 = 1
+    while s.t[k] < h { k += 1 }
+    if h == s.t[k] { return s.x[k] }
+    s.x[k - 1] + (s.x[k] - s.x[k - 1]) * (h - s.t[k - 1]) / (s.t[k] - s.t[k - 1])
+}
+
+/// Hasta dónde llega a la altura `h` el acabado o, sin él, la pared.
+priv fn Slope.far(s: Slope, h: f64, finish: bool) -> f64 { if finish { s.at(h) } else { s.lean * h } }
+
+/// `c` es lo que la pared va hacia dentro de la cara por milímetro. Con `segs` 0 es un bisel.
+priv fn Slope.of(c: f64, size: f64, segs: u64) -> Slope {
+    let rise = std.f64.sqrt(1.0 - c * c)
+    let open = std.f64.acos(c)
+    let reach = if segs == 0 { size } else { size / std.f64.tan(open / 2.0) }
+    let s = Slope { lean: c / rise }
+    s.x.push(reach)
+    s.t.push(0.0)
+    let turn_by = 3.141592653589793 - open
+    let steps = most(1.0, std.f64.ceil(turn_by * segs.to_f64() / 6.283185307179586 - 0.000001)).to_u64()
+    for i in 1..steps {
+        let a = turn_by * i.to_f64() / steps.to_f64()
+        s.x.push(reach - size * std.f64.sin(a))
+        s.t.push(size * (1.0 - std.f64.cos(a)))
+    }
+    s.x.push(c * reach)
+    s.t.push(rise * reach)
+    s
+}
+
+/// Dos alturas que solo difieren por el redondeo de los números quedan iguales en todos los tramos.
+priv fn same_heights(mut ss: Vec<Slope>, tol: f64) {
+    let all: Vec<f64> = []
+    for s in ss { for t in s.t { all.push(t) } }
+    all.sort_unstable_by({ a, b => order_key(a).cmp(order_key(b)) })
+    let base: Vec<f64> = []
+    let keys: Vec<u64> = []
+    for t in all { if base.len() == 0 || t - base[base.len() - 1] > tol { base.push(t); keys.push(order_key(t)) } }
+    for i in 0..ss.len() { for k in 1..ss[i].t.len() { ss[i].t[k] = base[lower(keys, order_key(ss[i].t[k] - tol))] } }
+}
+
+/// Los tramos antes y después del punto `m`; `k` donde el borde no sigue.
+priv fn rim_beside(r: Rim, m: u64) -> (u64, u64) {
+    let k = r.d.len()
+    if r.p.len() == k { return ((m + k - 1) % k, m) }
+    (if m == 0 { k } else { m - 1 }, m)
+}
+
+/// El filo entre las paredes de cada esquina, por milímetro de altura, tomado de la pieza. Cruzar los planos de dos paredes casi
+/// iguales lo desviaría. Cero donde la pieza no lo tiene.
+priv fn rim_filos(r: Rim, m: Mesh, tol: f64) -> Vec<V3> {
+    let k = r.d.len()
+    let up = r.n.mul(if (r.rise > 0.0) { 1.0 } else { -1.0 })
+    let out = Vec.filled(r.p.len(), v3(0.0, 0.0, 0.0))
+    let largo = Vec.filled(r.p.len(), 0.0f64)
+    for f in 0..m.faces() {
+        for i in m.from(f)..m.to(f) {
+            for z in 0..r.p.len() {
+                let p = m.at(i)
+                if p.sub(r.p[z]).len() > tol { continue }
+                let (a, b) = rim_beside(r, z)
+                if a == k || b == k { continue }
+                for j in m.from(f)..m.to(f) {
+                    let v = m.at(j).sub(p)
+                    let h = v.dot(up)
+                    if h <= largo[z] || std.f64.abs(v.dot(rim_wall(r, a))) > tol || std.f64.abs(v.dot(rim_wall(r, b))) > tol { continue }
+                    largo[z] = h
+                    out[z] = v.mul(1.0 / h)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Las alturas donde cambia la sección de alguno de los dos tramos del punto `m`.
+priv fn rim_heights(r: Rim, ss: Vec<Slope>, m: u64) -> Vec<f64> {
+    let (a, b) = rim_beside(r, m)
+    let all: Vec<f64> = []
+    for i in [a, b] { if i < ss.len() { for t in ss[i].t { all.push(t) } } }
+    all.sort_unstable_by({ x, y => order_key(x).cmp(order_key(y)) })
+    let out: Vec<f64> = []
+    for t in all { if out.len() == 0 || out[out.len() - 1] != t { out.push(t) } }
+    out
+}
+
+/// La esquina `m` a la altura `h`: del acabado o, si no, de la pared.
+priv fn rim_corner(r: Rim, ss: Vec<Slope>, m: u64, h: f64, finish: bool) -> V3 {
+    let (a, b) = rim_beside(r, m)
+    let k = r.d.len()
+    let up = r.n.mul(if (r.rise > 0.0) { h } else { -h })
+    if a == k || b == k {
+        // En un extremo, sobre el plano donde termina.
+        let e = if a == k { b } else { a }
+        let end = r.ends[if a == k { 0 } else { 1 }]
+        let v = r.u[e].mul(ss[e].far(h, finish)).add(up)
+        return r.p[m].add(v).sub(r.d[e].mul(end.dot(v) / end.dot(r.d[e])))
+    }
+    let (x, y) = (ss[a].far(h, finish), ss[b].far(h, finish))
+    if m < r.filo.len() && r.filo[m] != v3(0.0, 0.0, 0.0) && x == ss[a].lean * h && y == ss[b].lean * h { return r.p[m].add(r.filo[m].mul(h)) }
+    let c = r.u[a].dot(r.u[b])
+    let det = 1.0 - c * c
+    if det < STRAIGHT { return r.p[m].add(r.u[a].mul(x)).add(up) }
+    r.p[m].add(r.u[a].mul((x - c * y) / det)).add(r.u[b].mul((y - c * x) / det)).add(up)
+}
+
+/// Seno al cuadrado del giro con el que dos tramos ya cuentan como uno recto.
+priv const STRAIGHT: f64 = 0.000000001
+
+/// Agrega un polígono plano mirando hacia `n`; puede tener entrantes.
+priv fn Soup.toward(mut s: Soup, ps: Vec<V3>, n: V3) -> bool {
+    let ring: Vec<V3> = []
+    for p in ps { if ring.len() == 0 || ring[ring.len() - 1] != p { ring.push(p) } }
+    while ring.len() > 1 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+    if ring.len() < 3 { return true }
+    let sum: f64 = 0.0
+    for i in 1..ring.len() - 1 { sum += n.dot(ring[i].sub(ring[0]).cross(ring[i + 1].sub(ring[0]))) }
+    if sum == 0.0 { return true }
+    if sum < 0.0 { ring.reverse() }
+    fill_loops([ring], n, false, mut s)
+}
+
+/// La herramienta y, aparte, solo sus caras que se apoyan en la pieza.
+priv fn sweep_uneven(r: Rim, t: Topo, size: f64, segs: u64, tag: Tag, tol: f64) -> (Mesh, Mesh) fails { CutError } {
+    let k = r.d.len()
+    let q = r.p.len()
+    let ss: Vec<Slope> = []
+    for c in r.cs { ss.push(Slope.of(c, size, segs)) }
+    same_heights(mut ss, tol)
+    let hs: Vec<Vec<f64>> = []
+    for m in 0..q {
+        hs.push(rim_heights(r, ss, m))
+        let (a, b) = rim_beside(r, m)
+        if a == k || b == k { continue }
+        let c = r.u[a].dot(r.u[b])
+        if c < -0.999 { fail CutError.NotClean }
+        // Sin esquina, los dos acabados no se encuentran.
+        if 1.0 - c * c < STRAIGHT && std.f64.abs(r.cs[a] - r.cs[b]) > 0.000001 { fail CutError.Uneven }
+    }
+    let s = Soup {}
+    let rest = Soup {}
+    let way: f64 = if (r.rise > 0.0) { -1.0 } else { 1.0 }
+    let fine = true
+    for i in 0..k {
+        let j = (i + 1) % q
+        let foot = ss[i].foot()
+        // Un tramo que se acaba antes de llegar abajo dejaría la herramienta volteada.
+        for m in [i, j] { for h in hs[m] { for finish in [true, false] {
+            if rim_corner(r, ss, j, h, finish).sub(rim_corner(r, ss, i, h, finish)).dot(r.d[i]) <= tol { fail CutError.NotClean }
+        } } }
+        let part = tag.part + (r.run[i] * 3).to_u32()
+        for a in 1..ss[i].t.len() {
+            let (h0, h1) = (ss[i].t[a - 1], ss[i].t[a])
+            let ring: Vec<V3> = []
+            for h in hs[i] { if h >= h0 && h <= h1 { ring.push(rim_corner(r, ss, i, h, true)) } }
+            let at = hs[j].len()
+            while at > 0 { at -= 1; let h = hs[j][at]; if h >= h0 && h <= h1 { ring.push(rim_corner(r, ss, j, h, true)) } }
+            // Hacia el lado contrario de la arista.
+            let (dx, dt) = (ss[i].x[a] - ss[i].x[a - 1], h1 - h0)
+            let side: f64 = if dt * (ss[i].x[a] + ss[i].x[a - 1]) - dx * (h0 + h1) > 0.0 { 1.0 } else { -1.0 }
+            let out = r.u[i].mul(side * dt).add(r.n.mul(-side * dx * -way)).unit()
+            fine = s.toward(ring, out) && fine
+        }
+        s.mark(Tag { op: tag.op, part, kind: if segs > 0 { .Round } else { r.kind[i] } })
+        let face: Vec<V3> = [r.p[i], r.p[j], rim_corner(r, ss, j, 0.0, true), rim_corner(r, ss, i, 0.0, true)]
+        fine = s.toward(face, r.n.mul(way)) && rest.toward(face, r.n.mul(way)) && fine
+        s.mark(Tag { op: tag.op, part: part + 1u32 })
+        let w = rim_wall(r, i).mul(way)
+        let wall: Vec<V3> = [r.p[i], r.p[j], rim_corner(r, ss, j, foot, false), rim_corner(r, ss, i, foot, false)]
+        fine = s.toward(wall, w) && rest.toward(wall, w) && fine
+        // Donde el vecino baja más, su acabado topa con esta pared por debajo del suyo.
+        for m in [i, j] {
+            let (a, b) = rim_beside(r, m)
+            if a == k || b == k { continue }
+            let deep = ss[if a == i { b } else { a }].foot()
+            if deep <= foot { continue }
+            let ring: Vec<V3> = [rim_corner(r, ss, m, foot, false)]
+            for h in hs[m] { if h >= foot && h <= deep { ring.push(rim_corner(r, ss, m, h, true)) } }
+            if r.n.dot(r.d[a].cross(r.d[b])) > 0.0 { fine = s.toward(ring, w) && rest.toward(ring, w) && fine; continue }
+            // En una esquina entrante la pared se alarga: es la misma cara.
+            s.mark(Tag { op: tag.op, part: part + 2u32, kind: r.kind[i] })
+            fine = s.toward(ring, w.mul(-1.0)) && fine
+            s.mark(t.patches[r.wall[i].to_u64()].tag)
+        }
+        s.mark(Tag { op: tag.op, part: part + 2u32, kind: r.kind[i] })
+    }
+    if q > k { for m in [0u64, k] {
+        let e = if m == 0 { 0 } else { k - 1 }
+        let ring: Vec<V3> = [r.p[m]]
+        for h in hs[m] { ring.push(rim_corner(r, ss, m, h, true)) }
+        let end = r.ends[if m == 0 { 0 } else { 1 }]
+        let out = if m == 0 { r.d[e].mul(-1.0) } else { r.d[e] }
+        fine = s.toward(ring, if end.dot(out) > 0.0 { end } else { end.mul(-1.0) }) && fine
+        s.mark(Tag { op: tag.op, part: tag.part + 1u32 })
+    } }
+    rest.mark(tag)
+    if !fine { fail CutError.NotClean }
+    let m = s.weld(tol).stitch(tol)
+    if m.open_edges().len() > 0 { fail CutError.NotClean }
+    (m, rest.weld(tol))
+}
