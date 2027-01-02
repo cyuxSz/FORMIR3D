@@ -1,0 +1,197 @@
+/// De las partículas a la rejilla con varios hilos. Cada bloque suma las suyas, siempre en el orden de la lista:
+/// sale lo mismo, bit por bit, con uno o con ocho hilos.
+namespace agua
+
+/// Qué partículas alcanzan cada bloque: la de `quien[inicio[b]..inicio[b + 1]]`. Cuenta un cuadrito de orilla por lado.
+struct Reparto { inicio: Vec<u32> = [], quien: Vec<u32> = [] }
+
+/// Los bloques que toca una celda con sus vecinas, sin repetir. Casi siempre es uno.
+@inline
+priv fn bloques_de(g: Cuadros, p: motor.V3) -> ([u64; 8], u64) {
+    let q = p.sub(g.o).mul(1.0 / g.h)
+    let (i, j, k) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
+    let out = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let n: u64 = 0
+    let (x, y, z) = (i & 7u64, j & 7u64, k & 7u64)
+    if x > 0 && x < 7 && y > 0 && y < 7 && z > 0 && z < 7 {
+        out[0] = g.id(i, j, k) / POR_BLOQUE
+        return (out, if out[0] < g.donde.len() { 1 } else { 0 })
+    }
+    for c in (k - 1) >> 3u64..((k + 1) >> 3u64) + 1 { for b in (j - 1) >> 3u64..((j + 1) >> 3u64) + 1 { for a in (i - 1) >> 3u64..((i + 1) >> 3u64) + 1 {
+        let t = g.id(a * 8, b * 8, c * 8) / POR_BLOQUE
+        if t < g.donde.len() { out[n] = t; n += 1 }
+    } } }
+    (out, n)
+}
+
+fn Liquido.repartir(l: Liquido, en: Vec<motor.V3>) -> Reparto needs { std.tasks.Tasks } {
+    let g = l.r.g
+    // Cada tanda apunta sus parejas de bloque y partícula; juntarlas en orden es lo único que va en fila.
+    let tandas: Vec<u64> = []
+    for k in 0..(l.pos.len() + TANDA_REPARTO - 1) / TANDA_REPARTO { tandas.push(k) }
+    let parejas = std.tasks.par_map_dynamic<u64, Vec<(u32, u32)>>(tandas.view_of(), 1, |k: u64| -> Vec<(u32, u32)> {
+        let fin = std.num.min((k + 1) * TANDA_REPARTO, l.pos.len())
+        let out = std.Vec.with_capacity<(u32, u32)>(TANDA_REPARTO * 2)
+        for i in k * TANDA_REPARTO..fin {
+            let (b, n) = bloques_de(g, l.muestra(en, i))
+            for z in 0..n { out.push((b[z].to_u32(), i.to_u32())) }
+        }
+        out
+    })
+    let inicio = std.Vec.filled<u32>(g.donde.len() + 2, 0u32)
+    for x in parejas { for (b, _) in x { inicio[b.to_u64() + 2] += 1u32 } }
+    for b in 2..inicio.len() { inicio[b] += inicio[b - 1] }
+    let quien = std.Vec.filled<u32>(inicio[inicio.len() - 1].to_u64(), 0u32)
+    for x in parejas { for (b, i) in x {
+        let z = inicio[b.to_u64() + 1]
+        quien[z.to_u64()] = i
+        inicio[b.to_u64() + 1] = z + 1u32
+    } }
+    Reparto { inicio, quien }
+}
+const TANDA_REPARTO: u64 = 2048
+
+/// Las caras que toca el líquido (1) y las tres capas de aire hacia las que se prolonga la velocidad (2, 3 y 4).
+struct Capas { vale: Vec<u8>, nuevas: Vec<Vec<u64>> }
+
+fn Capas.de(g: Cuadros, s: Sistema) -> Capas {
+    let n = g.todos()
+    let vale = std.Vec.filled<u8>(n * 3, 0u8)
+    let orilla: Vec<u64> = []
+    for x in s.filas {
+        let c = x.to_u64()
+        for e in 0..3u64 { for z in [e * n + c, e * n + g.sigue(c, e)] { if vale[z] == 0u8 { vale[z] = 1u8; orilla.push(z) } } }
+    }
+    let todas: Vec<Vec<u64>> = []
+    for capa in 1..4u64 {
+        let nuevas: Vec<u64> = []
+        for z in orilla {
+            let (e, c) = (z / n, z % n)
+            for q in 0..3u64 { for v in [g.previo(c, q), g.sigue(c, q)] {
+                let w = e * n + v
+                if v >= g.len() || vale[w] > 0u8 { continue }
+                vale[w] = (capa + 1).to_u8()
+                nuevas.push(w)
+            } }
+        }
+        todas.push(nuevas.clone())
+        orilla = move nuevas
+    }
+    Capas { vale, nuevas: todas }
+}
+
+/// Dónde empieza un bloque, en cuadritos.
+@inline
+fn Cuadros.desde(g: Cuadros, b: u64) -> (u64, u64, u64) {
+    let t = g.donde[b].to_u64()
+    (t % g.nx * 8, t / g.nx % g.ny * 8, t / (g.nx * g.ny) * 8)
+}
+
+/// Reparte la velocidad de cada partícula entre las caras de alrededor. Devuelve la de antes de las fuerzas (FLIP), si hace falta.
+fn Liquido.a_la_red(mut l: Liquido, en: Vec<motor.V3>, w: Reparto, ritmo: Ritmo) -> Vec<f64> needs { std.tasks.Tasks } {
+    let por_eje = l.r.g.todos() / POR_BLOQUE
+    let u = std.mem.take<Vec<f64>>(mut l.r.u)
+    std.tasks.par_for_chunks_mut<f64>(mut u.view_of_mut(), POR_BLOQUE, |z: u64, mut out: [f64]| -> () {
+        if z % por_eje < l.r.g.donde.len() { l.red_bloque(en, w, ritmo, z / por_eje, z % por_eje, mut out) }
+    })
+    l.r.u = move u
+    if l.residuo > 0.0 || l.con_historia() { l.r.u.clone() } else { [] }
+}
+
+priv fn Liquido.red_bloque(l: Liquido, en: Vec<motor.V3>, w: Reparto, ritmo: Ritmo, e: u64, b: u64, mut out: [f64]) {
+    let (desde, hasta) = (w.inicio[b].to_u64(), w.inicio[b + 1].to_u64())
+    if desde == hasta { return }
+    let h = l.a.lado
+    let peso = std.Vec.filled<f64>(POR_BLOQUE, 0.0)
+    for n in desde..hasta {
+        let i = w.quien[n].to_u64()
+        let masa = (if l.materias.len() > 0 { l.materias[i].densidad } else { 1.0 }) * l.lleva(i)
+        let q = l.muestra(en, i).sub(l.r.g.o).mul(1.0 / h)
+        let o = l.r.g.rodea(q, e)
+        let c = (if e == 0 { l.cx[i] } else if e == 1 { l.cy[i] } else { l.cz[i] }).vector()
+        let v = eje_de(l.vel[i], e)
+        if ritmo.segundo { v -= ritmo.dura * eje_de(l.acel[i].vector(), e) }
+        for k in 0..8u64 {
+            if o.id[k] >> 9u64 != b { continue }
+            let (x, y, z) = ((k & 1u64).to_f64(), (k >> 1u64 & 1u64).to_f64(), (k >> 2u64).to_f64())
+            let p = masa * ((if x > 0.0 { o.f.x } else { 1.0 - o.f.x }) * (if y > 0.0 { o.f.y } else { 1.0 - o.f.y }) * (if z > 0.0 { o.f.z } else { 1.0 - o.f.z }))
+            let j = o.id[k] & 511u64
+            out[j] += p * (v + (c.x * (x - o.f.x) + c.y * (y - o.f.y) + c.z * (z - o.f.z)) * h)
+            peso[j] += p
+        }
+    }
+    for j in 0..POR_BLOQUE { if peso[j] > 0.0 { out[j] = out[j] / peso[j] } }
+}
+
+/// Qué tan lejos queda la superficie de cada cuadrito de la orilla. Adentro, negativo.
+fn Liquido.superficie(mut l: Liquido, en: Vec<motor.V3>, w: Reparto) needs { std.tasks.Tasks } {
+    let h = l.a.lado
+    let g = l.r.g
+    let cerca = std.Vec.filled<bool>(g.todos(), false)
+    let hay = std.Vec.filled<bool>(g.donde.len() + 1, false)
+    for c in 0..g.len() {
+        if l.r.cuenta[c] == 0u32 { continue }
+        l.r.fi[c] = 0.0 - h
+        for e in 0..3u64 { for v in [g.previo(c, e), g.sigue(c, e)] {
+            if l.r.cuenta[v] > 0u32 || v >= g.len() || l.r.fs[v] <= 0.0f32 { continue }
+            for x in [c, v] { cerca[x] = true; hay[x >> 9u64] = true }
+        } }
+    }
+    let fi = std.mem.take<Vec<f64>>(mut l.r.fi)
+    std.tasks.par_for_chunks_mut<f64>(mut fi.view_of_mut(), POR_BLOQUE, |b: u64, mut out: [f64]| -> () {
+        if hay[b] { l.superficie_bloque(en, w, cerca, b, mut out) }
+    })
+    l.r.fi = move fi
+}
+
+priv fn Liquido.superficie_bloque(l: Liquido, en: Vec<motor.V3>, w: Reparto, cerca: Vec<bool>, b: u64, mut out: [f64]) {
+    let h = l.a.lado
+    let (ox, oy, oz) = l.r.g.desde(b)
+    let suma = std.Vec.filled<motor.V3>(POR_BLOQUE, motor.v3(0.0, 0.0, 0.0))
+    let peso = std.Vec.filled<f64>(POR_BLOQUE, 0.0)
+    let radio: f64 = 1.5
+    for n in w.inicio[b].to_u64()..w.inicio[b + 1].to_u64() {
+        let lleva = l.lleva(w.quien[n].to_u64())
+        let q = l.muestra(en, w.quien[n].to_u64()).sub(l.r.g.o).mul(1.0 / h)
+        let (i, j, k) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
+        for z in std.num.max(k - 1, oz)..std.num.min(k + 2, oz + 8) { for y in std.num.max(j - 1, oy)..std.num.min(j + 2, oy + 8) { for x in std.num.max(i - 1, ox)..std.num.min(i + 2, ox + 8) {
+            let c = (x - ox) + (y - oy) * 8 + (z - oz) * 64
+            if !cerca[b * POR_BLOQUE + c] { continue }
+            let d = q.sub(motor.v3(x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5))
+            let t = 1.0 - d.dot(d) / (radio * radio)
+            if t <= 0.0 { continue }
+            let p = lleva * t * t * t
+            suma[c] = suma[c].add(d.mul(p))
+            peso[c] += p
+        } } }
+    }
+    for c in 0..POR_BLOQUE { if cerca[b * POR_BLOQUE + c] { out[c] = if peso[c] > 0.0 { (suma[c].mul(1.0 / peso[c]).len() - 0.386) * h } else { h } } }
+}
+
+/// Qué parte de cada cuadrito ocupan las partículas.
+fn Liquido.ocupacion(l: Liquido, en: Vec<motor.V3>, w: Reparto) -> Vec<f64> needs { std.tasks.Tasks } {
+    let g = l.r.g
+    let h = l.a.lado
+    let lleno = std.Vec.filled<f64>(g.todos(), 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut lleno.view_of_mut(), POR_BLOQUE, |bloque: u64, mut out: [f64]| -> () {
+        if bloque < g.donde.len() {
+            for n in w.inicio[bloque].to_u64()..w.inicio[bloque + 1].to_u64() {
+                let parte = 0.125 * l.lleva(w.quien[n].to_u64())
+                let q = l.muestra(en, w.quien[n].to_u64()).sub(g.o).mul(1.0 / h).sub(motor.v3(0.5, 0.5, 0.5))
+                let (i, j, k) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
+                let id = g.ocho(i, j, k)
+                let (a, b, c) = (q.x - i.to_f64(), q.y - j.to_f64(), q.z - k.to_f64())
+                for m in 0..8u64 {
+                    if id[m] >> 9u64 != bloque { continue }
+                    out[id[m] & 511u64] += (if m & 1u64 > 0 { a } else { 1.0 - a }) * (if m & 2u64 > 0 { b } else { 1.0 - b }) * (if m & 4u64 > 0 { c } else { 1.0 - c }) * parte
+                }
+            }
+        }
+    })
+    lleno
+}
+
+/// Parte una lista y trabaja sus trozos a la vez, o uno tras otro: sale lo mismo.
+fn en_partes<T: std.Portable>(paralelo: bool, mut xs: [T], largo: u64, f: |u64, mut [T]| -> () from {}) needs { std.tasks.Tasks } {
+    if paralelo { std.tasks.par_for_chunks_mut<T>(mut xs, largo, f) } else { std.slice.chunks_mut_each<T>(mut xs, largo, f) }
+}

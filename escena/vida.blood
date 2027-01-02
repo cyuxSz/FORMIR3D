@@ -1,0 +1,228 @@
+namespace escena
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Masa { pub pieza: str, pub masa: f64 }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Vida {
+    pub peso: f64 = 0.0, pub inclina: f64 = 1.0, pub asienta: f64 = 1.0
+    pub ladea: f64 = 1.0, pub contragira: f64 = 1.0, pub varia: f64 = 1.0
+    pub respira: f64 = 1.0, pub semilla: u64 = 0
+    @std.Json(omit_empty: true) pub masas: Vec<Masa> = []
+}
+
+fn Marcha.pesar(mut m: Marcha, a: Andar, piezas: Vec<u64>, cajas: Vec<Caja>, donde: str) fails { Falla } {
+    if a.vida is .Some(v) { m.vida = v.clone() }
+    for x in [m.vida.peso, m.vida.inclina, m.vida.asienta, m.vida.ladea, m.vida.contragira, m.vida.varia, m.vida.respira] {
+        rango(x, 0.0, 1.0, "$donde.vida")?
+    }
+    for p in m.piernas { m.pelvis = m.pelvis.add(p.cadera.mul(1.0 / m.piernas.len().to_f64())) }
+    let usadas: u64 = 0
+    let total: f64 = 0.0
+    for i in piezas {
+        let c = cajas[i]
+        let d = c.alto.sub(c.bajo)
+        let masa = motor.most(0.000001, d.x * d.y * d.z)
+        for q in m.vida.masas {
+            if q.pieza == c.nombre {
+                rango(q.masa, 0.0, 1.0e30, "$donde.masa.${q.pieza}")?
+                masa = q.masa
+                usadas += 1
+                break
+            }
+        }
+        total += masa
+        m.masas.push((i, c.bajo.add(d.mul(0.5)), masa))
+    }
+    if total <= 0.0 || usadas != m.vida.masas.len() { fail Falla { por: "$donde necesita masa positiva y piezas del andar sin repetir" } }
+}
+
+fn Marcha.onda(m: Marcha, s: f64, frecuencia: f64) -> f64 {
+    if m.vida.peso == 0.0 || m.vida.varia == 0.0 { return 0.0 }
+    // Separar las mitades conserva los bits bajos aun con semillas mayores de 2^53.
+    let clave = (m.vida.semilla % 4294967296).to_f64() * 2.399963229728653
+    let fase = (m.vida.semilla / 4294967296).to_f64() * 1.618033988749895
+    m.vida.peso * m.vida.varia * (0.65 * std.f64.sin(frecuencia * s + clave) + 0.35 * std.f64.sin(frecuencia * 0.47 * s + clave * 1.73 + fase))
+}
+
+fn Marcha.centro_pose(m: Marcha, movimientos: Vec<Movimiento>, s: f64) -> motor.V3 {
+    let suma = O
+    let total: f64 = 0.0
+    for (i, punto, masa) in m.masas {
+        if movimientos[i].papel is .Some((_, papel)) {
+            suma = suma.add(m.lugar(papel, movimientos[i], s).punto(punto).mul(masa))
+            total += masa
+        }
+    }
+    suma.mul(1.0 / total)
+}
+
+/// Centro real, después de volver a resolver los apoyos, en mm.
+pub fn Toma.centro_masa(t: Toma, cuerpo: str, s: f64) -> Option<motor.V3> {
+    for m in t.marchas {
+        if m.nombre == cuerpo { return .Some(m.centro_pose(t.movimientos, s)) }
+    }
+    .None
+}
+
+// Primero se mide la pose sin inercia. Así no hay realimentación al resolver los pies.
+fn Marcha.prever(mut m: Marcha, movimientos: Vec<Movimiento>) {
+    let centros: Vec<motor.V3> = []
+    let cargas: Vec<motor.V3> = []
+    for k in 0..m.medios.len() {
+        let s = motor.least(k.to_f64() / FINO, m.fin)
+        let c = m.centro_pose(movimientos, s)
+        centros.push(c)
+        let suma = O
+        let n: f64 = 0.0
+        for i in 0..m.piernas.len() {
+            let a = m.apoyo(i, s)
+            if a.pisa { suma = suma.add(a.lugar); n += 1.0 }
+        }
+        cargas.push(if n > 0.0 { suma.mul(1.0 / n).sub(c) } else { O })
+    }
+    m.centros = move centros
+    m.cargas = alisar_pasos(cargas)
+}
+
+priv fn Marcha.rumbo_vida(m: Marcha, s: f64) -> f64 {
+    let l = m.camino.en(std.f64.clamp(s, 0.0, m.fin))
+    l.gira * l.eje.z
+}
+
+priv fn Marcha.carga(m: Marcha, s: f64) -> motor.V3 {
+    let d = interpolar(m.cargas, s)
+    d.z = 0.0
+    limitar_ajuste(d, m.paso * 0.7).mul(m.vida.peso * m.vida.ladea)
+}
+
+fn Marcha.balance(m: Marcha, l: Lugar, s: f64) -> Lugar {
+    let h = 0.12f64
+    let c = interpolar(m.centros, s)
+    let antes = c.sub(interpolar(m.centros, s - h)).mul(1.0 / h)
+    let luego = interpolar(m.centros, s + h).sub(c).mul(1.0 / h)
+    antes.z = 0.0
+    luego.z = 0.0
+    let aceleracion = luego.sub(antes).mul(1.0 / h)
+    let v = m.vida
+    let pivote = l.punto(m.pelvis)
+    let eje = antes.add(luego).unit()
+    let normal = aceleracion.sub(eje.mul(aceleracion.dot(eje)))
+    // La aceleración normal es v²/r. La frenada conserva el impulso hacia delante.
+    let angulo = motor.least(22.0, std.f64.atan2(normal.len(), 9810.0) / RAD)
+    let impulso = std.f64.abs(luego.len() - antes.len()) * h / m.paso
+    let golpe = motor.least(1.0, impulso)
+    let previo = interpolar(m.centros, s - h).sub(interpolar(m.centros, s - 2.0 * h))
+    previo.z = 0.0
+    let rebote = std.f64.clamp((previo.len() - antes.len() * h) / m.paso, 0.0, 1.0)
+    let carga = m.carga(s)
+    let onda = m.onda(s, 1.05)
+    // En curva la inclinación centrípeta domina la caída de la pelvis.
+    let caida = 5.0 / (1.0 + 12.0 * angulo * v.ladea)
+    let giro = normal.unit().mul(angulo * v.ladea).add(eje.mul(14.0 * golpe * v.inclina))
+        .add(previo.unit().mul(-5.0 * rebote * v.asienta)).mul(v.peso)
+        .sub(carga.mul(caida / m.paso)).add(l.girar(motor.v3(0.0, 1.2 * onda, 0.0)))
+    let r = componer(Lugar { centro: pivote, eje: Z.cross(giro).unit(), gira: giro.len() }, l)
+    let aire = std.f64.sin(1.65 * s + (v.semilla % 4294967296).to_f64()) * v.respira
+    r.mueve = r.mueve.add(carga.mul(0.26)).add(l.girar(motor.v3(0.0, 0.035 * m.paso * onda, 0.0)))
+        .add(eje.mul(0.07 * golpe * m.paso * v.peso * v.asienta))
+    r.mueve.z += v.peso * m.paso * (0.018 * aire - v.asienta * (0.16 * golpe + 0.04 * rebote))
+    r
+}
+
+fn Marcha.superior(m: Marcha, s: f64, k: u64) -> Lugar {
+    let l = m.cuerpo_en(s)
+    if m.centros.len() == 0 { return l }
+    let adelanto = 0.16 * m.vida.inclina * (1.0 - k.to_f64() / m.espalda.to_f64())
+    let giro = std.f64.clamp(m.rumbo_vida(s + adelanto) - m.rumbo_vida(s), -28.0, 28.0)
+    let carga = m.carga(s)
+    let torsion = carga.dot(l.girar(motor.v3(0.0, 1.0, 0.0))) * 9.0 / m.paso
+    let centro = l.punto(m.pelvis)
+    let r = componer(Lugar { centro, gira: giro * m.vida.peso - torsion * m.vida.contragira }, l)
+    componer(Lugar { centro, eje: Z.cross(carga).unit(), gira: carga.len() * 9.0 / m.paso * m.vida.contragira }, r)
+}
+
+// Hay equilibrio si ningún semiplano abierto con origen en el centro contiene todos los apoyos.
+priv fn fuera_de_apoyos(c: motor.V3, pies: Vec<motor.V3>) -> bool {
+    if pies.len() == 0 { return true }
+    for p in pies {
+        let u = p.sub(c)
+        u.z = 0.0
+        if u.len() < 1.0e-7 { return false }
+        let fuera = true
+        for q in pies {
+            let v = q.sub(c)
+            let z = u.cross(v).z
+            if z < -1.0e-7 || (z <= 1.0e-7 && u.dot(v) <= 0.0) { fuera = false; break }
+        }
+        if fuera { return true }
+    }
+    false
+}
+
+pub fn Toma.avisos_vida(t: Toma) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in t.marchas {
+        if m.apagada { continue }
+        let quieto: u64 = 0
+        let salto = false
+        let patina = false
+        let previo: Vec<motor.V3> = []
+        let anterior: Vec<motor.V3> = []
+        for k in 0..m.medios.len() {
+            let s = k.to_f64() / FINO
+            let pies: Vec<motor.V3> = []
+            let juntas: Vec<motor.V3> = []
+            for i in 0..m.piernas.len() {
+                let a = m.apoyo(i, s)
+                let (c, r, p, _, _) = m.doblar(i, s)
+                juntas.push(c)
+                juntas.push(r)
+                juntas.push(p)
+                if a.pisa {
+                    if m.piernas[i].planta is .Some(j) {
+                        let caja = t.cajas[j]
+                        let l = t.pieza_en(j, s)
+                        for x in [caja.bajo.x, caja.alto.x] {
+                            for y in [caja.bajo.y, caja.alto.y] {
+                                pies.push(l.punto(motor.v3(x, y, caja.bajo.z)))
+                            }
+                        }
+                    } else { pies.push(p) }
+                    if !patina && p.sub(a.lugar).len() > 0.01 * m.paso {
+                        out.push("${m.nombre} en ${proyecto.cifra(s)} s, el pie $i patina más del 1 % del paso")
+                        patina = true
+                    }
+                }
+            }
+            if k >= 2 && !salto {
+                for j in 0..juntas.len() {
+                    let cambio = juntas[j].sub(previo[j]).sub(previo[j].sub(anterior[j]))
+                    if cambio.len() * FINO > 8.0 * m.paso {
+                        // Una aceleración continua pierde su salto al acortar el intervalo.
+                        let h = 1.0 / (8.0 * FINO)
+                        let centro = s - 1.0 / FINO
+                        let (a, b, c, _, _) = m.doblar(j / 3, centro - h)
+                        let (d, e, f, _, _) = m.doblar(j / 3, centro + h)
+                        let fino = [a, b, c][j % 3].add([d, e, f][j % 3]).sub(previo[j].mul(2.0))
+                        if fino.len() / h < 0.5 * cambio.len() * FINO { continue }
+                        out.push("${m.nombre} en ${proyecto.cifra(s)} s, salto de velocidad en la junta $j")
+                        salto = true
+                        break
+                    }
+                }
+            }
+            anterior = move previo
+            previo = move juntas
+            if k > 0 && m.medios[k] == m.medios[k - 1] && fuera_de_apoyos(m.centro_pose(t.movimientos, s), pies) {
+                quieto += 1
+                if quieto == (0.3 * FINO).to_u64() + 1 {
+                    out.push("${m.nombre} en ${proyecto.cifra(s)} s, centro de masa fuera de los apoyos más de 0.3 s en reposo")
+                }
+            } else { quieto = 0 }
+        }
+    }
+    out
+}

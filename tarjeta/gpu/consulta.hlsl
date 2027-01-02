@@ -23,8 +23,8 @@ RayDesc segmento(Rayo r) {
 Golpe elegir_tarjeta(Rayo r) {
     Golpe nada = hace_Golpe(NADA, LEJOS, 0u);
     if (r.far <= r.near) return nada;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(mundo, RAY_FLAG_NONE, 255, segmento(r));
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(mundo, reverso_agua ? RAY_FLAG_NONE : RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 255, segmento(r));
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return nada;
     uint k = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();

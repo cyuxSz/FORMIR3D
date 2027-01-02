@@ -34,6 +34,12 @@ func pieza(n: Node, claves: Array) -> void:
 		nueva.track_insert_key(g, k.s, Quaternion(q[0], q[1], q[2], q[3]).normalized(), paso)
 
 
+static func ajustes(a: Animation, i: int) -> Array:
+	if i < 0:
+		return []
+	return [a.track_is_enabled(i), a.track_get_interpolation_type(i), a.track_get_interpolation_loop_wrap(i)]
+
+
 static func claves(a: Animation, i: int) -> Dictionary:
 	var out := {}
 	if i >= 0:
@@ -63,7 +69,7 @@ static func editada(n: AnimationPlayer, obra) -> String:
 		var j := act.find_track(base.track_get_path(i), base.track_get_type(i))
 		var antes := claves(base, i)
 		var ahora := claves(act, j)
-		if j < 0 or antes.size() != ahora.size():
+		if j < 0 or antes.size() != ahora.size() or ajustes(base, i) != ajustes(act, j):
 			return "animación " + CLIP
 		for s in antes:
 			if not ahora.has(s) or not obra.igual(antes[s][0], ahora[s][0]) or not is_equal_approx(antes[s][1], ahora[s][1]):
@@ -92,6 +98,11 @@ func mezclar(act: Animation, base: Animation, lote) -> bool:
 			continue
 		var antes := claves(base, i)
 		var ahora := claves(act, j)
+		if h >= 0 and ajustes(base, i) != ajustes(act, j):
+			nueva.track_set_enabled(h, act.track_is_enabled(j))
+			nueva.track_set_interpolation_type(h, act.track_get_interpolation_type(j))
+			nueva.track_set_interpolation_loop_wrap(h, act.track_get_interpolation_loop_wrap(j))
+			tocada = true
 		var tiempos := antes.duplicate()
 		tiempos.merge(ahora)
 		for s in tiempos:

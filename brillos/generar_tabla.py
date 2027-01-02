@@ -1,4 +1,4 @@
-"""Hace la tabla de `brillos/vuelta.blood` y `tarjeta/gpu/rayos.inc`. Desde la raíz: python brillos/generar_tabla.py (NumPy).
+"""Hace la tabla de `brillos/vuelta.blood` y `tarjeta/gpu/vuelta.inc`. Desde la raíz: python brillos/generar_tabla.py (NumPy).
 
 Cuánta luz devuelve un reflejo GGX visto con coseno m, integrada con caras visibles: E = f0 * A + B.
 Se guardan A - 1 + q y B - q, con q = (1 - m)^5, porque lo que queda es suave. El eje es m / (m + alfa).
@@ -7,6 +7,7 @@ import re
 import numpy as np
 
 N = 16
+ANGULOS = [0, 0.125, 0.5, *range(1, N)]
 R0 = 0.045
 U, W = [x.ravel() for x in np.meshgrid((np.arange(400) + 0.5) / 400, (np.arange(240) + 0.5) / 240, indexing="ij")]
 
@@ -34,13 +35,13 @@ def ab(r, m, correlada):
 
 
 def tabla(correlada):
-    t = np.zeros((N, N, 2))
+    t = np.zeros((N, len(ANGULOS), 2))
     for i in range(N):
         r = R0 + (1 - R0) * i / (N - 1)
         a = r * r
-        for j in range(N):
-            q = j / (N - 1) / (1 + a)
-            m = min(max(a * q / (1 - q), 1e-4), 1.0)
+        for j, y in enumerate(ANGULOS):
+            q = y / (N - 1) / (1 + a)
+            m = min(a * q / (1 - q), 1.0)
             t[i, j] = ab(r, m, correlada) + np.array([-1, 0]) + np.array([1, -1]) * (1 - m) ** 5
     return t
 
@@ -49,7 +50,8 @@ def leer(t, r, m):
     a = r * r
     x = (r - R0) / (1 - R0) * (N - 1)
     y = m / (m + a) * (1 + a) * (N - 1)
-    i, j = min(int(x), N - 2), min(int(y), N - 2)
+    y = np.interp(y, ANGULOS, range(len(ANGULOS)))
+    i, j = min(int(x), N - 2), min(int(y), len(ANGULOS) - 2)
     u, w = x - i, y - j
     q = (1 - m) ** 5
     return (1 - u) * ((1 - w) * t[i, j] + w * t[i, j + 1]) + u * ((1 - w) * t[i + 1, j] + w * t[i + 1, j + 1]) + np.array([1 - q, q])

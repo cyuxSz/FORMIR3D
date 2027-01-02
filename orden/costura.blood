@@ -1,0 +1,818 @@
+namespace orden
+
+@derive(std.Json)
+priv struct Patron { nombre: str, puntos: Vec<Vec<f64>> = [], huecos: Vec<Vec<Vec<f64>>> = [], lado: str = "", origen: Vec<f64> = [], radio: f64 = 0.0, giro: f64 = 0.0, curva: f64 = 0.0, codo: f64 = 0.0 }
+@derive(std.Json)
+priv struct Puntada { a: str, b: str, frunce: f64 = 0.0 }
+@derive(std.Json)
+priv struct Corte { prendas: Vec<Vestido> = [], moldes: Vec<Patron> = [], uniones: Vec<Puntada> = [] }
+
+@derive(std.Json)
+priv struct Vestido {
+    id: u64, paso: u64, moldes: Vec<str>, separacion: f64, grueso: f64,
+    presion: f64, memoria: f64, sobre: Vec<str> = [], lado: f64 = 0.0, cuadro: u64 = 60, congelado: bool = false
+}
+
+priv fn rehacer_costura(mut p: proyecto.Proyecto, c: Corte, r: Vestido) fails { Sintaxis, proyecto.Falla } {
+    let .Some(i) = p.buscar(r.id) else { return }
+    for j in 0..p.piezas[i].pasos.len() {
+        if p.piezas[i].pasos[j].id != r.paso { continue }
+        let paso = p.piezas[i].pasos[j].clone()
+        if paso.jaula.is_none() { fail Sintaxis { por: "se cambió el paso de costura" } }
+        let informe = ""
+        let e = panel_cosido(mut informe, c, r.moldes, r.separacion, r.grueso, r.presion, r.memoria, r.cuadro, r.lado)?
+        paso.jaula = .Some(move e)
+        p.cambiar(i, j, paso)?
+        probar_ajuste(p,r)?
+        return
+    }
+    fail Sintaxis { por: "falta el paso de costura de ${p.piezas[i].nombre}" }
+}
+
+priv fn buscar_patron(c: Corte, nombre: str) -> u64 fails { Sintaxis } {
+    for i in 0..c.moldes.len() { if c.moldes[i].nombre == nombre { return i } }
+    fail Sintaxis { por: "falta molde $nombre" }
+}
+
+priv fn plano_molde(m: Patron) -> Vec<motor.V3> fails { Sintaxis } {
+    let p: Vec<motor.V3> = []
+    for q in m.puntos {
+        if q.len() != 2 { fail Sintaxis { por: "molde ${m.nombre} lleva pares x,y" } }
+        p.push(motor.v3(q[0], q[1], 0.0))
+    }
+    if p.len() != 4 { fail Sintaxis { por: "molde ${m.nombre} lleva cuatro esquinas" } }
+    for i in 0..4u64 {
+        let b = p[(i + 1) % 4]
+        if !(b.sub(p[i]).cross(p[(i + 2) % 4].sub(b)).z > 0.0) { fail Sintaxis { por: "molde ${m.nombre} debe ser convexo y antihorario" } }
+    }
+    p
+}
+
+priv fn partir_union(u: Puntada) -> (str, str, str, str) fails { Sintaxis } {
+    let a = std.text.split(u.a, ".")
+    let b = std.text.split(u.b, ".")
+    if a.len() != 2 || b.len() != 2 || a[0].len == 0 || a[1].len == 0 || b[0].len == 0 || b[1].len == 0 {
+        fail Sintaxis { por: "unión mal formada: usa molde.lado" }
+    }
+    (a[0].clone(), a[1].clone(), b[0].clone(), b[1].clone())
+}
+
+priv fn panel_cosido(mut informe: str, c: Corte, nombres: Vec<str>, separacion: f64, grueso: f64, presion: f64, memoria: f64, cuadros: u64, lado: f64) -> jaula.Escrita fails { Sintaxis } {
+    let general = lado > 0.0 || nombres.len() != 2
+    for u in c.uniones { let _ = partir_union(u)? }
+    for nombre in nombres {
+        let m = c.moldes[buscar_patron(c,nombre)?]
+        if m.lado != "" || m.radio > 0.0 || m.origen.len() > 0 || m.huecos.len() > 0 || m.puntos.len() != 4 { general = true }
+        for q in m.puntos { if q.len() != 2 { general = true } }
+        if !general {
+            for k in 0..m.puntos.len() {
+                let a = vertice_plano(m.puntos[k])
+                let b = vertice_plano(m.puntos[(k+1)%m.puntos.len()])
+                let d = vertice_plano(m.puntos[(k+2)%m.puntos.len()])
+                if b.sub(a).cross(d.sub(b)).z <= 0.0 { general = true }
+            }
+        }
+        for u in c.uniones {
+            let (ma, la, _, lb) = partir_union(u)?
+            if ma == nombre && (la != lb || !["abajo","derecha","arriba","izquierda"].to_vec().contains(la)) { general = true }
+        }
+    }
+    if general { return ensamblar(mut informe, c,nombres,separacion,grueso,presion,memoria,cuadros,lado)? }
+    if nombres.len() != 2 || nombres[0] == nombres[1] || !(separacion > grueso && grueso > 0.0) { fail Sintaxis { por: "vestir lleva dos moldes distintos y separacion mayor que grueso positivo" } }
+    let lados = ["abajo", "derecha", "arriba", "izquierda"]
+    let cerrar = [false, false, false, false]
+    let frunce = [0.0f64, 0.0, 0.0, 0.0]
+    let cuantos: u64 = 0
+    for k in 0..4u64 {
+        let a = "${nombres[0]}.${lados[k]}"
+        let b = "${nombres[1]}.${lados[k]}"
+        for s in c.uniones {
+            if (s.a == a && s.b == b) || (s.a == b && s.b == a) {
+                cerrar[k] = true
+                frunce[k] = s.frunce
+                cuantos += 1
+            }
+        }
+    }
+    if cuantos == 0 { fail Sintaxis { por: "usa coser antes de vestir" } }
+    let e = jaula.Escrita.nueva()
+    if cuantos < 4 { e.grueso = grueso }
+    if presion > 0.0 && cuantos != 4 { fail Sintaxis { por: "para dar presión cose los cuatro lados" } }
+    let n: u64 = if presion > 0.0 || memoria > 0.0 { 36 } else { 20 }
+    let paso = n + 1
+    let ids: Vec<u64> = []
+    for h in 0..2u64 {
+        let p = plano_molde(c.moldes[buscar_patron(c, nombres[h])?])?
+        for j in 0..paso {
+            for i in 0..paso {
+                let x = i.to_f64() / n.to_f64()
+                let y = j.to_f64() / n.to_f64()
+                let q = p[0].mul((1.0 - x) * (1.0 - y)).add(p[1].mul(x * (1.0 - y))).add(p[2].mul(x * y)).add(p[3].mul((1.0 - x) * y))
+                let d = [y, 1.0 - x, 1.0 - y, x]
+                let junta = false
+                let peso = 1.0
+                let pliegue = 0.0
+                for k in 0..4u64 {
+                    if !cerrar[k] { continue }
+                    if d[k] == 0.0 { junta = true }
+                    let t = d[k]
+                    peso *= std.f64.sqrt(t / (0.09 + 0.91 * t))
+                    let u = if k % 2 == 0 { x } else { y }
+                    pliegue += frunce[k] * std.f64.sin(50.26548246 * u + 2.3 * std.f64.sin(13.0 * u + k.to_f64())) / (1.0 + 160.0 * d[k] * d[k])
+                }
+                // Las dos hojas parten en semiespacios distintos. La unión comparte un solo índice.
+                if junta && h == 1 {
+                    let id = ids[j * paso + i]
+                    let v = e.punto(id).add(q).mul(0.5)
+                    e.puntos[id - 1] = [v.x, v.y, 0.0]
+                    ids.push(id)
+                } else {
+                    let z = separacion * (if h == 0 { 0.5 } else { -0.5 }) * peso * (1.0 + pliegue)
+                    e.puntos.push([q.x, q.y, z])
+                    ids.push(e.puntos.len())
+                }
+                if i > 0 && j > 0 {
+                    let t = ids.len() - 1
+                    let (a, b, r, s) = (ids[t - paso - 1], ids[t - paso], ids[t], ids[t - 1])
+                    if h == 0 { e.caras.push([a,b,r,s]) } else { e.caras.push([a,s,r,b]) }
+                }
+            }
+        }
+    }
+    if presion > 0.0 || memoria > 0.0 {
+        let plano: Vec<motor.V3> = []
+        for p in e.puntos { plano.push(motor.v3(p[0],p[1],0.0)) }
+        tensar(mut e, plano, presion, memoria, cuadros)
+        if presion > 0.0 && frunce[0]+frunce[1]+frunce[2]+frunce[3] > 0.0 {
+            rematar_tela(mut e,ids,n,frunce,grueso)
+            return e
+        }
+        // El sobrante de una costura fruncida se concentra junto al hilo.
+        // Las puntadas se desvían al entrar en el paño y pierden relieve hacia el centro.
+        for h in 0..2u64 {
+            for j in 1..n {
+                for i in 1..n {
+                    let d = [j,n-i,n-j,i]
+                    let u = [i,j,i,j]
+                    let id = ids[h * paso * paso + j * paso + i] - 1
+                    let relieve = 0.0
+                    for k in 0..4u64 {
+                        if frunce[k] == 0.0 { continue }
+                        let t = d[k].to_f64()
+                        let a = u[k].to_f64()
+                        let fase = a * 1.65 + 1.4 * std.f64.sin(a * 0.52 + k.to_f64()) + t * 0.24 * std.f64.sin(a * 0.35)
+                        let onda = std.f64.sin(fase)
+                        relieve += frunce[k] * (onda - 0.45 * onda * onda) / (1.0 + t * t * t * t * 0.009)
+                    }
+                    let z = e.puntos[id][2]
+                    e.puntos[id][2] = z * (1.0 + relieve * 1.6)
+                }
+            }
+        }
+        for k in 0..4u64 {
+            if !cerrar[k] { continue }
+            let borde: Vec<u64> = []
+            for j in 0..paso {
+                let indice = [j, j * paso + n, n * paso + j, j * paso]
+                borde.push(ids[indice[k]])
+            }
+            e.filos.push(jaula.Filo { puntos: borde, radio: grueso })
+        }
+    }
+    e
+}
+
+fn costura(mut p: proyecto.Proyecto, v: Vec<str>, mut notas: str) fails { Sintaxis, proyecto.Falla } {
+    if v.len() < 2 { fail Sintaxis { por: "falta nombre o campos de ${v[0]}" } }
+    let c = try { std.json.decode<Corte>(p.modulo("costura") ?? "{}")? } catch { _ => fail Sintaxis { por: "receta de costura dañada" } }
+    let nombre = v[1]
+    if v[0] == "congelar" || (v[0] == "vestir" && v.len() == 2) {
+        let i = pieza(p, nombre)?
+        for j in 0..c.prendas.len() {
+            if c.prendas[j].id != p.piezas[i].id { continue }
+            let r = c.prendas[j].clone()
+            r.congelado = v[0] == "congelar"
+            for (k, x) in campos(v, 2)? {
+                if k != "cuadro" { fail Sintaxis { por: "congelar lleva cuadro" } }
+                let q = real(x)?
+                if q < 0.0 || q > 600.0 || std.f64.floor(q) != q { fail Sintaxis { por: "cuadro entero de 0 a 600" } }
+                r.cuadro = q.to_u64()
+            }
+            if !r.congelado { r.cuadro = 60 }
+            rehacer_costura(mut p, c, r)?
+            c.prendas[j] = r
+            p.poner("costura", std.json.encode(c))?
+            return
+        }
+        fail Sintaxis { por: "falta vestir $nombre con moldes" }
+    }
+    let m = Patron { nombre: nombre.clone() }
+    let s = Puntada { a: nombre.clone(), b: "" }
+    let separacion = 20.0
+    let grueso = 1.0
+    let presion = 0.0
+    let memoria = 0.0
+    let sobre: Vec<str> = []
+    let lado = 0.0
+    for (k, x) in campos(v, 2)? {
+        if k == "puntos" && v[0] == "molde" {
+            for par in std.text.split(x, ";") {
+                let punto: Vec<f64> = []
+                for a in std.text.split(par, ",") { punto.push(real(a)?) }
+                m.puntos.push(punto)
+            }
+        } else if k == "huecos" && v[0] == "molde" {
+            for anillo in std.text.split(x,"|") {
+                let h: Vec<Vec<f64>> = []
+                for par in std.text.split(anillo,";") {
+                    let q: Vec<f64> = []
+                    for a in std.text.split(par,",") { q.push(real(a)?) }
+                    h.push(q)
+                }
+                m.huecos.push(h)
+            }
+        } else if k == "lado" && v[0] == "molde" { m.lado = x.clone() }
+        else if k == "origen" && v[0] == "molde" { for a in std.text.split(x,",") { m.origen.push(real(a)?) } }
+        else if k == "radio" && v[0] == "molde" { m.radio = real(x)? }
+        else if k == "giro" && v[0] == "molde" { m.giro = real(x)? }
+        else if k == "curva" && v[0] == "molde" { m.curva = real(x)? }
+        else if k == "codo" && v[0] == "molde" { m.codo = real(x)? }
+        else if k == "sobre" && v[0] == "vestir" { sobre = std.text.split(x,",") }
+        else if k == "lado" && v[0] == "vestir" { lado = real(x)?; if lado <= 0.0 { fail Sintaxis { por: "lado positivo" } } }
+        else if k == "con" && v[0] != "molde" { s.b = x.clone() }
+        else if k == "frunce" && v[0] == "coser" { s.frunce = real(x)? }
+        else if k == "separacion" && v[0] == "vestir" { separacion = real(x)? }
+        else if k == "presion" && v[0] == "vestir" { presion = real(x)? }
+        else if k == "memoria" && v[0] == "vestir" { memoria = real(x)? }
+        else if k == "grueso" && v[0] == "vestir" { grueso = real(x)? }
+        else { fail Sintaxis { por: "campo $k desconocido en ${v[0]}" } }
+    }
+    if v[0] == "molde" {
+        let _ = orillas(m)?
+        if nombre.contains(".") || nombre.contains(",") { fail Sintaxis { por: "nombre de molde sin punto ni coma" } }
+        let i = c.moldes.len()
+        for j in 0..i { if c.moldes[j].nombre == nombre { i = j } }
+        if i == c.moldes.len() { c.moldes.push(m) } else { c.moldes[i] = m }
+    } else if v[0] == "coser" {
+        let a = std.text.split(s.a, ".")
+        let b = std.text.split(s.b, ".")
+        if a.len() != 2 || b.len() != 2 || s.a == s.b || !(s.frunce >= 0.0 && s.frunce <= 0.2) { fail Sintaxis { por: "cose dos lados distintos, frunce de 0 a 0.2" } }
+        let _ = indice_lado(c.moldes[buscar_patron(c,a[0])?],a[1])?
+        let _ = indice_lado(c.moldes[buscar_patron(c,b[0])?],b[1])?
+        let i = c.uniones.len()
+        for j in 0..i {
+            let u = c.uniones[j]
+            if (u.a == s.a && u.b == s.b) || (u.a == s.b && u.b == s.a) { i = j }
+        }
+        if i == c.uniones.len() { c.uniones.push(s.clone()) } else { c.uniones[i] = s.clone() }
+    } else {
+        if presion < 0.0 || presion > 5.0 || memoria < 0.0 || memoria > 1.0 { fail Sintaxis { por: "presion de 0 a 5 y memoria de 0 a 1" } }
+        let e = panel_cosido(mut notas, c, std.text.split(s.b, ","), separacion, grueso, presion, memoria, 60, lado)?
+        let caras = e.caras.len()
+        let tipo_cara = if caras > 0 && e.caras[0].len() == 3 { "triángulos" } else { "cuadros" }
+        let r = Vestido { id: 0, paso: 0, moldes: std.text.split(s.b, ","), separacion, grueso, presion, memoria, lado, sobre }
+        let paso = proyecto.Paso { id: 0, nombre: "costura", tipo: "jaula", modo: "unir", medidas: [proyecto.Medida { nombre: "detalle", valor: 8.0 }], jaula: .Some(move e) }
+        if piezas_de(p).contains(nombre) {
+            let i = pieza(p, nombre)?
+            for j in 0..p.piezas[i].pasos.len() {
+                if p.piezas[i].pasos[j].nombre == "costura" && p.piezas[i].pasos[j].jaula.is_some() {
+                    paso.id = p.piezas[i].pasos[j].id
+                    r.id = p.piezas[i].id
+                    r.paso = paso.id
+                    p.cambiar(i, j, paso)?
+                    probar_ajuste(p,r)?
+                    let indice = c.prendas.len()
+                    for k in 0..indice { if c.prendas[k].id == r.id { indice = k } }
+                    if indice == c.prendas.len() { c.prendas.push(r) } else { c.prendas[indice] = r }
+                    p.poner("costura", std.json.encode(c))?
+                    return
+                }
+            }
+            fail Sintaxis { por: "ya existe $nombre sin costura" }
+        }
+        let id = p.pieza(nombre)
+        r.id = id
+        r.paso = p.incluir(id, paso)?
+        probar_ajuste(p,r)?
+        if r.sobre.len() > 0 { notas.push("cruces tela/tela 0, tela/cuerpo 0\n") }
+        c.prendas.push(r)
+        p.poner("costura", std.json.encode(c))?
+        notas.push("$nombre/costura $caras $tipo_cara\n")
+        return
+    }
+    for r in c.prendas {
+        if r.congelado { continue }
+        let a = std.text.split(nombre, ".")[0]
+        let b = if v[0] == "molde" { a.clone() } else { std.text.split(s.b, ".")[0].clone() }
+        if r.moldes.contains(a) && (v[0] == "molde" || r.moldes.contains(b)) { rehacer_costura(mut p, c, r)? }
+    }
+    p.poner("costura", std.json.encode(c))?
+}
+
+// Relajación cuasiestática. La fuerza de cada triángulo es normal y proporcional a su área.
+// Cada punto lleva un tercio del área de sus triángulos en el molde plano.
+priv struct HiloPlano { a: u64, b: u64, largo: f64, rigidez: f64 }
+
+priv fn tensar(mut e: jaula.Escrita, plano: Vec<motor.V3>, presion: f64, memoria: f64, cuadros: u64) {
+    let v: Vec<motor.V3> = []
+    for i in 0..e.puntos.len() { v.push(e.punto(i + 1)) }
+    let masa = std.Vec.filled<f64>(v.len(), 0.0)
+    let hilos: Vec<HiloPlano> = []
+    let area = 0.0
+    for f in e.caras {
+        for k in 0..4u64 {
+            let a = f[k] - 1
+            for salto in 1..3u64 {
+                if salto == 2 && k >= 2 { continue }
+                let b = f[(k + salto) % 4] - 1
+                hilos.push(HiloPlano { a, b, largo: plano[a].sub(plano[b]).len(), rigidez: if salto == 1 { 0.65 } else { 0.24 } })
+            }
+        }
+        for k in 1..3u64 {
+            let (a,b,c) = (f[0]-1, f[k]-1, f[k+1]-1)
+            let m = plano[b].sub(plano[a]).cross(plano[c].sub(plano[a])).len() / 6.0
+            area += 3.0 * m
+            for i in [a,b,c] { masa[i] = masa[i] + m }
+        }
+    }
+    let paso = std.f64.sqrt(area / e.caras.len().to_f64())
+    let reposo = v.clone()
+    let cero = motor.v3(0.0,0.0,0.0)
+    for t in 0..cuadros {
+        let fuerza = std.Vec.filled<motor.V3>(v.len(), cero)
+        for f in e.caras {
+            for k in 1..3u64 {
+                let (a,b,c) = (f[0]-1, f[k]-1, f[k+1]-1)
+                let normal = v[b].sub(v[a]).cross(v[c].sub(v[a])).mul(paso * presion / 600.0)
+                for i in [a,b,c] { fuerza[i] = fuerza[i].add(normal) }
+            }
+        }
+        for i in 0..v.len() {
+            v[i] = v[i].add(fuerza[i].mul(1.0 / masa[i])).add(reposo[i].sub(v[i]).mul(memoria * 0.06))
+        }
+        for k in 0..hilos.len() {
+            let h = hilos[if t % 2 == 0 { k } else { hilos.len() - 1 - k }]
+            let d = v[h.b].sub(v[h.a])
+            let l = d.len()
+            if l < 0.000001 { continue }
+            let corr = d.mul((1.0 - h.largo / l) * h.rigidez / (masa[h.a] + masa[h.b]))
+            v[h.a] = v[h.a].add(corr.mul(masa[h.b]))
+            v[h.b] = v[h.b].sub(corr.mul(masa[h.a]))
+        }
+    }
+    for i in 0..v.len() { e.puntos[i] = [v[i].x,v[i].y,v[i].z] }
+}
+priv fn vertice_plano(q: Vec<f64>) -> motor.V3 { motor.v3(q[0],q[1],0.0) }
+
+priv fn doble_plano(a: motor.P2, b: motor.P2, c: motor.P2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+priv fn en_tramo_plano(a: motor.P2, b: motor.P2, p: motor.P2, tol: f64) -> bool {
+    p.x >= std.f64.min(a.x, b.x) - tol && p.x <= std.f64.max(a.x, b.x) + tol && p.y >= std.f64.min(a.y, b.y) - tol && p.y <= std.f64.max(a.y, b.y) + tol
+}
+priv fn cruza_plano(a: motor.P2, b: motor.P2, c: motor.P2, d: motor.P2) -> bool {
+    let p = doble_plano(a, b, c)
+    let q = doble_plano(a, b, d)
+    let r = doble_plano(c, d, a)
+    let s = doble_plano(c, d, b)
+    if ((p > 0.0 && q < 0.0) || (p < 0.0 && q > 0.0)) && ((r > 0.0 && s < 0.0) || (r < 0.0 && s > 0.0)) { return true }
+    let ab2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+    let cd2 = (d.x - c.x) * (d.x - c.x) + (d.y - c.y) * (d.y - c.y)
+    let tab = 1.0e-12 * std.f64.sqrt(ab2)
+    let tcd = 1.0e-12 * std.f64.sqrt(cd2)
+    if std.f64.abs(p) <= 1.0e-12 * ab2 && en_tramo_plano(a, b, c, tab) { return true }
+    if std.f64.abs(q) <= 1.0e-12 * ab2 && en_tramo_plano(a, b, d, tab) { return true }
+    if std.f64.abs(r) <= 1.0e-12 * cd2 && en_tramo_plano(c, d, a, tcd) { return true }
+    if std.f64.abs(s) <= 1.0e-12 * cd2 && en_tramo_plano(c, d, b, tcd) { return true }
+    false
+}
+priv fn contiene_plano(r: Vec<motor.P2>, p: motor.P2) -> bool {
+    let hay = false
+    for i in 0..r.len() {
+        let a = r[i]
+        let b = r[(i + 1) % r.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) { hay = !hay }
+    }
+    hay
+}
+priv fn trazar_anillo(r: Vec<Vec<f64>>) -> Vec<motor.P2> fails { Sintaxis } {
+    let out: Vec<motor.P2> = []
+    for i in 0..r.len() {
+        let a = vertice_plano(r[i])
+        let b = vertice_plano(r[(i + 1) % r.len()])
+        if a == b { fail Sintaxis { por: "lado vacío" } }
+        if r[i].len() == 2 {
+            out.push(motor.P2 { x: a.x, y: a.y })
+        } else {
+            let c = motor.v3(r[i][2], r[i][3], 0.0)
+            for s in 0..24u64 {
+                let t = s.to_f64() / 24.0
+                let p = a.mul((1.0 - t) * (1.0 - t)).add(c.mul(2.0 * t * (1.0 - t))).add(b.mul(t * t))
+                out.push(motor.P2 { x: p.x, y: p.y })
+            }
+        }
+    }
+    out
+}
+
+priv fn orillas(m: Patron) -> Vec<Vec<Vec<f64>>> fails { Sintaxis } {
+    if m.origen.len() != 0 && m.origen.len() != 3 { fail Sintaxis { por: "origen x,y,z" } }
+    if m.lado != "" && m.lado != "frente" && m.lado != "espalda" && m.lado != "manga" && m.lado != "horizontal" { fail Sintaxis { por: "lado frente, espalda, horizontal o manga" } }
+    if m.lado == "manga" && (m.radio <= 0.0 || (m.curva != 0.0 && m.curva <= m.radio)) { fail Sintaxis { por: "radio positivo y curva mayor que radio" } }
+    let v: Vec<Vec<Vec<f64>>> = []
+    v.push(m.puntos.clone())
+    for h in m.huecos { v.push(h.clone()) }
+    let anillos: Vec<Vec<motor.P2>> = []
+    for r in v {
+        if r.len() < 3 { fail Sintaxis { por: "faltan puntos del molde" } }
+        for q in r { if q.len() != 2 && q.len() != 4 { fail Sintaxis { por: "usa x,y o x,y,cx,cy" } } }
+        let poli = trazar_anillo(r)?
+        let n = poli.len()
+        let area = 0.0
+        for i in 0..n {
+            let a = poli[i]
+            let b = poli[(i + 1) % n]
+            if a.x == b.x && a.y == b.y { fail Sintaxis { por: "lado vacío" } }
+            area += a.x * b.y - a.y * b.x
+            let c = poli[(i + 2) % n]
+            let ab2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+            if std.f64.abs(doble_plano(a, b, c)) <= 1.0e-12 * ab2 && (a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y) > 0.0 { fail Sintaxis { por: "contorno cruzado" } }
+            for j in i + 2..n {
+                if i == 0 && j + 1 == n { continue }
+                let d = poli[j]
+                let e = poli[(j + 1) % n]
+                if cruza_plano(a, b, d, e) { fail Sintaxis { por: "contorno cruzado" } }
+            }
+        }
+        if std.f64.abs(area) <= 1.0e-12 { fail Sintaxis { por: "contorno cruzado" } }
+        anillos.push(poli)
+    }
+    for k in 0..anillos.len() {
+        let nk = anillos[k].len()
+        for h in k + 1..anillos.len() {
+            let nh = anillos[h].len()
+            for i in 0..nk {
+                let a = anillos[k][i]
+                let b = anillos[k][(i + 1) % nk]
+                for j in 0..nh {
+                    let d = anillos[h][j]
+                    let e = anillos[h][(j + 1) % nh]
+                    if cruza_plano(a, b, d, e) { fail Sintaxis { por: "contorno cruzado" } }
+                }
+            }
+        }
+    }
+    for k in 1..anillos.len() {
+        if !contiene_plano(anillos[0], anillos[k][0]) { fail Sintaxis { por: "hueco fuera del molde" } }
+        for h in 1..anillos.len() { if h != k && contiene_plano(anillos[h], anillos[k][0]) { fail Sintaxis { por: "contorno cruzado" } } }
+    }
+    v
+}
+
+priv fn indice_lado(m: Patron, s: str) -> u64 fails { Sintaxis } {
+    let nombres = ["abajo","derecha","arriba","izquierda"]
+    let n = m.puntos.len()
+    for h in m.huecos { n += h.len() }
+    for i in 0..n {
+        if s == "${i+1}" || (i < 4 && s == nombres[i]) { return i }
+    }
+    fail Sintaxis { por: "lado desconocido $s" }
+}
+
+priv struct BordeTela { linea: Vec<motor.V3>, largo: f64, n: u64, ids: Vec<u64> = [], cosido: bool = false }
+priv struct ParTela { a: u64, b: u64, invertir: bool, frunce: f64 }
+
+priv fn trazar_borde(q: Vec<f64>, fin: Vec<f64>, paso: f64) -> BordeTela fails { Sintaxis } {
+    let a = vertice_plano(q)
+    let b = vertice_plano(fin)
+    let c = if q.len() == 4 { motor.v3(q[2],q[3],0.0) } else { a.add(b).mul(0.5) }
+    let l = a.sub(c).len()+b.sub(c).len()
+    if !(l/paso < 1000000.0) { fail Sintaxis { por: "demasiadas puntadas" } }
+    let n = if q.len() == 4 { 16u64+std.f64.ceil(l/paso).to_u64()*3 } else { 1u64 }
+    let v: Vec<motor.V3> = []
+    let largo = 0.0
+    for i in 0..n+1 {
+        let t = i.to_f64()/n.to_f64()
+        let p = a.mul((1.0-t)*(1.0-t)).add(c.mul(2.0*t*(1.0-t))).add(b.mul(t*t))
+        if i > 0 { largo += p.sub(v[i-1]).len() }
+        v.push(p)
+    }
+    BordeTela { linea: v, largo, n: std.num.max(if q.len() == 4 { 2u64 } else { 1u64 },std.f64.ceil(largo/paso).to_u64()) }
+}
+
+priv fn raiz_tela(ids: Vec<u64>, i: u64) -> u64 {
+    let j = i
+    while ids[j] != j { j = ids[j] }
+    j
+}
+
+fn estiramiento_maximo(v: Vec<motor.V3>, plano: Vec<motor.V3>, caras: Vec<Vec<u64>>) -> f64 {
+    let maximo = 0.0
+    for f in caras {
+        for k in 0..3u64 {
+            let a = f[k]
+            let b = f[(k + 1) % 3]
+            let reposo = plano[a].sub(plano[b]).len()
+            if reposo <= 0.000001 { continue }
+            maximo = std.f64.max(maximo, v[a].sub(v[b]).len() / reposo - 1.0)
+        }
+    }
+    maximo
+}
+
+priv fn ensamblar(mut informe: str, c: Corte, nombres: Vec<str>, sep: f64, grueso: f64, presion: f64, memoria: f64, cuadros: u64, lado: f64) -> jaula.Escrita fails { Sintaxis } {
+    if !(sep > grueso && grueso > 0.0) { fail Sintaxis { por: "separacion mayor que grueso positivo" } }
+    let paso = if lado > 0.0 { lado } else { 10.0 }
+    let moldes: Vec<Patron> = []
+    let desde: Vec<u64> = []
+    let bordes: Vec<BordeTela> = []
+    let reverso: Vec<bool> = []
+    let sentido: Vec<bool> = []
+    for nombre in nombres {
+        let m = c.moldes[buscar_patron(c,nombre)?]
+        for otro in moldes { if otro.nombre == nombre { fail Sintaxis { por: "molde repetido" } } }
+        desde.push(bordes.len())
+        reverso.push(m.lado == "horizontal" || m.lado == "manga" || m.lado == "espalda" || (m.lado == "" && moldes.len()%2 == 1))
+        moldes.push(m.clone())
+        let hueco = false
+        for r in orillas(m)? {
+            let area = 0.0
+            for i in 0..r.len() {
+                let b = trazar_borde(r[i],r[(i+1)%r.len()],paso)?
+                for j in 1..b.linea.len() { area += b.linea[j-1].cross(b.linea[j]).z }
+                bordes.push(b)
+            }
+            for i in 0..r.len() { sentido.push((area < 0.0) != hueco) }
+            hueco = true
+        }
+    }
+    let pares: Vec<ParTela> = []
+    for u in c.uniones {
+        let (ma, la, mb, lb) = partir_union(u)?
+        for i in 0..nombres.len() {
+            if nombres[i] != ma { continue }
+            for j in 0..nombres.len() {
+                if nombres[j] != mb { continue }
+                let x = desde[i]+indice_lado(moldes[i],la)?
+                let y = desde[j]+indice_lado(moldes[j],lb)?
+                if x == y || bordes[x].cosido || bordes[y].cosido { fail Sintaxis { por: "lado ya cosido" } }
+                let n = std.num.max(bordes[x].n,bordes[y].n)
+                for k in [x,y] { bordes[k].cosido = true; bordes[k].n = n }
+                pares.push(ParTela { a: x, b: y, invertir: (reverso[i] == reverso[j]) == (sentido[x] == sentido[y]), frunce: u.frunce })
+            }
+        }
+    }
+    if pares.len() == 0 { fail Sintaxis { por: "usa coser antes de vestir" } }
+    let e = jaula.Escrita.nueva()
+    if pares.len()*2 != bordes.len() {
+        if presion > 0.0 { fail Sintaxis { por: "quedan lados abiertos" } }
+        e.grueso = grueso
+    }
+    let v: Vec<motor.V3> = []
+    let plano: Vec<motor.V3> = []
+    let caras: Vec<Vec<u64>> = []
+    for h in 0..moldes.len() {
+        let m = moldes[h]
+        let base = v.len()
+        let q: Vec<motor.P2> = []
+        let vueltas: Vec<Vec<u32>> = []
+        let k = desde[h]
+        for r in orillas(m)? {
+            let vuelta: Vec<u32> = []
+            let inicio = q.len()
+            for i in 0..r.len() {
+                let b = bordes[k].clone()
+                let j = 1u64
+                let d = 0.0
+                for t in 0..b.n {
+                    let l = b.largo*t.to_f64()/b.n.to_f64()
+                    while j+1 < b.linea.len() && d+b.linea[j].sub(b.linea[j-1]).len() < l {
+                        d += b.linea[j].sub(b.linea[j-1]).len()
+                        j += 1
+                    }
+                    let p = b.linea[j-1].add(b.linea[j].sub(b.linea[j-1]).unit().mul(l-d))
+                    bordes[k].ids.push(base+q.len())
+                    vuelta.push(q.len().to_u32())
+                    q.push(motor.P2 { x: p.x, y: p.y })
+                }
+                bordes[k].ids.push(base+(if i+1 == r.len() { inicio } else { q.len() }))
+                k += 1
+            }
+            vueltas.push(vuelta)
+        }
+        let .Some((puntos,tri)) = fisica.pano_plano(q,vueltas,paso) else { fail Sintaxis { por: "no se pudo triangular ${m.nombre}" } }
+        for p in puntos {
+            plano.push(motor.v3(p.x,p.y,0.0))
+            v.push(colocar_tela(m,p,reverso[h],sep))
+        }
+        for t in tri {
+            let (a,b,d) = (base+t[0].to_u64(),base+t[1].to_u64(),base+t[2].to_u64())
+            if reverso[h] { caras.push([a,d,b]) } else { caras.push([a,b,d]) }
+        }
+    }
+    let ids: Vec<u64> = []
+    for i in 0..v.len() { ids.push(i) }
+    for par in pares {
+        let a = bordes[par.a].ids
+        let b = bordes[par.b].ids
+        for i in 0..a.len() {
+            let x = raiz_tela(ids,a[i])
+            let y = raiz_tela(ids,b[if par.invertir { b.len()-1-i } else { i }])
+            ids[y] = x
+        }
+    }
+    let cuenta = std.Vec.filled<u64>(v.len(),0)
+    let ajuste = std.Vec.filled<f64>(v.len(),0.0)
+    for par in pares {
+        for k in [par.a,par.b] {
+            for i in bordes[k].ids { ajuste[i] = std.f64.max(ajuste[i],par.frunce) }
+        }
+    }
+    for i in 0..v.len() {
+        let j = raiz_tela(ids,i)
+        ids[i] = j
+        cuenta[j] += 1
+    }
+    acercar_tela(mut v,plano,caras,ids,cuenta,ajuste,memoria,presion,cuadros,paso)
+    let maximo = estiramiento_maximo(v, plano, caras)
+    informe.push("estiramiento máximo ${maximo*100.0}%\n")
+    let suma = std.Vec.filled<motor.V3>(v.len(),motor.v3(0.0,0.0,0.0))
+    let mapa = cuenta.clone()
+    for i in 0..v.len() {
+        let j = raiz_tela(ids,i)
+        suma[j] = suma[j].add(v[i])
+    }
+    for i in 0..v.len() {
+        if cuenta[i] == 0 { continue }
+        let p = suma[i].mul(1.0/cuenta[i].to_f64())
+        e.puntos.push([p.x,p.y,p.z])
+        mapa[i] = e.puntos.len()
+    }
+    for f in caras {
+        let cara: Vec<u64> = []
+        for i in f {
+            let j = mapa[raiz_tela(ids,i)]
+            if cara.contains(j) { fail Sintaxis { por: "costura colapsada, reduce lado" } }
+            cara.push(j)
+        }
+        e.caras.push(cara)
+    }
+    e
+}
+priv fn colocar_tela(m: Patron, p: motor.P2, atras: bool, sep: f64) -> motor.V3 {
+    let o = motor.v3(0.0,0.0,0.0)
+    if m.origen.len() == 3 { o = motor.v3(m.origen[0],m.origen[1],m.origen[2]) }
+    if m.lado == "horizontal" { return o.add(motor.v3(p.x,sep*0.5,p.y)) }
+    let signo = if atras { -1.0 } else { 1.0 }
+    if m.radio <= 0.0 { return o.add(motor.v3(p.x,p.y,signo*sep*0.5)) }
+    let a = p.x/m.radio+m.giro*0.017453292519943295
+    if m.lado == "manga" {
+        // Dejar abierta la generatriz mientras se acercan las puntadas.
+        a += (3.141592653589793-p.x/m.radio)*std.f64.min(0.08,sep/(6.283185307179586*m.radio))
+        o.x += sep*0.5
+    }
+    let r = m.radio
+    if m.lado != "manga" {
+        return o.add(motor.v3(r*std.f64.sin(a),p.y,signo*(r*std.f64.cos(a)+sep*0.5)))
+    }
+    // Distancia sobre el eje, con dos tangentes y un arco entre ellas.
+    let z = r*std.f64.sin(a)
+    let y = -r*std.f64.cos(a)
+    if m.curva == 0.0 || p.y <= m.codo { return o.add(motor.v3(p.y,y,z)) }
+    let d = p.y-m.codo
+    let t = std.f64.min(1.5707963267948966,d/m.curva)
+    let x = m.codo+(m.curva-z)*std.f64.sin(t)
+    o.add(motor.v3(x,y,m.curva-(m.curva-z)*std.f64.cos(t)+d-t*m.curva))
+}
+
+// Las copias de cada puntada guardan su propio largo de reposo hasta cerrar.
+priv fn acercar_tela(mut v: Vec<motor.V3>, plano: Vec<motor.V3>, caras: Vec<Vec<u64>>, ids: Vec<u64>, cuenta: Vec<u64>, ajuste: Vec<f64>, memoria: f64, presion: f64, cuadros: u64, paso: f64) {
+    let inicio = v.clone()
+    let cero = motor.v3(0.0,0.0,0.0)
+    let masa = std.Vec.filled<f64>(v.len(),0.0)
+    let hilos: Vec<HiloPlano> = []
+    for f in caras {
+        let area = plano[f[1]].sub(plano[f[0]]).cross(plano[f[2]].sub(plano[f[0]])).len()
+        for k in 0..3u64 {
+            let a = f[k]
+            let b = f[(k+1)%3]
+            masa[a] += area
+            hilos.push(HiloPlano { a,b,largo: plano[a].sub(plano[b]).len()*(1.0-std.f64.min(ajuste[a],ajuste[b])),rigidez: 0.38 })
+        }
+    }
+    for t in 0..cuadros {
+        let peso = std.f64.min(1.0,(t+1).to_f64()*2.0/cuadros.to_f64())
+        for i in 0..v.len() {
+            v[i] = v[i].add(inicio[i].sub(v[i]).mul(0.002+memoria*0.08))
+        }
+        if presion > 0.0 {
+            for f in caras {
+                let n = v[f[1]].sub(v[f[0]]).cross(v[f[2]].sub(v[f[0]])).mul(presion*paso*0.01)
+                for i in f { if masa[i] > 0.0 { v[i] = v[i].add(n.mul(1.0/masa[i])) } }
+            }
+        }
+        for k in 0..hilos.len() {
+            let h = hilos[if t%2 == 0 { k } else { hilos.len()-1-k }]
+            let d = v[h.b].sub(v[h.a])
+            let l = d.len()
+            let suma_m = masa[h.a]+masa[h.b]
+            if l <= 0.000001 || suma_m <= 0.0 { continue }
+            let corr = d.mul((1.0-h.largo/l)*h.rigidez/suma_m)
+            v[h.a] = v[h.a].add(corr.mul(masa[h.b]))
+            v[h.b] = v[h.b].sub(corr.mul(masa[h.a]))
+        }
+        let suma = std.Vec.filled<motor.V3>(v.len(),cero)
+        for i in 0..v.len() { suma[ids[i]] = suma[ids[i]].add(v[i]) }
+        for i in 0..v.len() {
+            let j = ids[i]
+            if cuenta[j] > 1 { v[i] = v[i].mul(1.0-peso).add(suma[j].mul(peso/cuenta[j].to_f64())) }
+        }
+    }
+}
+
+priv fn probar_ajuste(p: proyecto.Proyecto, r: Vestido) fails { Sintaxis, proyecto.Falla } {
+    if r.sobre.len() == 0 { return }
+    let .Some(i) = p.buscar(r.id) else { fail Sintaxis { por: "falta prenda" } }
+    let tela = p.piezas[i].malla()?
+    if tela.cruces_barrido() { fail Sintaxis { por: "la tela se cruza consigo misma" } }
+    for nombre in r.sobre {
+        let j = pieza(p,nombre)?
+        let junto = p.piezas[j].malla()?
+        junto.append(tela)
+        if junto.cruces_barrido() { fail Sintaxis { por: "hay cruces al incluir $nombre" } }
+    }
+}
+
+priv fn rematar_tela(mut e: jaula.Escrita, ids: Vec<u64>, n: u64, frunce: [f64; 4], grueso: f64) {
+    let base = e.clone()
+    let paso = n+1
+    let fin = n*2+2
+    let ancho = fin+1
+    let nuevos: Vec<u64> = []
+    e.caras = []
+    for h in 0..2u64 {
+        for j in 0..ancho {
+            for i in 0..ancho {
+                let d = [j,fin-i,fin-j,i]
+                let u = [i,j,i,j]
+                let borde = i == 0 || j == 0 || i == fin || j == fin
+                if h == 1 && borde {
+                    let id = nuevos[j*ancho+i]
+                    nuevos.push(id)
+                } else {
+                    let xy = [0.0f64,0.0]
+                    for k in 0..2u64 {
+                        let t = u[k]
+                        xy[k] = if t == 0 { 0.0 } else if t == fin { n.to_f64() } else if t == 1 { 0.14 } else if t == fin-1 { n.to_f64()-0.14 } else { (t-1).to_f64()*0.5 }
+                    }
+                    let x = std.num.min(n-1,xy[0].to_u64())
+                    let y = std.num.min(n-1,xy[1].to_u64())
+                    let a = xy[0]-x.to_f64()
+                    let b = xy[1]-y.to_f64()
+                    let inicio = h*paso*paso+y*paso+x
+                    let p = base.punto(ids[inicio]).mul((1.0-a)*(1.0-b)).add(base.punto(ids[inicio+1]).mul(a*(1.0-b))).add(base.punto(ids[inicio+paso]).mul((1.0-a)*b)).add(base.punto(ids[inicio+paso+1]).mul(a*b))
+                    let relieve = 0.0
+                    let vivo = false
+                    let canal = false
+                    for k in 0..4u64 {
+                        if d[k] == 1 { vivo = true }
+                        if d[k] == 2 { canal = true }
+                        let t = d[k].to_f64()
+                        let s = u[k].to_f64()
+                        let fase = k.to_f64()*2.1+h.to_f64()
+                        let esquina = (fin.to_f64()*0.5-s)/fin.to_f64()
+                        let l = s + t*(0.13*std.f64.sin(s*0.21+fase)+esquina*0.68)
+                        let onda = std.f64.sin(l*1.51+2.0*std.f64.sin(l*0.37+fase)+fase)
+                        let fuerza = (0.65+0.35*std.f64.sin(s*0.56+fase))*(1.0+5.0*esquina*esquina)
+                        relieve += frunce[k]*fuerza*(onda-0.46*onda*onda)/(1.0+t*t*t*t*0.00042)
+                    }
+                    if !borde {
+                        let signo = if h == 0 { 1.0 } else { -1.0 }
+                        if vivo { p.z = signo*grueso*1.9 }
+                        else if canal { p.z = signo*grueso*1.55 }
+                        else { p.z *= 1.0+relieve*1.45+0.069*std.f64.sin((xy[0]-n.to_f64()*0.5)*0.21+(xy[1]-n.to_f64()*0.5)*0.12+h.to_f64()) }
+                    }
+                    if (a == 0.0 || a == 1.0) && (b == 0.0 || b == 1.0) {
+                        let id = ids[inicio+a.to_u64()+b.to_u64()*paso]
+                        e.puntos[id-1] = [p.x,p.y,p.z]
+                        nuevos.push(id)
+                    } else {
+                        e.puntos.push([p.x,p.y,p.z])
+                        nuevos.push(e.puntos.len())
+                    }
+                }
+                if i > 0 && j > 0 {
+                    let t = nuevos.len()-1
+                    let (a,b,r,s) = (nuevos[t-ancho-1],nuevos[t-ancho],nuevos[t],nuevos[t-1])
+                    if h == 0 { e.caras.push([a,b,r,s]) } else { e.caras.push([a,s,r,b]) }
+                }
+            }
+        }
+    }
+    for k in 0..4u64 {
+        let orilla: Vec<u64> = []
+        for j in 0..ancho {
+            let indice = [j,j*ancho+fin,fin*ancho+j,j*ancho]
+            orilla.push(nuevos[indice[k]])
+        }
+        e.filos.push(jaula.Filo { puntos: orilla, radio: grueso })
+    }
+}

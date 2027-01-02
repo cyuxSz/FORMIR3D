@@ -1,0 +1,198 @@
+namespace escena
+
+priv fn tria(v: Vec<f64>, i: u64) -> motor.V3 { motor.v3(v[i], v[i+1], v[i+2]) }
+
+fn con_reaccion(a: esqueleto.Arbol, filas: Vec<Vec<f64>>, mut todos: Vec<f64>) -> esqueleto.Arbol fails { esqueleto.Falla } {
+    let t: Vec<f64> = []
+    let raices: Vec<motor.V3> = []
+    let giros: Vec<Vec<esqueleto.Giro>> = []
+    for f in filas {
+        if f.len() != 4 + 4*a.cuantas() { fail esqueleto.Falla { por: "vuelve a simular el cuerpo" } }
+        t.push(f[0])
+        todos.push(f[0])
+        raices.push(tria(f, 1))
+        let q: Vec<esqueleto.Giro> = []
+        for i in 0..a.cuantas() { q.push(esqueleto.Giro { w: f[4+4*i], v: tria(f, 5+4*i) }) }
+        giros.push(move q)
+    }
+    a.con_claves(t, giros, raices, true)?
+}
+
+priv fn carga(mut d: Vec<f64>, v: motor.V3) { d.push(v.x); d.push(v.y); d.push(v.z) }
+
+priv fn fuerza_rama(a: esqueleto.Arbol, e: Esqueleto, r: Reaccion, i: u64) -> f64 {
+    let j = i
+    loop {
+        for b in r.ramas { if b.junta == e.juntas[j].id { return b.fuerza } }
+        if j == a.padres[j] { return r.fuerza }
+        j = a.padres[j]
+    }
+}
+
+/// Cabecera, once valores por junta y, en cada cuadro, posición, orientación, impulso y punto de contacto por junta.
+pub fn Toma.objetivos(t: Toma, e: Esqueleto, r: Reaccion, mut g: fisica.Grabado) -> Vec<f64> fails { Falla } {
+    let .Some((a, plan, _)) = t.cuerpo_armado(e.nombre) else { fail Falla { por: "falta el cuerpo" } }
+    let n = a.cuantas()
+    let m = std.f64.ceil(t.segundos*g.cps).to_u64()
+    if n < 2 || n > 2048 || m == 0 || m > 2000000/n || !(r.densidad > 0.0 && r.recupera > 0.0 && r.cae > 0.0 && r.margen >= 0.0) { fail Falla { por: "revisa el tamaño, duración y parámetros de ${e.nombre}" } }
+    let dt = t.segundos/m.to_f64()
+    let d: Vec<f64> = [n.to_f64(), (m+1).to_f64(), dt, r.densidad, r.recupera, r.margen*0.001, r.cae]
+    for i in 0..n {
+        let j = e.juntas[i]
+        d.push(a.padres[i].to_f64())
+        carga(mut d, a.reposo[i].lugar.sub(a.reposo[a.padres[i]].lugar).mul(0.001))
+        for h in 0..3 { d.push(if j.min.len() == 0 { -180.0 } else { j.min[h] }) }
+        for h in 0..3 { d.push(if j.max.len() == 0 { 180.0 } else { j.max[h] }) }
+        let w = fuerza_rama(a, e, r, i)
+        rango(w, 0.0, 1.0, "fuerza")?
+        d.push(w)
+    }
+    for k in 0..m+1 {
+        let s = k.to_f64()*dt
+        let p = try { a.pose(s, plan)? } catch { f => fail Falla { por: f.por } }
+        d.push(0.0); d.push(-1.0); d.push(0.0)
+        for b in p.mundo {
+            carga(mut d, b.lugar.mul(0.001))
+            d.push(b.giro.w); carga(mut d, b.giro.v)
+            carga(mut d, motor.v3(0.0,0.0,0.0))
+            carga(mut d, b.lugar.mul(0.001))
+        }
+    }
+    for h in r.golpes {
+        rango(h.segundo, 0.0, t.segundos, "segundo")?
+        let v = vector(h.impulso, "impulso")?
+        let .Some(p) = t.pose_cuerpo(e.nombre, h.segundo) else { fail Falla { por: "falta la pose" } }
+        for i in 0..n {
+            let j = e.juntas[i]
+            if j.id != h.junta || v.len() == 0.0 { continue }
+            g.contactos.push(fisica.Contacto { tipo: "golpe", desde: h.segundo, dura: dt, a: if j.pieza.len > 0 { j.pieza.clone() } else { "${e.nombre}/${j.id}" }, b: "empujon", punto: tres(p.mundo[i].lugar), normal: tres(v.mul(1.0/v.len())), impulso: v.len(), fuerza: v.len()/dt, choca: v.len() })
+        }
+    }
+    for c in g.contactos {
+        if c.tipo != "golpe" || c.impulso <= 0.0 || c.desde > t.segundos { continue }
+        let k = std.f64.floor(c.desde/dt+0.5).to_u64()
+        for i in 0..n {
+            let j = e.juntas[i]
+            let nombre = if j.pieza.len > 0 { j.pieza.clone() } else { "${e.nombre}/${j.id}" }
+            if c.a != nombre && c.b != nombre { continue }
+            let z = 7+11*n+k*(3+13*n)+3+13*i+7
+            for h in 0..3 { d[z+3+h] = c.punto[h]*0.001; d[z+h] += c.normal[h]*c.impulso*(if c.a == nombre { 1.0 } else { -1.0 }) }
+        }
+    }
+    d
+}
+
+pub fn Toma.recoger(t: Toma, e: Esqueleto, mut r: Reaccion, d: Vec<f64>) fails { esqueleto.Falla } {
+    let .Some((a, plan, nombres)) = t.cuerpo_armado(e.nombre) else { fail esqueleto.Falla { por: "falta el cuerpo" } }
+    let n = a.cuantas()
+    let raiz: u64 = 0
+    let mueve: Vec<bool> = []
+    for i in 0..n { mueve.push(false) }
+    for i in 0..n { if a.padres[i] == i { raiz = i } else { mueve[a.padres[i]] = true } }
+    let usos: Vec<esqueleto.UsoAccion> = [esqueleto.UsoAccion { nombre: r.levanta.clone() }]
+    let hay = false
+    let inicio = -1.0
+    for k in 0..d[1].to_u64() {
+        let s = k.to_f64()*d[2]
+        let z = 7+11*n+k*(3+13*n)
+        let w = d[z]
+        if k > 0 && ((w > 0.0) != (d[z-3-13*n] > 0.0) || (d[z+1] >= 0.0 && d[z-2-13*n] < 0.0)) { r.cambios.push(s) }
+        if w > 0.0 { hay = true }
+        if d[z+1] >= 0.0 { inicio = s-d[z+1] }
+        let p = a.pose(s, plan)?
+        let q = a.extras(p)
+        let x = p.mundo[raiz].lugar
+        if inicio >= 0.0 && r.levanta.len > 0 {
+            let otro = esqueleto.pose_mezcla(a, nombres, t.acciones, usos, [], plan, s-inicio)?
+            let peso = std.f64.clamp((s-inicio)/r.recupera,0.0,1.0)
+            let u = peso*peso*(3.0-2.0*peso)
+            let v = a.extras(otro)
+            for i in 0..n { q[i] = a.reaccionar(i,q[i],v[i],u) }
+            x = x.add(otro.mundo[raiz].lugar.sub(x).mul(u))
+        }
+        if w > 0.0 {
+            x = x.add(tria(d,z+3+13*raiz).mul(1000.0).sub(x).mul(w))
+            for i in 0..n {
+                if !mueve[i] { continue }
+                let h = z+6+13*i
+                q[i] = a.reaccionar(i,q[i],esqueleto.Giro { w: d[h], v: tria(d,h+1) },w)
+            }
+            let ahora = a.pose_extras(q,x)?
+            let base = x.z
+            for i in 0..n {
+                let b = ahora.mundo[i].lugar
+                let v = ahora.mundo[a.padres[i]].lugar.sub(b)
+                let piso = motor.least(b.z,b.z+v.z)-0.135*(v.len()-std.f64.abs(v.z))
+                x.z = motor.most(x.z,base-piso)
+            }
+        }
+        let fila: Vec<f64> = [s,x.x,x.y,x.z]
+        for giro in q { fila.push(giro.w); carga(mut fila,giro.v) }
+        r.cuadros.push(move fila)
+    }
+    if !hay { r.cuadros = [] }
+}
+
+/// Distancia entre los ejes de dos cápsulas, incluidos los extremos.
+priv fn entre_ejes(a: motor.V3, u: motor.V3, b: motor.V3, v: motor.V3) -> f64 {
+    let w = a.sub(b)
+    let (aa,ab,bb) = (u.dot(u),u.dot(v),v.dot(v))
+    let (d,e) = (u.dot(w),v.dot(w))
+    let det = aa*bb-ab*ab
+    let x = if det > 0.0 { std.f64.clamp((ab*e-bb*d)/det,0.0,1.0) } else { 0.0 }
+    let y = std.f64.clamp((ab*x+e)/bb,0.0,1.0)
+    x = std.f64.clamp((ab*y-d)/aa,0.0,1.0)
+    w.add(u.mul(x)).sub(v.mul(y)).len()
+}
+
+pub fn Toma.revisar_reaccion(t: Toma, e: Esqueleto) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(r) = e.reaccion else { return out }
+    let .Some((a,_,_)) = t.cuerpo_armado(e.nombre) else { return out }
+    let bajo = false
+    let cruza = false
+    let m = if r.cuadros.len() == 0 { std.f64.ceil(t.segundos*30.0).to_u64()+1 } else { r.cuadros.len() }
+    for k in 0..m {
+        let s = if r.cuadros.len() == 0 { k.to_f64()/30.0 } else { r.cuadros[k][0] }
+        let .Some(p) = t.pose_cuerpo(e.nombre,s) else { continue }
+        for i in 0..a.cuantas() {
+            let h = a.padres[i]
+            let x = p.mundo[i].lugar
+            let u = p.mundo[h].lugar.sub(x)
+            let radio = u.len()*0.135
+            if !bajo && motor.least(x.z,x.z+u.z)-radio+std.f64.abs(u.z)*0.135 < -0.01 {
+                out.push("${e.nombre}: la junta ${e.juntas[i].id} queda debajo del suelo en $s s")
+                bajo = true
+            }
+            if cruza || radio == 0.0 { continue }
+            for j in 0..i {
+                let l = a.padres[j]
+                if h == j || l == i || h == l { continue }
+                let y = p.mundo[j].lugar
+                let v = p.mundo[l].lugar.sub(y)
+                if v.len() == 0.0 { continue }
+                if entre_ejes(x.add(u.mul(0.135)),u.mul(0.73),y.add(v.mul(0.135)),v.mul(0.73)) < radio+v.len()*0.135-0.01 {
+                    out.push("${e.nombre}: se atraviesan los tramos de ${e.juntas[i].id} y ${e.juntas[j].id} en $s s")
+                    cruza = true
+                    break
+                }
+            }
+        }
+    }
+    let dt = 0.000001
+    for s in r.cambios {
+        if s < dt || s+dt > t.segundos { continue }
+        let .Some(p) = t.pose_cuerpo(e.nombre,s-dt) else { continue }
+        let .Some(q) = t.pose_cuerpo(e.nombre,s) else { continue }
+        let .Some(v) = t.pose_cuerpo(e.nombre,s+dt) else { continue }
+        for i in 0..a.cuantas() {
+            let antes = q.mundo[i].lugar.sub(p.mundo[i].lugar)
+            let luego = v.mundo[i].lugar.sub(q.mundo[i].lugar)
+            if antes.sub(luego).len()/dt > 10.0 {
+                out.push("${e.nombre}: tirón al cambiar entre actuado y físico en $s s, junta ${e.juntas[i].id}")
+                break
+            }
+        }
+    }
+    out
+}

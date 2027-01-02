@@ -249,7 +249,7 @@ fn suelo_de_mundo(d: vec3f, m: Orbe, c: Corteza, pixel: f32) -> Toca {
   let cumbre = escalar(0.56, 0.7, c.monte + 0.36 * lat + 0.12 * veta + 0.9 * min(0.0, m.agua - 0.25)) * step(0.001, m.hielo);
   piso = mix(piso, m.nieve, cumbre);
   piso = piso * (1.0 + 0.55 * c.claro);
-  let helado = escalar(-0.03, 0.05, m.hielo + lat - 1.0 + 0.13 * veta + 0.1 * clima + 0.05 * (c.tierra - 1.0));
+  let helado = select(0.0, escalar(-0.03, 0.05, m.hielo + lat - 1.0 + 0.13 * veta + 0.1 * clima + 0.05 * (c.tierra - 1.0)), m.hielo >= 0.001);
   var color = mix(mix(hondo, piso, c.tierra), m.nieve * (0.93 + 0.18 * veta), helado);
   color = mix(color, m.brasa, c.grieta * 0.8 + 0.55 * min(m.grietas, 1.0) * escalar(0.05, 0.4, clima + 0.5 * veta));
   var aspereza = 1.0;

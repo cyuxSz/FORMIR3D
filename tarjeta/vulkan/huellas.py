@@ -1,4 +1,4 @@
-"""Comprueba las fuentes y los cuatro programas de luz sin abrir la tarjeta."""
+"""Comprueba las fuentes y los cinco programas de luz sin abrir la tarjeta."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -7,10 +7,10 @@ from zlib import crc32
 
 AQUI = Path(__file__).resolve().parent
 GPU = AQUI.parent / "gpu"
-PROGRAMAS = ("sencillo", "completo", "amplio", "rapida")
+PROGRAMAS = ("sencillo", "completo", "amplio", "rapida", "imagen")
 FUENTES = ("a_hlsl.py", "consulta.hlsl", "rayos.inc", "modo.inc", "vuelta.inc", "materia.inc",
            "materia_rapida.inc", "brillos.inc", "procesos.inc", "cine.inc",
-           "planeta.inc", "cielo.inc", "camino.inc")
+           "planeta.inc", "cielo.inc", "camino.inc", "imagen.inc", "receta.inc", "capas.inc")
 AVISO = "Ejecuta sh tarjeta/vulkan/compilar.sh en Linux."
 
 

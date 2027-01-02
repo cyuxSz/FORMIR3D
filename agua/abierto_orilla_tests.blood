@@ -1,0 +1,99 @@
+namespace agua
+
+// Un paquete de olas de un metro sale de una caja con el mar en calma. Los dos sentidos se separan con la velocidad
+// de cada columna: hacia +X la horizontal y la vertical van desfasadas un cuarto de vuelta; hacia -X, al revés.
+priv fn sentidos(r: MarLocal, desde: f64, libre: f64, d: f64) -> (f64, f64) {
+    let h = r.agua.a.lado
+    let m = (libre / h).to_u64()
+    let (u, w, n) = (std.Vec.filled<f64>(m, 0.0), std.Vec.filled<f64>(m, 0.0), std.Vec.filled<f64>(m, 0.0))
+    for i in 0..r.agua.pos.len() {
+        let x = (r.agua.pos[i].x - desde) / h
+        if x < 0.0 || x >= m.to_f64() { continue }
+        u[x.to_u64()] += r.agua.vel[i].x; w[x.to_u64()] += r.agua.vel[i].z; n[x.to_u64()] += 1.0
+    }
+    let (va, vuelve) = (0.0f64, 0.0f64)
+    for q in 2..6u64 {
+        let (uc, us, wc, ws) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let k = VUELTA * q.to_f64() / libre
+        for i in 0..m {
+            let f = k * (i.to_f64() + 0.5) * h
+            let (a, b) = (u[i] / motor.most(n[i], 1.0), w[i] / motor.most(n[i], 1.0))
+            uc += a * std.f64.cos(f); us += a * std.f64.sin(f); wc += b * std.f64.cos(f); ws += b * std.f64.sin(f)
+        }
+        let t = (1.0 - std.f64.exp(0.0 - k * d)) / (1.0 + std.f64.exp(0.0 - k * d))
+        va += (uc + ws / t) * (uc + ws / t) + (us - wc / t) * (us - wc / t)
+        vuelve += (uc - ws / t) * (uc - ws / t) + (us + wc / t) * (us + wc / t)
+    }
+    (std.f64.sqrt(va), std.f64.sqrt(vuelve))
+}
+
+test "mar local la orilla deja salir la ola y no la devuelve" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        let (h, d, libre, ancho) = (0.0625f64, 0.5f64, 2.5f64, 1.125f64)
+        let calma = Mar { ciclo: 0.0 }
+        let ola = regular(1.0, 0.03, d, 0.0)
+        // El canal largo es el control: su orilla queda a cinco metros más y la ola no la toca. Lo que ahí regresa es cola de la propia ola.
+        let (queda, vuelve) = ([0.0f64, 0.0], [0.0f64, 0.0])
+        for caso in 0..2u64 {
+            let lejos = 5.0 * caso.to_f64()
+            let b = Abierto.nuevo(motor.v3(0.0 - lejos, 0.0, 0.0), 76 + 160 * caso, 3, 8, h, ancho, 1)?
+            let r = b.local(calma, Ajustes { lado: h, espuma: 0.0, tension: 0.0 }, [], true, true)?
+            let medio = ancho + 0.5 * libre
+            for i in 0..r.agua.pos.len() {
+                let p = r.agua.pos[i]
+                let x = p.x - medio
+                let g = std.f64.exp(0.0 - x * x / 0.2025)
+                r.agua.pos[i].z = p.z + 0.03 * g * std.f64.cos(VUELTA * x) * (p.z + d) / d
+                r.agua.vel[i] = airy_local(ola, motor.v3(x, 0.0, 0.0), p.z, 0.0, d).mul(g)
+            }
+            let v0 = r.agua.volumen()
+            let (sale, _) = sentidos(r, ancho, libre, d)
+            for j in 0..160u64 {
+                r.paso_mar(calma, 1.0 / 30.0)?
+                if j % 10 == 9 { let (a, c) = sentidos(r, ancho, libre, d); queda[caso] = a / sale; vuelve[caso] = motor.most(vuelve[caso], c / sale) }
+            }
+            std.os.print("ORILLA lejos $lejos queda ${queda[caso]} vuelve ${vuelve[caso]} volumen ${r.agua.volumen() / v0}\n")?
+            assert std.f64.abs(r.agua.volumen() / v0 - 1.0) < 0.005
+        }
+        assert vuelve[0] < 0.15 && vuelve[0] < vuelve[1] + 0.04 && queda[0] < queda[1] + 0.1
+    }
+}
+
+priv fn playa_de_prueba() -> (MarLocal, Mar) fails { FallaLiquido } {
+    let m = regular(3.0, 0.16, 0.6, 0.0)
+    let b = Abierto.nuevo(motor.v3(0.0, 0.0, 0.0), 80, 4, 8, 0.075, 1.5, 1)?
+    let caja = motor.box(6.0, 2.0, 2.0, motor.v3(0.0, 0.0, -1.0))
+    let caras: Vec<u32> = []
+    caja.triangles(mut caras)
+    let p = Pieza.nueva("playa", caja.pts, caras, 0.075)
+    // Sube 1 por cada 5 y sale del agua a 4.7 m.
+    let (c, s) = (0.9805806756909202f64, 0.19611613513818404f64)
+    p.ahora = Marco { o: motor.v3(4.7, 0.15, 0.0), x: motor.v3(c, 0.0, s), z: motor.v3(0.0 - s, 0.0, c) }
+    p.antes = p.ahora
+    (b.local(m, Ajustes { lado: 0.075, espuma: 20.0 }, [move p], true, true)?, move m)
+}
+
+test "mar local una ola rompe en la playa, deja espuma que dura y se puede retomar" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        let (r, m) = playa_de_prueba()?
+        assert !r.tierra[0] && r.tierra[1]
+        let v0 = r.agua.volumen()
+        let (sube, vieja) = (0.0f64, 0.0f64)
+        for j in 0..75u64 {
+            r.paso_mar(m, 1.0 / 30.0)?
+            for p in r.agua.pos { sube = motor.most(sube, p.x) }
+        }
+        let arriba: u64 = 0
+        for e in r.agua.espumas { if e.encima { arriba += 1; vieja = motor.most(vieja, e.edad) } }
+        std.os.print("PLAYA llega a $sube m, espuma encima $arriba, la más vieja $vieja s, volumen ${r.agua.volumen() / v0}, entran ${r.entradas} y salen ${r.salidas}\n")?
+        // Moja más arriba de la línea de calma y nada se cuela por el extremo seco.
+        assert sube > 4.85 && sube < 6.0
+        assert arriba > 50 && vieja > 1.0
+        assert std.f64.abs(r.agua.volumen() / v0 - 1.0) < 0.1
+        let (q, _) = playa_de_prueba()?
+        q.retomar_mar(r.estado_mar(), 75)?
+        r.paso_mar(m, 1.0 / 30.0)?
+        q.paso_mar(m, 1.0 / 30.0)?
+        assert q.estado_mar() == r.estado_mar()
+    }
+}

@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdio.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -51,6 +52,11 @@ uint64_t fg_ram(void) {
     return GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m) ? m.PeakWorkingSetSize : 0;
 }
 
+uint64_t fg_ram_ahora(void) {
+    PROCESS_MEMORY_COUNTERS m;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m) ? m.WorkingSetSize : 0;
+}
+
 // Es un contador de baja resolución. Se resta por tramo, nunca por cuadro.
 uint64_t fg_hilo(void) {
     FILETIME a, b, k, u;
@@ -93,6 +99,14 @@ uint64_t fg_equipo(uint64_t cola, uint64_t ventana, uint32_t *datos, size_t n, u
 void fg_medir(uint32_t activo) { (void)activo; }
 uint64_t fg_marca(void) { return 0; }
 uint64_t fg_ram(void) { return 0; }
+uint64_t fg_ram_ahora(void) {
+    unsigned long total = 0, viva = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    int n = fscanf(f, "%lu %lu", &total, &viva);
+    fclose(f);
+    return n == 2 ? (uint64_t)viva * 4096 : 0;
+}
 uint64_t fg_hilo(void) { return 0; }
 uint64_t fg_equipo(uint64_t cola, uint64_t ventana, uint32_t *datos, size_t n, uint8_t *nombre, size_t cap) {
     (void)cola; (void)ventana; (void)datos; (void)n; (void)nombre; (void)cap;

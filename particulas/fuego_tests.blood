@@ -1,0 +1,186 @@
+/// El fuego: no pierde humo, el aire que entra sale, el calor sube, nada cruza un estorbo y todo se repite igual.
+namespace particulas_fuego_tests
+
+priv fn chico() -> particulas.Fuego {
+    particulas.Fuego { encendido: 1, radio: 20.0, z: 0.0, detalle: 3, disipa: 0.0, enfria: 0.0, hasta: 0.1, combustible: 0.0, memoria: 200 }
+}
+
+test "fuego: cuánto cuesta" {
+    provide { std.tasks.PoolTasks } {
+        let r = correr(chico(), 5)?
+        assert r.vueltas <= 120
+        assert r.bloques() < 600
+    }
+}
+
+priv fn correr(f: particulas.Fuego, cuadros: u64, viento: Option<motor.Viento> = .None) -> particulas.Hoguera needs { std.tasks.Tasks } fails { particulas.Falla } {
+    let r = f.nueva(viento)?
+    for i in 0..cuadros { r.avanzar() }
+    r
+}
+
+test "fuego: sin disipación el humo se conserva y el aire que entra sale" {
+    provide { std.tasks.PoolTasks } {
+        let r = correr(chico(), 3)?
+        let (a, _, _) = r.total()
+        assert a > 1.0
+        for i in 0..6u64 { r.avanzar(); assert r.error <= particulas.ERROR_FUEGO }
+        let (b, _, _) = r.total()
+        assert std.f64.abs(b - a) < a * 0.002
+        assert !r.llena && !r.topada
+    }
+}
+
+test "fuego: el calor sube y sin calor no" {
+    provide { std.tasks.PoolTasks } {
+        let r = correr(chico(), 6)?
+        assert r.centro().z > 10.0
+        let f = chico()
+        f.calor = 0.0
+        assert correr(f, 12)?.centro(false).z < 1.0
+    }
+}
+
+test "fuego: el viento se lleva el humo" {
+    provide { std.tasks.PoolTasks } {
+        let f = chico()
+        f.calor = 0.0
+        let r = correr(f, 12, .Some(motor.Viento { va: motor.v3(200.0, 0.0, 0.0), rafagas: 0.0 }))?
+        let c = r.centro(false)
+        assert c.x > 60.0 && c.x < 110.0 && std.f64.abs(c.y) < 5.0
+    }
+}
+
+test "fuego: ninguna cara de un estorbo deja pasar aire ni humo" {
+    provide { std.tasks.PoolTasks } {
+        let f = chico()
+        f.estorbos = [particulas.Estorbo { centro: [0.0, 0.0, 60.0], medidas: [120.0, 120.0, 20.0] }]
+        f.piso = 1
+        f.piso_z = -20.0
+        let r = correr(f, 3)?
+        let (a, _, _) = r.total()
+        for i in 0..6u64 {
+            r.avanzar()
+            assert r.fugas() == 0.0
+            assert r.error <= particulas.ERROR_FUEGO
+        }
+        let (b, _, _) = r.total()
+        assert std.f64.abs(b - a) < a * 0.002
+        // La tapa detiene lo que en el aire libre ya iría más arriba.
+        assert r.centro().z < correr(chico(), 9)?.centro().z
+    }
+}
+
+test "fuego: lo que arde da calor y ensancha el aire" {
+    provide { std.tasks.PoolTasks } {
+        let f = chico()
+        f.combustible = 6.0
+        let r = correr(f, 5)?
+        let (h, t, c) = r.total()
+        let (h0, t0, _) = correr(particulas.Fuego { combustible: 0.0, detalle: 3, encendido: 1, radio: 20.0, z: 0.0, disipa: 0.0, enfria: 0.0, hasta: 0.1, memoria: 200 }, 5)?.total()
+        assert t > t0 * 1.1 && h > h0 && c > 0.0
+        assert r.error <= particulas.ERROR_FUEGO
+    }
+}
+
+test "fuego: los bloques nacen y mueren" {
+    provide { std.tasks.PoolTasks } {
+        let f = chico()
+        f.disipa = 20.0
+        f.enfria = 20.0
+        let r = f.nueva()?
+        let antes = r.bloques()
+        for i in 0..4u64 { r.avanzar() }
+        let lleno = r.bloques()
+        for i in 0..24u64 { r.avanzar() }
+        assert antes > 0 && lleno >= antes && r.bloques() == 0
+    }
+}
+
+test "fuego: uno o varios hilos dan lo mismo" {
+    let f = chico()
+    f.combustible = 3.0
+    f.semilla = 5
+    let a = provide { std.tasks.PoolTasks } { correr(f, 6)?.guardar() }
+    let b = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { correr(f, 6)?.guardar() }
+    assert a == b
+    f.semilla = 6
+    let c = provide { std.tasks.PoolTasks } { correr(f, 6)?.guardar() }
+    assert a != c
+}
+
+test "fuego: retomar da lo mismo que correr de corrido" {
+    provide { std.tasks.PoolTasks } {
+        let f = chico()
+        f.combustible = 3.0
+        let viento: Option<motor.Viento> = .Some(motor.Viento { va: motor.v3(100.0, 20.0, 0.0) })
+        let entera = particulas.Grabacion.nueva(f, viento)?
+        entera.hasta(8)?
+        let parte = particulas.Grabacion.nueva(f, viento)?
+        parte.hasta(3)?
+        let otra = particulas.Grabacion.abrir(parte.a_bytes(), f, viento)?
+        assert otra.cuadros.len() == 3
+        otra.hasta(8)?
+        assert otra.a_bytes() == entera.a_bytes()
+        assert otra.ver(7)? is .Some(_)
+    }
+}
+
+test "fuego: al llegar al tope de memoria avisa y sigue sin perder humo" {
+    provide { std.tasks.PoolTasks } {
+        let f = chico()
+        f.memoria = 16
+        f.detalle = 16
+        f.calor = 100.0
+        f.hasta = 10.0
+        let r = correr(f, 1)?
+        let (a, _, _) = r.total()
+        r.avanzar()
+        let (b, _, _) = r.total()
+        assert r.llena && r.bloques() <= r.tope() && b >= a
+    }
+}
+
+priv fn queja(b: Vec<u8>, f: particulas.Fuego) -> str { try { let _ = particulas.Grabacion.abrir(b, f)?; "" } catch { x => x.por.clone() } }
+
+test "fuego: un archivo dañado, de otra versión o de otro fuego se rechaza con su motivo" {
+    provide { std.tasks.PoolTasks } {
+        let g = particulas.Grabacion.nueva(chico())?
+        g.hasta(3)?
+        let b = g.a_bytes()
+        assert queja(b, chico()) == ""
+        let roto = b.clone()
+        roto[b.len() / 2] = roto[b.len() / 2] ^ 1u8
+        assert queja(roto, chico()).contains("dañado")
+        for n in [0u64, 5, 20, 60, b.len() - 1] { assert queja(b.view_of()[0..n].to_vec(), chico()).contains("dañado") }
+        let otro = chico()
+        otro.semilla = 9
+        assert queja(b, otro).contains("otro fuego")
+        let nueva = b.clone()
+        nueva[8] = 200u8
+        assert queja(nueva, chico()).contains("versión")
+    }
+}
+
+test "fuego: lo guardado dice lo mismo que la simulación" {
+    provide { std.tasks.PoolTasks } {
+        let r = correr(chico(), 5)?
+        let c = particulas.CuadroFuego.de(r.foto())?
+        let p = r.centro(false)
+        let (d, t) = c.en(p)
+        let (d1, t1) = r.mirar(p)
+        assert d1 > 0.0 && t1 > 0.0
+        assert std.f64.abs(d - d1) < c.mas_humo * 0.0001 && std.f64.abs(t - t1) < c.mas_calor * 0.0001
+        assert c.en(motor.v3(100000.0, 0.0, 0.0)) == (0.0, 0.0)
+    }
+}
+
+test "fuego: un número fuera de lugar se rechaza" {
+    let f = chico()
+    f.detalle = 1
+    let s = try { f.revisar()?; "" } catch { x => x.por.clone() }
+    assert s.contains("detalle")
+    f.detalle = 4
+    f.humo = 0.0 / 0.0
+    assert (try { f.revisar()?; "" } catch { x => x.por.clone() }).contains("humo")
+}

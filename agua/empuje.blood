@@ -1,0 +1,169 @@
+namespace agua
+
+const SIN_FUERZA: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// N y N m alrededor del origen de la pieza.
+@derive(Copy, Eq, Show)
+pub struct Empuje {
+    pub fuerza: motor.V3 = SIN_FUERZA, pub giro: motor.V3 = SIN_FUERZA
+    pub area: f64 = 0.0
+    pub punto: motor.V3 = SIN_FUERZA, pub normal: motor.V3 = SIN_FUERZA
+    pub entrada: f64 = 0.0, pub instante: f64 = 0.0
+}
+
+/// Transpuesta del flujo bloqueado de Batty et al. (2007).
+pub fn Liquido.empujes(l: Liquido, piezas: Vec<Pieza>, dt: f64) -> Vec<Empuje> {
+    let j: Vec<Enlace> = []
+    l.medir_caras(piezas, dt, [], mut j)
+}
+
+fn Liquido.medir_caras(l: Liquido, piezas: Vec<Pieza>, dt: f64, m: Vec<Movilidad>, mut j: Vec<Enlace>) -> Vec<Empuje> {
+    let out = std.Vec.filled<Empuje>(piezas.len(), Empuje {})
+    let r = l.r
+    if r.presion.len() == 0 || piezas.len() != l.muros.marcos.len() || dt <= 0.0 { return out }
+    let g = r.g
+    let h = g.h
+    let n = g.todos()
+    let seno = std.f64.sqrt(motor.most(0.0, 1.0 - l.cos_contacto * l.cos_contacto))
+    let ejes = [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0)]
+    for c in 0..g.len() {
+        if r.cuenta[c] == 0u32 || r.marca[c] == 0u8 { continue }
+        let centro = g.esquina(c).add(motor.v3(h, h, h).mul(0.5))
+        // Con materias, las de esta celda: las mismas que usaron la presión, el roce y la tensión.
+        let (densidad, viscosidad, tension) = if r.prop.rho.len() > 0 { (r.prop.rho[c] * l.a.densidad, r.prop.mu[c], r.prop.sigma[c]) } else { (l.a.densidad, l.a.viscosidad, l.a.tension) }
+        let v = SIN_FUERZA
+        for e in 0..3u64 { v = v.add(ejes[e].mul(0.5 * (r.u[e * n + c] + r.u[e * n + g.sigue(c, e)]))) }
+        for e in 0..3u64 { for lado in 0..2u64 {
+            let otro = if lado == 0 { g.previo(c, e) } else { g.sigue(c, e) }
+            let z = e * n + (if lado == 0 { c } else { otro })
+            let area = (1.0 - r.ab[z].to_f64()) * h * h
+            if area <= 0.0 { continue }
+            let normal = ejes[e].mul(if lado == 0 { -1.0 } else { 1.0 })
+            let d = normal.mul(h)
+            let x = centro.add(d.mul(0.5))
+            // Mismo dueño que en Muro.de.
+            let mejor: f64 = 1.0e30
+            let i = piezas.len()
+            for a in [x.add(ejes[e].mul(h * 0.5)), x.sub(ejes[e].mul(h * 0.5))] {
+                for j in 0..piezas.len() {
+                    if piezas[j].nx == 0 { continue }
+                    let distancia = piezas[j].distancia(l.muros.marcos[j].vuelve(a))
+                    if distancia < mejor { mejor = distancia; i = j }
+                }
+            }
+            if i == piezas.len() { continue }
+            let marco = l.muros.marcos[i]
+            if i < m.len() && m[i].inversa > 0.0 {
+                let nudo = normal.mul(area / (h * h))
+                j.push(Enlace { fila: c, pieza: i, n: nudo, t: x.sub(marco.o).cross(nudo) })
+            }
+            let u = v.sub(piezas[i].corre(marco.vuelve(x), dt))
+            let tangente = u.sub(normal.mul(u.dot(normal)))
+            // Extrapolación hidrostática hasta la pared y corte a media celda.
+            // La pared real queda donde la distancia a la pieza cruza por cero
+            // entre el centro y la cara: media celda si coincide con la cara.
+            let llega: f64 = 0.0
+            if r.cuenta[otro] == 0u32 {
+                llega = 0.5
+                let fc = piezas[i].distancia(marco.vuelve(centro))
+                let ff = piezas[i].distancia(marco.vuelve(x))
+                if fc > ff { llega = std.f64.clamp(0.5 * fc / (fc - ff), -0.5, 1.0) }
+            }
+            let p = r.presion[c] + llega * densidad * l.a.gravedad.dot(d)
+            let f = normal.mul(p * area).add(tangente.mul(area * 2.0 * viscosidad / h))
+            out[i].fuerza = out[i].fuerza.add(f)
+            out[i].giro = out[i].giro.add(x.sub(marco.o).cross(f))
+            out[i].area += area
+            // Línea de contacto en el borde entre pared mojada y seca.
+            // La tensión tira hacia el líquido y, si moja, hacia abajo.
+            if tension > 0.0 {
+                for q in 0..3u64 {
+                    if q == e { continue }
+                    for cara in 0..2u64 {
+                        let aire = if cara == 0 { g.previo(c, q) } else { g.sigue(c, q) }
+                        if aire >= g.len() || r.cuenta[aire] != 0u32 { continue }
+                        let libre = r.ab[q * n + (if cara == 0 { c } else { aire })].to_f64()
+                        let seca = 1.0 - r.ab[e * n + (if lado == 0 { aire } else { g.sigue(aire, e) })].to_f64()
+                        let largo = libre * motor.least(area / h, seca * h)
+                        if largo <= 0.0 { continue }
+                        let hacia = ejes[q].mul(if cara == 0 { -1.0 } else { 1.0 })
+                        let tira = normal.mul(seno).add(hacia.mul(l.cos_contacto)).mul(0.0 - tension * largo)
+                        out[i].fuerza = out[i].fuerza.add(tira)
+                        out[i].giro = out[i].giro.add(x.add(hacia.mul(0.5 * h)).sub(marco.o).cross(tira))
+                    }
+                }
+            }
+            let entra = u.dot(normal)
+            if entra > out[i].entrada && p > 0.0 { out[i].entrada = entra; out[i].punto = x; out[i].normal = normal }
+        } }
+    }
+    out
+}
+
+/// Integra los impulsos aunque el líquido pida más de un paso por paso de Jolt.
+/// Conserva la hora y el lugar de la entrada más rápida.
+pub fn Liquido.avanzar_con_empuje(mut l: Liquido, mut piezas: Vec<Pieza>, dt: f64, m: Vec<Movilidad> = []) -> Vec<Empuje> needs { std.tasks.Tasks } fails { FallaLiquido } {
+    let suma = std.Vec.filled<Empuje>(piezas.len(), Empuje {})
+    let marcos: Vec<(Marco, Marco)> = []
+    let pared: f64 = 0.0
+    if dt <= 0.0 { return suma }
+    for p in piezas {
+        marcos.push((p.antes, p.ahora))
+        pared = motor.most(pared, p.rapidez(dt))
+    }
+    let h = l.a.lado
+    let inicio = l.t
+    let cuadro = l.cuadro
+    // El acople mide la presión del paso simple. La historia se reanuda al soltar las piezas.
+    let orden = l.orden
+    if m.len() > 0 { l.orden = 1; l.acel.clear(); l.dt1 = 0.0; l.dt0 = 0.0 }
+    let va: f64 = 0.0
+    let quedan = PASOS_CUADRO
+    while va < dt * (1.0 - 1.0e-9) {
+        let v: f64 = 0.0
+        for x in l.vel { v = motor.most(v, x.dot(x)) }
+        v = std.f64.sqrt(v)
+        for c in l.chorros { v = motor.most(v, c.velocidad.len()) }
+        let limite = AVANCE * h / (v + pared + std.f64.sqrt(l.a.gravedad.len() * h * AVANCE) + 1.0e-9)
+        limite = motor.least(limite, l.paso_capilar())
+        let pasos = std.f64.clamp(std.f64.ceil((dt - va) / limite), 1.0, quedan.to_f64())
+        let dura = (dt - va) / pasos
+        for i in 0..piezas.len() {
+            if !piezas[i].mueve { continue }
+            let (a, b) = marcos[i]
+            piezas[i].antes = a.entre(b, va / dt)
+            piezas[i].ahora = a.entre(b, (va + dura) / dt)
+        }
+        let previas = l.medido.vueltas
+        if m.len() > 0 { l.medido.vueltas = 0 }
+        try { l.avanzar(piezas, dura)? } catch { error => {
+            for i in 0..piezas.len() { piezas[i].antes = marcos[i].0; piezas[i].ahora = marcos[i].1 }
+            l.medido.vueltas = std.num.max(l.medido.vueltas, previas)
+            l.orden = orden
+            fail error
+        } }
+        let j: Vec<Enlace> = []
+        let f = l.medir_caras(piezas, dura, m, mut j)
+        l.acoplar(j, m, mut f, dura, previas, piezas)
+        l.medido.vueltas = std.num.max(l.medido.vueltas, previas)
+        for i in 0..piezas.len() {
+            piezas[i].antes = marcos[i].0
+            piezas[i].ahora = marcos[i].1
+            suma[i].fuerza = suma[i].fuerza.add(f[i].fuerza.mul(dura / dt))
+            suma[i].giro = suma[i].giro.add(f[i].giro.mul(dura / dt))
+            suma[i].area += f[i].area * dura / dt
+            if f[i].entrada > suma[i].entrada {
+                suma[i].entrada = f[i].entrada
+                suma[i].instante = inicio + va
+                suma[i].punto = f[i].punto
+                suma[i].normal = f[i].normal
+            }
+        }
+        va += dura
+        if quedan > 1 { quedan -= 1 }
+    }
+    l.cuadro = cuadro + 1
+    l.t = inicio + dt
+    l.orden = orden
+    suma
+}

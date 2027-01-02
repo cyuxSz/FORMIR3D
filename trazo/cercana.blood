@@ -1,0 +1,305 @@
+/// Un árbol de luces para elegir, desde cualquier punto, una sola entre miles: sale más seguido la que más le aporta.
+/// Cada grupo guarda dónde está, hacia dónde manda su luz y cuánta. Se baja del grupo entero a una luz y se sabe con qué probabilidad salió,
+/// así que el promedio no cambia: solo baja el grano.
+/// Adaptado de Conty Estevez y Kulla (2018), «Importance Sampling of Many Lights with Adaptive Tree Splitting».
+namespace trazo.cercana
+
+const PI: f64 = 3.141592653589793
+/// Con este bit, lo que sigue de un nudo es una luz y no otro nudo.
+pub const HOJA: u32 = 0x80000000u32
+pub const NINGUNA: u32 = 0xffffffffu32
+/// Lo que se le cree a una luz vista por detrás. Nunca cero: una lámina alumbra por los dos lados.
+const DORSO: f64 = 0.1
+const CUBOS: u64 = 12
+
+/// Una luz o varias: la caja que ocupan, hacia dónde miran, el coseno de cuánto se abren y su fuerza.
+/// Un sol no tiene lugar: su eje va hacia él y su caja, en ese mismo eje. Los soles solo se juntan entre ellos.
+@derive(Copy)
+pub struct Bulto { pub lo: motor.V3, pub hi: motor.V3, pub eje: motor.V3, pub abre: f64 = -1.0, pub fuerza: f64 = 0.0, pub sol: bool = false }
+
+/// `mide` es la tangente de la mitad de lo que ocupa en el cielo. El eje viaja en 24 bits y por eso se abre un poco más.
+pub fn Bulto.de_sol(hacia: motor.V3, mide: f64, fuerza: f64) -> Bulto {
+    let eje = hacia.unit()
+    Bulto { lo: eje, hi: eje, eje, abre: std.f64.cos(std.f64.atan2(mide, 1.0) + 0.002), fuerza, sol: true }
+}
+
+/// El mismo bulto como lo usa la cuenta, con la bola que lo rodea; un radio negativo es de soles. `junto` es su eje en 24 bits, como viaja a la tarjeta.
+@derive(Copy)
+pub struct Foco { pub centro: motor.V3, pub radio: f64, pub eje: motor.V3, pub junto: u32 = 0, pub abre: f64 = -1.0, pub fuerza: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Nudo { pub a: Foco, pub b: Foco, pub ra: u32, pub rb: u32 }
+
+/// `huellas` dice, por luz, por qué lado se baja en cada nudo hasta llegar a ella.
+pub struct Arbol { pub nudos: Vec<Nudo> = [], pub huellas: Vec<u32> = [] }
+
+/// Una dirección en 24 bits.
+pub fn juntar_eje(v: motor.V3) -> u32 {
+    let suma = std.f64.abs(v.x) + std.f64.abs(v.y) + std.f64.abs(v.z)
+    if !(suma > 0.0) { return 2047u32 | (2047u32 << 12u32) }
+    let (x, y) = (v.x / suma, v.y / suma)
+    if v.z < 0.0 {
+        let antes = x
+        x = (1.0 - std.f64.abs(y)) * (if antes < 0.0 { -1.0 } else { 1.0 })
+        y = (1.0 - std.f64.abs(antes)) * (if y < 0.0 { -1.0 } else { 1.0 })
+    }
+    let a = std.f64.clamp((x + 1.0) * 2047.0 + 0.5, 0.0, 4094.0).to_u32()
+    let b = std.f64.clamp((y + 1.0) * 2047.0 + 0.5, 0.0, 4094.0).to_u32()
+    a | (b << 12u32)
+}
+pub fn separar_eje(k: u32) -> motor.V3 {
+    let x = (k & 4095u32).to_f64() / 2047.0 - 1.0
+    let y = (k >> 12u32).to_f64() / 2047.0 - 1.0
+    let z = 1.0 - std.f64.abs(x) - std.f64.abs(y)
+    if z < 0.0 {
+        let antes = x
+        x = (1.0 - std.f64.abs(y)) * (if antes < 0.0 { -1.0 } else { 1.0 })
+        y = (1.0 - std.f64.abs(antes)) * (if y < 0.0 { -1.0 } else { 1.0 })
+    }
+    motor.v3(x, y, z).unit()
+}
+
+fn acotado(x: f64) -> f64 { std.f64.clamp(x, -1.0, 1.0) }
+@inline
+fn seno(c: f64) -> f64 { std.f64.sqrt(std.f64.max(0.0, 1.0 - c * c)) }
+/// El coseno de un ángulo menos otro, sin bajar de cero grados.
+@inline
+fn cos_menos(ca: f64, sa: f64, cb: f64, sb: f64) -> f64 { if ca >= cb { 1.0 } else { ca * cb + sa * sb } }
+
+/// El cono más chico que cubre a los dos.
+priv fn cubrir(a: Bulto, b: Bulto) -> (motor.V3, f64) {
+    let (x, y) = if a.abre <= b.abre { (a, b) } else { (b, a) }
+    if x.abre <= -1.0 { return (x.eje, -1.0) }
+    let tx = std.f64.acos(acotado(x.abre))
+    let ty = std.f64.acos(acotado(y.abre))
+    let entre = std.f64.acos(acotado(x.eje.dot(y.eje)))
+    if std.f64.min(entre + ty, PI) <= tx { return (x.eje, x.abre) }
+    let t = (tx + entre + ty) * 0.5
+    let lado = y.eje.sub(x.eje.mul(x.eje.dot(y.eje)))
+    if t >= PI || lado.len() < 1.0e-9 { return (x.eje, -1.0) }
+    let gira = t - tx
+    (x.eje.mul(std.f64.cos(gira)).add(lado.unit().mul(std.f64.sin(gira))).unit(), std.f64.cos(t))
+}
+
+pub fn Bulto.con(a: Bulto, b: Bulto) -> Bulto {
+    if a.fuerza <= 0.0 { return b }
+    if b.fuerza <= 0.0 { return a }
+    let (eje, abre) = cubrir(a, b)
+    Bulto { lo: a.lo.low(b.lo), hi: a.hi.high(b.hi), eje, abre, fuerza: a.fuerza + b.fuerza, sol: a.sol }
+}
+
+priv fn vacio() -> Bulto { let o = motor.v3(0.0, 0.0, 0.0); Bulto { lo: o, hi: o, eje: motor.v3(0.0, 0.0, 1.0) } }
+
+/// Qué tan malo es un grupo: mucha luz, muy regada y mirando a todos lados.
+priv fn Bulto.costo(b: Bulto) -> f64 { let d = b.hi.sub(b.lo); b.fuerza * d.dot(d) * (2.0 - b.abre) }
+
+pub fn Bulto.foco(b: Bulto) -> Foco {
+    let junto = juntar_eje(b.eje)
+    if b.sol { return Foco { centro: motor.v3(0.0, 0.0, 0.0), radio: -1.0, eje: separar_eje(junto), junto, abre: b.abre, fuerza: b.fuerza } }
+    Foco { centro: b.lo.add(b.hi).mul(0.5), radio: b.hi.sub(b.lo).len() * 0.5, eje: separar_eje(junto), junto, abre: b.abre, fuerza: b.fuerza }
+}
+
+priv fn en_eje(v: motor.V3, k: u64) -> f64 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
+
+/// Parte `orden[desde..hasta]` en dos y dice dónde. Nunca deja un lado que no quepa en los 32 pasos de una huella.
+priv fn partir(luces: Vec<Bulto>, mut orden: Vec<u32>, desde: u64, hasta: u64, hondo: u64) -> u64 {
+    let medio = (desde + hasta) / 2
+    if hasta - desde == 2 { return medio }
+    let lo = luces[orden[desde].to_u64()].lo.add(luces[orden[desde].to_u64()].hi)
+    let hi = lo
+    for i in desde..hasta { let b = luces[orden[i].to_u64()]; let c = b.lo.add(b.hi); lo = lo.low(c); hi = hi.high(c) }
+    let mide = hi.sub(lo)
+    let eje: u64 = if mide.x >= mide.y && mide.x >= mide.z { 0 } else if mide.y >= mide.z { 1 } else { 2 }
+    let largo = en_eje(mide, eje)
+    if !(largo > 0.0) { return medio }
+    let base = en_eje(lo, eje)
+    let escala = CUBOS.to_f64() / largo
+    let juntos = std.Vec.filled<Bulto>(CUBOS, vacio())
+    let cuantos = std.Vec.filled<u64>(CUBOS, 0)
+    for i in desde..hasta {
+        let b = luces[orden[i].to_u64()]
+        let k = std.num.min(((en_eje(b.lo.add(b.hi), eje) - base) * escala).to_u64(), CUBOS - 1)
+        juntos[k] = juntos[k].con(b)
+        cuantos[k] += 1
+    }
+    // Desde la derecha, lo que queda de cada corte en adelante.
+    let atras = std.Vec.filled<Bulto>(CUBOS, vacio())
+    let va = vacio()
+    for j in 0..CUBOS { let k = CUBOS - 1 - j; va = va.con(juntos[k]); atras[k] = va }
+    let cabe: u64 = if hondo < 30 { 1u64 << (30u64 - hondo) } else { 1 }
+    let mejor = -1.0f64
+    let corte: u64 = 0
+    let lleva: u64 = 0
+    va = vacio()
+    for k in 1..CUBOS {
+        va = va.con(juntos[k - 1])
+        lleva += cuantos[k - 1]
+        let resto = hasta - desde - lleva
+        if lleva == 0 || resto == 0 || std.num.max(lleva, resto) > cabe { continue }
+        let costo = va.costo() + atras[k].costo()
+        if mejor < 0.0 || costo < mejor { mejor = costo; corte = k }
+    }
+    if corte == 0 {
+        let parte: Vec<u32> = []
+        for i in desde..hasta { parte.push(orden[i]) }
+        parte.sort_by(|x: u32, y: u32| -> Ordering {
+            let p = luces[x.to_u64()]
+            let q = luces[y.to_u64()]
+            motor.order_key(en_eje(p.lo.add(p.hi), eje)).cmp(motor.order_key(en_eje(q.lo.add(q.hi), eje)))
+        })
+        for i in desde..hasta { orden[i] = parte[i - desde] }
+        return medio
+    }
+    let izquierda: Vec<u32> = []
+    let derecha: Vec<u32> = []
+    for i in desde..hasta {
+        let b = luces[orden[i].to_u64()]
+        let k = std.num.min(((en_eje(b.lo.add(b.hi), eje) - base) * escala).to_u64(), CUBOS - 1)
+        if k < corte { izquierda.push(orden[i]) } else { derecha.push(orden[i]) }
+    }
+    let m = desde + izquierda.len()
+    for i in 0..izquierda.len() { orden[desde + i] = izquierda[i] }
+    for i in 0..derecha.len() { orden[m + i] = derecha[i] }
+    m
+}
+
+@derive(Copy)
+priv struct Tramo { desde: u64, hasta: u64, nudo: u64, hondo: u64, huella: u32 }
+
+/// La forma depende de dónde está y hacia dónde mira cada luz, no de cuánto alumbra: si una titila, el árbol es el mismo.
+/// Los soles cuelgan juntos de la primera división, del lado `b`.
+pub fn Arbol.de(luces: Vec<Bulto>) -> Arbol {
+    let out = Arbol {}
+    if luces.len() == 0 { return out }
+    let nada = vacio().foco()
+    out.huellas = std.Vec.filled<u32>(luces.len(), 0u32)
+    if luces.len() == 1 { out.nudos.push(Nudo { a: luces[0].foco(), b: nada, ra: HOJA, rb: HOJA }); return out }
+    let orden = std.Vec.with_capacity<u32>(luces.len())
+    for i in 0..luces.len() { if !luces[i].sol { orden.push(i.to_u32()) } }
+    let con_lugar = orden.len()
+    for i in 0..luces.len() { if luces[i].sol { orden.push(i.to_u32()) } }
+    let formas = std.Vec.with_capacity<Bulto>(luces.len())
+    for l in luces { formas.push(Bulto { fuerza: 1.0, ..l }) }
+    out.nudos.push(Nudo { a: nada, b: nada, ra: 0u32, rb: 0u32 })
+    let faltan: Vec<Tramo> = [Tramo { desde: 0, hasta: luces.len(), nudo: 0, hondo: 0, huella: 0u32 }]
+    while faltan.len() > 0 {
+        let t = faltan[faltan.len() - 1]
+        faltan.truncate(faltan.len() - 1)
+        let m = if t.desde < con_lugar && t.hasta > con_lugar { con_lugar } else { partir(formas, mut orden, t.desde, t.hasta, t.hondo) }
+        for lado in 0..2u64 {
+            let (de, a) = if lado == 0 { (t.desde, m) } else { (m, t.hasta) }
+            let junto = vacio()
+            for i in de..a { junto = junto.con(luces[orden[i].to_u64()]) }
+            let huella = t.huella | (lado.to_u32() << t.hondo.to_u32())
+            let sigue = HOJA | orden[de]
+            if a - de == 1 { out.huellas[orden[de].to_u64()] = huella } else {
+                sigue = out.nudos.len().to_u32()
+                out.nudos.push(Nudo { a: nada, b: nada, ra: 0u32, rb: 0u32 })
+                faltan.push(Tramo { desde: de, hasta: a, nudo: sigue.to_u64(), hondo: t.hondo + 1, huella })
+            }
+            if lado == 0 { out.nudos[t.nudo].a = junto.foco(); out.nudos[t.nudo].ra = sigue } else { out.nudos[t.nudo].b = junto.foco(); out.nudos[t.nudo].rb = sigue }
+        }
+    }
+    out
+}
+
+/// Cuánto puede aportar un grupo a `p`, sin contar sombras. `n` es hacia dónde mira la superficie; en cero, un punto del aire.
+/// La cuenta es la misma que `aporte_foco` de `tarjeta/gpu/camino.inc`.
+pub fn Foco.aporte(f: Foco, p: motor.V3, n: motor.V3) -> f64 {
+    if !(f.fuerza > 0.0) { return 0.0 }
+    if f.radio < 0.0 {
+        if !(n.dot(n) > 0.0) { return f.fuerza }
+        let c = acotado(n.dot(f.eje))
+        return f.fuerza * std.f64.max(0.0, cos_menos(c, seno(c), f.abre, seno(f.abre)))
+    }
+    let va = f.centro.sub(p)
+    let d2 = va.dot(va)
+    let r2 = std.f64.max(f.radio * f.radio, 1.0e-6)
+    if d2 <= r2 { return f.fuerza / r2 }
+    let mira = va.mul(1.0 / std.f64.sqrt(d2))
+    // El ángulo que ocupa la bola del grupo.
+    let cu = std.f64.sqrt(1.0 - r2 / d2)
+    let su = std.f64.sqrt(r2 / d2)
+    let recibe = 1.0f64
+    if n.dot(n) > 0.0 {
+        let c = acotado(n.dot(mira))
+        recibe = cos_menos(c, seno(c), cu, su)
+        if recibe <= 0.0 { return 0.0 }
+    }
+    let manda = 1.0f64
+    if f.abre > -1.0 {
+        let c = acotado(0.0 - f.eje.dot(mira))
+        let fuera = cos_menos(c, seno(c), f.abre, seno(f.abre))
+        manda = std.f64.max(DORSO, cos_menos(fuera, seno(fuera), cu, su))
+    }
+    f.fuerza * manda * recibe / d2
+}
+
+/// Una luz al azar y con qué probabilidad sale. Con `rama` 1 o 2 se busca solo en ese lado de la primera división.
+pub fn Arbol.sortear(a: Arbol, p: motor.V3, n: motor.V3, azar: f64, rama: u64 = 0) -> (u32, f64) {
+    if a.nudos.len() == 0 { return (NINGUNA, 0.0) }
+    let u = azar
+    let sale = 1.0f64
+    let k: u64 = 0
+    if rama > 0 {
+        let (f, sigue) = if rama == 1 { (a.nudos[0].a, a.nudos[0].ra) } else { (a.nudos[0].b, a.nudos[0].rb) }
+        if !(f.aporte(p, n) > 0.0) { return (NINGUNA, 0.0) }
+        if sigue >= HOJA { return (sigue ^ HOJA, 1.0) }
+        k = sigue.to_u64()
+    }
+    loop {
+        let x = a.nudos[k]
+        let pa = x.a.aporte(p, n)
+        let suma = pa + x.b.aporte(p, n)
+        if !(suma > 0.0) { return (NINGUNA, 0.0) }
+        let parte = pa / suma
+        let sigue = x.ra
+        if u < parte { u = u / parte; sale *= parte } else { u = std.f64.min((u - parte) / (1.0 - parte), 0.99999994); sale *= 1.0 - parte; sigue = x.rb }
+        if sigue >= HOJA { return (sigue ^ HOJA, sale) }
+        k = sigue.to_u64()
+    }
+}
+
+/// Con qué probabilidad habría salido esa luz desde ese punto. `partida`: se buscó en los dos lados de la primera división.
+pub fn Arbol.probable(a: Arbol, cual: u64, p: motor.V3, n: motor.V3, partida: bool = false) -> f64 {
+    let huella = a.huellas[cual]
+    let sale = 1.0f64
+    let k: u64 = 0
+    loop {
+        let x = a.nudos[k]
+        let pa = x.a.aporte(p, n)
+        let pb = x.b.aporte(p, n)
+        let (suya, sigue) = if huella & 1u32 == 0u32 { (pa, x.ra) } else { (pb, x.rb) }
+        if !(suya > 0.0) { return 0.0 }
+        if k > 0 || !partida { sale *= suya / (pa + pb) }
+        if sigue >= HOJA { return sale }
+        huella = huella >> 1u32
+        k = sigue.to_u64()
+    }
+}
+
+fn Foco.toca(f: Foco, p: motor.V3, d: motor.V3) -> bool {
+    if !(f.fuerza > 0.0) { return false }
+    if f.radio < 0.0 { return d.dot(f.eje) >= f.abre }
+    let va = f.centro.sub(p)
+    let d2 = va.dot(va)
+    let r2 = f.radio * f.radio * 1.00001 + 1.0e-6
+    let k = va.dot(d)
+    d2 <= r2 || (k > 0.0 && d2 - k * k <= r2)
+}
+
+/// Las luces desde la `primera` cuya bola cruza el rayo. Falta ver si de verdad tocan la lámpara.
+pub fn Arbol.cruzar(a: Arbol, p: motor.V3, d: motor.V3, primera: u32, mut pila: Vec<u32>, mut out: Vec<u32>) {
+    if a.nudos.len() == 0 { return }
+    while pila.len() < 64 { pila.push(0u32) }
+    pila[0] = 0u32
+    let alto: u64 = 1
+    while alto > 0 {
+        alto -= 1
+        let x = a.nudos[pila[alto].to_u64()]
+        for (f, sigue) in [(x.a, x.ra), (x.b, x.rb)] {
+            if !f.toca(p, d) { continue }
+            if sigue < HOJA { pila[alto] = sigue; alto += 1 } else if (sigue ^ HOJA) >= primera { out.push(sigue ^ HOJA) }
+        }
+    }
+}

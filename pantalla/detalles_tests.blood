@@ -1,0 +1,272 @@
+namespace pantalla
+
+const PLACA_FINA: str = r#"{"formato":1,"piezas":[{"nombre":"Placa","pasos":[{"nombre":"base","tipo":"caja","medidas":{"ancho":200,"fondo":200,"alto":10}},{"nombre":"tope","tipo":"cilindro","z":10,"medidas":{"diametro":20,"alto":10}}]}],"modulos":[{"nombre":"escena","datos":{"tomas":[{"nombre":"va","segundos":1,"camara":[{"segundo":0,"desde":[0,-150,120],"hacia":[0,0,10],"abertura":45}],"luces":[{"tipo":"punto","lugar":[-90,-60,120],"fuerza":2}]}]}}]}"#
+
+priv fn gris_png(ancho: u32, alto: u32, v: Vec<u8>) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for x in v { pixels.push(x); pixels.push(x); pixels.push(x); pixels.push(255u8) }
+    image.png_encode(image.Image { w: ancho, h: alto, pixels })?
+}
+
+/// Manchas al azar de 4 puntos, muy desparejas: pocas claras y muchas oscuras.
+priv fn manchado() -> Vec<u8> {
+    let v: Vec<u8> = []
+    for y in 0..64u64 { for x in 0..64u64 { let r = dado((x / 4).to_f64(), (y / 4).to_f64(), 0.0, 5); v.push((20.0 + 220.0 * r * r).to_u8()) } }
+    v
+}
+
+priv fn plato_fino(datos: str) -> Plato needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, image.Error, proyecto.Falla, escena.Falla, Falla } {
+    let escalon: Vec<u8> = []
+    for _ in 0..64u64 { for x in 0..64u64 { escalon.push(if x < 32 { 255u8 } else { 0u8 }) } }
+    std.sys.Fs.write("escalon.png", gris_png(64u32, 64u32, escalon)?)?
+    std.sys.Fs.write("ruido.png", gris_png(64u32, 64u32, manchado())?)?
+    let p = proyecto.de_texto(PLACA_FINA)?
+    p.poner("pantalla", datos)?
+    let e = Escena.de(p)?
+    e.cargar("")?
+    let t = escena.leer(p, e.cajas(), 1.5)?[0].clone()
+    Plato.de(e, Imagen { detalle: "bajo" }, true, Dictamen {}, t)?
+}
+
+/// Lo que ve un rayo que cae en `p`, sobre la cara que mira hacia `n`. El ancho del punto es `lejos * s.punto`.
+priv fn ver_en(s: Plato, p: motor.V3, n: motor.V3, d: motor.V3, ancho: f64 = 0.0001) -> (u64, Choque) {
+    let tri: u64 = 0
+    for i in 0..s.tinta.len() {
+        let (a, b, c) = s.solido.triangle(i)
+        let (pa, pb, pc) = (amplio(a), amplio(b), amplio(c))
+        let g = pb.sub(pa).cross(pc.sub(pa))
+        if g.unit().dot(n) < 0.999 || std.f64.abs(p.sub(pa).dot(n)) > 0.001 { continue }
+        if pb.sub(pa).cross(p.sub(pa)).dot(n) < -0.001 || pc.sub(pb).cross(p.sub(pb)).dot(n) < -0.001 || pa.sub(pc).cross(p.sub(pc)).dot(n) < -0.001 { continue }
+        tri = i
+        break
+    }
+    let lejos = ancho / s.punto
+    (tri, s.chocar(tri, p.sub(d.mul(lejos)), d, lejos, true, true, Reparto { punto: 0, muestra: 0u32 }, ancho))
+}
+
+priv const SUBE_Z: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 1.0 }
+priv const BAJA_Z: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: -1.0 }
+
+test "lo apagado deja la imagen igual, byte por byte" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.write("ruido.png", gris_png(64u32, 64u32, manchado())?)?
+        let base = r#""materiales":{"Placa":{"tipo":"madera","escala":30}},"texturas":{"Placa":{"imagen":"ruido.png""#
+        let fin = r#"}},"imagen":{"va":{"muestras":4}}"#
+        let casos: Vec<str> = ["{$base$fin}", "{\"capas\":{\"Placa\":[{\"nombre\":\"Polvo\",\"cantidad\":0,\"material\":{\"tipo\":\"tierra\"}}]},$base,\"romper\":0,\"altura\":\"ruido.png\",\"hondo\":0$fin}", "{$base,\"romper\":0.5$fin}"]
+        let fotos: Vec<Vec<u8>> = []
+        for datos in casos {
+            let p = proyecto.de_texto(PLACA_FINA)?
+            p.poner("pantalla", datos)?
+            std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+            assert correr(["a.formir", "--toma", "va", "sale", "--cuadro", "0", "--tamano", "48x32"], "letras", 1).codigo == 0u8
+            fotos.push(std.sys.Fs.read("sale/cuadro-0000.png")?)
+        }
+        assert fotos[0] == fotos[1]
+        assert fotos[0] != fotos[2]
+    }
+}
+
+test "romper la repetición no deja costuras y conserva media, contraste e histograma" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for gira in ["false", "true"] {
+            let s = plato_fino("{\"texturas\":{\"Placa\":{\"imagen\":\"ruido.png\",\"mide\":40,\"romper\":0.5,\"girar\":$gira}}}")?
+            let m = s.mapas[0]
+            let d = s.detalles[s.tinta[0].to_u64()]
+            assert d.romper == 0.5 && !d.activo
+            let viejas: Vec<f64> = []
+            let nuevas: Vec<f64> = []
+            let igual: f64 = 0.0
+            let salto: f64 = 0.0
+            for i in 0..20000u64 {
+                let (u, v) = (dado(i.to_f64(), 0.0, 0.0, 1) * 9.0 - 4.0, dado(i.to_f64(), 1.0, 0.0, 1) * 9.0 - 4.0)
+                let x = m.leer_con(u, v, 0.0, .Some(d)).x
+                viejas.push(m.leer(u, v, 0.0).x)
+                nuevas.push(x)
+                igual += std.f64.abs(x - m.leer_con(u + 1.0, v, 0.0, .Some(d)).x)
+                // La orilla de cada trozo pesa cero: dos lugares pegados dan casi lo mismo en todas partes.
+                salto = std.f64.max(salto, std.f64.abs(x - m.leer_con(u + 0.0000001, v - 0.0000001, 0.0, .Some(d)).x))
+                assert x >= 0.0 && x <= 1.0
+            }
+            assert salto < 0.0002
+            assert igual / 20000.0 > 0.05
+            let n = viejas.len().to_f64()
+            let (m0, m1, v0, v1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for x in viejas { m0 += x / n }
+            for x in nuevas { m1 += x / n }
+            for x in viejas { v0 += (x - m0) * (x - m0) / n }
+            for x in nuevas { v1 += (x - m1) * (x - m1) / n }
+            assert std.f64.abs(m0 - m1) < 0.02
+            assert std.f64.abs(std.f64.sqrt(v1 / v0) - 1.0) < 0.08
+            // La mayor distancia entre las dos curvas acumuladas.
+            let (a, b) = (std.Vec.filled<f64>(33, 0.0), std.Vec.filled<f64>(33, 0.0))
+            for x in viejas { a[(x * 32.0).to_u64()] += 1.0 / n }
+            for x in nuevas { b[(x * 32.0).to_u64()] += 1.0 / n }
+            let (ca, cb, peor) = (0.0f64, 0.0f64, 0.0f64)
+            for i in 0..33u64 { ca += a[i]; cb += b[i]; peor = std.f64.max(peor, std.f64.abs(ca - cb)) }
+            assert peor < 0.08
+            // De lejos todo llega a la media de la imagen.
+            assert std.f64.abs(m.leer_con(0.3, 0.7, 20.0, .Some(d)).x - m.media().x) < 0.000001
+        }
+    }
+}
+
+test "el relieve con fondo cae donde toca, se hace sombra y de lejos no cuesta" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Cada 40 mm: 20 arriba y 20 hundidos 4 mm.
+        let s = plato_fino(r#"{"texturas":{"Placa":{"imagen":"escalon.png","altura":"escalon.png","mide":40,"hondo":4}}}"#)?
+        let sesgo = motor.v3(-1.0, 0.0, -1.0).unit()
+        let (tri, a) = ver_en(s, motor.v3(30.0, 50.0, 10.0), SUBE_Z, sesgo)
+        assert std.f64.abs(a.pozo.hondo - 4.0) < 0.1 && std.f64.abs(a.pozo.q.x - 26.0) < 0.1
+        assert a.p.sub(motor.v3(30.0, 50.0, 10.0)).len() < 0.001
+        // Aquí topa antes con la pared del escalón.
+        let (_, b) = ver_en(s, motor.v3(22.0, 50.0, 10.0), SUBE_Z, sesgo)
+        assert std.f64.abs(b.pozo.hondo - 2.0) < 0.5
+        let (_, alto) = ver_en(s, motor.v3(10.0, 50.0, 10.0), SUBE_Z, sesgo)
+        assert alto.pozo.hondo < 0.1 && alto.t.color.x > 0.95 && a.t.color.x < 0.05
+        let (_, c) = ver_en(s, motor.v3(30.0, 50.0, 10.0), SUBE_Z, BAJA_Z)
+        assert s.sombra_propia(tri, c, motor.v3(-1.0, 0.0, 0.2).unit()) == 0.0
+        assert s.sombra_propia(tri, c, motor.v3(-1.0, 0.0, 1.0).unit()) == 1.0
+        assert s.sombra_propia(tri, c, motor.v3(0.0, 1.0, 0.2).unit()) == 1.0
+        for i in 0..200u64 {
+            let g = i.to_f64() * 0.7
+            let x = s.sombra_propia(tri, c, motor.v3(std.f64.cos(g), std.f64.sin(g), 0.05 + i.to_f64() * 0.01).unit())
+            assert x >= 0.0 && x <= 1.0
+        }
+        // Costo por rayo: nunca más de 70 alturas, y ninguna cuando el fondo ya no se distingue.
+        let det = s.detalles[s.tinta[tri].to_u64()]
+        let (cara, n) = centro_imagen(s, tri)
+        let x = Punto { p: cara, cara: n, n, canto: 0.0, wb: 0.3, wc: 0.3 }
+        for z in [1.0f64, 0.5, 0.1, 0.01] {
+            let (_, _, pasos) = s.hundir(s.pila(tri, x, s.marcos[0], 0.001, 0.0), det, cara, motor.v3(1.0, 0.0, 0.0 - z).unit())
+            assert pasos > 0 && pasos <= 70
+        }
+        let (_, hondo, pasos) = s.hundir(s.pila(tri, x, s.marcos[0], 4.0, 4.0), det, cara, sesgo)
+        assert pasos == 0 && hondo == 0.0
+        // Lo mismo sirve para el relieve de un material, sin imágenes.
+        let muro = plato_fino(r#"{"materiales":{"Placa":{"tipo":"ladrillo","escala":40,"fondo":true}}}"#)?
+        let bajos: u64 = 0
+        for i in 0..60u64 {
+            let (_, w) = ver_en(muro, motor.v3(20.0 + i.to_f64(), 60.0, 10.0), SUBE_Z, sesgo)
+            let h = muro.detalles[muro.tinta[0].to_u64()]
+            assert w.pozo.hondo <= h.hi - h.lo + 0.000001
+            if w.pozo.hondo > 0.5 { bajos += 1 }
+        }
+        assert bajos > 0 && bajos < 60
+    }
+}
+
+test "una capa llena lo hondo, no inventa luz y de lejos conserva su promedio sin parpadear" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let hueco = plato_fino(r##"{"texturas":{"Placa":{"altura":"escalon.png","mide":40,"hondo":4}},"colores":{"Placa":"#ffffff"},"capas":{"Placa":[{"nombre":"Polvo","color":"#000000","cantidad":0.5}]}}"##)?
+        let (_, a) = ver_en(hueco, motor.v3(30.0, 50.0, 10.0), SUBE_Z, BAJA_Z)
+        let (_, b) = ver_en(hueco, motor.v3(10.0, 50.0, 10.0), SUBE_Z, BAJA_Z)
+        assert a.t.color.x < 0.01 && b.t.color.x > 0.99
+        let s = plato_fino(r##"{"texturas":{"Placa":{"altura":"ruido.png","mide":20,"hondo":2}},"colores":{"Placa":"#ffffff"},"capas":{"Placa":[{"nombre":"Tierra","color":"#000000","cantidad":0.35,"textura":{"altura":"ruido.png","mide":33,"hondo":1}}]}}"##)?
+        let medias: Vec<f64> = []
+        let varias: Vec<f64> = []
+        for ancho in [0.0001f64, 30.0] {
+            let (suma, dos) = (0.0f64, 0.0f64)
+            for i in 0..600u64 {
+                let p = motor.v3(20.0 + 75.0 * dado(i.to_f64(), 3.0, 0.0, 2), 20.0 + 75.0 * dado(i.to_f64(), 4.0, 0.0, 2), 10.0)
+                let (_, c) = ver_en(s, p, SUBE_Z, BAJA_Z, ancho)
+                assert c.t.color.x >= 0.0 && c.t.color.x <= 1.0 && c.t.aspereza >= 0.0 && c.t.aspereza <= 1.0 && std.f64.abs(c.n.len() - 1.0) < 0.000001
+                suma += c.t.color.x / 600.0
+                dos += c.t.color.x * c.t.color.x / 600.0
+            }
+            medias.push(suma)
+            varias.push(std.f64.sqrt(std.f64.max(dos - suma * suma, 0.0)))
+        }
+        assert std.f64.abs(medias[0] - medias[1]) < 0.07
+        assert varias[0] > 0.2 && varias[1] < 0.01
+    }
+}
+
+test "la capa respeta su zona, la inclinación y la altura" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let zona = plato_fino(r##"{"colores":{"Placa":"#ffffff"},"capas":{"Placa/tope":[{"nombre":"Tizne","color":"#000000","cantidad":1}]}}"##)?
+        let (_, dentro) = ver_en(zona, motor.v3(2.0, 1.0, 20.0), SUBE_Z, BAJA_Z)
+        let (_, fuera) = ver_en(zona, motor.v3(60.0, 30.0, 10.0), SUBE_Z, BAJA_Z)
+        assert dentro.t.color.x < 0.001 && fuera.t.color.x == 1.0
+        let piso = plato_fino(r##"{"colores":{"Placa":"#ffffff"},"capas":{"Placa":[{"nombre":"Polvo","color":"#000000","cantidad":1,"pendiente":[0,40],"alturas":[-5,15]}]}}"##)?
+        let (_, plano) = ver_en(piso, motor.v3(60.0, 30.0, 10.0), SUBE_Z, BAJA_Z)
+        let (_, arriba) = ver_en(piso, motor.v3(2.0, 1.0, 20.0), SUBE_Z, BAJA_Z)
+        let (_, pared) = ver_en(piso, motor.v3(100.0, 30.0, 5.0), motor.v3(1.0, 0.0, 0.0), motor.v3(-1.0, 0.0, 0.0))
+        assert plano.t.color.x < 0.001 && arriba.t.color.x > 0.999 && pared.t.color.x > 0.999
+    }
+}
+
+test "los valores fuera de lugar se dicen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (datos, dice) in [
+            (r#"{"capas":{"Placa":[{"cantidad":2}]}}"#, "cantidad va de 0 a 1")
+            (r#"{"capas":{"Placa":[{"pendiente":[50,20]}]}}"#, "pendiente")
+            (r#"{"capas":{"Placa":[{"material":{"tipo":"planeta"}}]}}"#, "planeta")
+            (r#"{"texturas":{"Placa":{"imagen":"ruido.png","romper":9}}}"#, "romper")
+            (r#"{"capas":{"Otra":[{"cantidad":1}]}}"#, "Otra")
+        ] {
+            let por = ""
+            try { let _ = plato_fino(datos)? } catch { Falla { por: x } => por = x.clone(), _ => {} }
+            assert por.contains(dice)
+        }
+    }
+}
+
+test "la aspereza y el metal por imagen mandan sobre el acabado, también en una capa" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let orm: Vec<u8> = []
+        for _ in 0..16u64 { for x in 0..16u64 { orm.push(10u8); orm.push(if x < 8 { 51u8 } else { 204u8 }); orm.push(if x < 8 { 255u8 } else { 0u8 }); orm.push(255u8) } }
+        std.sys.Fs.write("orm.png", image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: orm })?)?
+        let mapa = "{\"aspereza\":\"orm.png\",\"metal\":\"orm.png\",\"mide\":40}"
+        let s = plato_fino("{\"texturas\":{\"Placa\":$mapa}}")?
+        // El mismo archivo se abre una sola vez.
+        assert s.mapas.len() == 1 && s.canales[s.tinta[0].to_u64()].color.is_none()
+        let (liso, mate) = (motor.v3(90.0, 50.0, 10.0), motor.v3(70.0, 50.0, 10.0))
+        let (_, a) = ver_en(s, liso, SUBE_Z, BAJA_Z)
+        let (_, b) = ver_en(s, mate, SUBE_Z, BAJA_Z)
+        assert std.f64.abs(a.t.aspereza - 0.2) < 0.0001 && a.t.metal == 1.0
+        assert std.f64.abs(b.t.aspereza - 0.8) < 0.0001 && b.t.metal == 0.0
+        // De lejos queda el promedio.
+        let (_, c) = ver_en(s, liso, SUBE_Z, BAJA_Z, 400.0)
+        assert std.f64.abs(c.t.aspereza - 0.5) < 0.005 && std.f64.abs(c.t.metal - 0.5) < 0.005
+        let con = plato_fino("{\"capas\":{\"Placa\":[{\"nombre\":\"Chapa\",\"cantidad\":1,\"textura\":$mapa}]}}")?
+        let (_, e) = ver_en(con, liso, SUBE_Z, BAJA_Z)
+        assert std.f64.abs(e.t.aspereza - 0.2) < 0.0001 && e.t.metal == 1.0
+    }
+}
+
+test "las imágenes respetan la RAM libre menos el margen" {
+    let e = Escena { fotos: [Foto { ruta: "a", ancho: 4096u32, alto: 4096u32 }], texturas: [Textura { aspereza: "a", metal: "a" }] }
+    // 4K con sus niveles, una sola copia: 86 MB.
+    e.comprobar_memoria(86)?
+    e.libre = MARGEN_RAM + 90 * 1048576
+    e.comprobar_memoria(512)?
+    e.libre = MARGEN_RAM + 80 * 1048576
+    let por = ""
+    try { e.comprobar_memoria(512)? } catch { f => por = f.por.clone() }
+    assert por.contains("margen")
+}
+
+test "un hoyo que las muestras no leen sigue contando en el relieve" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let v = std.Vec.filled<u8>(64 * 64, 255u8)
+        let visto = std.Vec.filled<bool>(64 * 64, false)
+        for z in 0..384u64 {
+            let u = dado(z.to_f64(), 0.0, 0.0, 71)
+            let w = dado(z.to_f64(), 1.0, 0.0, 71)
+            let x = ((u - std.f64.floor(u)) * 64.0 + 0.5).to_u64() % 64
+            let y = ((w - std.f64.floor(w)) * 64.0 + 0.5).to_u64() % 64
+            visto[y * 64 + x] = true
+            visto[y * 64 + (x + 1) % 64] = true
+            visto[((y + 1) % 64) * 64 + x] = true
+            visto[((y + 1) % 64) * 64 + (x + 1) % 64] = true
+        }
+        let k: u64 = 0
+        while k < 64 * 64 && visto[k] { k += 1 }
+        assert k < 64 * 64
+        v[k] = 0u8
+        std.sys.Fs.write("hoyo.png", gris_png(64u32, 64u32, v)?)?
+        let s = plato_fino("{\"texturas\":{\"Placa\":{\"altura\":\"hoyo.png\",\"hondo\":4,\"mide\":40}},\"imagen\":{\"va\":{\"detalle\":\"bajo\"}}}")?
+        let d = s.detalles[s.tinta[0].to_u64()]
+        assert d.hi - d.lo > 3.0
+    }
+}

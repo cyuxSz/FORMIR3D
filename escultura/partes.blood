@@ -25,12 +25,12 @@ priv fn rotar(p: motor.V3, g: motor.V3) -> motor.V3 {
 }
 
 @derive(Copy)
-priv struct Forma {
+struct Forma {
     c: motor.V3, r: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3
     eje: motor.V3, radio: f64, fin: f64, suave: f64, caja: bool, capsula: bool, quita: bool
 }
 
-priv fn forma(p: Parte) -> Forma {
+fn forma(p: Parte) -> Forma {
     let c = vector(p.centro)
     let g = if p.giro.len() == 3 { vector(p.giro) } else { cero() }
     let eje = if p.hasta.len() == 3 { vector(p.hasta).sub(c) } else { cero() }
@@ -63,7 +63,7 @@ priv fn elipsoide(q: motor.V3, r: motor.V3) -> f64 {
     if fuera { d.len() } else { -std.f64.sqrt(d.dot(d) + s * std.f64.max(0.0, 1.0 - u.dot(u))) }
 }
 
-priv fn distancia(f: Forma, p: motor.V3) -> f64 {
+fn distancia(f: Forma, p: motor.V3) -> f64 {
     let v = p.sub(f.c)
     if f.capsula {
         let l = f.eje.len()
@@ -268,6 +268,29 @@ priv fn acercar(mut m: Malla, fs: Vec<Forma>, paso: f64, exacto: bool) {
 /// Los tetraedros parten cada celda: sus triángulos miden cerca de 0.44 de la celda. Con esta celda, el lado medio queda en `detalle`.
 const CELDA: f64 = 2.2
 
+/// Caja de la parte, ya girada.
+fn caja_parte(p: Parte) -> (motor.V3, motor.V3) {
+    let f = forma(p)
+    if f.capsula {
+        let r = std.f64.max(f.radio, f.fin)
+        let a = f.c
+        let b = f.c.add(f.eje)
+        return (a.low(b).sub(motor.v3(r, r, r)), a.high(b).add(motor.v3(r, r, r)))
+    }
+    let e = motor.v3(
+        std.f64.abs(f.x.x) * f.r.x + std.f64.abs(f.y.x) * f.r.y + std.f64.abs(f.z.x) * f.r.z,
+        std.f64.abs(f.x.y) * f.r.x + std.f64.abs(f.y.y) * f.r.y + std.f64.abs(f.z.y) * f.r.z,
+        std.f64.abs(f.x.z) * f.r.x + std.f64.abs(f.y.z) * f.r.y + std.f64.abs(f.z.z) * f.r.z)
+    (f.c.sub(e), f.c.add(e))
+}
+
+/// La misma cuenta de fusión que al crear las partes. Con `k` en 0 queda el mínimo exacto.
+fn suave_junta(a: f64, b: f64, k: f64) -> f64 {
+    if !(k > 0.0) { return std.f64.min(a, b) }
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0)
+    std.f64.min(a, b) - 0.25 * h * h / k
+}
+
 fn fundir(partes: Vec<Parte>, detalle: f64, tope: u64) -> Malla fails { Falla } {
     let paso = detalle * CELDA
     let g = Rejilla { paso, tope, fs: [], cabeza: std.Vec.filled<u32>(std.num.min(tope, 1048576u64) + 1, 0u32) }
@@ -285,6 +308,20 @@ fn fundir(partes: Vec<Parte>, detalle: f64, tope: u64) -> Malla fails { Falla } 
     if alcance > 1.0e14 { fail Falla { por: "detalle demasiado fino para estas coordenadas" } }
     let l = 1.0f64
     while l < alcance { l *= 2.0 }
+    // Si puede pedir mucho, primero se cuenta en una cuadrícula gruesa y se multiplica. Con un cuarto de sobra: es una estimación.
+    if alcance * alcance * 50.0 > tope.to_f64() {
+        let vez = l / 16.0
+        let sale = 0.0f64
+        while vez >= 4.0f64 && sale < 20000.0f64 {
+            let b = Rejilla { paso: paso * vez, tope: TOPE_MAYOR, fs: g.fs.clone(), cabeza: std.Vec.filled<u32>(65537u64, 0u32) }
+            try { bloque(mut b, motor.v3(-l / vez, -l / vez, -l / vez), 2.0 * l / vez)? } catch { _ => {} }
+            sale = b.m.zona.len().to_f64()
+            if sale * vez * vez > tope.to_f64() * 1.25 && sale >= 2000.0 {
+                fail Falla { por: "las partes piden unos ${std.f64.min(sale * vez * vez, 1.0e15).to_u64()} triángulos, tope $tope; cabe con detalle=${std.text.fmt_f64_fixed(detalle * vez * std.f64.sqrt(sale / tope.to_f64()) * 1.15, 3)}" }
+            }
+            vez *= 0.5
+        }
+    }
     bloque(mut g, motor.v3(-l, -l, -l), 2.0 * l)?
     if g.m.zona.len() == 0 { fail Falla { por: "no queda superficie, revisa las restas y el detalle" } }
     coser(mut g.m)?
@@ -302,4 +339,37 @@ fn fundir(partes: Vec<Parte>, detalle: f64, tope: u64) -> Malla fails { Falla } 
         g.m.zona[i] = cercana(g.fs, c)
     }
     move g.m
+}
+
+/// Las partes que suman, para saber a qué distancia queda un punto de cada una.
+pub struct Formas { fs: Vec<Forma> = [], alcances: Vec<f64> = [], pub nombres: Vec<str> = [] }
+
+pub fn Formas.sumar(mut o: Formas, partes: Vec<Parte>) {
+    for p in partes {
+        if p.quita { continue }
+        let f = forma(p)
+        o.alcances.push(if f.capsula { f.eje.len() + std.f64.max(f.radio, f.fin) } else { f.r.len() })
+        o.nombres.push(p.nombre.clone())
+        o.fs.push(f)
+    }
+}
+
+/// El centro de una parte y su medida más delgada.
+pub fn Formas.talla(o: Formas, i: u64) -> (motor.V3, f64) {
+    let f = o.fs[i]
+    if f.capsula { (f.c.add(f.eje.mul(0.5)), std.f64.min(f.radio, f.fin)) } else { (f.c, std.f64.min(f.r.x, std.f64.min(f.r.y, f.r.z))) }
+}
+
+/// Llena `ds` con la distancia a cada parte, negativa por dentro, y da la menor. Las que quedan a más de `tope` de la menor solo
+/// dicen que están lejos: no hace falta medirlas.
+pub fn Formas.lejos(o: Formas, p: motor.V3, tope: f64, mut ds: Vec<f64>) -> f64 {
+    ds.truncate(0)
+    let menor = 1.0e30f64
+    for i in 0..o.fs.len() {
+        let minimo = p.sub(o.fs[i].c).len() - o.alcances[i]
+        let d = if minimo > menor + tope { 1.0e30 } else { distancia(o.fs[i], p) }
+        ds.push(d)
+        menor = std.f64.min(menor, d)
+    }
+    menor
 }

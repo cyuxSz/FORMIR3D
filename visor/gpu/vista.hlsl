@@ -56,14 +56,15 @@ void add(float2 at, float z, uint color, float alpha) {
 uint pack(float3 c) { uint3 v = (uint3)c; return v.r << 16 | v.g << 8 | v.b; }
 float3 unpack(uint c) { return float3(c >> 16 & 255u, c >> 8 & 255u, c & 255u); }
 
-// Dónde va la copia `k`: tres renglones con un giro y lo que se mueve.
-struct Seat { float4 x, y, z; float alpha; };
+// Dónde va la copia `k`: tres renglones con un giro, lo que crece y lo que se mueve. `menos` es uno entre lo que crece, para la luz.
+struct Seat { float4 x, y, z; float alpha, menos; };
 Seat seat_at(uint k) {
     Seat s;
     s.x = asfloat(places.Load4(k * 64));
     s.y = asfloat(places.Load4(k * 64 + 16));
     s.z = asfloat(places.Load4(k * 64 + 32));
     s.alpha = asfloat(places.Load(k * 64 + 48));
+    s.menos = asfloat(places.Load(k * 64 + 52));
     return s;
 }
 bool punto_suelto(uint i) {
@@ -86,7 +87,7 @@ float3 normal_at(Seat s, uint i) {
         float l = length(n);
         if (l > 0.0) n /= l;
     }
-    return float3(dot(s.x.xyz, n), dot(s.y.xyz, n), dot(s.z.xyz, n));
+    return float3(dot(s.x.xyz, n), dot(s.y.xyz, n), dot(s.z.xyz, n)) * s.menos;
 }
 
 // Desde la cámara: a la derecha, hacia arriba y hacia adelante.

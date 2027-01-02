@@ -13,6 +13,7 @@ formir pantalla mi.corto video                           # los cuadros y la orde
 - `golpe.blood`: de un contacto a la onda. Lo que las piezas pasan tocándose decide el brillo.
 - `taller.blood`: los efectos aprobados al escuchar y el choque de rocas.
 - `receta.blood`: el renglón que se guarda en el corto.
+- `clima.blood`: viento, lluvia y truenos por código.
 - `contactos.blood`: del registro de la física a sonidos propuestos. Lo débil junto a un golpe fuerte se quita.
 - `huellas.blood`: de los pasos que mueven la cámara a sonidos propuestos.
 - `capas.blood`: sonidos armados con grabaciones y recetas, en un archivo `.capas` que se corrige a mano.
@@ -28,7 +29,7 @@ formir pantalla mi.corto video                           # los cuadros y la orde
 
 **Choque de rocas.** `velocidad`, `destruccion` y `tamano` van de 0 a 1. Justo antes del golpe lo demás baja 9 dB para que se note; `fondo=0` lo apaga. Dos rocas de un metro o más lo usan solas al proponer: cuantos más trozos deja el golpe, más destrucción. De esos trozos solo suenan aparte los seis más fuertes, separados y más bajos; los demás ya van en el choque.
 
-**Grabaciones.** `FORMIR_BANCO` es una carpeta con WAV y un `banco.lista`, un renglón por sonido: `nombre|archivo|licencia`. Con ella, `choque`, `piedra` y los golpes de piedra contra piedra usan grabaciones. Si falta alguna, salen por código y se avisa; `con=codigo` lo pide siempre.
+**Grabaciones.** `FORMIR_BANCO` es una carpeta con WAV y un `banco.lista`, un renglón por sonido: `nombre|archivo|licencia`. Con ella, `choque`, `piedra` y los golpes de piedra contra piedra usan grabaciones. Si falta alguna, salen por código y se avisa; `con=codigo` lo pide siempre, también en `abrir`: sale una sola capa que hace la receta.
 
 ```sh
 formir sonido banco piedra                                   # qué grabaciones hay
@@ -127,6 +128,26 @@ formir sonido cambiar tema.musica 2 nivel=0.5    # solo ese campo; `lado=` lo qu
 | `audifonos` | igual, y además cada oído oye en su momento |
 | `real` | baja 6 dB al doble de distancia, pierde agudos y llega tarde |
 | `no` | todo al centro |
+
+**Clima.** `clima` hace viento, lluvia y truenos sin grabaciones, los tres juntos o por separado. Dura lo que su lugar en el corto.
+
+```sh
+formir sonido hacer "clima viento=9 silba=0.4 hojas=0.5" viento.wav
+formir sonido hacer "clima viento=4 lluvia=0:5;8:40 sobre=metal+charco rayos=2 lejos=1700 dura=20" lluvia.wav
+formir corto mi.corto "sonido hecho='clima de=mi.formir toma=Bandera hojas=0.6' plano=bandera"
+```
+
+| Campo | Qué es |
+|---|---|
+| `viento`, `rafagas` | m/s de media, y de 0 a 1 cuánto cambia. Hay rachas de décimas, de segundos y de medio minuto |
+| `silba`, `canto` | silbido en orillas y cables de `canto` mm: más viento o más delgado, más agudo |
+| `hojas`, `hueco` | hojas que se rozan, y el aire en una chimenea o una ventana |
+| `lluvia`, `sobre` | mm por hora, sobre `hoja`, `metal`, `vidrio`, `tierra` o `charco`; se juntan con `+` |
+| `truenos`, `lejos` | cuántos por minuto y a unos cuántos metros: cerca es un chasquido, lejos un retumbo largo |
+| `rayos` | los segundos en que se ve cada rayo, `2;7`. Su trueno llega un segundo después por cada 343 m de `lejos` |
+| `de`, `toma` | sopla el viento de esa toma (`efecto TOMA viento` o el de sus telas): se oye la ráfaga que se ve. `punto=x,y,z` dice dónde y `desde`, en qué segundo de la toma empieza |
+
+`viento` y `lluvia` cambian con el tiempo: `lluvia=0:2;8:40`. Con una toma, `viento` solo cambia la velocidad media. Suena más parejo que una grabación buena.
 
 **Volumen final.** `formir corto mi.corto "corto perfil=redes"` deja la mezcla en -14 LUFS; `juego` en -18 y `cine` en -23. Lo que pasaría del pico se aprieta un instante y las pistas separadas bajan igual. Sin perfil no cambia nada.
 

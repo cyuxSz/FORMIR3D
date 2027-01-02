@@ -3,7 +3,7 @@ static const char *const PROCESOS = TEXTO(
 // `tipo`, en el orden de `procesos.Tipo`: 0 torneado, 1 fresado, 2 lijado, 3 fundido, 4 veta, 5 pintura, 6 anodizado, 7 orilla, 8 raya, 9 golpe,
 // 10 roce, 11 óxido, 12 polvo, 13 grasa y 14 huella. `sal` ya trae la semilla de la receta.
 struct Paso { eje: vec3f, tipo: u32, tinta: vec3f, ancho: f32, fuerza: f32, profundidad: f32, sal: u32 }
-struct Lugar { p: vec3f, saliente: f32, n: vec3f, hundido: f32, arriba: vec3f, dibujo: u32, huella: f32 }
+struct Lugar { p: vec3f, saliente: f32, n: vec3f, hundido: f32, arriba: vec3f, dibujo: u32, huella: f32, pixel: f32 }
 // `capa`: 0 base, 1 imprimación, 2 pintura, 3 anodizado, 4 óxido.
 struct Estado { base: Toca, visible: Toca, altura: f32, cubierta: f32, fondo: f32, capa: u32 }
 
@@ -124,7 +124,7 @@ fn intensidad(l: Lugar, paso: Paso) -> f32 {
   if (tipo == 2u) { sitio = vec3f(x * 0.035, y, z); }
   let h = campo(sitio, s);
   if (tipo == 3u) { return curva((h - 0.55) * 2.5); }
-  if (tipo == 7u && l.dibujo == 2u) { return l.saliente * (0.65 + 1.45 * h); }
+  if (tipo == 7u && l.dibujo == 2u) { return clamp(l.saliente * (0.65 + 1.45 * h), 0.0, 1.0); }
   if (tipo == 7u) { return l.saliente * (0.3 + 0.7 * h); }
   if (tipo == 12u) { return clamp(dot(n, l.arriba), 0.0, 1.0) * (0.25 + 0.75 * l.hundido) * (0.6 + 0.4 * h); }
   if (tipo == 10u) { return (0.4 + 0.6 * l.saliente) * h; }
@@ -144,6 +144,7 @@ fn desnudo(e: Estado) -> bool { return e.capa == 0u && e.base.metal > 0.5; }
 fn dosis(l: Lugar, paso: Paso) -> f32 {
   if (paso.tipo != 5u && paso.tipo != 6u && paso.ancho <= 0.0) { return 0.0; }
   var f = clamp(paso.fuerza, 0.0, 1.0);
+  if (l.pixel > 0.0 && paso.tipo != 5u && paso.tipo != 6u) { f *= curva(2.0 - 4.0 * l.pixel / paso.ancho); }
   if (l.dibujo == 2u && (paso.tipo == 8u || paso.tipo == 9u)) { f *= curva((f - 0.56) / 0.31); }
   return f;
 }

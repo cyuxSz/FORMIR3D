@@ -1,37 +1,156 @@
 namespace orden
 
-const USO_SILUETA: str = "formir silueta proyecto.formir Pieza imagen=ref.png [angulo=30/20] [salida=compara.png]"
+const USO_SILUETA: str = "formir silueta proyecto.formir Pieza|todo imagen=ref.png [angulo=30/20] [salida=compara.png]"
 const SIN_FONDO: str = "aviso: no se pudo separar el fondo\n"
+/// En lugar de una pieza: el proyecto completo, cada pieza en su sitio.
+const TODO_SILUETA: str = "todo"
+
+/// Una pieza en su origen, o todas en su lugar. `todo` cede ante una pieza con ese nombre.
+priv fn malla_silueta(p: proyecto.Proyecto, letra: motor.Letter, cual: str) -> (motor.Mesh, Nombradas, bool) fails { Sintaxis, proyecto.Falla } {
+    if cual != TODO_SILUETA || hay_pieza(p, cual) {
+        let m = p.piezas[pieza(p, cual)?].malla(letra)?
+        let n = nombradas_de(p, m, false)
+        return (m, n, false)
+    }
+    let m = motor.Mesh.new()
+    let cuantas: u64 = 0
+    for a in p.piezas {
+        if a.pasos.len() == 0 { continue }
+        let una = a.malla(letra)?
+        una.move_by(motor.v3(a.x, a.y, a.z))
+        m.append(una)
+        cuantas += 1
+    }
+    if cuantas == 0 { fail Sintaxis { por: "el proyecto no tiene piezas" } }
+    let n = nombradas_de(p, m, cuantas > 1)
+    (m, n, true)
+}
+
+priv fn leer_referencia(ruta: str, archivo: str) -> image.Image needs { std.sys.Fs } fails { Sintaxis, proyecto.Falla } {
+    let bytes = try { leer_vecino(ruta, archivo)? } catch { Sintaxis { por } => fail proyecto.Falla.NoSale { por } }
+    try { image.decode(bytes.view_of(), image.Caps { max_pixels: 16777216 })? } catch { _ => fail proyecto.Falla.NoSale { por: "$archivo: se necesita un PNG o JPEG válido de hasta 16 megapíxeles" } }
+}
+
+/// Lo mismo para la terminal, `hacer` y MCP. `v` empieza en la pieza.
+priv fn medir_silueta(p: proyecto.Proyecto, ruta: str, letra: motor.Letter, v: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    if v.len() == 0 || v[0].len == 0 { fail Sintaxis { por: "falta la pieza, o todo" } }
+    let archivo = ""
+    let salida = ""
+    let cerca: Option<Angulo> = .None
+    for (k, x) in campos(v, 1)? {
+        if k == "imagen" { archivo = x.clone() }
+        else if k == "angulo" {
+            let a = angulo_de(x)?
+            if a.de_toma { fail Sintaxis { por: "usa angulo=30/20 para una pieza" } }
+            cerca = .Some(a)
+        } else if k == "salida" {
+            if !std.text.ascii_lower_str(x).ends_with(".png") { fail Sintaxis { por: "salida debe terminar en .png" } }
+            salida = ruta_vecina(ruta, x)?
+        } else { fail Sintaxis { por: "no conozco «$k»" } }
+    }
+    if archivo.len == 0 { fail Sintaxis { por: "falta imagen=ref.png" } }
+    if v[0] != TODO_SILUETA { let _ = pieza(p, v[0])? }
+    let im = leer_referencia(ruta, archivo)?
+    let .Some(mascara) = separar_fondo(im) else { return SIN_FONDO.clone() }
+    let (m, n, todas) = try { malla_silueta(p, letra, v[0])? } catch { Sintaxis { por } => fail Sintaxis { por }, f => return "aviso: ${f.texto()}\n" }
+    let .Some(c) = comparar_silueta(m, mascara, cerca) else { return "aviso: no se pudo medir la silueta\n" }
+    if salida.len > 0 { guardar_silueta(c, salida)? }
+    let out = informe_silueta(c, mayor_falla(c, m, n))
+    if todas { out.push(try { texto_montaje(revisar_montaje(p, letra)?) } catch { f => "aviso: no se midió el contacto: ${f.texto()}\n" }) }
+    out
+}
 
 fn silueta(args: Vec<str>, letras: str) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
     if args.len() < 4 || args[2].len == 0 { return Salida { codigo: 2, texto: USO_SILUETA.clone() } }
     try {
-        let archivo = ""
-        let salida = ""
-        let cerca: Option<Angulo> = .None
-        for (k, v) in campos(args, 3)? {
-            if k == "imagen" { archivo = v.clone() }
-            else if k == "angulo" {
-                let a = angulo_de(v)?
-                if a.de_toma { fail Sintaxis { por: "usa angulo=30/20 para una pieza" } }
-                cerca = .Some(a)
-            } else if k == "salida" {
-                if !std.text.ascii_lower_str(v).ends_with(".png") { fail Sintaxis { por: "salida debe terminar en .png" } }
-                salida = ruta_vecina(args[1], v)?
-            } else { fail Sintaxis { por: "no conozco «$k»" } }
-        }
-        if archivo.len == 0 { fail Sintaxis { por: "falta imagen=ref.png" } }
         let a = abrir_en(args[1], letras)?
-        let i = pieza(a.p, args[2])?
-        let bytes = try { leer_vecino(a.ruta, archivo)? } catch { Sintaxis { por } => return mal(por) }
-        let im = try { image.decode(bytes.view_of(), image.Caps { max_pixels: 16777216 })? } catch { _ => return mal("$archivo: se necesita un PNG o JPEG válido de hasta 16 megapíxeles") }
-        let .Some(mascara) = separar_fondo(im) else { return Salida { codigo: 0, texto: SIN_FONDO.clone() } }
-        let m = try { a.p.piezas[i].malla(a.letra)? } catch { f => return Salida { codigo: 0, texto: "aviso: ${f.texto()}\n" } }
-        let .Some(c) = comparar_silueta(m, mascara, cerca) else { return Salida { codigo: 0, texto: "aviso: no se pudo medir la silueta\n" } }
-        if salida.len > 0 { guardar_silueta(c, salida)? }
-        Salida { codigo: 0, texto: informe_silueta(c) }
+        Salida { codigo: 0, texto: medir_silueta(a.p, a.ruta, a.letra, args[2..args.len()].to_vec())? }
     } catch {
         Sintaxis { por } => Salida { codigo: 2, texto: "$por. $USO_SILUETA" },
         f => mal(f.texto()),
     }
+}
+
+/// La foto enderezada, la pieza desde la misma cámara y dónde no coinciden, una junto a otra.
+priv fn lamina_referencia(a: Abierta, cual: str, l: Lamina) -> (str, Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    if l.angulos.len() > 1 || l.segundos.len() > 0 || l.franjas || l.centro.is_some() || l.acercar != 1.0 { fail Sintaxis { por: "imagen= lleva solo un ángulo, colores y tamano" } }
+    let im = leer_referencia(a.ruta, l.imagen)?
+    let .Some(mascara) = separar_fondo(im) else { fail Sintaxis { por: "no se pudo separar el fondo de ${l.imagen}" } }
+    let (m, n, _) = malla_silueta(a.p, a.letra, cual)?
+    let cerca: Option<Angulo> = if l.angulos.len() == 1 { .Some(l.angulos[0].clone()) } else { .None }
+    if cerca is .Some(x) { if x.de_toma { fail Sintaxis { por: "usa angulos=30/20 para una pieza" } } }
+    let .Some(c) = comparar_silueta(m, mascara, cerca) else { fail Sintaxis { por: "no hay contorno que comparar" } }
+    let s = trazo.dibujo.Solid.of(m)
+    s.lines.clear()
+    s.turns.clear()
+    if l.colores { tenir(a.p, m, mut s)? }
+    let vista: Vec<trazo.dibujo.F3> = []
+    let base = encuadrar(m.pts, s, c.angulo, mut vista)
+    // El mismo marco para las tres, más abierto si la foto o la pieza se salen.
+    let (bajo, alto) = esquinas_marco(c.marco)
+    let cabe = 1.0f64
+    for z in [bajo.x, bajo.y, alto.x, alto.y] { cabe = std.f64.max(cabe, std.f64.abs(z - 0.5) * 2.08) }
+    let dist = std.f32.max(base.dist * c.lente.lejos.to_f32(), s.radius * 1.1)
+    let lente = base.lens * dist / base.dist / cabe.to_f32()
+    let w = l.ancho
+    let h = l.alto
+    // `cabe` se midió en la casilla de siempre, de 4 a 3.
+    let lado = std.num.min(w * 3, h * 4)
+    let cam = trazo.dibujo.Orbit { dist, lens: lente * lado.to_f32() / (h * 4).to_f32(), ..base }
+    let pieza_ = Lamina { ancho: w, alto: h, barro: !l.colores }.casilla(s, cam, arcilla(cam))
+    let hoja = std.Vec.filled<u8>(w * 3 * h * 4, 255u8)
+    let (izq, der, cima, pie) = caja_tinta(mascara)
+    let mayor = std.num.max(der - izq, pie - cima).to_f64()
+    let f = c.marco
+    let det = f.kx * f.ky - f.gx * f.gy
+    for y in 0..h {
+        for x in 0..w {
+            // De la casilla al lugar de la máscara, y de ahí a la foto.
+            let cx = ((x.to_f64() + 0.5) - w.to_f64() * 0.5) * cabe * 3.0 / lado.to_f64() + 0.5 - f.x
+            let cy = ((y.to_f64() + 0.5) - h.to_f64() * 0.5) * cabe * 4.0 / lado.to_f64() + 0.5 - f.y
+            let u = (cx * f.ky - cy * f.gx) / det
+            let v = (cy * f.kx - cx * f.gy) / det
+            let ancho_cuadro = c.cuadro.lado * LADO_SILUETA.to_f64() / (LADO_SILUETA - 4).to_f64()
+            let mu = ((izq + der).to_f64() * 0.5 + (c.cuadro.x + (u - 0.5) * ancho_cuadro) * mayor) / mascara.w.to_f64()
+            let mv = ((cima + pie).to_f64() * 0.5 + (c.cuadro.y + (v - 0.5) * ancho_cuadro) * mayor) / mascara.h.to_f64()
+            let en_foto = mu >= 0.0 && mv >= 0.0 && mu < 1.0 && mv < 1.0
+            for k in 0..3u64 {
+                let de = (y * w + x) * 4 + k
+                let p0 = (y * w * 3 + x) * 4 + k
+                hoja[p0 + w * 4] = pieza_[de]
+                hoja[p0] = 242u8
+                if en_foto {
+                    let i = ((mv * im.h.to_f64()).to_u64() * im.w.to_u64() + (mu * im.w.to_f64()).to_u64()) * 4
+                    let tapa = im.pixels[i + 3].to_u64()
+                    hoja[p0] = ((im.pixels[i + k].to_u64() * tapa + 242 * (255 - tapa)) / 255).to_u8()
+                }
+            }
+            let foto = false
+            let sale = false
+            if u >= 0.0 && v >= 0.0 && u < 1.0 && v < 1.0 {
+                let i = (v * LADO_SILUETA.to_f64()).to_u64() * LADO_SILUETA + (u * LADO_SILUETA.to_f64()).to_u64()
+                foto = c.referencia[i] != 0u8
+                sale = c.pieza[i] != 0u8
+            }
+            let tono: [u8; 3] = if foto && sale { [150u8, 150u8, 150u8] } else if foto { [0u8, 0u8, 255u8] } else if sale { [255u8, 0u8, 0u8] } else { [255u8, 255u8, 255u8] }
+            for k in 0..3u64 {
+                hoja[(y * w * 3 + w * 2 + x) * 4 + k] = tono[k]
+                if x == 0 { hoja[(y * w * 3 + w) * 4 + k] = RAYA; hoja[(y * w * 3 + w * 2) * 4 + k] = RAYA }
+            }
+        }
+    }
+    let png = try { image.png_encode(image.Image { w: (w * 3).to_u32(), h: h.to_u32(), pixels: hoja })? } catch { _ => fail proyecto.Falla.NoSale { por: "no se pudo crear la imagen" } }
+    ("${informe_silueta(c, mayor_falla(c, m, n))}Lámina, de izquierda a derecha: foto, pieza desde la misma cámara y diferencias (azul falta, rojo sobra)\n", png)
+}
+
+/// Las esquinas del cuadro en la casilla de la foto.
+priv fn esquinas_marco(f: Marco) -> (motor.V3, motor.V3) {
+    let bajo = motor.v3(1.0e9, 1.0e9, 0.0)
+    let alto = motor.v3(-1.0e9, -1.0e9, 0.0)
+    for (u, v) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let (x, y) = lugar_marco(f, u, v)
+        bajo = bajo.low(motor.v3(x, y, 0.0))
+        alto = alto.high(motor.v3(x, y, 0.0))
+    }
+    (bajo, alto)
 }

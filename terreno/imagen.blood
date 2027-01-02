@@ -1,0 +1,185 @@
+/// Alturas traídas de una imagen en grises, de 8 o 16 bits. Viajan dentro del proyecto: no hace falta guardar el PNG.
+namespace terreno
+
+/// Una imagen más grande se reduce a esto.
+const PUNTOS_IMAGEN: u64 = 2097152
+
+/// Negro es 0 y blanco, 65535. La primera fila es la de arriba de la imagen.
+@derive(Eq)
+pub struct Alturas { pub ancho: u64, pub alto: u64, pub v: Vec<u16> }
+
+pub struct Imagen {
+    /// La altura de lo blanco y la de lo negro.
+    pub alto: f64, pub bajo: f64 = 0.0
+    /// La esquina de abajo a la izquierda y lo que mide la imagen sobre el suelo.
+    pub desde: [f64; 2], pub tamano: [f64; 2]
+    /// En puntos de la imagen.
+    pub suavizado: f64 = 0.0
+    /// Lo ancho de la orilla donde se desvanece. En 0 la orilla se alarga hasta el fin del mapa.
+    pub orilla: f64 = 0.0
+}
+
+const LADO_PNG: u64 = 16777216
+priv const SUAVE_MAX: f64 = 32.0
+
+/// Devuelve también los bits que traía cada punto.
+pub fn alturas_de_png(datos: [u8]) -> (Alturas, u64) fails { ErrorTerreno } {
+    if datos.len < 33 { fail ErrorTerreno { por: "no es un PNG" } }
+    let caben = image.Caps { max_pixels: LADO_PNG }
+    let bits: u64 = if datos[24] == 16u8 { 16 } else { 8 }
+    let a = Alturas { ancho: 0, alto: 0, v: [] }
+    if bits == 16 {
+        let m = try { image.png_decode_16(datos, caben)? } catch { _ => fail ErrorTerreno { por: "no se pudo leer; usa un PNG de hasta $LADO_PNG puntos" } }
+        let canales = m.color.channels().to_u64()
+        let tonos: u64 = if canales >= 3 { 3 } else { 1 }
+        a.ancho = m.width.to_u64()
+        a.alto = m.height.to_u64()
+        for i in 0..a.ancho * a.alto {
+            let s: u64 = 0
+            for k in 0..tonos { s += m.samples[i * canales + k].to_u64() }
+            a.v.push(((s + tonos / 2) / tonos).to_u16())
+        }
+    } else {
+        let m = try { image.png_decode(datos, caben, .Libpng)? } catch { _ => fail ErrorTerreno { por: "no se pudo leer; usa un PNG de hasta $LADO_PNG puntos" } }
+        a.ancho = m.w.to_u64()
+        a.alto = m.h.to_u64()
+        for i in 0..a.ancho * a.alto {
+            let s = m.pixels[i * 4].to_u64() + m.pixels[i * 4 + 1].to_u64() + m.pixels[i * 4 + 2].to_u64()
+            a.v.push(((s * 257 + 1) / 3).to_u16())
+        }
+    }
+    if a.ancho < 2 || a.alto < 2 { fail ErrorTerreno { por: "la imagen mide menos de 2 puntos de lado" } }
+    // Con más puntos que celdas solo pesaría más el proyecto.
+    let k: u64 = 1
+    while (a.ancho / k) * (a.alto / k) > PUNTOS_IMAGEN { k += 1 }
+    (if k == 1 { a } else { a.reducir(k) }, bits)
+}
+
+priv fn Alturas.reducir(a: Alturas, k: u64) -> Alturas {
+    let b = Alturas { ancho: a.ancho / k, alto: a.alto / k, v: [] }
+    for y in 0..b.alto { for x in 0..b.ancho {
+        let s: u64 = 0
+        for j in 0..k { for i in 0..k { s += a.v[(y * k + j) * a.ancho + x * k + i].to_u64() } }
+        b.v.push(((s + k * k / 2) / (k * k)).to_u16())
+    } }
+    b
+}
+
+/// De cuánto a cuánto usa la imagen, de 0 a 1.
+pub fn Alturas.rango(a: Alturas) -> (f64, f64) {
+    let lo = a.v[0]
+    let hi = lo
+    for x in a.v { if x < lo { lo = x }; if x > hi { hi = x } }
+    (lo.to_f64() / 65535.0, hi.to_f64() / 65535.0)
+}
+
+/// Cada punto menos el de su izquierda, con las partes altas y las bajas por separado: así se comprime mucho mejor.
+pub fn Alturas.a_texto(a: Alturas) -> str {
+    let altas: Vec<u8> = []
+    let bajas: Vec<u8> = []
+    for i in 0..a.v.len() {
+        let antes: u64 = if i % a.ancho > 0 { a.v[i - 1].to_u64() } else if i > 0 { a.v[i - a.ancho].to_u64() } else { 0 }
+        // Corrido a la mitad para que subir y bajar poco caigan en la misma parte alta.
+        let d = (a.v[i].to_u64() + 65536 + 128 - antes) % 65536
+        altas.push((d / 256).to_u8())
+        bajas.push((d % 256).to_u8())
+    }
+    for b in bajas { altas.push(b) }
+    "${a.ancho}x${a.alto}:${std.enc.base64_str(std.compress.deflate.deflate_zlib_level(altas.view_of(), 6u8).view_of(), .Standard)}"
+}
+
+priv fn rota() -> ErrorTerreno { ErrorTerreno { por: "la imagen guardada está dañada" } }
+
+/// Ancho y alto, sin abrirla.
+pub fn medida_alturas(s: str) -> (u64, u64) fails { ErrorTerreno } {
+    let k = try { std.text.find(s, ":")? } catch { _ => fail rota() }
+    let v = std.text.split(s[0..k].clone(), "x")
+    if v.len() != 2 { fail rota() }
+    let (a, b) = try { (std.text.parse_u64(v[0])?, std.text.parse_u64(v[1])?) } catch { _ => fail rota() }
+    if a < 2 || b < 2 || a > PUNTOS_IMAGEN || b > PUNTOS_IMAGEN || a * b > PUNTOS_IMAGEN { fail rota() }
+    (a, b)
+}
+
+pub fn alturas_de_texto(s: str) -> Alturas fails { ErrorTerreno } {
+    let (ancho, alto) = medida_alturas(s)?
+    let k = try { std.text.find(s, ":")? } catch { _ => fail rota() }
+    let n = ancho * alto
+    let b = try {
+        let z = std.enc.base64_decode_vec(std.bytes.of_str(s[k + 1..s.len]), .Standard)?
+        std.compress.deflate.inflate_zlib(z.view_of(), std.compress.deflate.Options { max_out: 2 * n, size_hint: 2 * n })?
+    } catch { _ => fail rota() }
+    if b.len() != 2 * n { fail rota() }
+    let a = Alturas { ancho, alto, v: [] }
+    for i in 0..n {
+        let antes: u64 = if i % ancho > 0 { a.v[i - 1].to_u64() } else if i > 0 { a.v[i - ancho].to_u64() } else { 0 }
+        a.v.push(((b[i].to_u64() * 256 + b[n + i].to_u64() + antes + 65536 - 128) % 65536).to_u16())
+    }
+    a
+}
+
+/// Una campana a lo largo de las filas y luego de las columnas. Las orillas se repiten.
+priv fn Alturas.suaves(a: Alturas, ancho_x: f64, ancho_y: f64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for x in a.v { v.push(x.to_f64() / 65535.0) }
+    for (s, paso, largo, filas, salto) in [(ancho_x, 1u64, a.ancho, a.alto, a.ancho), (ancho_y, a.ancho, a.alto, a.ancho, 1u64)] {
+        if s < 0.2 { continue }
+        let r = std.f64.ceil(3.0 * s).to_u64()
+        let pesos: Vec<f64> = []
+        let total: f64 = 0.0
+        for k in 0..r + 1 { let p = std.f64.exp(-0.5 * k.to_f64() * k.to_f64() / (s * s)); pesos.push(p); total += if k == 0 { p } else { 2.0 * p } }
+        let fila = std.Vec.filled<f64>(largo, 0.0)
+        for f in 0..filas {
+            for i in 0..largo { fila[i] = v[f * salto + i * paso] }
+            for i in 0..largo {
+                let h = pesos[0] * fila[i]
+                for k in 1..r + 1 { h += pesos[k] * (fila[if i >= k { i - k } else { 0 }] + fila[if i + k < largo { i + k } else { largo - 1 }]) }
+                v[f * salto + i * paso] = h / total
+            }
+        }
+    }
+    v
+}
+
+priv fn campana(por_celda: f64, suavizado: f64) -> f64 {
+    std.f64.min(SUAVE_MAX, std.f64.sqrt(suavizado * suavizado + (if por_celda > 1.0 { 0.25 * (por_celda * por_celda - 1.0) } else { 0.0 })))
+}
+
+/// Suma la imagen a la capa `base`, igual que un relieve. Los pinceles van encima.
+pub fn imagen(mut t: Terreno, m: Marco, a: Alturas, p: Imagen) -> bool fails { ErrorTerreno } {
+    if !(p.tamano[0] > 0.0 && p.tamano[1] > 0.0) { fail ErrorTerreno { por: "tamano debe ser mayor que 0" } }
+    if !(p.suavizado >= 0.0 && p.suavizado <= SUAVE_MAX) { fail ErrorTerreno { por: "suavizado va de 0 a 32" } }
+    let por_x = (a.ancho - 1).to_f64() / p.tamano[0]
+    let por_y = (a.alto - 1).to_f64() / p.tamano[1]
+    // Si hay varios puntos por celda se promedian: tomar uno suelto dejaría picos.
+    let h = a.suaves(campana(por_x * t.celda, p.suavizado), campana(por_y * t.celda, p.suavizado))
+    let v = capa_de(t, m, BASE)
+    let fin_x = (a.ancho - 1).to_f64()
+    let fin_y = (a.alto - 1).to_f64()
+    for i in 0..v.len() {
+        let (cx, cy) = m.lugar(i)
+        let x = cx * t.celda - p.desde[0]
+        let y = cy * t.celda - p.desde[1]
+        let peso: f64 = 1.0
+        if p.orilla > 0.0 {
+            let d = std.f64.min(std.f64.min(x, p.tamano[0] - x), std.f64.min(y, p.tamano[1] - y))
+            if d <= 0.0 { continue }
+            peso = suave(std.f64.min(1.0, d / p.orilla))
+        }
+        let u = std.f64.clamp(x * por_x, 0.0, fin_x)
+        let w = std.f64.clamp(fin_y - y * por_y, 0.0, fin_y)
+        let c = std.num.min(u.to_u64(), a.ancho - 2)
+        let f = std.num.min(w.to_u64(), a.alto - 2)
+        let filas: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4u64 {
+            let j = (if f + k >= 1 { std.num.min(f + k - 1, a.alto - 1) } else { 0 }) * a.ancho
+            let corte = cubica(h[j + (if c > 0 { c - 1 } else { 0 })], h[j + c], h[j + c + 1], h[j + std.num.min(c + 2, a.ancho - 1)], u - c.to_f64())
+            filas[k] = corte.h
+        }
+        let z = cubica(filas[0], filas[1], filas[2], filas[3], w - f.to_f64())
+        v[i] = (v[i].to_f64() + peso * (p.bajo + (p.alto - p.bajo) * std.f64.clamp(z.h, 0.0, 1.0))).to_f32()
+        if !std.f32.is_finite(v[i]) { fail ErrorTerreno { por: "una altura se sale de lo que se puede guardar" } }
+    }
+    let cambio = Cambio {}
+    cambiar(t, m, BASE, v, mut cambio)
+    cerrar(mut t, move cambio)?
+}

@@ -1,4 +1,5 @@
 // Mide una tela sin lo demás, para escoger sus números. Uso: probar ESCENA PROPIA VUELTAS DOBLA PASO(ms) CALMA(1/s) AIRE
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,6 +34,7 @@ int main(int c, char **v) {
     if (c < 8) return 2;
     const bool grande = !strcmp(v[1], "grande"), mantel = grande || !strcmp(v[1], "mantel");
     const double dt = atof(v[5]) * 0.001, g[3] = {0, 0, -9.80665}, a = grande ? 1.3 : mantel ? 0.9 : 0.5, b = grande ? 1.3 : mantel ? 0.9 : 0.7;
+    if (!(dt > 0) || !std::isfinite(dt) || !std::isfinite(atof(v[7]))) return 2;
     void *m = jf_abrir(8, g, dt);
     if (grande) caja(m, 0.9, 0.9, 0.04, 0.49); else if (mantel) caja(m, 0.6, 0.6, 0.04, 0.48); else caja(m, 2, 2, 0.04, -0.02);
     const double lado = mantel ? a / 48 : 0.02;
@@ -55,13 +57,13 @@ int main(int c, char **v) {
     double hondo = 0, estira = 0, anda = 0, llega = 0;
     std::vector<double> medio;
     const double segundos = mantel ? 4 : 3;
-    const int pasos = int(segundos / dt + 0.5), marco = int(1.0 / 30 / dt + 0.5);
+    const int pasos = int(segundos / dt + 0.5), marco = std::max(1, int(1.0 / 30 / dt + 0.5));
     const auto t0 = std::chrono::steady_clock::now();
     double tarda = 0;
     std::vector<double> camino(n, 0);
     for (int k = 1; k <= pasos; k++) {
         const auto t1 = std::chrono::steady_clock::now();
-        const double quieto[6] = {0, 0, 0};
+        const double quieto[6] = {0, 0, 0, 0, 1, 1};
         if (atof(v[7]) > 0) jf_viento(m, t, quieto, 6, atof(v[7]));
         if (jf_paso(m)) { puts("se llenó"); return 1; }
         tarda += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();

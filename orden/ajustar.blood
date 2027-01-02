@@ -1,0 +1,476 @@
+/// `ajustar`: mueve números del proyecto hasta parecerse a una foto. Usa las rutas de `pista`, así que sirve igual para materiales, luces, cámara y formas.
+/// Con una toma compara la imagen (`parecido`); con una pieza, su silueta. Los números los busca `buscador`.
+namespace orden
+
+const USO_AJUSTAR: str = "formir ajustar mi.formir TOMA|Pieza|todo con=foto.png mover=Muro.aspereza:0.1..0.9,Muro.color,luz#3.altura:5..60 [vueltas=100 por número] [semilla=1] [zona=x,y,ancho,alto] [pesos=1,0.1,0.2,0] [segundo=0] [angulo=30/20] [aceptar=si]"
+/// Los píxeles de cada intento con una toma: 128 × 96, con la forma de la foto.
+const PUNTOS_INTENTO: f64 = 12288.0
+const MUESTRAS_INTENTO: u64 = 16
+
+/// Un número, o un color que se busca por sus tres canales.
+priv struct Eje { ruta: str, color: bool = false, entero: bool = false, bajo: Vec<f64> = [], alto: Vec<f64> = [], actual: str = "" }
+
+priv struct PedidoAjuste {
+    quien: str, foto: str = "", ejes: Vec<Eje> = []
+    vueltas: u64 = 0, semilla: u64 = 1, segundo: f64 = 0.0
+    zona: Vec<f64> = [0.0, 0.0, 1.0, 1.0]
+    /// En el orden de `PARTES_PARECIDO`.
+    pesos: Vec<f64> = []
+    angulo: Option<Angulo> = .None
+    aceptar: bool = false
+}
+
+/// Lo que dio un intento. `rasgos` sirve para saber qué números cambian lo mismo.
+priv struct Intento { costo: f64 = COSTO_MALO, partes: Vec<f64> = [], rasgos: Vec<f64> = [] }
+
+/// Contra qué se compara.
+priv struct Meta { rasgos: Rasgos = Rasgos {}, pesos: Vec<f64> = [], zona: Vec<f64> = [], w: u64 = 0, h: u64 = 0, tinta: Vec<u8> = [], angulo: Angulo = Angulo { nombre: "" } }
+
+priv fn partir_ruta(ruta: str) -> (str, str) {
+    let corte: u64 = 0
+    for i in 0..ruta.len() { if ruta.byte(i) == 46u8 { corte = i } }
+    if corte == 0 { return ("", ruta.clone()) }
+    (ruta[0..corte].clone(), ruta[corte + 1..ruta.len()].clone())
+}
+
+/// Un efecto de la toma por su ruta, con su perilla.
+priv fn perilla_de(ruta: str) -> Option<(escena.efectos.Efecto, escena.efectos.Perilla)> {
+    for e in escena.efectos.todos() { for x in e.perillas { if x.campo == ruta { return .Some((e.clone(), x.clone())) } } }
+    .None
+}
+
+priv fn es_de_forma(p: proyecto.Proyecto, ruta: str) -> bool {
+    let (quien, campo) = partir_ruta(ruta)
+    quien.contains("/") || (pieza_de(p, quien).is_some() && proyecto.lleva(proyecto.campos_pieza(), campo))
+}
+
+/// Dónde guarda la imagen de la toma el cielo y la niebla.
+priv fn camino_aire(toma: str, quien: str, campo: str) -> Vec<str> { ["imagen", toma.clone(), if quien == "cielo" { "entorno" } else { "niebla" }, campo.clone()] }
+
+priv fn dato_de_ruta(v: std.json.Value, camino: Vec<str>, tabla: Vec<proyecto.Campo>, campo: str) -> str {
+    if proyecto.nodo.numero(v, camino) is .Some(x) { return proyecto.cifra(x) }
+    if proyecto.nodo.en(v, camino) is .Some(x) { let s = proyecto.nodo.letras(x); if s.len > 0 { return s } }
+    if proyecto.campo_de(tabla, campo) is .Some(c) { c.fabrica.clone() } else { "" }
+}
+
+/// Lo que vale esa ruta en el proyecto, como se escribe. Vacío si nadie lo ha dicho.
+priv fn leer_ruta(p: proyecto.Proyecto, letra: motor.Letter, ruta: str, toma: str, segundo: f64) -> str fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    let (quien, campo) = partir_ruta(ruta)
+    let v = proyecto.nodo.leer(p.modulo(pantalla.MODULO) ?? "{}")
+    if quien.contains("/") {
+        let (i, paso) = destino(p, quien, true)?
+        let s = p.piezas[i].pasos[paso ?? 0]
+        for m in s.medidas { if m.nombre == campo { return proyecto.cifra(m.valor) } }
+        return if campo == "x" { proyecto.cifra(s.x) } else if campo == "y" { proyecto.cifra(s.y) } else if campo == "z" { proyecto.cifra(s.z) } else { "" }
+    }
+    if pieza_de(p, quien) is .Some(i) {
+        let a = p.piezas[i]
+        if proyecto.lleva(proyecto.campos_pieza(), campo) {
+            return proyecto.cifra(if campo == "x" { a.x } else if campo == "y" { a.y } else if campo == "z" { a.z } else if campo == "escala" { a.escala }
+                else if campo == "giro x" { a.giro.x } else if campo == "giro y" { a.giro.y } else { a.giro.z })
+        }
+        if campo == "color" { let (c, _) = p.aspecto(quien); return c }
+        if proyecto.lleva(proyecto.campos_material(), campo) { return dato_de_ruta(v, ["acabados", quien.clone(), campo.clone()], proyecto.campos_material(), campo) }
+        let etapa = campo == "fabricar" || campo == "pintar" || campo == "usar" || campo == "envejecer"
+        return dato_de_ruta(v, if etapa { ["materiales", quien.clone(), "etapas", campo.clone()] } else { ["materiales", quien.clone(), campo.clone()] }, pantalla.campos_materia(), campo)
+    }
+    if quien == "cielo" || quien == "niebla" { return dato_de_ruta(v, camino_aire(toma, quien, campo), if quien == "cielo" { pantalla.campos_cielo() } else { pantalla.campos_niebla() }, campo) }
+    if quien.starts_with("luz#") {
+        let l = escena.Guion.de(p)?.ver_luz(con_id(quien[3..quien.len()].clone())?)?
+        return if campo == "color" { motor.en_hex(l.color) } else { proyecto.cifra(l.campo(campo)) }
+    }
+    if quien == "camara" { for t in tomas_para_editar(p, letra)? { if t.nombre == toma { return proyecto.cifra(t.vista(segundo).campo(campo)) } } }
+    if perilla_de(ruta) is .Some((_, x)) { return proyecto.cifra(escena.efectos.valor(p, toma, x)) }
+    ""
+}
+
+/// Escribe esa ruta en el proyecto, con los mismos límites que sus órdenes.
+priv fn poner_ruta(mut p: proyecto.Proyecto, letra: motor.Letter, ruta: str, valor: str, toma: str, segundo: f64) fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    valor_cabe(revisar_ruta(p, ruta)?, valor)?
+    let (quien, campo) = partir_ruta(ruta)
+    let v = proyecto.nodo.leer(p.modulo(pantalla.MODULO) ?? "{}")
+    if quien.contains("/") { p.medir(p.piezas[destino(p, quien, true)?.0].id, p.piezas[destino(p, quien, true)?.0].pasos[destino(p, quien, true)?.1 ?? 0].id, campo, real(valor)?)?; p.enlazar(letra)?; return }
+    if pieza_de(p, quien) is .Some(i) {
+        let a = p.piezas[i].clone()
+        if campo == "color" { p.material(quien, "", valor, [])?; return }
+        if proyecto.lleva(proyecto.campos_pieza(), campo) {
+            let x = real(valor)?
+            if campo == "escala" { p.fijar_escala(a.id, x)? }
+            else if campo.starts_with("giro ") { p.fijar_giro(a.id, motor.v3(if campo == "giro x" { x } else { a.giro.x }, if campo == "giro y" { x } else { a.giro.y }, if campo == "giro z" { x } else { a.giro.z }))? }
+            else { p.trasladar(a.id, .None, motor.v3(if campo == "x" { x } else { a.x }, if campo == "y" { x } else { a.y }, if campo == "z" { x } else { a.z }), false)? }
+            p.enlazar(letra)?
+            return
+        }
+        if proyecto.lleva(proyecto.campos_material(), campo) { p.material(quien, "", "", [(campo.clone(), real(valor)?)])?; return }
+        let .Some(m) = materia_de(p, quien) else { fail Sintaxis { por: "«$quien» no lleva un material del render" } }
+        let _ = campo_materia(mut m, campo, valor)?
+        try { m.vale("material «$quien»")? } catch { f => fail proyecto.Falla.PasoMalo { por: f.por } }
+        p.poner(pantalla.MODULO, proyecto.nodo.texto(proyecto.nodo.con(v, ["materiales", quien.clone()], .Some(proyecto.nodo.leer(std.json.encode<pantalla.Materia>(m))))))?
+        return
+    }
+    if toma.len() == 0 { fail Sintaxis { por: "«$ruta» se mide con una toma: escribe ajustar TOMA" } }
+    if quien == "cielo" || quien == "niebla" {
+        let x = if valor.starts_with("#") { std.json.encode<str>(valor) } else { valor.clone() }
+        p.poner(pantalla.MODULO, proyecto.nodo.texto(proyecto.nodo.con(v, camino_aire(toma, quien, campo), .Some(proyecto.nodo.leer(x)))))?
+        return
+    }
+    if perilla_de(ruta) is .Some((e, x)) { escena.efectos.poner(mut p, toma, e, [(x.campo.clone(), real(valor)?)])?; return }
+    let g = escena.Guion.de(p)?
+    if quien.starts_with("luz#") {
+        let id = con_id(quien[3..quien.len()].clone())?
+        let l = g.ver_luz(id)?
+        g.cambiar_luz(id, if proyecto.lleva(escena.campos_pista_luz(l.tipo == .Sol), campo) { l.con_campo(campo, real(valor)?) } else { luz_con(l, [(campo.clone(), valor.clone())])? })?
+    } else if quien == "camara" {
+        for t in tomas_para_editar(p, letra)? { if t.nombre == toma { let _ = g.poner_camara(t.id, segundo, t.vista(segundo).con_campo(campo, real(valor)?))? } }
+    } else { fail Sintaxis { por: "«$ruta» no se ajusta con una foto" } }
+    g.en(mut p)?
+}
+
+priv fn es_toma(p: proyecto.Proyecto, nombre: str) -> bool {
+    if nombre == TODO_SILUETA || pieza_de(p, nombre).is_some() { return false }
+    try { for t in escena.Guion.de(p)?.fichas() { if t.nombre == nombre { return true } } } catch { _ => {} }
+    false
+}
+
+priv fn eje_pedido(p: proyecto.Proyecto, letra: motor.Letter, pedido: str, quien: str, segundo: f64) -> Eje fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    let partes = std.text.split(pedido, ":")
+    let ruta = partes[0].clone()
+    let c = revisar_ruta(p, ruta)?
+    let e = Eje { ruta: ruta.clone(), color: es_color_campo(c), entero: c.rango.contains("entero"), actual: leer_ruta(p, letra, ruta, quien, segundo)? }
+    let lados: Vec<str> = if e.color && partes.len() == 1 { ["#000000", "#ffffff"] } else if partes.len() == 2 { std.text.split(partes[1], "..") } else { [] }
+    if lados.len() != 2 { fail Sintaxis { por: "di entre qué valores: $ruta:bajo..alto; «${c.nombre}» va ${c.rango}" } }
+    for k in 0..2u64 {
+        valor_cabe(c, lados[k])?
+        let v: Vec<f64> = if e.color { canales_de(tinta(lados[k])?) } else { [real(lados[k])?] }
+        if k == 0 { e.bajo = v } else { e.alto = v }
+        // Se prueba en una copia: un límite que el campo no admite se dice antes de buscar.
+        let q = p.clone()
+        poner_ruta(mut q, letra, ruta, lados[k], if es_toma(p, quien) { quien } else { "" }, segundo)?
+        let pisa = proyecto.manos.pisados(p, q)
+        if pisa.len() > 0 { fail Sintaxis { por: "«$ruta» lo fijó la persona a mano y no se mueve" } }
+    }
+    if e.entero { e.bajo[0] = std.f64.ceil(e.bajo[0]); e.alto[0] = std.f64.floor(e.alto[0]) }
+    let mueve = false
+    for k in 0..e.bajo.len() {
+        if e.bajo[k] < e.alto[k] { mueve = true }
+        else if !(e.color && e.bajo[k] == e.alto[k]) { fail Sintaxis { por: "en «$ruta» el primer valor va por debajo del segundo" } }
+    }
+    if !mueve { fail Sintaxis { por: "en «$ruta» el primer valor va por debajo del segundo" } }
+    e
+}
+
+priv fn canales_de(c: u32) -> Vec<f64> { [((c >> 16u32) & 255u32).to_f64() / 255.0, ((c >> 8u32) & 255u32).to_f64() / 255.0, (c & 255u32).to_f64() / 255.0] }
+
+/// El número con las cifras que se notan en su rango.
+fn Eje.texto(e: Eje, u: Vec<f64>, desde: u64) -> str {
+    let v: Vec<f64> = []
+    for k in 0..e.bajo.len() { v.push(e.bajo[k] + u[desde + k] * (e.alto[k] - e.bajo[k])) }
+    if e.color {
+        let c = 0u32
+        for x in v { c = c << 8u32 | std.f64.clamp(std.f64.round(x * 255.0), 0.0, 255.0).to_u32() }
+        return motor.en_hex(c)
+    }
+    if e.entero { return proyecto.cifra(std.f64.round(v[0])) }
+    let m = 1.0
+    while m * (e.alto[0] - e.bajo[0]) < 2000.0 { m = m * 10.0 }
+    proyecto.cifra(std.f64.clamp(std.f64.round(v[0] * m) / m, e.bajo[0], e.alto[0]))
+}
+
+priv fn textos_de(ejes: Vec<Eje>, u: Vec<f64>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let k: u64 = 0
+    for e in ejes { out.push((e.ruta.clone(), e.texto(u, k))); k += e.bajo.len() }
+    out
+}
+
+priv fn leer_ajuste(p: proyecto.Proyecto, letra: motor.Letter, v: Vec<str>) -> PedidoAjuste fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    let o = PedidoAjuste { quien: v[0].clone() }
+    let mover = ""
+    for (k, x) in campos(v, 1)? {
+        if k == "con" { o.foto = x.clone() } else if k == "mover" { mover = x.clone() }
+        else if k == "vueltas" { o.vueltas = entero(x)? } else if k == "semilla" { o.semilla = entero(x)? } else if k == "segundo" { o.segundo = segundo(x)? }
+        else if k == "aceptar" { o.aceptar = si_no(x)? } else if k == "angulo" { o.angulo = .Some(angulo_de(x)?) }
+        else if k == "zona" || k == "pesos" {
+            let n: Vec<f64> = []
+            for y in std.text.split(x, ",") { n.push(real(y)?); if n[n.len() - 1] < 0.0 { fail Sintaxis { por: "$k no lleva números negativos" } } }
+            if n.len() != 4 { fail Sintaxis { por: "$k lleva cuatro números" } }
+            if k == "pesos" { o.pesos = n } else { o.zona = n }
+        } else { fail Sintaxis { por: "no conozco «$k»" } }
+    }
+    if o.foto.len() == 0 || mover.len() == 0 { fail Sintaxis { por: "faltan con=foto.png y mover=RUTA:bajo..alto" } }
+    if (o.vueltas > 0 && o.vueltas < 20) || o.vueltas > 5000 { fail Sintaxis { por: "vueltas va de 20 a 5000" } }
+    let z = o.zona
+    if !(z[2] > 0.0 && z[3] > 0.0 && z[0] + z[2] <= 1.000001 && z[1] + z[3] <= 1.000001 && z[0] < 1.0 && z[1] < 1.0) { fail Sintaxis { por: "zona es x,y,ancho,alto de 0 a 1, dentro de la foto" } }
+    let suma = 0.0
+    for x in o.pesos { suma += x }
+    if o.pesos.len() > 0 && suma <= 0.0 { fail Sintaxis { por: "algún peso debe ser mayor que 0" } }
+    let n: u64 = 0
+    let camara = false
+    for s in std.text.split(mover, ",") {
+        let e = eje_pedido(p, letra, s, o.quien, o.segundo)?
+        for otro in o.ejes { if otro.ruta == e.ruta { fail Sintaxis { por: "se repite «${e.ruta}»" } } }
+        camara = camara || escena.es_ruta_camara(e.ruta)
+        n += e.bajo.len()
+        o.ejes.push(e)
+    }
+    if n > MAX_NUMEROS { fail Sintaxis { por: "son $n números y caben $MAX_NUMEROS; un color cuenta por tres" } }
+    if o.vueltas == 0 { o.vueltas = std.num.max(120u64, n * 100) }
+    // Con la cámara sí importa qué va en cada lugar; para un material, no.
+    if o.pesos.len() == 0 { o.pesos = [1.0, 0.1, 0.2, if camara { 1.0 } else { 0.0 }] }
+    o
+}
+
+/// Arma la toma una sola vez. Con `valores`, esas rutas quedan listas para moverse sin volver a leer el proyecto.
+priv fn armar_toma(p: proyecto.Proyecto, ruta: str, letra: motor.Letter, o: PedidoAjuste, aspecto: f64, valores: Vec<(str, str)>) -> pantalla.Rodaje needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    try {
+        let e = pantalla.Escena.de(p, letra, false)?
+        e.cargar(proyecto.carpeta_de(ruta), o.quien)?
+        e.partir(p, o.quien)?
+        if valores.len() > 0 { e.rehacible(p) }
+        for t in escena.leer(p, e.cajas(), aspecto)? {
+            if t.nombre != o.quien { continue }
+            if o.segundo < 0.0 || o.segundo > t.segundos { fail Sintaxis { por: "«${o.quien}» va del segundo 0 al ${proyecto.cifra(t.segundos)}" } }
+            let suya = t.clone()
+            if valores.len() > 0 { suya.fijar_campos(valores)? }
+            // Sin lo que cambia al azar en cada cuadro ni lo que hay que simular antes, salvo que se esté ajustando.
+            let sin: Vec<str> = []
+            for x in ["grano", "obturador", "estelas", "liquidos"] { let pedida = false; for y in o.ejes { if y.ruta == x { pedida = true } }; if !pedida { sin.push(x.clone()) } }
+            let r = pantalla.Rodaje.final(e, move suya, sin, MUESTRAS_INTENTO)?
+            r.limpiar_avisos()
+            return r
+        }
+    } catch {
+        Sintaxis { por } => fail Sintaxis { por: por.clone() },
+        escena.Falla { por } => fail escena.Falla { por: por.clone() },
+        pantalla.Falla { por } => fail proyecto.Falla.NoSale { por: por.clone() },
+    }
+    fail Sintaxis { por: "no hay una toma «${o.quien}»" }
+}
+
+priv fn medir_imagen(px: Vec<u8>, m: Meta) -> Intento {
+    let .Some(a) = rasgos_de(px, m.w, m.h, m.zona) else { return Intento {} }
+    let out = Intento { costo: 0.0, partes: distancias(a, m.rasgos) }
+    for k in 0..m.pesos.len() {
+        out.costo += m.pesos[k] * out.partes[k]
+        if m.pesos[k] <= 0.0 { continue }
+        let serie = if k == 0 && a.cuantiles.len() > 0 { a.cuantiles } else { a.partes[k] }
+        let peso = m.pesos[k] / std.f64.sqrt(serie.len().to_f64())
+        for x in serie { out.rasgos.push(x * peso) }
+    }
+    out
+}
+
+priv fn cambios_de(cerca: Vec<Intento>, n: u64) -> Vec<Vec<f64>> {
+    let cambios: Vec<Vec<f64>> = []
+    for i in 0..n {
+        let d: Vec<f64> = []
+        for k in 0..std.num.min(cerca[i].rasgos.len(), cerca[n].rasgos.len()) { d.push(cerca[i].rasgos[k] - cerca[n].rasgos[k]) }
+        while d.len() < cerca[n].rasgos.len() { d.push(0.0) }
+        cambios.push(d)
+    }
+    cambios
+}
+
+/// Busca con cualquier función que recibe números (0..1) y da una imagen RGBA chica, sin trazador.
+priv fn ajustar_dibujo(m: Meta, inicio: Vec<f64>, pasos: Vec<f64>, tope: u64, semilla: u64, dibujo: fn(Vec<f64>) -> Vec<u8>) -> (Buscador, Vec<Vec<u64>>) {
+    let b = buscador(inicio, pasos, semilla)
+    let hechas: u64 = 0
+    while !b.listo() && hechas + (if b.repartido { b.lambda } else { PUNTOS_SOBOL + 1 }) <= tope {
+        let puntos = b.pedir()
+        let costos = std.Vec.filled<f64>(puntos.len(), COSTO_MALO)
+        for i in 0..puntos.len() { costos[i] = medir_imagen(dibujo(puntos[i]), m).costo }
+        b.decir(puntos, costos)
+        hechas += puntos.len()
+    }
+    let n = inicio.len()
+    let cerca = std.Vec.filled<Intento>(n + 1, Intento {})
+    for i in 0..n + 1 {
+        let u = b.mejor.clone()
+        if i < n { let d = std.f64.max(0.05, pasos[i]); u[i] = if u[i] + d <= 1.0 { u[i] + d } else { u[i] - d } }
+        cerca[i] = medir_imagen(dibujo(u), m)
+    }
+    (b, compensados(cambios_de(cerca, n)))
+}
+
+priv fn mirar_toma(mut r: pantalla.Rodaje, m: Meta, segundo: f64) -> Intento needs { std.tasks.Tasks } {
+    let px = r.cuadro(segundo, m.w, m.h)
+    if r.pistas_mal().is_some() { return Intento {} }
+    medir_imagen(px, m)
+}
+
+/// La silueta con esos valores. No arma la escena: solo modela la pieza.
+priv fn mirar_pieza(p: proyecto.Proyecto, letra: motor.Letter, quien: str, m: Meta, valores: Vec<(str, str)>) -> Intento {
+    try {
+        let q = p.clone()
+        for (ruta, x) in valores { poner_ruta(mut q, letra, ruta, x, "", 0.0)? }
+        let (malla, _, _) = malla_silueta(q, letra, quien)?
+        let indices: Vec<u32> = []
+        malla.triangles(mut indices)
+        let (lo, hi) = malla.bounds()
+        let s = trazo.dibujo.Solid { center: trazo.dibujo.narrow(lo.add(hi).mul(0.5)), radius: (hi.sub(lo).len() / 2.0).to_f32() }
+        if indices.len() == 0 || s.radius <= 0.0 { return Intento {} }
+        let tinta = proyectar(malla.pts, indices, s, m.angulo, LADO_SILUETA)
+        let (igual, _) = coincidencia(m.tinta, tinta)
+        // Sin nada en común no es una mejora, aunque las dos estén vacías.
+        if igual <= 0.0 { return Intento {} }
+        let out = Intento { costo: 1.0 - igual, partes: [1.0 - igual] }
+        for x in tinta { out.rasgos.push(x.to_f64()) }
+        out
+    } catch { _ => Intento {} }
+}
+
+/// Sigue a `b` hasta gastar las pruebas. Devuelve cuántas hizo.
+priv fn buscar_numeros(mut b: Buscador, tope: u64, ejes: Vec<Eje>, p: proyecto.Proyecto, letra: motor.Letter, o: PedidoAjuste, m: Meta, mut rodaje: Vec<pantalla.Rodaje>) -> u64 needs { std.tasks.Tasks } {
+    let hechas: u64 = 0
+    while !b.listo() && hechas + (if b.repartido { b.lambda } else { PUNTOS_SOBOL + 1 }) <= tope {
+        let puntos = b.pedir()
+        let costos = std.Vec.filled<f64>(puntos.len(), COSTO_MALO)
+        if rodaje.len() > 0 {
+            // Cada cuadro ya usa todos los hilos.
+            for i in 0..puntos.len() { costos[i] = probar(mut rodaje, m, o.segundo, textos_de(ejes, puntos[i])).costo }
+        } else {
+            std.tasks.par_for_chunks_mut<f64>(mut costos.view_of_mut(), 1, |i: u64, mut c: [f64]| -> () { c[0] = mirar_pieza(p, letra, o.quien, m, textos_de(ejes, puntos[i])).costo })
+        }
+        b.decir(puntos, costos)
+        hechas += puntos.len()
+    }
+    hechas
+}
+
+priv fn probar(mut rodaje: Vec<pantalla.Rodaje>, m: Meta, segundo: f64, valores: Vec<(str, str)>) -> Intento needs { std.tasks.Tasks } {
+    try { rodaje[0].toma.fijar_campos(valores)? } catch { _ => return Intento {} }
+    mirar_toma(mut rodaje[0], m, segundo)
+}
+
+/// Lo mismo para la terminal, `hacer` y MCP. Sin `aceptar=si` solo dice lo que halló y cómo ponerlo.
+priv fn ajustar_a_foto(mut p: proyecto.Proyecto, ruta: str, letra: motor.Letter, v: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, escena.Falla, proyecto.Falla } {
+    if v.len() < 2 { fail Sintaxis { por: "escribe $USO_AJUSTAR" } }
+    let toma = es_toma(p, v[0])
+    if !toma && v[0] != TODO_SILUETA { let _ = pieza(p, v[0])? }
+    if v[1].starts_with("poner=") {
+        let cuando = if v.len() == 3 && v[2].starts_with("segundo=") { segundo(v[2][8..v[2].len()].clone())? } else if v.len() == 2 { 0.0 } else { fail Sintaxis { por: "poner= solo lleva segundo=" } }
+        for x in std.text.split(v[1][6..v[1].len()].clone(), ",") {
+            let par = std.text.split(x, ":")
+            if par.len() != 2 { fail Sintaxis { por: "se escribe poner=RUTA:valor,RUTA:valor" } }
+            poner_ruta(mut p, letra, par[0], par[1], if toma { v[0] } else { "" }, cuando)?
+        }
+        return ""
+    }
+    let o = leer_ajuste(p, letra, v)?
+    for e in o.ejes {
+        if !toma && !es_de_forma(p, e.ruta) { fail Sintaxis { por: "«${e.ruta}» no cambia la silueta: se mide con una toma, ajustar TOMA" } }
+        if toma {
+            let g = escena.Guion.de(p)?
+            if g.rutas(toma_de(g, o.quien)?)?.contains(e.ruta) { fail Sintaxis { por: "«${e.ruta}» ya se mueve con una pista en esa toma; cámbiala con pista" } }
+        }
+    }
+    let im = leer_referencia(ruta, o.foto)?
+    let m = Meta { pesos: o.pesos.clone(), zona: o.zona.clone() }
+    let rodaje: Vec<pantalla.Rodaje> = []
+    let antes = Intento {}
+    let mascara: Option<Mascara> = .None
+    let aspecto = im.w.to_f64() / im.h.to_f64()
+    if toma {
+        if proyecto.nodo.en(proyecto.nodo.leer(p.modulo(pantalla.MODULO) ?? "{}"), ["imagen", o.quien.clone()]).is_none() { fail Sintaxis { por: "«${o.quien}» aún no dice cómo se filma: usa antes ambiente ${o.quien} interior" } }
+        m.w = std.f64.clamp(std.f64.round(std.f64.sqrt(PUNTOS_INTENTO * aspecto)), 32.0, 320.0).to_u64()
+        m.h = std.f64.clamp(std.f64.round(m.w.to_f64() / aspecto), 32.0, 320.0).to_u64()
+        let .Some(r) = rasgos_de(achicar(im, m.w, m.h), m.w, m.h, m.zona) else { fail Sintaxis { por: "${o.foto}: no hay nada que ver en esa zona" } }
+        if lisa(r) && o.pesos[1] + o.pesos[2] + o.pesos[3] > 0.0 { fail Sintaxis { por: "${o.foto}: es lisa, no hay detalle que imitar; para copiar solo su color usa pesos=1,0,0,0" } }
+        m.rasgos = r
+        let quieta = armar_toma(p, ruta, letra, o, aspecto, [])?
+        antes = mirar_toma(mut quieta, m, o.segundo)
+    } else {
+        let .Some(x) = separar_fondo(im) else { fail Sintaxis { por: "no se pudo separar el fondo de ${o.foto}" } }
+        m.tinta = normalizar(x, LADO_SILUETA)
+        if !m.tinta.contains(1u8) { fail Sintaxis { por: "${o.foto}: no hay un contorno" } }
+        m.angulo = if o.angulo is .Some(a) { a.clone() } else { mirar_desde(p, letra, o.quien, x)? }
+        mascara = .Some(x)
+        antes = mirar_pieza(p, letra, o.quien, m, [])
+    }
+    let inicio: Vec<f64> = []
+    let pasos: Vec<f64> = []
+    for e in o.ejes {
+        let v: Vec<f64> = if e.actual.len() == 0 { [] } else if e.color { canales_de(tinta(e.actual)?) } else { [real(e.actual)?] }
+        for k in 0..e.bajo.len() {
+            let ancho = e.alto[k] - e.bajo[k]
+            inicio.push(if v.len() == 0 || ancho <= 0.0 { 0.5 } else { std.f64.clamp((v[k] - e.bajo[k]) / ancho, 0.0, 1.0) })
+            pasos.push(if e.entero { 1.0 / ancho } else { 0.0 })
+        }
+    }
+    if toma { rodaje.push(armar_toma(p, ruta, letra, o, aspecto, textos_de(o.ejes, inicio))?) }
+    let b = buscador(inicio, pasos, o.semilla)
+    let hechas = buscar_numeros(mut b, if toma || o.angulo.is_some() { o.vueltas } else { std.num.max(20u64, o.vueltas / 2) }, o.ejes, p, letra, o, m, mut rodaje)
+    if !toma && o.angulo.is_none() {
+        // La cámara se halló con la forma de antes: se busca otra vez con la nueva y se termina desde ahí.
+        let q = p.clone()
+        for (r, x) in textos_de(o.ejes, b.mejor) { poner_ruta(mut q, letra, r, x, "", 0.0)? }
+        if mascara is .Some(x) { m.angulo = mirar_desde(q, letra, o.quien, x)? }
+        antes = mirar_pieza(p, letra, o.quien, m, [])
+        b = buscador(b.mejor, pasos, o.semilla)
+        hechas += buscar_numeros(mut b, std.num.max(20u64, o.vueltas / 2), o.ejes, p, letra, o, m, mut rodaje)
+    }
+    // Qué cambia cada número cerca de lo mejor: así se sabe cuáles no se notan y cuáles se compensan.
+    let n = inicio.len()
+    let cerca = std.Vec.filled<Intento>(n + 1, Intento {})
+    for i in 0..n + 1 {
+        let u = b.mejor.clone()
+        if i < n { let d = std.f64.max(0.05, pasos[i]); u[i] = if u[i] + d <= 1.0 { u[i] + d } else { u[i] - d } }
+        cerca[i] = if toma { probar(mut rodaje, m, o.segundo, textos_de(o.ejes, u)) } else { mirar_pieza(p, letra, o.quien, m, textos_de(o.ejes, u)) }
+    }
+    hechas += n + 1
+    let cambios = cambios_de(cerca, n)
+    let halladas: Vec<(str, str)> = []
+    let mudos: Vec<str> = []
+    let duenos: Vec<str> = []
+    let todos = textos_de(o.ejes, b.mejor)
+    for j in 0..o.ejes.len() {
+        let se_nota = false
+        for _ in 0..o.ejes[j].bajo.len() {
+            for x in cambios[duenos.len()] { if x != 0.0 { se_nota = true } }
+            duenos.push(o.ejes[j].ruta.clone())
+        }
+        if !se_nota { mudos.push(o.ejes[j].ruta.clone()) } else { halladas.push(todos[j].clone()) }
+    }
+    // La cuenta que vale sale del proyecto con los valores ya escritos, no de la prueba.
+    let q = p.clone()
+    for (r, x) in halladas { poner_ruta(mut q, letra, r, x, if toma { o.quien } else { "" }, o.segundo)? }
+    let fin = Intento {}
+    if toma { let real_ = armar_toma(q, ruta, letra, o, aspecto, [])?; fin = mirar_toma(mut real_, m, o.segundo) } else { fin = mirar_pieza(q, letra, o.quien, m, []) }
+    if halladas.len() == 0 || !(fin.costo < antes.costo) { return "ajustar: $hechas pruebas y nada se parece más que lo que ya está (${nota_corta(antes.costo)}); queda igual\n${texto_mudos(mudos)}" }
+    let out = "ajustar: diferencia ${nota_corta(antes.costo)} → ${nota_corta(fin.costo)} en $hechas pruebas; 0 es igual\n"
+    if toma {
+        out.push("  ")
+        for k in 0..fin.partes.len() { out.push("${if k > 0 { ", " } else { "" }}${PARTES_PARECIDO[k]} ${nota_corta(fin.partes[k])} ×${proyecto.cifra(o.pesos[k])}") }
+        out.push("\n")
+    } else { out.push("  silueta desde ${proyecto.cifra(std.f64.round(m.angulo.giro))}/${proyecto.cifra(std.f64.round(m.angulo.altura))}\n") }
+    let acepta: Vec<str> = []
+    for (r, x) in halladas {
+        for e in o.ejes { if e.ruta == r { out.push("$r: ${if e.actual.len() > 0 { e.actual.clone() } else { "sin poner" }} → $x\n") } }
+        acepta.push("$r:$x")
+    }
+    out.push(texto_mudos(mudos))
+    for g in compensados(cambios) {
+        let quienes: Vec<str> = []
+        for i in g { if !quienes.contains(duenos[i]) { quienes.push(duenos[i].clone()) } }
+        if quienes.len() > 1 { out.push("no se pueden separar con una sola foto: ${std.text.join(quienes, ", ")}; fija uno\n") }
+    }
+    if o.aceptar { p = move q; return out }
+    let junto = "poner=${std.text.join(acepta, ",")}"
+    "${out}No se guardó. Para aceptarlo: ajustar ${entre_comillas([o.quien.clone(), junto])}${if o.segundo > 0.0 { " segundo=${proyecto.cifra(o.segundo)}" } else { "" }}\n"
+}
+
+priv fn nota_corta(x: f64) -> str { if x >= COSTO_MALO { "sin medida" } else { std.text.fmt_f64_fixed(x, 4) } }
+priv fn texto_mudos(v: Vec<str>) -> str { if v.len() == 0 { "" } else { "no cambia la imagen, queda igual: ${std.text.join(v, ", ")}\n" } }
+
+/// Desde dónde se tomó la foto, según la forma que hay.
+priv fn mirar_desde(p: proyecto.Proyecto, letra: motor.Letter, quien: str, foto: Mascara) -> Angulo needs { std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    let (malla, _, _) = malla_silueta(p, letra, quien)?
+    let .Some(c) = comparar_silueta(malla, foto, .None) else { fail Sintaxis { por: "no se pudo medir la silueta" } }
+    c.angulo.clone()
+}
+
+/// `formir ajustar mi.formir ...` es la misma orden de `hacer`: con su historial, sus revisiones y su deshacer.
+fn ajustar_en_linea(args: Vec<str>, letras: str, ahora: i64, fabrica: str) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
+    if args.len() < 4 { return Salida { codigo: 2, texto: USO_AJUSTAR.clone() } }
+    mandar(["hacer", args[1].clone(), "ajustar ${entre_comillas(args[2..args.len()].to_vec())}"], letras, ahora, false, fabrica)
+}

@@ -1,0 +1,220 @@
+/// Copias de una misma malla: la forma y su árbol existen una vez y cada copia guarda solo dónde va.
+/// El árbol se recorre en los ejes del molde, pero cada triángulo se prueba ya puesto en el mundo, con las mismas cuentas
+/// que haría una malla desplegada: por eso se elige lo mismo.
+namespace trazo.arbol
+
+/// Una copia en la cima de un bosque lleva este bit; un árbol, no.
+const ES_COPIA: u32 = 0x40000000u32
+
+pub struct Molde {
+    pub puntos: Vec<motor.V3> = []
+    pub normales: Vec<motor.V3> = []
+    /// Punto y normal de cada esquina, de tres en tres.
+    pub esquinas: Vec<trazo.dibujo.Corner> = []
+    /// De qué cara salió cada triángulo.
+    pub caras: Vec<u32> = []
+    arbol: Ancho = Ancho {}
+    lo: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    hi: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Un giro alrededor de un centro y luego un traslado.
+@derive(Copy)
+pub struct Vuelta {
+    pub mueve: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }, pub eje: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 1.0 }, pub centro: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub gira: bool = false, pub c: f64 = 1.0, pub s: f64 = 0.0
+}
+priv fn Vuelta.girar(l: Vuelta, v: motor.V3) -> motor.V3 {
+    if !l.gira { return v }
+    v.mul(l.c).add(l.eje.cross(v).mul(l.s)).add(l.eje.mul(l.eje.dot(v) * (1.0 - l.c)))
+}
+priv fn Vuelta.punto(l: Vuelta, p: motor.V3) -> motor.V3 {
+    if !l.gira { return p.add(l.mueve) }
+    l.girar(p.sub(l.centro)).add(l.centro).add(l.mueve)
+}
+priv fn Vuelta.regresa(l: Vuelta, v: motor.V3) -> motor.V3 { Vuelta { s: 0.0 - l.s, ..l }.girar(v) }
+
+/// `u`, `v` y `w` son los ejes de la copia, cada uno con su tamaño, y `lugar` adónde va el origen del molde.
+@derive(Copy)
+pub struct Ligada {
+    pub molde: u32, pub pieza: u32, pub vestido: u32
+    pub u: motor.V3, pub v: motor.V3, pub w: motor.V3, pub veces: f64, pub lugar: motor.V3
+    pub vuelta: Vuelta = Vuelta {}
+}
+
+/// Lo que se lee de una copia en cada rayo: cómo pasar del mundo a los ejes de su molde y cuánto puede errar ahí el redondeo.
+@derive(Copy)
+priv struct Entrada { x: motor.V3, y: motor.V3, z: motor.V3, o: motor.V3, margen: f64, molde: u32 }
+
+priv fn Ligada.local(c: Ligada, p: motor.V3) -> motor.V3 { c.u.mul(p.x).add(c.v.mul(p.y)).add(c.w.mul(p.z)) }
+priv fn amplia(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+/// Dónde queda un punto del molde. Pasa por 32 bits las mismas veces que una malla desplegada.
+fn Ligada.punto(c: Ligada, p: motor.V3) -> trazo.dibujo.F3 { trazo.dibujo.narrow(c.vuelta.punto(amplia(trazo.dibujo.narrow(c.local(p).add(c.lugar))))) }
+fn Ligada.normal(c: Ligada, n: motor.V3) -> trazo.dibujo.F3 { trazo.dibujo.rumbo(c.vuelta.girar(amplia(trazo.dibujo.rumbo(c.local(n).mul(1.0 / c.veces))))) }
+
+pub struct Ligadas { pub moldes: Vec<Molde> = [], pub copias: Vec<Ligada> = [], entradas: Vec<Entrada> = [] }
+
+/// Arma el árbol de un molde y devuelve su número.
+pub fn Ligadas.moldear(mut l: Ligadas, move m: Molde) -> u32 needs { std.tasks.Tasks } {
+    let s = trazo.dibujo.Solid {}
+    for p in m.puntos { s.pts.push(trazo.dibujo.narrow(p)) }
+    for c in m.esquinas { s.corners.push(c) }
+    let a = Arbol.rapido(s)
+    m.arbol = Ancho.de(a, 8u32)
+    m.arbol.cajas(a)
+    m.arbol.leer(s)
+    if a.nodos.len() > 0 { m.lo = amplia(a.nodos[0].lo); m.hi = amplia(a.nodos[0].hi) }
+    l.moldes.push(move m)
+    (l.moldes.len() - 1).to_u32()
+}
+
+pub fn Ligadas.poner(mut l: Ligadas, c: Ligada) {
+    let o = motor.v3(0.0, 0.0, 0.0)
+    l.copias.push(c)
+    l.entradas.push(Entrada { x: o, y: o, z: o, o, margen: 0.0, molde: c.molde })
+}
+
+/// Lleva la copia `j` a otro lugar de la toma.
+pub fn Ligadas.mover(mut l: Ligadas, j: u64, v: Vuelta) { l.copias[j].vuelta = v }
+
+/// La caja de una copia en el mundo. Anota también cuánto puede errar el redondeo ahí, medido en el molde.
+fn Ligadas.caja(mut l: Ligadas, j: u64) -> Cubo {
+    let c = l.copias[j]
+    let lo = l.moldes[c.molde.to_u64()].lo
+    let hi = l.moldes[c.molde.to_u64()].hi
+    let out = vacio()
+    for k in 0..8u64 {
+        let p = c.punto(motor.v3(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z }))
+        out = unir(out, Cubo { lo: p, hi: p, n: 1 })
+    }
+    let lejos: f32 = 0.0
+    for x in [out.lo.x, out.lo.y, out.lo.z, out.hi.x, out.hi.y, out.hi.z] { lejos = std.f32.max(lejos, std.f32.abs(x)) }
+    let e = lejos * 5.0e-7f32 + 1.0e-6f32
+    let k = 1.0 / (c.veces * c.veces)
+    let (x, y, z) = (c.vuelta.girar(c.u).mul(k), c.vuelta.girar(c.v).mul(k), c.vuelta.girar(c.w).mul(k))
+    // El origen del molde en el mundo.
+    let a = c.vuelta.punto(c.lugar)
+    l.entradas[j] = Entrada { x, y, z, o: motor.v3(0.0 - a.dot(x), 0.0 - a.dot(y), 0.0 - a.dot(z)), margen: e.to_f64() / std.f64.abs(c.veces), molde: c.molde }
+    Cubo { lo: trazo.dibujo.f3(out.lo.x - e, out.lo.y - e, out.lo.z - e), hi: trazo.dibujo.f3(out.hi.x + e, out.hi.y + e, out.hi.z + e), n: 1 }
+}
+
+/// Un triángulo de una copia lleva este bit, el número de su copia y, en los 32 de abajo, el suyo en el molde.
+pub const ES_LIGADO: u64 = 0x4000000000000000
+
+/// A qué copia pertenece un triángulo y cuál es dentro del molde.
+@inline
+pub fn Ligadas.cual(l: Ligadas, tri: u64) -> (u64, u64) { ((tri ^ ES_LIGADO) >> 32u64, tri & 0xffffffffu64) }
+pub fn Ligadas.triangulo(l: Ligadas, tri: u64) -> (trazo.dibujo.F3, trazo.dibujo.F3, trazo.dibujo.F3) {
+    let (j, t) = l.cual(tri)
+    l.puesto(j, t)
+}
+@inline
+priv fn Ligadas.puesto(l: Ligadas, j: u64, t: u64) -> (trazo.dibujo.F3, trazo.dibujo.F3, trazo.dibujo.F3) {
+    let c = l.copias[j]
+    let m = l.moldes[c.molde.to_u64()]
+    (c.punto(m.puntos[m.esquinas[t * 3].p.to_u64()]), c.punto(m.puntos[m.esquinas[t * 3 + 1].p.to_u64()]), c.punto(m.puntos[m.esquinas[t * 3 + 2].p.to_u64()]))
+}
+/// La normal de la esquina `esquina` del triángulo.
+pub fn Ligadas.normal(l: Ligadas, tri: u64, esquina: u64) -> trazo.dibujo.F3 {
+    let (j, t) = l.cual(tri)
+    let c = l.copias[j]
+    let m = l.moldes[c.molde.to_u64()]
+    c.normal(m.normales[m.esquinas[t * 3 + esquina].n.to_u64()])
+}
+
+/// El rayo en los ejes del molde y lo que hay que ensanchar ahí para no perder nada por el redondeo.
+@inline
+priv fn Entrada.visto(c: Entrada, r: Rayo) -> (trazo.dibujo.F3, trazo.dibujo.F3, f32) {
+    let (p, q) = (amplia(r.o), amplia(r.d))
+    let o = motor.v3(p.dot(c.x) + c.o.x, p.dot(c.y) + c.o.y, p.dot(c.z) + c.o.z)
+    let lejos = std.f64.abs(o.x) + std.f64.abs(o.y) + std.f64.abs(o.z)
+    (trazo.dibujo.narrow(o), trazo.dibujo.narrow(motor.v3(q.dot(c.x), q.dot(c.y), q.dot(c.z))), (c.margen + lejos * 1.0e-6).to_f32())
+}
+priv fn al_reves(d: trazo.dibujo.F3) -> trazo.dibujo.F3 { trazo.dibujo.f3(inverso(d.x), inverso(d.y), inverso(d.z)) }
+
+/// Como `Ancho.bajar`, en una copia.
+fn Ligadas.bajar(l: Ligadas, j: u64, r: Rayo, base: u64, mut p: Paso, mut c: Cerca) {
+    let n = l.entradas[j].molde.to_u64()
+    if l.moldes[n].arbol.ramas.len() == 0 { return }
+    let (o, d, e) = l.entradas[j].visto(r)
+    let inv = al_reves(d)
+    p.cabe(base)
+    p.pila[base] = 0u32
+    p.lejos[base] = 0.0f32
+    let alto = base + 1
+    while alto > base {
+        alto -= 1
+        if !(p.lejos[alto] <= c.dist * 1.00001 + 1.0e-6) { continue }
+        let k = p.pila[alto]
+        if k >= ES_HOJA {
+            p.trabajo.triangulos += 1
+            let hay = l.moldes[n].arbol.manojos[(k ^ ES_HOJA).to_u64()].rozan(o, d, e)
+            while hay != 0u32 {
+                let i = hay.trailing_zeros().to_u64()
+                hay = hay & (hay - 1u32)
+                let cara = l.moldes[n].arbol.manojos[(k ^ ES_HOJA).to_u64()].cual[i].to_u64()
+                let (a, b, f) = l.puesto(j, cara)
+                let .Some(t) = toca(Rayo { lid: false, ..r }, a, b, f) else { continue }
+                let id = ES_LIGADO | j << 32u64 | cara
+                if t < c.dist || (t == c.dist && id < c.cual) { c = Cerca { cual: id, dist: t, hay: true } }
+            }
+            continue
+        }
+        p.trabajo.cajas += 1
+        let (si, cerca) = l.moldes[n].arbol.ramas[k.to_u64()].entran(o, inv, c.dist, e)
+        if si == 0u32 { continue }
+        p.cabe(alto)
+        alto = p.apilar(l.moldes[n].arbol.ramas[k.to_u64()], si, cerca, alto)
+    }
+}
+
+/// Como `Ancho.topa`, en una copia.
+fn Ligadas.topa(l: Ligadas, j: u64, r: Rayo, base: u64, mut p: Paso) -> Option<u32> {
+    let n = l.entradas[j].molde.to_u64()
+    if l.moldes[n].arbol.ramas.len() == 0 { return .None }
+    let (o, d, e) = l.entradas[j].visto(r)
+    let inv = al_reves(d)
+    p.cabe(base)
+    p.pila[base] = 0u32
+    let alto = base + 1
+    while alto > base {
+        alto -= 1
+        let k = p.pila[alto]
+        if k >= ES_HOJA {
+            if l.topan(j, (k ^ ES_HOJA).to_u64(), r, o, d, e, mut p) { return .Some(k ^ ES_HOJA) }
+            continue
+        }
+        p.trabajo.cajas += 1
+        let (si, cerca) = l.moldes[n].arbol.ramas[k.to_u64()].entran(o, inv, r.far, e)
+        if si == 0u32 { continue }
+        p.cabe(alto)
+        alto = p.apilar(l.moldes[n].arbol.ramas[k.to_u64()], si, cerca, alto)
+    }
+    .None
+}
+/// Si ese manojo de la copia tapa el rayo.
+fn Ligadas.tapaba(l: Ligadas, j: u64, en: u64, r: Rayo, mut p: Paso) -> bool {
+    if j >= l.copias.len() { return false }
+    if en >= l.moldes[l.copias[j].molde.to_u64()].arbol.manojos.len() { return false }
+    let (o, d, e) = l.entradas[j].visto(r)
+    l.topan(j, en, r, o, d, e, mut p)
+}
+priv fn Ligadas.topan(l: Ligadas, j: u64, en: u64, r: Rayo, o: trazo.dibujo.F3, d: trazo.dibujo.F3, e: f32, mut p: Paso) -> bool {
+    p.trabajo.triangulos += 1
+    let n = l.entradas[j].molde.to_u64()
+    let hay = l.moldes[n].arbol.manojos[en].rozan(o, d, e)
+    while hay != 0u32 {
+        let i = hay.trailing_zeros().to_u64()
+        hay = hay & (hay - 1u32)
+        let (a, b, f) = l.puesto(j, l.moldes[n].arbol.manojos[en].cual[i].to_u64())
+        if toca(r, a, b, f).is_some() { return true }
+    }
+    false
+}
+
+pub fn Bosque.ligar(mut b: Bosque, move l: Ligadas) { b.ligadas = move l; b.coronar() }
+/// Algunas copias ya cambiaron de lugar.
+pub fn Bosque.recolocar(mut b: Bosque) { b.coronar() }
+pub fn Bosque.quitar_ligadas(mut b: Bosque) -> Ligadas { std.mem.replace(mut b.ligadas, Ligadas {}) }
+/// Quita los árboles y conserva las copias.
+pub fn Bosque.vaciar(mut b: Bosque) { let l = b.quitar_ligadas(); b = Bosque { ligadas: move l } }

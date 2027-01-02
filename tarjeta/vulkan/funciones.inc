@@ -16,6 +16,9 @@ typedef struct {
     PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
     PFN_vkCreatePipelineLayout CreatePipelineLayout;
     PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
+    PFN_vkCreatePipelineCache CreatePipelineCache;
+    PFN_vkGetPipelineCacheData GetPipelineCacheData;
+    PFN_vkDestroyPipelineCache DestroyPipelineCache;
     PFN_vkCreateComputePipelines CreateComputePipelines;
     PFN_vkDestroyPipeline DestroyPipeline;
     PFN_vkCreateDescriptorPool CreateDescriptorPool;
@@ -70,6 +73,9 @@ static bool cargar_disp(PFN_vkGetDeviceProcAddr get_proc, VkDevice dev, VkDisp *
     CARGA(DestroyDescriptorSetLayout);
     CARGA(CreatePipelineLayout);
     CARGA(DestroyPipelineLayout);
+    CARGA(CreatePipelineCache);
+    CARGA(GetPipelineCacheData);
+    CARGA(DestroyPipelineCache);
     CARGA(CreateComputePipelines);
     CARGA(DestroyPipeline);
     CARGA(CreateDescriptorPool);

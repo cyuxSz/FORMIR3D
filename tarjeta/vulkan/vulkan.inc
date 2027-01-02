@@ -39,6 +39,7 @@ static struct {
     bool local[VK_MAX_MEMORY_HEAPS];
     VkCaja cajas[VK_LUZ_ENLACES], subida, bajada, entrada, auxiliar;
     bool unificada;
+    bool al_dia; // La suma ya se bajó y no ha cambiado desde entonces.
     VkArbol malla, mundo;
     size_t triangulos;
     bool cambio;
@@ -47,9 +48,32 @@ static struct {
     VkDescriptorPool enlaces;
     VkDescriptorSet grupo;
     VkPipelineLayout firma;
-    VkPipeline programas[4];
-    unsigned modo, tandas, franjas;
+    VkPipeline programas[5];
+    unsigned modo, tandas, franjas, ocio;
+    uint32_t familia;
+    // Solo con el reloj pedido y si la cola sabe medir.
+    struct {
+        VkQueryPool par;
+        uint64_t mascara, fin;
+        bool sigue;
+        PFN_vkCreateQueryPool CreateQueryPool;
+        PFN_vkDestroyQueryPool DestroyQueryPool;
+        PFN_vkCmdResetQueryPool CmdResetQueryPool;
+        PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+        PFN_vkGetQueryPoolResults GetQueryPoolResults;
+    } reloj;
 } K;
+
+static struct {
+    PFN_vkCreateInstance CreateInstance;
+    PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
+    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
+    PFN_vkCreateDevice CreateDevice;
+    PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
+} I;
 
 static bool vk_error(const char *texto) {
     snprintf(motivo, sizeof motivo, "%s", texto);
@@ -66,6 +90,9 @@ static bool vk_resultado(VkResult r, const char *que) {
     return false;
 }
 #define VK_BIEN(expr) vk_resultado((expr), #expr)
+// Tras un fallo Vulkan deja el asa indefinida: se anula antes de crearla y otra vez si falla.
+#define VK_CREAR(asa, expr) \
+    ((asa) = VK_NULL_HANDLE, vk_resultado((expr), #expr) || ((asa) = VK_NULL_HANDLE, false))
 
 static void vk_soltar(VkCaja *c) {
     if (c->mapa) K.f.UnmapMemory(K.d, c->memoria);
@@ -91,7 +118,8 @@ static void vk_cerrar(void) {
     }
     if (K.ordenes) K.f.DestroyCommandPool(K.d, K.ordenes, NULL);
     if (K.valla) K.f.DestroyFence(K.d, K.valla, NULL);
-    for (unsigned i = 0; i < 4; i++)
+    if (K.reloj.par) K.reloj.DestroyQueryPool(K.d, K.reloj.par, NULL);
+    for (unsigned i = 0; i < 5; i++)
         if (K.programas[i]) K.f.DestroyPipeline(K.d, K.programas[i], NULL);
     if (K.enlaces) K.f.DestroyDescriptorPool(K.d, K.enlaces, NULL);
     if (K.firma) K.f.DestroyPipelineLayout(K.d, K.firma, NULL);
@@ -113,11 +141,56 @@ static void vk_cerrar(void) {
     memset(&K, 0, sizeof K);
 }
 
-static bool vk_abrir(void) {
-    if (K.por_cerrar) {
-        vk_cerrar();
-        if (K.por_cerrar) return false;
+static bool vk_ordenes(void) {
+    VkCommandPoolCreateInfo pool = {.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex=K.familia, .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    if (!VK_CREAR(K.ordenes, K.f.CreateCommandPool(K.d, &pool, NULL, &K.ordenes))) return false;
+    VkCommandBufferAllocateInfo cmd = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool=K.ordenes, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1};
+    VkFenceCreateInfo fence = {.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    return VK_BIEN(K.f.AllocateCommandBuffers(K.d, &cmd, &K.orden)) &&
+           VK_CREAR(K.valla, K.f.CreateFence(K.d, &fence, NULL, &K.valla));
+}
+
+// Dos marcas del propio aparato por envío. Si no se puede, el informe sigue con la pared y lo dice.
+static void vk_abrir_reloj(PFN_vkGetDeviceProcAddr pide, uint32_t bits) {
+    if (!reloj.pedir || !bits || !(K.propiedades.limits.timestampPeriod > 0)) return;
+#define PIDE(n) K.reloj.n = (PFN_vk##n)pide(K.d, "vk" #n); if (!K.reloj.n) return
+    PIDE(CreateQueryPool);
+    PIDE(DestroyQueryPool);
+    PIDE(CmdResetQueryPool);
+    PIDE(CmdWriteTimestamp);
+    PIDE(GetQueryPoolResults);
+#undef PIDE
+    K.reloj.mascara = bits >= 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+    VkQueryPoolCreateInfo q = {.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType=VK_QUERY_TYPE_TIMESTAMP, .queryCount=2};
+    if (K.reloj.CreateQueryPool(K.d, &q, NULL, &K.reloj.par) != VK_SUCCESS) K.reloj.par = VK_NULL_HANDLE;
+}
+static void vk_marcar(unsigned i) {
+    if (!K.reloj.par || !envios.medir) return;
+    if (!i) K.reloj.CmdResetQueryPool(K.orden, K.reloj.par, 0, 2);
+    K.reloj.CmdWriteTimestamp(K.orden, i ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, K.reloj.par, i);
+}
+// Se lee tras la valla de ese envío. La máscara cubre los relojes que dan la vuelta.
+static void vk_sumar_marcas(void) {
+    if (!reloj.pedir || !envios.medir) return;
+    uint64_t p[2];
+    if (!K.reloj.par || K.reloj.GetQueryPoolResults(K.d, K.reloj.par, 0, 2, sizeof p, p, sizeof *p,
+                                                  VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        reloj.parcial = true;
+        return;
     }
+    double us = K.propiedades.limits.timestampPeriod / 1000.0;
+    if (K.reloj.sigue) reloj.huecos += ((p[0] - K.reloj.fin) & K.reloj.mascara) * us;
+    reloj.activo += ((p[1] - p[0]) & K.reloj.mascara) * us;
+    reloj.medidos++;
+    K.reloj.fin = p[1];
+    K.reloj.sigue = true;
+}
+
+static bool vk_cargar(void) {
+    if (K.lib) return true;
 #ifdef _WIN32
     K.lib = LoadLibraryExW(L"vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!K.lib) return vk_error("falta vulkan-1.dll en System32");
@@ -127,29 +200,48 @@ static bool vk_abrir(void) {
     if (!K.lib) return vk_error("falta libvulkan.so.1");
 #define VK_BUSCAR(n) dlsym(K.lib, n)
 #endif
-#define SIMBOLO(n) PFN_vk##n n = (PFN_vk##n)VK_BUSCAR("vk" #n); \
-    if (!n) return vk_error("falta vk" #n)
+#define SIMBOLO(n) I.n = (PFN_vk##n)VK_BUSCAR("vk" #n); \
+    if (!I.n) return vk_error("falta vk" #n)
     SIMBOLO(CreateInstance);
-    SIMBOLO(DestroyInstance);
+    K.destruir = (PFN_vkDestroyInstance)VK_BUSCAR("vkDestroyInstance");
+    if (!K.destruir) return vk_error("falta vkDestroyInstance");
     SIMBOLO(EnumeratePhysicalDevices);
     SIMBOLO(GetPhysicalDeviceProperties2);
     SIMBOLO(GetPhysicalDeviceFeatures2);
     SIMBOLO(GetPhysicalDeviceQueueFamilyProperties);
-    SIMBOLO(GetPhysicalDeviceMemoryProperties2);
+    K.memoria = (PFN_vkGetPhysicalDeviceMemoryProperties2)VK_BUSCAR("vkGetPhysicalDeviceMemoryProperties2");
+    if (!K.memoria) return vk_error("falta vkGetPhysicalDeviceMemoryProperties2");
     SIMBOLO(EnumerateDeviceExtensionProperties);
     SIMBOLO(CreateDevice);
     SIMBOLO(GetDeviceProcAddr);
 #undef SIMBOLO
 #undef VK_BUSCAR
-    K.destruir = DestroyInstance;
-    K.memoria = GetPhysicalDeviceMemoryProperties2;
+    return true;
+}
+
+static bool vk_abrir(void) {
+    if (K.por_cerrar) {
+        vk_cerrar();
+        if (K.por_cerrar) return false;
+    }
+    if (!vk_cargar()) return false;
+    PFN_vkCreateInstance CreateInstance = I.CreateInstance;
+    PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices = I.EnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = I.GetPhysicalDeviceProperties2;
+    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = I.GetPhysicalDeviceFeatures2;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties =
+        I.GetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties =
+        I.EnumerateDeviceExtensionProperties;
+    PFN_vkCreateDevice CreateDevice = I.CreateDevice;
+    PFN_vkGetDeviceProcAddr GetDeviceProcAddr = I.GetDeviceProcAddr;
     VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName="Formir", .apiVersion=VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app};
-    if (!VK_BIEN(CreateInstance(&ici, NULL, &K.instancia))) return false;
+    if (!VK_CREAR(K.instancia, CreateInstance(&ici, NULL, &K.instancia))) return false;
     const char *ext[] = {VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME};
-    uint32_t n = 0, familia = 0;
+    uint32_t n = 0, familia = 0, bits = 0;
     if (!VK_BIEN(EnumeratePhysicalDevices(K.instancia, &n, NULL)) || !n)
         return vk_error("no hay tarjetas Vulkan");
     VkPhysicalDevice *lista = calloc(n, sizeof *lista);
@@ -196,10 +288,12 @@ static bool vk_abrir(void) {
         GetPhysicalDeviceQueueFamilyProperties(t, &nq, q);
         uint32_t j = 0;
         while (j < nq && !(q[j].queueFlags & VK_QUEUE_COMPUTE_BIT)) j++;
+        uint32_t sabe = j < nq ? q[j].timestampValidBits : 0;
         free(q);
         if (j == nq) { falta = "cola de cómputo"; continue; }
         mejor = prioridad;
         familia = j;
+        bits = sabe;
         K.tarjeta = t;
         K.propiedades = p.properties;
         K.limites = limites;
@@ -210,6 +304,7 @@ static bool vk_abrir(void) {
         snprintf(motivo, sizeof motivo, "sin tarjeta compatible, falta %s", falta);
         return false;
     }
+    K.familia = familia;
     K.unificada = K.propiedades.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                   K.propiedades.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     float prioridad = 1;
@@ -225,17 +320,11 @@ static bool vk_abrir(void) {
     VkPhysicalDeviceFeatures f = {.shaderInt64=VK_TRUE};
     VkDeviceCreateInfo d = {.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext=&v, .pEnabledFeatures=&f,
         .queueCreateInfoCount=1, .pQueueCreateInfos=&q, .enabledExtensionCount=4, .ppEnabledExtensionNames=ext};
-    if (!VK_BIEN(CreateDevice(K.tarjeta, &d, NULL, &K.d))) return false;
+    if (!VK_CREAR(K.d, CreateDevice(K.tarjeta, &d, NULL, &K.d))) return false;
     if (!cargar_disp(GetDeviceProcAddr, K.d, &K.f)) return vk_error("faltan funciones del dispositivo");
     K.f.GetDeviceQueue(K.d, familia, 0, &K.cola);
-    VkCommandPoolCreateInfo pool = {.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex=familia, .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
-    if (!VK_BIEN(K.f.CreateCommandPool(K.d, &pool, NULL, &K.ordenes))) return false;
-    VkCommandBufferAllocateInfo cmd = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool=K.ordenes, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1};
-    VkFenceCreateInfo fence = {.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    return VK_BIEN(K.f.AllocateCommandBuffers(K.d, &cmd, &K.orden)) &&
-           VK_BIEN(K.f.CreateFence(K.d, &fence, NULL, &K.valla));
+    vk_abrir_reloj(GetDeviceProcAddr, bits);
+    return vk_ordenes();
 }
 
 typedef enum { VK_LOCAL, VK_SUBIDA, VK_BAJADA, VK_DATOS } VkDestino;
@@ -243,7 +332,12 @@ typedef enum { VK_LOCAL, VK_SUBIDA, VK_BAJADA, VK_DATOS } VkDestino;
 static bool vk_caja(VkCaja *c, VkDeviceSize bytes, VkBufferUsageFlags uso, VkDestino destino) {
     VkBufferCreateInfo info = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size=bytes,
         .usage=uso, .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
-    if (!VK_BIEN(K.f.CreateBuffer(K.d, &info, NULL, &c->buffer))) return false;
+    // Tras un fallo Vulkan deja el asa indefinida: se anula para no liberarla.
+    c->buffer = VK_NULL_HANDLE;
+    if (!VK_BIEN(K.f.CreateBuffer(K.d, &info, NULL, &c->buffer))) {
+        c->buffer = VK_NULL_HANDLE;
+        return false;
+    }
     VkMemoryRequirements r;
     K.f.GetBufferMemoryRequirements(K.d, c->buffer, &r);
     VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -279,8 +373,12 @@ static bool vk_caja(VkCaja *c, VkDeviceSize bytes, VkBufferUsageFlags uso, VkDes
             r.size > b.heapBudget[h] - usado - margen) continue;
         VkMemoryAllocateInfo a = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext=direccion ? &flags : NULL,
             .allocationSize=r.size, .memoryTypeIndex=i};
+        // No pisar una memoria válida al probar otro tipo.
+        if (c->memoria) break;
         intento = true;
+        c->memoria = VK_NULL_HANDLE;
         if (!VK_BIEN(K.f.AllocateMemory(K.d, &a, NULL, &c->memoria))) {
+            c->memoria = VK_NULL_HANDLE;
             if (K.perdido) break;
             continue;
         }
@@ -291,7 +389,11 @@ static bool vk_caja(VkCaja *c, VkDeviceSize bytes, VkBufferUsageFlags uso, VkDes
         K.local[h] = (m.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
         c->bytes = bytes;
         if (!VK_BIEN(K.f.BindBufferMemory(K.d, c->buffer, c->memoria, 0))) break;
-        if (mapa && !VK_BIEN(K.f.MapMemory(K.d, c->memoria, 0, VK_WHOLE_SIZE, 0, &c->mapa))) break;
+        c->mapa = NULL;
+        if (mapa && !VK_BIEN(K.f.MapMemory(K.d, c->memoria, 0, VK_WHOLE_SIZE, 0, &c->mapa))) {
+            c->mapa = NULL;
+            break;
+        }
         if (direccion) {
             VkBufferDeviceAddressInfo da = {.sType=VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer=c->buffer};
             c->direccion = K.f.GetBufferDeviceAddress(K.d, &da);
@@ -315,7 +417,7 @@ static bool vk_enviar(void) {
     if (!VK_BIEN(K.f.EndCommandBuffer(K.orden)) || !VK_BIEN(K.f.ResetFences(K.d, 1, &K.valla))) return false;
     al_enviar();
     if (!VK_BIEN(K.f.QueueSubmit(K.cola, 1, &s, K.valla))) return false;
-    uint64_t t = instante();
+    uint64_t t = inicio_espera();
     bool bien = VK_BIEN(K.f.WaitForFences(K.d, 1, &K.valla, VK_TRUE, UINT64_MAX));
     if (!bien && !K.perdido) {
         VkResult r = K.f.DeviceWaitIdle(K.d);
@@ -324,7 +426,7 @@ static bool vk_enviar(void) {
             if (r != VK_ERROR_DEVICE_LOST) K.por_cerrar = K.d;
         }
     }
-    if (etapas.activa) etapas.espera += ahora() - t;
+    fin_espera(t);
     return bien;
 }
 
@@ -338,6 +440,7 @@ static void vk_barrera(VkPipelineStageFlags de, VkAccessFlags acceso_previo,
 // Un solo envío pendiente. La valla permite reutilizar la subida desde cero.
 static void *vk_destino(VkCaja *c, size_t desde, size_t bytes) {
     if (c->mapa) return (uint8_t *)c->mapa + desde;
+    if (bytes > K.subida.bytes / 4) K.ocio = 0;
     if (K.subida.bytes < bytes) {
         vk_soltar(&K.subida);
         if (!vk_caja(&K.subida, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SUBIDA)) return NULL;

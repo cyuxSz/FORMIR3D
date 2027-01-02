@@ -1,0 +1,131 @@
+/// El pincel pliegue: arruga o costura de orilla fina, o un filo con fuerza negativa.
+namespace escultura
+
+fn a_segmento(p: motor.V3, a: motor.V3, b: motor.V3) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    let k = if l2 > 0.0 { std.f64.clamp(p.sub(a).dot(d) / l2, 0.0, 1.0) } else { 0.0 }
+    p.sub(a.add(d.mul(k))).len()
+}
+
+/// Distancia al recorrido junto al sello `s`, y no a su centro: así el fondo no ondula entre un sello y otro.
+fn a_recorrido(p: motor.V3, sellos: Vec<Sello>, s: u64, signo: Signo) -> f64 {
+    let c = reflejar(sellos[s].c, signo)
+    let d = p.sub(c).len()
+    if s > 0 { d = std.f64.min(d, a_segmento(p, reflejar(sellos[s - 1].c, signo), c)) }
+    if s + 1 < sellos.len() { d = std.f64.min(d, a_segmento(p, c, reflejar(sellos[s + 1].c, signo))) }
+    d
+}
+
+/// De `p` al recorrido, sin contar lo que falta a lo largo: en los extremos la piel se junta de lado y no en un punto.
+priv fn hacia_el_lado(p: motor.V3, pts: Vec<motor.V3>, s: Signo) -> motor.V3 {
+    let q = punto_en_camino(p, pts, s)
+    let v = q.sub(p)
+    let n = pts.len()
+    if n < 2 { return v }
+    for (fin, antes) in [(pts[0], pts[1]), (pts[n - 1], pts[n - 2])] {
+        let a = reflejar(fin, s)
+        if q.sub(a).len() > 1.0e-9 { continue }
+        let d = a.sub(reflejar(antes, s)).unit()
+        v = v.sub(d.mul(v.dot(d)))
+    }
+    v
+}
+
+@derive(Copy)
+struct Cruce { a: u64, b: u64, q: motor.V3, l: f64 }
+
+/// Primero la arista más larga. Las que son reflejo una de otra quedan empatadas, así los dos lados salen iguales.
+priv fn antes_cruce(x: Cruce, y: Cruce) -> std.Ordering {
+    for (i, j) in [(y.l, x.l), (std.f64.abs(x.q.x), std.f64.abs(y.q.x)), (std.f64.abs(x.q.y), std.f64.abs(y.q.y)), (std.f64.abs(x.q.z), std.f64.abs(y.q.z))] {
+        if i < j { return .Less }
+        if i > j { return .Greater }
+    }
+    .Equal
+}
+
+/// Pone puntos donde el recorrido cruza las aristas: sin ellos, el fondo del pliegue sale dentado.
+fn marcar_recorrido(mut m: Malla, mut h: Cambio, mut w: Trabajo, sellos: Vec<Sello>, semillas: Vec<u64>, signos: Vec<Signo>, pts: Vec<motor.V3>, tope: u64) {
+    let ns = sellos.len()
+    if ns < 2 { return }
+    let cruces: Vec<Cruce> = []
+    let caras: Vec<u64> = []
+    for r in 0..signos.len() {
+        for s in 0..ns {
+            caras.clear()
+            let c = reflejar(sellos[s].c, signos[r])
+            alcance_caras(m, mut w, caminar(m, semillas[r * ns + s], c), c, sellos[s].r * 0.3, mut caras)
+            for f in caras {
+                if !cara_dentro_w(w, f) { continue }
+                for e in f * 3..f * 3 + 3 {
+                    let g = otro(m, e)
+                    let a = vert(m, e)
+                    let b = vert(m, g)
+                    // Cada arista se ve desde sus dos caras; basta una.
+                    if a > b || !cara_dentro_w(w, g / 3) { continue }
+                    let pa = pos(m, a)
+                    let pb = pos(m, b)
+                    let na = normal_punto(m, a)
+                    let nb = normal_punto(m, b)
+                    let va = punto_en_camino(pa, pts, signos[r]).sub(pa)
+                    let vb = punto_en_camino(pb, pts, signos[r]).sub(pb)
+                    va = va.sub(na.mul(va.dot(na)))
+                    vb = vb.sub(nb.mul(vb.dot(nb)))
+                    let l = pb.sub(pa).len()
+                    let da = va.len()
+                    let db = vb.len()
+                    // Un punto que ya está casi encima no pide otro.
+                    if va.dot(vb) >= 0.0 || da < 0.25 * l || db < 0.25 * l { continue }
+                    let q = pa.add(pb.sub(pa).mul(da / (da + db)))
+                    let n = na.add(nb).unit()
+                    let falta = punto_en_camino(q, pts, signos[r]).sub(q)
+                    if falta.sub(n.mul(falta.dot(n))).len() > 0.1 * l { continue }
+                    cruces.push(Cruce { a, b, q, l })
+                }
+            }
+        }
+    }
+    cruces.sort_by({ x, y => antes_cruce(x, y) })
+    for c in cruces {
+        if m.zona.len() + 2 > tope { break }
+        let e0 = m.inicio[c.a].to_u64()
+        let e = e0
+        loop {
+            if vert(m, sig(e)) == c.b { let _ = partir_en(mut m, mut h, e, c.q); break }
+            e = vuelta(m, e)
+            if e == e0 { break }
+        }
+    }
+    alargar_dentro(mut w, m)
+}
+
+/// Una raya fina que junta la piel hacia su centro: hundida parece arruga o costura, y con fuerza negativa deja un filo.
+fn mover_pliegue(
+    mut m: Malla, mut h: Cambio, mut w: Trabajo, t: Trazo, ids: Vec<u64>, pesos: Vec<f64>, us: Vec<f64>, refs: Vec<u64>,
+    pts: Vec<motor.V3>, signos: Vec<Signo>, ejes: Ejes, eps: f64, lado_paso: f64, zona_entera: bool, turno_guardado: u32, mut movidos: u64
+) {
+    let n = ids.len()
+    let l = promedio_lado(m, ids)
+    let normales = normales_suaves(m, w, ids, std.num.clamp(std.f64.min(t.radio * t.radio / (l * l), 64.0).to_u64(), 4u64, 64u64))
+    let desp: Vec<motor.V3> = []
+    let curva = Caida.leer(t.caida).curva()
+    // La punta se redondea menos de medio triángulo: más fina saldría dentada.
+    let roma = std.f64.min(0.35 * l / t.radio, 0.5)
+    // Cuanto más hondo, más junta la piel; nunca tanto que la cierre.
+    let junta = std.f64.min(1.5 * std.f64.abs(t.fuerza) / t.radio, 0.5)
+    for k in 0..n {
+        // El fondo termina en punta y la orilla se apaga con la caída. Una curva propia es la forma del corte.
+        let filo = std.f64.max(1.0 - std.f64.sqrt(us[k] * us[k] + roma * roma), 0.0) / (1.0 - roma)
+        let baja = if zona_entera || curva { pesos[k] } else { pesos[k] * filo * filo }
+        let d = normales[k].mul(0.0 - t.fuerza * baja)
+        if !zona_entera {
+            let p = pos(m, ids[k])
+            let v = hacia_el_lado(p, pts, signos[refs[k]])
+            d = d.add(v.sub(normales[k].mul(v.dot(normales[k]))).mul(junta * std.f64.min(pesos[k], 1.0)))
+        }
+        desp.push(d)
+    }
+    let pasos = std.num.clamp(std.f64.ceil(std.f64.abs(t.fuerza) / std.f64.max(lado_paso, 1.0e-6)).to_u64(), 1u64, 256u64)
+    for k in 0..n { desp[k] = desp[k].mul(1.0 / pasos.to_f64()) }
+    for _ in 0..pasos { aplicar_paso(mut m, mut h, mut w, ids, desp, ejes, eps, turno_guardado, mut movidos) }
+}

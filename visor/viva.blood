@@ -1,0 +1,143 @@
+/// Lo trazado que se ve en la ventana y cuándo toca pedir otro cuadro. No dibuja ni espera: eso va en otro hilo.
+namespace visor.vista
+
+/// Lo que la ventana debe estar quieta para que la imagen empiece a asentarse, en nanosegundos.
+pub const QUIETA: u64 = 200000000
+/// El cuadro más grande que se pide.
+const ANCHO_VIVO: u64 = 1920
+const ALTO_VIVO: u64 = 1080
+
+pub struct Viva {
+    /// Si hay botón, y qué falta para poder encenderlo; vacío si nada.
+    pub ofrece: bool = false
+    pub falta: str = ""
+    /// El trazador es el de prueba: sus imágenes no son un render.
+    pub prueba: bool = false
+    pub activa: bool = false
+    pub imagen: ui.ImageId = ui.ImageId { raw: 0u32 }
+    pub muestras: u64 = 0
+    pub lista: bool = false
+    /// Hay un cuadro que corresponde a lo que se ve.
+    visible: bool = false
+    /// El pedido que no cupo en la cola. Uno más nuevo lo sustituye.
+    pub espera: Option<PedidoVivo> = .None
+    /// El último pedido, y de qué pedido y escena es el cuadro que se ve.
+    pedida: u64 = 0
+    n: u64 = 0
+    revision: u64 = 0
+    /// Los cuadros de antes de este pedido ya no corresponden.
+    corte: u64 = 0
+    cambio: u64 = 0
+    asentada: bool = true
+    suelta: bool = false
+}
+
+/// El cuadro que se ve es el del último pedido.
+pub fn Viva.pedida_y_vista(v: Viva) -> bool { v.visible && v.n == v.pedida && v.n > 0 }
+
+/// Por qué no se puede ver en vivo ahora; vacío si se puede.
+pub fn App.porque_no_vivo(s: App) -> str {
+    if s.viva.falta.len > 0 { return s.viva.falta.clone() }
+    if s.puede_en_vivo() { return "" }
+    if !s.doc.hay() { return "abre un proyecto" }
+    if s.cutting { return "quita el corte" }
+    if s.suelo.activo || s.talla.activo { return "termina de esculpir" }
+    if s.solid.places.len() != 1 { return "solo con una copia" }
+    if s.solid.places[0].alpha < 1.0 { return "regresa la opacidad a 100 %" }
+    "ese gesto cambia la forma"
+}
+
+fn App.alternar_vivo(mut s: App) {
+    if s.viva.activa { s.apagar_vivo(); s.note = ""; return }
+    if !s.viva.ofrece { return }
+    let why = s.porque_no_vivo()
+    if why.len > 0 { s.note = "No se ve en vivo: $why"; return }
+    s.note = ""
+    s.viva.activa = true
+    s.stale = true
+}
+
+/// Vuelve a la vista de siempre y pide soltar la escena.
+pub fn App.apagar_vivo(mut s: App) {
+    if !s.viva.activa { return }
+    s.viva.activa = false
+    s.viva.visible = false
+    s.viva.lista = false
+    s.viva.suelta = true
+    s.cerrar_escena()
+    s.stale = true
+    s.dirty = true
+}
+
+/// Si la vista enseña el cuadro trazado en vez del rápido.
+pub fn App.se_ve_vivo(s: App) -> bool { s.viva.activa && s.viva.visible && s.puede_en_vivo() }
+
+/// Si falta algún cuadro por llegar.
+pub fn App.falta_vivo(s: App) -> bool { s.viva.suelta || !s.viva.espera.is_none() || (s.viva.activa && !s.viva.lista && s.puede_en_vivo()) }
+
+/// El nombre del botón, lo que explica y su ancho. Con el trazador de prueba lo dice siempre, también mientras se arrastra algo.
+pub fn App.boton_vivo(s: App) -> (str, str, f32) {
+    let nombre = if s.viva.prueba { "En vivo (prueba)" } else { "En vivo" }
+    let que = if s.viva.falta.len > 0 { s.viva.falta.clone() } else if s.viva.prueba { "cuadros de prueba con las piezas en su lugar; todavía no es un render" } else { "la imagen trazada mientras mueves la pieza o la cámara" }
+    (nombre, "En vivo: $que", if s.viva.prueba { 130.0f32 } else { 72.0f32 })
+}
+
+fn App.dice_vivo(s: App) -> str {
+    let why = s.porque_no_vivo()
+    if why.len > 0 { return "En vivo, en pausa: $why" }
+    if !s.viva.visible { return "Preparando la imagen en vivo" }
+    let que = if s.viva.prueba { "Trazador de prueba" } else { "En vivo" }
+    if s.viva.lista { "$que · lista" } else { "$que · ${s.viva.muestras} ${if s.viva.muestras == 1 { "muestra" } else { "muestras" }}" }
+}
+
+/// El tamaño que se pide para una vista de `w` por `h`: con su forma y sin pasar del más grande.
+pub fn medida_viva(w: u64, h: u64) -> (u64, u64) {
+    if w == 0 || h == 0 || (w <= ANCHO_VIVO && h <= ALTO_VIVO) { return (w, h) }
+    if w * ALTO_VIVO >= h * ANCHO_VIVO { (ANCHO_VIVO, std.num.max(h * ANCHO_VIVO / w, 1)) } else { (std.num.max(w * ALTO_VIVO / h, 1), ALTO_VIVO) }
+}
+
+/// Lo que toca pedir en este momento, si toca: al cambiar algo, un cuadro; y cuando lleva quieta un rato, asentar.
+pub fn App.turno_vivo(mut s: App, w: u64, h: u64, ahora: u64) -> Option<PedidoVivo> {
+    if s.viva.activa && (!s.doc.hay() || s.doc.video) { s.apagar_vivo() }
+    if s.viva.suelta { s.viva.suelta = false; return .Some(s.soltar_escena()) }
+    if !s.viva.activa || !s.puede_en_vivo() || w == 0 || h == 0 { return .None }
+    let (w, h) = medida_viva(w, h)
+    s.pasar_lo_que_no_se_ve()
+    if s.cambio_en_vivo(w, h) {
+        let p = s.pedir_en_vivo(w, h)
+        p.fase = .Mover
+        if p.reinicia { s.viva.corte = p.n }
+        // Mientras se abre otra escena, el cuadro de antes no sigue a la mano: es mejor la vista rápida.
+        if (p.reinicia && !p.abre.is_none()) || (p.abre.is_none() && s.viva.revision != p.revision) { s.viva.visible = false }
+        s.viva.pedida = p.n
+        s.viva.cambio = ahora
+        s.viva.asentada = false
+        s.viva.lista = false
+        s.stale = true
+        return .Some(p)
+    }
+    if s.viva.asentada || s.mano.is_some() || !(s.drag is .None) || ahora - s.viva.cambio < QUIETA { return .None }
+    let p = s.pedir_en_vivo(w, h)
+    p.fase = .Asentar
+    s.viva.pedida = p.n
+    s.viva.asentada = true
+    .Some(p)
+}
+
+/// Llegó un cuadro. Dice si hay que enseñarlo; los de antes de un salto y los que llegan tarde se tiran.
+pub fn App.recibe_vivo(mut s: App, f: visor.trazador.FotoVivo) -> bool {
+    if !s.viva.activa || f.n < s.viva.corte || f.n < s.viva.n { return false }
+    if f.error.len > 0 {
+        s.apagar_vivo()
+        s.note = "No se ve en vivo: ${f.error}"
+        return false
+    }
+    if !s.viva.visible && f.revision != s.en_vivo.revision { return false }
+    s.viva.n = f.n
+    s.viva.revision = f.revision
+    s.viva.muestras = f.muestras
+    s.viva.lista = f.lista && f.n == s.viva.pedida
+    s.viva.visible = true
+    s.stale = true
+    true
+}

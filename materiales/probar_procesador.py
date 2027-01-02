@@ -84,7 +84,7 @@ def principal():
             q = rng.uniform(-3, 3, 3) * e if i % 8 else np.round(rng.uniform(-3, 3, 3)) * e
             mira, canto = (m.u, m.v, m.w)[i % 3], f((.42, .55, 0., .7)[i % 4])
             h = SimpleNamespace(u=V3(*m.u), v=V3(*m.v), w=V3(*m.w), clase=NOMBRES[cl], escala=e, semilla=i,
-                                relieve=m.relieve, desgaste=m.desgaste, azar32=bool(m.n1 & 4), derivada=True, lados=False, dibujo=False)
+                                relieve=m.relieve, desgaste=m.desgaste, azar32=bool(m.n1 & 4), derivada=True, lados=False, dibujo=False, limpio=False)
             assert p.deriva(h) == s.deriva(m) == (cl != PAPEL)
             if cl == PAPEL:
                 continue
@@ -93,10 +93,12 @@ def principal():
             g = np.array([c.g.x, c.g.y, c.g.z])
             t = s.en_grad(m, base(f), q, mira, f(.8), canto, True)
             assert abs(c.v - alto(q)) <= 1e-11 * (1 + abs(c.v) + e), (cl, i, c.v, alto(q))
+            assert np.isfinite(g).all() and np.isfinite(t.grad).all()
             tarjeta = max(tarjeta, np.max(np.abs(g - t.grad) / (1 + np.abs(g))))
             if i % 8:
                 d = min(e * 1e-7, 1e-6)
                 dif = np.array([(alto(q + x) - alto(q - x)) / (2 * d) for x in np.eye(3) * d])
+                assert np.isfinite(dif).all()
                 resta = max(resta, np.max(np.abs(g - dif) / (1 + np.abs(dif))))
         if cl == PAPEL:
             print(f"Clase {cl:2}: conserva las diferencias en los dos")

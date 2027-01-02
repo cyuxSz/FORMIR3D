@@ -1,0 +1,389 @@
+/// Letras y trazos dibujados desde sus curvas, sin partirlas en rectas: el mismo dibujo sirve a cualquier zoom.
+/// Cada punto de la imagen mide el área que le tapa la figura. Las curvas van en bandas horizontales para mirar solo las que le tocan.
+/// La idea de las bandas viene del artículo de Eric Lengyel (JCGT 2017), de uso libre. La cuenta del área es propia.
+/// `tarjeta/gpu/curvas_gpu.inc` hace estas mismas cuentas: si cambia algo aquí, cambia allá.
+namespace trazo.curvas
+
+/// Una curva que solo sube o solo baja, y solo va a un lado.
+@repr(C) @derive(Copy)
+pub struct Curva { pub ax: f32, pub ay: f32, pub bx: f32, pub by: f32, pub cx: f32, pub cy: f32 }
+
+/// Una figura y dónde va: el punto de la imagen es `lleva + escala × local`. `x0` a `y1` son su caja local. `tabla` dice en qué
+/// lugar de los índices empiezan sus bandas: de cada una, dónde está su lista y cuántas curvas lleva.
+@repr(C) @derive(Copy)
+pub struct Figura {
+    pub lleva_x: f32 = 0.0, pub lleva_y: f32 = 0.0, pub escala_x: f32 = 1.0, pub escala_y: f32 = 1.0
+    pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32
+    pub tabla: u32, pub bandas: u32, pub alto: f32
+    /// PAR: par-impar. ENCIMA: hay partes encimadas y se cuentan renglón por renglón.
+    pub modo: u32
+}
+
+pub const PAR: u32 = 1u32
+pub const ENCIMA: u32 = 2u32
+/// Lo más que se parte una figura.
+pub const BANDAS: u64 = 64
+/// Cruces que se ordenan en un renglón de un punto y tramos en que se parte su alto. La tarjeta usa los mismos.
+const CRUCES: u64 = 32
+const TRAMOS: u64 = 24
+/// La regla de Gauss de cuatro renglones.
+priv const LUGAR: [f64; 4] = [0.06943184420297371, 0.33000947820757187, 0.6699905217924281, 0.9305681557970263]
+priv const PESO: [f64; 4] = [0.17392742256872692, 0.32607257743127307, 0.32607257743127307, 0.17392742256872692]
+
+/// Las curvas de varias figuras, listas para medir o para subir a la tarjeta.
+pub struct Hoja { pub curvas: Vec<Curva> = [], pub indices: Vec<u32> = [] }
+
+/// Qué puntos de la imagen se miden: desde la esquina `x`, `y` y con un filtro cuadrado de `filtro` puntos de lado.
+@derive(Copy)
+pub struct Recorte { pub x: i64 = 0, pub y: i64 = 0, pub ancho: u64, pub alto: u64, pub filtro: f64 = 1.0 }
+
+pub fn Figura.en(f: Figura, x: f64, y: f64, escala_x: f64, escala_y: f64) -> Figura {
+    Figura { lleva_x: x.to_f32(), lleva_y: y.to_f32(), escala_x: escala_x.to_f32(), escala_y: escala_y.to_f32(), ..f }
+}
+
+/// Lo que ocupa ya puesta en la imagen: izquierda, arriba, derecha y abajo.
+pub fn Figura.caja(f: Figura) -> (f64, f64, f64, f64) {
+    let a = f.lleva_x.to_f64() + f.escala_x.to_f64() * f.x0.to_f64()
+    let b = f.lleva_x.to_f64() + f.escala_x.to_f64() * f.x1.to_f64()
+    let c = f.lleva_y.to_f64() + f.escala_y.to_f64() * f.y0.to_f64()
+    let d = f.lleva_y.to_f64() + f.escala_y.to_f64() * f.y1.to_f64()
+    (std.f64.min(a, b), std.f64.min(c, d), std.f64.max(a, b), std.f64.max(c, d))
+}
+
+/// El trozo de la imagen que tocan estas figuras; vacío si ninguna se ve.
+pub fn recorte_de(figuras: Vec<Figura>, ancho: u64, alto: u64, filtro: f64) -> Recorte {
+    let (x0, y0, x1, y1) = (ancho.to_f64(), alto.to_f64(), 0.0f64, 0.0f64)
+    let orilla = filtro * 0.5 + 1.0
+    for f in figuras {
+        let (a, b, c, d) = f.caja()
+        x0 = std.f64.min(x0, a - orilla)
+        y0 = std.f64.min(y0, b - orilla)
+        x1 = std.f64.max(x1, c + orilla)
+        y1 = std.f64.max(y1, d + orilla)
+    }
+    let x = std.f64.clamp(std.f64.floor(x0), 0.0, ancho.to_f64()).to_u64()
+    let y = std.f64.clamp(std.f64.floor(y0), 0.0, alto.to_f64()).to_u64()
+    let hasta_x = std.f64.clamp(std.f64.ceil(x1), 0.0, ancho.to_f64()).to_u64()
+    let hasta_y = std.f64.clamp(std.f64.ceil(y1), 0.0, alto.to_f64()).to_u64()
+    if hasta_x <= x || hasta_y <= y { return Recorte { ancho: 0, alto: 0, filtro } }
+    Recorte { x: x.to_i64(), y: y.to_i64(), ancho: hasta_x - x, alto: hasta_y - y, filtro }
+}
+
+@inline priv fn entre(v: f64, a: f64, b: f64) -> f64 { std.f64.clamp(v, std.f64.min(a, b), std.f64.max(a, b)) }
+
+/// Dónde deja de subir o bajar, si es a media curva.
+priv fn vuelta(a: f64, b: f64, c: f64) -> Option<f64> {
+    let d = a - 2.0 * b + c
+    if d == 0.0 { return .None }
+    let t = (a - b) / d
+    if t > 1.0e-9 && t < 1.0 - 1.0e-9 { .Some(t) } else { .None }
+}
+
+/// Parte la curva donde da la vuelta. Cada parte queda con `b` entre sus dos puntas.
+priv fn parejas(q: motor.Cuad) -> Vec<motor.Cuad> {
+    let cortes: Vec<f64> = []
+    if vuelta(q.a.x, q.b.x, q.c.x) is .Some(t) { cortes.push(t) }
+    if vuelta(q.a.y, q.b.y, q.c.y) is .Some(t) { if cortes.len() > 0 && t < cortes[0] { cortes = [t, cortes[0]] } else { cortes.push(t) } }
+    let out: Vec<motor.Cuad> = []
+    let resto = q
+    let desde: f64 = 0.0
+    for t in cortes {
+        if t <= desde { continue }
+        let (uno, dos) = resto.partir((t - desde) / (1.0 - desde))
+        out.push(uno)
+        resto = dos
+        desde = t
+    }
+    out.push(resto)
+    out
+}
+
+priv fn Curva.de(q: motor.Cuad) -> Curva {
+    Curva {
+        ax: q.a.x.to_f32(), ay: q.a.y.to_f32(), cx: q.c.x.to_f32(), cy: q.c.y.to_f32()
+        bx: entre(q.b.x, q.a.x, q.c.x).to_f32(), by: entre(q.b.y, q.a.y, q.c.y).to_f32()
+    }
+}
+
+/// El borde de abajo de la banda `k`.
+@inline priv fn Figura.borde(f: Figura, k: u64) -> f32 { if k >= f.bandas.to_u64() { f.y1 } else { f.y0 + k.to_f32() * f.alto } }
+
+/// Guarda una figura. Un contorno abierto se cierra con una recta. `par` cambia la regla de llenado: con ella, lo que se encima dos
+/// veces queda hueco. Una figura sin nada adentro no se guarda.
+pub fn Hoja.agregar(mut h: Hoja, contornos: Vec<Vec<motor.Cuad>>, par: bool = false) -> Option<Figura> {
+    let v: Vec<Curva> = []
+    let de: Vec<u64> = []
+    let (x0, y0, x1, y1) = (1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32)
+    for k in 0..contornos.len() {
+        let l = contornos[k].clone()
+        if l.len() == 0 { continue }
+        let sirve = true
+        for q in l { for p in [q.a, q.b, q.c] { if !(std.f64.abs(p.x) < 1.0e9) || !(std.f64.abs(p.y) < 1.0e9) { sirve = false } } }
+        if !sirve { continue }
+        let (fin, inicio) = (l[l.len() - 1].c, l[0].a)
+        if fin.x != inicio.x || fin.y != inicio.y { l.push(motor.Cuad.recta(fin, inicio)) }
+        let punta = inicio
+        for q in l {
+            // Dos curvas seguidas comparten justo el mismo punto: así no queda una rendija.
+            if q.a.x != punta.x || q.a.y != punta.y { v.push(Curva.de(motor.Cuad.recta(punta, q.a))); de.push(k) }
+            punta = q.c
+            for p in parejas(q) {
+                let c = Curva.de(p)
+                x0 = std.f32.min(x0, std.f32.min(c.ax, c.cx))
+                x1 = std.f32.max(x1, std.f32.max(c.ax, c.cx))
+                y0 = std.f32.min(y0, std.f32.min(c.ay, c.cy))
+                y1 = std.f32.max(y1, std.f32.max(c.ay, c.cy))
+                v.push(c)
+                de.push(k)
+            }
+        }
+    }
+    if v.len() == 0 || !(x1 > x0) || !(y1 > y0) { return .None }
+    let sola = limpia(v, de)
+    if sola {
+        // Una recta acostada no suma nada; solo hace falta cuando se va renglón por renglón.
+        let quedan: Vec<Curva> = []
+        for c in v { if c.ay != c.cy { quedan.push(c) } }
+        v = move quedan
+    }
+    let n = std.num.clamp(v.len() / 2, 1u64, BANDAS)
+    let modo = (if par { PAR } else { 0u32 }) | (if sola { 0u32 } else { ENCIMA })
+    let f = Figura { x0, y0, x1, y1, tabla: h.indices.len().to_u32(), bandas: n.to_u32(), alto: (y1 - y0) / n.to_f32(), modo }
+    let base = h.curvas.len()
+    // La que llega más a la derecha va primero: al pasar el punto ya no hace falta ver las demás.
+    let orden: Vec<(f32, u64)> = []
+    for i in 0..v.len() { orden.push((std.f32.max(v[i].ax, v[i].cx), i)) }
+    orden.sort_by(|a: (f32, u64), b: (f32, u64)| -> Ordering { if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } })
+    for _ in 0..n * 2 { h.indices.push(0u32) }
+    for k in 0..n {
+        let (abajo, arriba) = (f.borde(k), f.borde(k + 1))
+        let inicio = h.indices.len()
+        for (_, i) in orden {
+            let c = v[i]
+            if std.f32.min(c.ay, c.cy) <= arriba && std.f32.max(c.ay, c.cy) >= abajo { h.indices.push((base + i).to_u32()) }
+        }
+        h.indices[f.tabla.to_u64() + 2 * k] = inicio.to_u32()
+        h.indices[f.tabla.to_u64() + 2 * k + 1] = (h.indices.len() - inicio).to_u32()
+    }
+    for c in v { h.curvas.push(c) }
+    .Some(f)
+}
+
+@inline priv fn Curva.punto(c: Curva, t: f64) -> motor.P2 {
+    motor.Cuad { a: motor.P2 { x: c.ax.to_f64(), y: c.ay.to_f64() }, b: motor.P2 { x: c.bx.to_f64(), y: c.by.to_f64() }, c: motor.P2 { x: c.cx.to_f64(), y: c.cy.to_f64() } }.en(t)
+}
+
+@inline priv fn lado_de(p: motor.P2, q: motor.P2, r: motor.P2) -> f64 { (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) }
+
+priv fn cruzan(a: motor.P2, b: motor.P2, c: motor.P2, d: motor.P2) -> bool {
+    let (u, v, w, z) = (lado_de(a, b, c), lado_de(a, b, d), lado_de(c, d, a), lado_de(c, d, b))
+    // Tocarse también cuenta: es mejor medir de más.
+    !((u > 0.0 && v > 0.0) || (u < 0.0 && v < 0.0) || (w > 0.0 && z > 0.0) || (w < 0.0 && z < 0.0))
+}
+
+/// Dice si las vueltas solo valen 0 y otro número en toda la figura. Entonces el área sale exacta de una sola suma.
+priv fn limpia(v: Vec<Curva>, de: Vec<u64>) -> bool {
+    if v.len() > 400 { return false }
+    for i in 0..v.len() {
+        let a = v[i]
+        for j in i + 1..v.len() {
+            let b = v[j]
+            if std.f32.max(a.ax, a.cx) < std.f32.min(b.ax, b.cx) || std.f32.max(b.ax, b.cx) < std.f32.min(a.ax, a.cx) { continue }
+            if std.f32.max(a.ay, a.cy) < std.f32.min(b.ay, b.cy) || std.f32.max(b.ay, b.cy) < std.f32.min(a.ay, a.cy) { continue }
+            for s in 0..8u64 { for t in 0..8u64 {
+                let (p, q) = (a.punto(s.to_f64() / 8.0), a.punto((s + 1).to_f64() / 8.0))
+                let (r, u) = (b.punto(t.to_f64() / 8.0), b.punto((t + 1).to_f64() / 8.0))
+                if std.f64.max(p.x, q.x) < std.f64.min(r.x, u.x) || std.f64.max(r.x, u.x) < std.f64.min(p.x, q.x) || std.f64.max(p.y, q.y) < std.f64.min(r.y, u.y) || std.f64.max(r.y, u.y) < std.f64.min(p.y, q.y) { continue }
+                // Una encima de la otra.
+                if (p.x == r.x && p.y == r.y && q.x == u.x && q.y == u.y) || (p.x == u.x && p.y == u.y && q.x == r.x && q.y == r.y) { return false }
+                // Dos seguidas comparten una punta.
+                if (p.x == r.x && p.y == r.y) || (p.x == u.x && p.y == u.y) || (q.x == r.x && q.y == r.y) || (q.x == u.x && q.y == u.y) { continue }
+                if cruzan(p, q, r, u) { return false }
+            } }
+        }
+    }
+    let lado: f64 = 0.0
+    let visto: u64 = 4294967295
+    for i in 0..v.len() {
+        if de[i] == visto || v[i].ay == v[i].cy { continue }
+        visto = de[i]
+        let p = v[i].punto(0.5)
+        let w: f64 = 0.0
+        for j in 0..v.len() {
+            if j == i { continue }
+            let c = v[j]
+            let (y0, y1) = (c.ay.to_f64(), c.cy.to_f64())
+            if !((y0 <= p.y && p.y < y1) || (y1 <= p.y && p.y < y0)) { continue }
+            if c.punto(donde(y0, c.by.to_f64(), y1, p.y)).x > p.x { w += if y1 > y0 { 1.0 } else { -1.0 } }
+        }
+        for m in [w, w + (if v[i].cy > v[i].ay { 1.0 } else { -1.0 })] {
+            if m == 0.0 { continue }
+            if std.f64.abs(m) > 1.0 || m == 0.0 - lado { return false }
+            lado = m
+        }
+    }
+    true
+}
+
+/// En qué parte de una curva que solo sube o solo baja se llega a `v`. Escrita así no resta dos números parecidos.
+priv fn donde(p0: f64, p1: f64, p2: f64, v: f64) -> f64 {
+    let sube = p2 > p0
+    if sube { if v <= p0 { return 0.0 }; if v >= p2 { return 1.0 } } else { if v >= p0 { return 0.0 }; if v <= p2 { return 1.0 } }
+    let a = p0 - 2.0 * p1 + p2
+    let b = p1 - p0
+    let c = p0 - v
+    let raiz = std.f64.sqrt(std.f64.max(b * b - a * c, 0.0))
+    let d = if sube { b + raiz } else { b - raiz }
+    if d == 0.0 { 0.0 } else { std.f64.clamp(0.0 - c / d, 0.0, 1.0) }
+}
+
+@inline priv fn en(p0: f64, p1: f64, p2: f64, t: f64) -> f64 { (p0 * (1.0 - t) + p1 * t) * (1.0 - t) + (p1 * (1.0 - t) + p2 * t) * t }
+
+/// La curva vista desde un punto de la imagen: en `x` el punto va de 0 a 1, y en `y` el renglón de 0 a `alto`.
+@derive(Copy) priv struct Vista { x0: f64, x1: f64, x2: f64, y0: f64, y1: f64, y2: f64 }
+
+/// Lo que esta curva suma: el área del punto que le queda a la izquierda, con signo.
+priv fn Vista.aporte(c: Vista, alto: f64) -> f64 {
+    let desde = std.f64.clamp(c.y0, 0.0, alto)
+    let hasta = std.f64.clamp(c.y2, 0.0, alto)
+    if desde == hasta || std.f64.max(c.x0, c.x2) <= 0.0 { return 0.0 }
+    if std.f64.min(c.x0, c.x2) >= 1.0 { return hasta - desde }
+    let ta = donde(c.y0, c.y1, c.y2, desde)
+    let tb = donde(c.y0, c.y1, c.y2, hasta)
+    let u = std.f64.clamp(donde(c.x0, c.x1, c.x2, 0.0), ta, tb)
+    let v = std.f64.clamp(donde(c.x0, c.x1, c.x2, 1.0), ta, tb)
+    let m0 = std.f64.min(u, v)
+    let m1 = std.f64.max(u, v)
+    let s: f64 = 0.0
+    // Con dos lugares la regla de Gauss es exacta: lo que se suma es de tercer grado.
+    let mitad = (m1 - m0) * 0.5
+    let centro = (m1 + m0) * 0.5
+    for g in [centro - mitad * 0.5773502691896258, centro + mitad * 0.5773502691896258] {
+        s += mitad * std.f64.clamp(en(c.x0, c.x1, c.x2, g), 0.0, 1.0) * 2.0 * ((c.y1 - c.y0) * (1.0 - g) + (c.y2 - c.y1) * g)
+    }
+    // Lo que queda a la derecha del punto lo tapa a todo lo ancho.
+    if c.x2 > c.x0 { if m1 < tb { s += hasta - en(c.y0, c.y1, c.y2, m1) } } else if m0 > ta { s += en(c.y0, c.y1, c.y2, m0) - desde }
+    s
+}
+
+/// Cuánto se llena con esas vueltas. Entre dos números seguidos va en proporción.
+priv fn llena(w: f64, par: bool) -> f64 {
+    let a = std.f64.abs(w)
+    if !par { return std.f64.min(a, 1.0) }
+    let r = a - 2.0 * std.f64.floor(a * 0.5)
+    if r > 1.0 { 2.0 - r } else { r }
+}
+
+/// Lo tapado a lo ancho en un solo renglón, con los cruces en orden.
+priv fn renglon(v: Vec<Vista>, y: f64, par: bool) -> f64 {
+    let xs: [f64; 32] = [0.0; 32]
+    let ds: [f64; 32] = [0.0; 32]
+    let n: u64 = 0
+    let w: f64 = 0.0
+    for c in v {
+        if std.f64.max(c.x0, c.x2) <= 0.0 { break }
+        let sube = c.y0 <= y && y < c.y2
+        if !sube && !(c.y2 <= y && y < c.y0) { continue }
+        let d = if sube { 1.0 } else { -1.0 }
+        let x = en(c.x0, c.x1, c.x2, donde(c.y0, c.y1, c.y2, y))
+        if x <= 0.0 { continue }
+        if x >= 1.0 || n == CRUCES { w += d; continue }
+        let k = n
+        while k > 0 && xs[k - 1] < x { xs[k] = xs[k - 1]; ds[k] = ds[k - 1]; k -= 1 }
+        xs[k] = x
+        ds[k] = d
+        n += 1
+    }
+    let s: f64 = 0.0
+    let antes: f64 = 1.0
+    for k in 0..n { s += (antes - xs[k]) * llena(w, par); w += ds[k]; antes = xs[k] }
+    s + antes * llena(w, par)
+}
+
+/// El siguiente alto donde cambia la forma de lo tapado: una punta o el lugar donde una curva entra o sale del punto.
+priv fn siguiente(v: Vec<Vista>, y: f64, alto: f64) -> f64 {
+    let out = alto
+    for c in v {
+        if std.f64.max(c.x0, c.x2) <= 0.0 { break }
+        if std.f64.min(c.x0, c.x2) >= 1.0 { continue }
+        for x in [c.y0, c.y2, en(c.y0, c.y1, c.y2, donde(c.x0, c.x1, c.x2, 0.0)), en(c.y0, c.y1, c.y2, donde(c.x0, c.x1, c.x2, 1.0))] {
+            if x > y + 1.0e-5 && x < out { out = x }
+        }
+    }
+    out
+}
+
+/// La parte de un punto que tapa la figura, de 0 a 1. `x`, `y` es su esquina en la imagen y `lado` lo que mide el filtro.
+fn Hoja.tapa(h: Hoja, f: Figura, x: f64, y: f64, lado: f64) -> f64 {
+    let ex = f.escala_x.to_f64()
+    let ey = f.escala_y.to_f64()
+    let ancho = lado / std.f64.abs(ex)
+    let alto = lado / std.f64.abs(ey)
+    let px = (x - f.lleva_x.to_f64()) / ex - (if ex < 0.0 { ancho } else { 0.0 })
+    let py = (y - f.lleva_y.to_f64()) / ey - (if ey < 0.0 { alto } else { 0.0 })
+    let (y0, y1) = (f.y0.to_f64(), f.y1.to_f64())
+    if px >= f.x1.to_f64() || px + ancho <= f.x0.to_f64() || py >= y1 || py + alto <= y0 { return 0.0 }
+    let ultima = f.bandas.to_u64() - 1
+    let desde = std.num.min(std.f64.max((py - y0) / f.alto.to_f64(), 0.0).to_u64(), ultima)
+    let hasta = std.num.min(std.f64.max((py + alto - y0) / f.alto.to_f64(), 0.0).to_u64(), ultima)
+    // La cuenta anterior puede errar por una banda en su mero borde.
+    if desde > 0 { desde -= 1 }
+    hasta = std.num.min(hasta + 1, ultima)
+    let par = f.modo & PAR != 0u32
+    let encima = f.modo & ENCIMA != 0u32
+    let vueltas: f64 = 0.0
+    let suma: f64 = 0.0
+    for k in desde..hasta + 1 {
+        let ya = std.f64.max(py, f.borde(k).to_f64())
+        let yb = std.f64.min(py + alto, f.borde(k + 1).to_f64())
+        if yb <= ya { continue }
+        let tope = (yb - ya) / alto
+        let lugar = f.tabla.to_u64() + 2 * k
+        let inicio = h.indices[lugar].to_u64()
+        let cerca = false
+        let w: f64 = 0.0
+        let v: Vec<Vista> = []
+        for i in inicio..inicio + h.indices[lugar + 1].to_u64() {
+            let c = h.curvas[h.indices[i].to_u64()]
+            let a = Vista {
+                x0: (c.ax.to_f64() - px) / ancho, x1: (c.bx.to_f64() - px) / ancho, x2: (c.cx.to_f64() - px) / ancho
+                y0: (c.ay.to_f64() - ya) / alto, y1: (c.by.to_f64() - ya) / alto, y2: (c.cy.to_f64() - ya) / alto
+            }
+            if std.f64.max(a.x0, a.x2) <= 0.0 { break }
+            w += a.aporte(tope)
+            if !encima { continue }
+            v.push(a)
+            if std.f64.min(a.x0, a.x2) < 1.0 && std.f64.min(a.y0, a.y2) < tope && std.f64.max(a.y0, a.y2) > 0.0 { cerca = true }
+        }
+        vueltas += w
+        if !encima { continue }
+        if !cerca { suma += llena(std.f64.round(w / tope), par) * tope; continue }
+        let va: f64 = 0.0
+        for t in 0..TRAMOS {
+            let sigue = if t + 1 == TRAMOS { tope } else { siguiente(v, va, tope) }
+            for g in 0..4u64 { suma += (sigue - va) * PESO[g] * renglon(v, va + (sigue - va) * LUGAR[g], par) }
+            va = sigue
+            if va >= tope { break }
+        }
+    }
+    if encima { std.f64.clamp(suma, 0.0, 1.0) } else { llena(vueltas, par) }
+}
+
+@inline priv fn toca(v: f64, n: u64) -> u64 { std.f64.clamp(v, 0.0, n.to_f64()).to_u64() }
+
+/// Lo que tapan juntas las figuras en cada punto del recorte, de 0 a 1. Es la cuenta de referencia, en el procesador.
+pub fn Hoja.cubrir(h: Hoja, figuras: Vec<Figura>, r: Recorte) -> Vec<f32> {
+    let out = std.Vec.filled<f32>(r.ancho * r.alto, 0.0f32)
+    let corre = 0.5 - r.filtro * 0.5
+    for f in figuras {
+        let (a, b, c, d) = f.caja()
+        let orilla = r.filtro * 0.5 + 1.0
+        let (i0, i1) = (toca(a - orilla - r.x.to_f64(), r.ancho), toca(c + orilla + 1.0 - r.x.to_f64(), r.ancho))
+        let (j0, j1) = (toca(b - orilla - r.y.to_f64(), r.alto), toca(d + orilla + 1.0 - r.y.to_f64(), r.alto))
+        for j in j0..j1 { for i in i0..i1 {
+            let t = h.tapa(f, r.x.to_f64() + i.to_f64() + corre, r.y.to_f64() + j.to_f64() + corre, r.filtro)
+            if t > 0.0 { out[j * r.ancho + i] = std.f32.min(out[j * r.ancho + i] + t.to_f32(), 1.0f32) }
+        } }
+    }
+    out
+}

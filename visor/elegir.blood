@@ -4,9 +4,10 @@ namespace visor.elegir
 /// A cuántos puntos de pantalla de una esquina se toma la esquina.
 const CATCH: f32 = 8.0
 
-/// La cara bajo el ratón, de qué copia es y el punto exacto. `corner`: el punto es una esquina de la malla.
+/// La cara bajo el ratón, de qué copia es y el punto exacto. `grupo`: de cuál de las formas repetidas; cero si de ninguna. `corner`: el punto es una esquina de la malla. `de`: la cara
+/// de la malla que se tocó, dentro de `face`.
 @derive(Copy)
-pub struct Hit { pub face: u32, pub copy: u32 = 0u32, pub at: motor.V3, pub corner: bool, pub edge: Option<u64> = .None }
+pub struct Hit { pub face: u32, pub grupo: u32 = 0u32, pub copy: u32 = 0u32, pub at: motor.V3, pub corner: bool, pub edge: Option<u64> = .None, pub de: Option<u32> = .None }
 
 /// Lo que hace falta para elegir en una pieza.
 pub struct Picker {
@@ -17,7 +18,28 @@ pub struct Picker {
     of: Vec<u32> = []
     tramos: Vec<(u64, motor.V3, motor.V3)> = []
     bultos: Vec<Bulto> = []
+    /// Los tramos de cada arista: así un cuadro no recorre toda la malla.
+    de_borde: Grupos = Grupos {}
+    /// Lo mismo de cada una de las `repetidas` de la malla.
+    pub repetidas: Vec<Picker> = []
+    grupo: u32 = 0u32
+    /// La malla, si no se puede elegir en ella por estar abierta.
+    abierta: Option<motor.Mesh> = Option.None
 }
+
+/// Los lugares de una lista juntos por grupo y en su orden: los del grupo `i` van de `desde[i]` a `desde[i + 1]`.
+priv struct Grupos { desde: Vec<u32> = [], cuales: Vec<u32> = [] }
+
+priv fn agrupar(de: Vec<u32>, cuantos: u64) -> Grupos {
+    let desde = std.Vec.filled<u32>(cuantos + 1, 0u32)
+    for g in de { desde[g.to_u64() + 1] += 1u32 }
+    for i in 0..cuantos { desde[i + 1] += desde[i] }
+    let va = desde.clone()
+    let cuales = std.Vec.filled<u32>(de.len(), 0u32)
+    for i in 0..de.len() { let g = de[i].to_u64(); cuales[va[g].to_u64()] = i.to_u32(); va[g] += 1u32 }
+    Grupos { desde: move desde, cuales: move cuales }
+}
+priv fn Grupos.rango(g: Grupos, i: u64) -> (u64, u64) { if i + 1 < g.desde.len() { (g.desde[i].to_u64(), g.desde[i + 1].to_u64()) } else { (0u64, 0u64) } }
 
 /// Una esfera con unos tramos seguidos dentro: si queda lejos del ratón, no hace falta mirarlos.
 @derive(Copy)
@@ -41,6 +63,19 @@ priv fn juntar(tramos: Vec<(u64, motor.V3, motor.V3)>) -> Vec<Bulto> {
 
 /// Prepara `s`, que se hizo con la malla `m`, y le anota a qué cara completa pertenece cada triángulo.
 pub fn Picker.new(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker {
+    let p = Picker.sin_arbol(m, mut s)
+    if p.topo.is_some() { p.tree = trazo.arbol.Arbol.nuevo(s) }
+    p
+}
+
+/// Lo mismo con todos los núcleos.
+pub fn Picker.rapido(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker needs { std.tasks.Tasks } {
+    let p = Picker.sin_arbol(m, mut s)
+    if p.topo.is_some() { p.tree = trazo.arbol.Arbol.rapido(s) }
+    p
+}
+
+priv fn Picker.sin_arbol(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker {
     let p = Picker {}
     try {
         let t = motor.Topo.of(m)?
@@ -50,18 +85,59 @@ pub fn Picker.new(m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker {
         }
         p.tramos = t.segmentos()
         p.bultos = juntar(p.tramos)
+        let bordes = std.Vec.with_capacity<u32>(p.tramos.len())
+        for (i, _, _) in p.tramos { bordes.push(i.to_u32()) }
+        p.de_borde = agrupar(bordes, t.edges.len())
         p.topo = .Some(move t)
-        p.tree = trazo.arbol.Arbol.nuevo(s)
     } catch { _ => {} }
     p
 }
 
-/// El paso que hizo cada triángulo.
-pub fn Picker.pasos(p: Picker) -> Vec<u32> {
-    let out: Vec<u32> = []
+/// Una forma repetida. Se queda con su malla, medida desde el lugar de cada copia.
+pub fn Picker.forma(move m: motor.Mesh, mut s: trazo.dibujo.Solid) -> Picker needs { std.tasks.Tasks } {
+    let p = Picker.rapido(m, mut s)
+    if p.topo.is_none() { p.abierta = .Some(move m) }
+    p
+}
+/// Les pone a las formas el mismo orden que llevan en la malla.
+pub fn Picker.juntar(mut p: Picker, move repetidas: Vec<Picker>) {
+    p.repetidas = move repetidas
+    for i in 0..p.repetidas.len() { p.repetidas[i].grupo = (i + 1).to_u32() }
+}
+/// Toma las formas repetidas del que había.
+pub fn Picker.heredar(mut p: Picker, mut antes: Picker) {
+    p.juntar(std.mem.take(mut antes.repetidas))
+}
+/// La malla de una copia de las formas repetidas, en su lugar.
+pub fn Picker.copia(p: Picker, grupo: u32, k: trazo.dibujo.Place) -> motor.Mesh {
+    let r = p.repetidas[grupo.to_u64() - 1]
+    let m = if r.topo is .Some(t) { t.m.clone() } else if r.abierta is .Some(a) { a.clone() } else { motor.Mesh.new() }
+    for i in 0..m.pts.len() { m.pts[i] = k.point(m.pts[i]) }
+    m
+}
+
+/// La caja de una copia de esta forma en ese lugar.
+pub fn Picker.caja(p: Picker, k: trazo.dibujo.Place) -> (motor.V3, motor.V3) {
+    let pts: [motor.V3] = if p.topo is .Some(t) { t.m.pts.view_of() } else if p.abierta is .Some(a) { a.pts.view_of() } else { [] }
+    let (lo, hi) = (k.o, k.o)
+    for i in 0..pts.len { let q = k.point(pts[i]); lo = if i == 0 { q } else { lo.low(q) }; hi = if i == 0 { q } else { hi.high(q) } }
+    (lo, hi)
+}
+
+/// De qué paso y de qué zona es cada triángulo.
+pub fn Picker.marcas(p: Picker) -> Vec<motor.Tag> {
+    let out: Vec<motor.Tag> = []
     let .Some(t) = p.topo else { return out }
-    for f in p.of { out.push(t.m.tags[f.to_u64()].op) }
+    for f in p.of { out.push(t.m.tags[f.to_u64()]) }
     out
+}
+
+/// La zona con nombre de la cara tocada, o vacío.
+pub fn Picker.zona(p: Picker, a: proyecto.Pieza, h: Hit) -> str {
+    if h.grupo != p.grupo { return p.repetidas[h.grupo.to_u64() - 1].zona(a, h) }
+    let .Some(t) = p.topo else { return "" }
+    let .Some(f) = h.de else { return "" }
+    a.zona_en(t.m.tags[f.to_u64()])
 }
 
 priv fn wide(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
@@ -70,20 +146,50 @@ priv fn wide(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64
 priv fn within(r: trazo.arbol.Rayo, k: trazo.dibujo.Place) -> trazo.arbol.Rayo {
     let o = wide(r.o).sub(k.o)
     let d = wide(r.d)
-    trazo.arbol.Rayo { o: trazo.dibujo.narrow(motor.v3(o.dot(k.u), o.dot(k.v), o.dot(k.w))), d: trazo.dibujo.narrow(motor.v3(d.dot(k.u), d.dot(k.v), d.dot(k.w))), ..r }
+    let menos = 1.0 / k.veces
+    trazo.arbol.Rayo { o: trazo.dibujo.narrow(motor.v3(o.dot(k.u), o.dot(k.v), o.dot(k.w)).mul(menos)), d: trazo.dibujo.narrow(motor.v3(d.dot(k.u), d.dot(k.v), d.dot(k.w)).mul(menos)), ..r }
+}
+
+/// Cuántas formas repetidas hay a la vista: al esculpir o pintar el suelo la malla es otra y no lleva ninguna.
+priv fn juntas(p: Picker, s: trazo.dibujo.Solid) -> u64 { if p.repetidas.len() < s.repetidas.len() { p.repetidas.len() } else { s.repetidas.len() } }
+
+/// Si el rayo pasa por la esfera que rodea esa copia. En la malla de todas las piezas siempre se mira.
+priv fn cruza(r: trazo.arbol.Rayo, s: trazo.dibujo.Solid, k: trazo.dibujo.Place) -> bool {
+    if s.grupo == 0u32 { return true }
+    let c = k.point(wide(s.medio)).sub(wide(r.o))
+    let d = wide(r.d)
+    let fuera = c.sub(d.mul(c.dot(d) / d.dot(d))).len()
+    fuera <= s.alcance.to_f64() * k.veces * 1.001 + 0.000001 * c.len()
+}
+
+/// Lo primero que toca el rayo en esta malla: de qué copia y cuál de sus triángulos. Acorta el rayo hasta ahí.
+priv fn Picker.primero(p: Picker, s: trazo.dibujo.Solid, mut ray: trazo.arbol.Rayo) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    if p.topo.is_none() { return out }
+    for c in 0..s.places.len() {
+        if !cruza(ray, s, s.places[c]) { continue }
+        // Cada copia mira el rayo desde sus propios ejes: las distancias no cambian.
+        let near = within(ray, s.places[c])
+        if p.tree.elegir(near, s) is .Some((k, t)) { if t < ray.far || out.is_none() { ray.far = t; out = .Some((c, k)) } }
+    }
+    out
 }
 
 /// Lo que hay en el punto (x, y) de una vista de `w` por `h`, todo en puntos de pantalla.
 pub fn Picker.hit(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Option<Hit> {
-    let .Some(t) = p.topo else { return .None }
     let ray = cam.ray(s, x, y, w, h)
-    let best_of: Option<(u64, u64)> = .None
-    for c in 0..s.places.len() {
-        // Cada copia mira el rayo desde sus propios ejes: las distancias no cambian.
-        let near = within(ray, s.places[c])
-        if p.tree.elegir(near, s) is .Some((k, t)) { if t < ray.far || best_of.is_none() { ray.far = t; best_of = .Some((c, k)) } }
+    let best_of: Option<(u64, u64)> = p.primero(s, mut ray)
+    let grupo: u64 = 0
+    for i in 0..juntas(p, s) {
+        let otro = ray
+        if p.repetidas[i].primero(s.repetidas[i], mut otro) is .Some(q) { if best_of.is_none() || otro.far < ray.far { ray = otro; best_of = .Some(q); grupo = i + 1 } }
     }
     let .Some((copy, k)) = best_of else { return .None }
+    if grupo > 0 { return p.repetidas[grupo - 1].en(s.repetidas[grupo - 1], cam, ray, copy, k, x, y, w, h) }
+    p.en(s, cam, ray, copy, k, x, y, w, h)
+}
+priv fn Picker.en(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, ray: trazo.arbol.Rayo, copy: u64, k: u64, x: f32, y: f32, w: f32, h: f32) -> Option<Hit> {
+    let .Some(t) = p.topo else { return .None }
     // Lo primero es una cara por dentro: ahí está la tapa del corte, que no es una cara de la pieza.
     if trazo.arbol.dentro(within(ray, s.places[copy]), s, k) { return .None }
     .Some(p.toque(t, s, cam, ray, copy, k, x, y, w, h))
@@ -92,26 +198,33 @@ pub fn Picker.hit(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: 
 /// Las caras que atraviesa el rayo de ese punto, de la más cercana a la más lejana y sin repetir. La primera es la de `hit`.
 pub fn Picker.capas(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32) -> Vec<Hit> {
     let out: Vec<Hit> = []
-    let .Some(t) = p.topo else { return out }
     let ray = cam.ray(s, x, y, w, h)
-    let halladas: Vec<(f32, u64, u64)> = []
+    let halladas: Vec<(f32, u64, u64, u64)> = []
+    p.atravesar(s, ray, mut halladas)
+    for i in 0..juntas(p, s) { p.repetidas[i].atravesar(s.repetidas[i], ray, mut halladas) }
+    halladas.sort_unstable_by({ a, b => if a.0 == b.0 { if a.1 == b.1 { a.2.cmp(b.2) } else { a.1.cmp(b.1) } } else { motor.order_key(a.0.to_f64()).cmp(motor.order_key(b.0.to_f64())) } })
+    for (_, g, c, k) in halladas {
+        let toca = if g == 0 { p.en(s, cam, ray, c, k, x, y, w, h) } else { p.repetidas[g - 1].en(s.repetidas[g - 1], cam, ray, c, k, x, y, w, h) }
+        let .Some(q) = toca else { continue }
+        let ya = false
+        for o in out { if o.grupo == q.grupo && o.copy == q.copy && o.face == q.face { ya = true; break } }
+        if !ya { out.push(q) }
+    }
+    out
+}
+/// Anota los triángulos que cruza el rayo: a qué distancia, de qué grupo, de qué copia y cuál.
+priv fn Picker.atravesar(p: Picker, s: trazo.dibujo.Solid, ray: trazo.arbol.Rayo, mut halladas: Vec<(f32, u64, u64, u64)>) {
+    if p.topo.is_none() { return }
     for c in 0..s.places.len() {
+        if !cruza(ray, s, s.places[c]) { continue }
         let r = within(ray, s.places[c])
         // Tope para una malla con miles de paredes en fila.
         for _ in 0..256u64 {
             let .Some((k, d)) = p.tree.elegir(r, s) else { break }
-            if !trazo.arbol.dentro(r, s, k) { halladas.push((d, c, k)) }
+            if !trazo.arbol.dentro(r, s, k) { halladas.push((d, p.grupo.to_u64(), c, k)) }
             r.near = d * 1.000002
         }
     }
-    halladas.sort_unstable_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { motor.order_key(a.0.to_f64()).cmp(motor.order_key(b.0.to_f64())) } })
-    for (_, c, k) in halladas {
-        let q = p.toque(t, s, cam, ray, c, k, x, y, w, h)
-        let ya = false
-        for o in out { if o.copy == q.copy && o.face == q.face { ya = true; break } }
-        if !ya { out.push(q) }
-    }
-    out
 }
 
 /// El punto donde el rayo toca el triángulo `k` de una copia, o la esquina de esa cara si queda cerca.
@@ -133,12 +246,13 @@ priv fn Picker.toque(p: Picker, t: motor.Topo, s: trazo.dibujo.Solid, cam: trazo
             if off < best { best = off; at = v; corner = true }
         }
     }
-    Hit { face: t.of[f], copy: copy.to_u32(), at, corner }
+    Hit { face: t.of[f], grupo: p.grupo, copy: copy.to_u32(), at, corner, de: .Some(f.to_u32()) }
 }
 
 /// Qué operación hizo una cara plana, hacia dónde mira y, si un corte la partió y hay otra igual, un punto para distinguirla. Nada
 /// si es curva.
 pub fn Picker.plana(p: Picker, h: Hit) -> Option<(u64, motor.V3, Option<motor.V3>)> {
+    if h.grupo != p.grupo { return p.repetidas[h.grupo.to_u64() - 1].plana(h) }
     let .Some(t) = p.topo else { return .None }
     let q = t.patches[h.face.to_u64()]
     if q.tag.kind != .Flat { return .None }
@@ -147,8 +261,18 @@ pub fn Picker.plana(p: Picker, h: Hit) -> Option<(u64, motor.V3, Option<motor.V3
     .Some((q.tag.op.to_u64(), q.dir, if iguales > 1 { .Some(q.at) } else { .None }))
 }
 
+/// La cara de la malla que se tocó.
+pub fn Picker.cara(p: Picker, h: Hit) -> Option<u32> {
+    if h.grupo != p.grupo { return p.repetidas[h.grupo.to_u64() - 1].cara(h) }
+    if h.de.is_some() { return h.de }
+    let .Some(t) = p.topo else { return .None }
+    for f in 0..t.m.faces() { if t.of[f] == h.face { return .Some(f.to_u32()) } }
+    .None
+}
+
 /// El lugar en la lista de la pieza a la que pertenece una cara.
 pub fn Picker.pieza(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<u64> {
+    if h.grupo != p.grupo { return p.repetidas[h.grupo.to_u64() - 1].pieza(doc, h) }
     let .Some(t) = p.topo else { return .None }
     let op = t.patches[h.face.to_u64()].tag.op.to_u64()
     for i in 0..doc.piezas.len() { if doc.piezas[i].buscar(op).is_some() { return .Some(i) } }
@@ -157,23 +281,32 @@ pub fn Picker.pieza(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<u64> {
 
 /// La pieza, el paso y la parte de su escultura (desde uno; cero si no hay) que hicieron una cara.
 pub fn Picker.origen(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<(u64, u64, u64)> {
+    if h.grupo != p.grupo { return p.repetidas[h.grupo.to_u64() - 1].origen(doc, h) }
     let .Some(t) = p.topo else { return .None }
     let tag = t.patches[h.face.to_u64()].tag
     let .Some(i) = p.pieza(doc, h) else { return .None }
     .Some((i, tag.op.to_u64(), tag.part.to_u64()))
 }
 
-/// Las caras de una pieza en lo que se ve, medidas desde ella y sin su giro ni su escala.
-pub fn Picker.suya(p: Picker, a: proyecto.Pieza) -> motor.Mesh {
+/// Las caras de una pieza en lo que se ve, medidas desde ella y sin su giro ni su escala. `como` dice dónde está puesta y `tramo` cuáles son suyas.
+pub fn Picker.suya(p: Picker, a: proyecto.Pieza, como: proyecto.Pieza, tramo: Option<trazo.dibujo.Tramo>) -> motor.Mesh {
     let out = motor.Mesh.new()
     let .Some(t) = p.topo else { return out }
     for f in 0..t.m.faces() {
+        if tramo is .Some(x) { if f < x.f0.to_u64() || f >= x.f1.to_u64() { continue } }
         if a.buscar(t.m.tags[f].op.to_u64()).is_none() { continue }
-        for i in t.m.from(f)..t.m.to(f) { out.idx.push(out.pts.len().to_u32()); out.pts.push(a.dentro(t.m.at(i))) }
+        for i in t.m.from(f)..t.m.to(f) { out.idx.push(out.pts.len().to_u32()); out.pts.push(como.dentro(t.m.at(i))) }
         out.ends.push(out.idx.len().to_u32())
         out.tags.push(t.m.tags[f])
     }
     out
+}
+
+/// Lo mismo de una copia de las formas repetidas.
+pub fn Picker.suya_copia(p: Picker, como: proyecto.Pieza, grupo: u32, k: trazo.dibujo.Place) -> motor.Mesh {
+    let m = p.copia(grupo, k)
+    for i in 0..m.pts.len() { m.pts[i] = como.dentro(m.pts[i]) }
+    m
 }
 
 /// Una línea del panel: qué es y cuánto mide.
@@ -187,8 +320,9 @@ priv fn round(t: motor.Topo, face: u64) -> Option<(motor.V3, f64)> {
     if q.tag.kind != .Round || !(q.dir.len() > 0.5) { return .None }
     // Las esquinas vistas a lo largo del eje caen en un círculo.
     let ps: Vec<motor.V3> = []
-    for f in 0..t.of.len() {
-        if t.of[f].to_u64() != face { continue }
+    let (de, hasta) = t.pieces(face)
+    for k in de..hasta {
+        let f = t.piece(k)
         for i in t.m.from(f)..t.m.to(f) { let v = t.m.at(i); ps.push(v.sub(q.dir.mul(v.dot(q.dir)))) }
     }
     let a = ps[0]
@@ -209,19 +343,20 @@ priv fn round(t: motor.Topo, face: u64) -> Option<(motor.V3, f64)> {
 }
 
 /// Lo que mide una arista entera y el ángulo que forman por dentro sus dos caras o, si es un círculo, su diámetro.
-priv fn Picker.de_arista(p: Picker, t: motor.Topo, i: u64) -> (Line, Line) {
+priv fn Picker.de_arista(p: Picker, t: motor.Topo, i: u64, veces: f64) -> (Line, Line) {
     let largo: f64 = 0.0
     let puntos: Vec<motor.V3> = []
     let suma = motor.v3(0.0, 0.0, 0.0)
-    for (j, u, v) in p.tramos {
-        if i != j { continue }
+    let (de, hasta) = p.de_borde.rango(i)
+    for k in de..hasta {
+        let (_, u, v) = p.tramos[p.de_borde.cuales[k].to_u64()]
         largo += v.sub(u).len()
         puntos.push(u)
         puntos.push(v)
         suma = suma.add(u).add(v)
     }
     let e = t.edges[i]
-    let uno = Line { name: if e.straight { "Arista" } else { "Arista curva" }, value: mm(largo) }
+    let uno = Line { name: if e.straight { "Arista" } else { "Arista curva" }, value: mm(largo * veces) }
     if puntos.len() == 0 { return (Line {}, Line {}) }
     let a = t.patches[e.a]
     let b = t.patches[e.b]
@@ -235,41 +370,52 @@ priv fn Picker.de_arista(p: Picker, t: motor.Topo, i: u64) -> (Line, Line) {
     let centro = suma.mul(1.0 / puntos.len().to_f64())
     let r = puntos[0].sub(centro).len()
     for q in puntos { if std.f64.abs(q.sub(centro).len() - r) > r * 0.001 { return (uno, Line {}) } }
-    (uno, Line { name: "Círculo", value: "Ø ${mm(r * 2.0)}" })
+    (uno, Line { name: "Círculo", value: "Ø ${mm(r * 2.0 * veces)}" })
+}
+
+/// Lo que hace falta de una cara tocada para medirla, ya en su lugar del mundo.
+priv struct Tocada { clase: motor.Kind, area: f64, dir: motor.V3, en: motor.V3, redonda: Option<(motor.V3, f64)> }
+priv fn Picker.tocada(p: Picker, s: trazo.dibujo.Solid, h: Hit) -> Option<Tocada> {
+    if h.grupo != p.grupo { let g = h.grupo.to_u64() - 1; return p.repetidas[g].tocada(s.repetidas[g], h) }
+    let .Some(t) = p.topo else { return .None }
+    let q = t.patches[h.face.to_u64()]
+    let k = s.places[h.copy.to_u64()]
+    let redonda: Option<(motor.V3, f64)> = .None
+    if round(t, h.face.to_u64()) is .Some((m, r)) { redonda = .Some((k.point(m), r * k.veces)) }
+    .Some(Tocada { clase: q.tag.kind, area: q.area * k.veces * k.veces, dir: k.turn(q.dir), en: k.point(q.at), redonda })
 }
 
 /// Las dos líneas de medidas: de una cara, o entre dos, que pueden ser de copias distintas de `s`.
 pub fn Picker.lines(p: Picker, s: trazo.dibujo.Solid, a: Option<Hit>, b: Option<Hit>) -> (Line, Line) {
     let .Some(one) = a else { return (Line { name: "Haz clic en una cara" }, Line {}) }
-    let .Some(t) = p.topo else { return (Line {}, Line {}) }
-    if one.edge is .Some(i) { return p.de_arista(t, i) }
-    let f = one.face.to_u64()
-    let q = t.patches[f]
+    if one.edge is .Some(i) { return p.medir_arista(s, one, i) }
+    let .Some(q) = p.tocada(s, one) else { return (Line {}, Line {}) }
     let .Some(two) = b else {
         let area = Line { name: "Área", value: "${std.text.fmt_f64_fixed(q.area / 100.0, 2)} cm²" }
-        if q.tag.kind == .Flat { return (Line { name: "Cara", value: "Plana" }, area) }
-        if round(t, f) is .Some((_, r)) { return (Line { name: "Cilindro", value: "Ø ${mm(r * 2.0)}" }, area) }
+        if q.clase == .Flat { return (Line { name: "Cara", value: "Plana" }, area) }
+        if q.redonda is .Some((_, r)) { return (Line { name: "Cilindro", value: "Ø ${mm(r * 2.0)}" }, area) }
         return (Line { name: "Cara", value: "Curva" }, area)
     }
     let far = Line { name: "Entre puntos", value: mm(two.at.sub(one.at).len()) }
-    let g = two.face.to_u64()
-    let o = t.patches[g]
-    let here = s.places[one.copy.to_u64()]
-    let there = s.places[two.copy.to_u64()]
-    let dir = here.turn(q.dir)
-    let same = std.f64.abs(dir.dot(there.turn(o.dir)))
-    if q.tag.kind == .Flat && o.tag.kind == .Flat {
-        if same > 0.9999999 { return (Line { name: "Distancia", value: mm(std.f64.abs(dir.dot(there.point(o.at).sub(here.point(q.at))))) }, far) }
+    let .Some(o) = p.tocada(s, two) else { return (far, Line {}) }
+    let same = std.f64.abs(q.dir.dot(o.dir))
+    if q.clase == .Flat && o.clase == .Flat {
+        if same > 0.9999999 { return (Line { name: "Distancia", value: mm(std.f64.abs(q.dir.dot(o.en.sub(q.en)))) }, far) }
         return (Line { name: "Ángulo", value: "${std.text.fmt_f64_fixed(std.f64.acos(motor.least(same, 1.0)) * 57.29577951308232, 1)}°" }, far)
     }
     if same > 0.999999 {
-        if round(t, f) is .Some((m, _)) { if round(t, g) is .Some((n, _)) {
+        if q.redonda is .Some((m, _)) { if o.redonda is .Some((n, _)) {
             // De un eje al otro, sin contar lo que avanzan a lo largo.
-            let gap = there.point(n).sub(here.point(m))
-            return (Line { name: "Entre ejes", value: mm(gap.sub(dir.mul(gap.dot(dir))).len()) }, far)
+            let gap = n.sub(m)
+            return (Line { name: "Entre ejes", value: mm(gap.sub(q.dir.mul(gap.dot(q.dir))).len()) }, far)
         } }
     }
     (far, Line {})
+}
+priv fn Picker.medir_arista(p: Picker, s: trazo.dibujo.Solid, h: Hit, i: u64) -> (Line, Line) {
+    if h.grupo != p.grupo { let g = h.grupo.to_u64() - 1; return p.repetidas[g].medir_arista(s.repetidas[g], h, i) }
+    let .Some(t) = p.topo else { return (Line {}, Line {}) }
+    p.de_arista(t, i, s.places[h.copy.to_u64()].veces)
 }
 
 /// Distancia al segmento en puntos de pantalla y fracción desde el primer extremo.
@@ -328,7 +474,27 @@ priv fn Picker.bajo_tapa(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orb
     let una = cam.ray(s, x - u, y + v, w, h)
     let otra = cam.ray(s, x + u, y - v, w, h)
     if !una.lid { return false }
-    for l in s.places { if p.adentro(s, una, l) && p.adentro(s, otra, l) { return true } }
+    if p.entre_dos(s, una, otra) { return true }
+    for i in 0..juntas(p, s) { if p.repetidas[i].entre_dos(s.repetidas[i], una, otra) { return true } }
+    false
+}
+priv fn Picker.entre_dos(p: Picker, s: trazo.dibujo.Solid, una: trazo.arbol.Rayo, otra: trazo.arbol.Rayo) -> bool {
+    for l in s.places { if cruza(una, s, l) { if p.adentro(s, una, l) && p.adentro(s, otra, l) { return true } } }
+    false
+}
+
+/// Si hay una cara antes de llegar a `largo` por ese rayo, en cualquier malla.
+priv fn Picker.tapado(p: Picker, s: trazo.dibujo.Solid, r: trazo.arbol.Rayo, largo: f64) -> bool {
+    if p.tapa(s, r, largo) { return true }
+    for i in 0..juntas(p, s) { if p.repetidas[i].tapa(s.repetidas[i], r, largo) { return true } }
+    false
+}
+priv fn Picker.tapa(p: Picker, s: trazo.dibujo.Solid, r: trazo.arbol.Rayo, largo: f64) -> bool {
+    let .Some(t) = p.topo else { return false }
+    for l in s.places {
+        if !cruza(r, s, l) { continue }
+        if p.tree.elegir(within(r, l), s) is .Some((_, z)) { if z.to_f64() * wide(r.d).len() + t.tol * l.veces * 20.0 < largo { return true } }
+    }
     false
 }
 
@@ -338,21 +504,41 @@ pub fn Picker.clic(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x:
 /// `saltar` no mira los tramos que quedan lejos del ratón: elige lo mismo que mirarlos todos.
 fn Picker.clic_en(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32, saltar: bool) -> Option<Hit> {
     let cara = p.hit(s, cam, x, y, w, h)
-    let .Some(t) = p.topo else { return cara }
+    let c = Cercanas {}
+    if cara is .Some(f) {
+        // Con una cara a la vista solo cuentan sus propios bordes.
+        let esquina = if f.grupo == 0u32 { p.bordes(s, p, s, cara, cam, x, y, w, h, saltar, mut c) } else { let g = f.grupo.to_u64() - 1; p.repetidas[g].bordes(s.repetidas[g], p, s, cara, cam, x, y, w, h, saltar, mut c) }
+        if esquina { return cara }
+    } else {
+        let _ = p.bordes(s, p, s, cara, cam, x, y, w, h, saltar, mut c)
+        for g in 0..juntas(p, s) { let _ = p.repetidas[g].bordes(s.repetidas[g], p, s, cara, cam, x, y, w, h, saltar, mut c) }
+    }
+    if unica(c.cerca) is .Some(k) { .Some(c.vistas[k]) } else { cara }
+}
+
+/// Las aristas a unos puntos del ratón, y a cuántos quedó la más cercana.
+priv struct Cercanas { mejor: f32 = 6.0, vistas: Vec<Hit> = [], cerca: Vec<(u64, u64, f32)> = [] }
+
+/// Junta en `c` las de esta malla que se ven. `todo` y `st` son las de toda la vista, que pueden taparlas. Dice si el ratón quedó en una
+/// esquina donde se juntan varias.
+priv fn Picker.bordes(p: Picker, s: trazo.dibujo.Solid, todo: Picker, st: trazo.dibujo.Solid, cara: Option<Hit>, cam: trazo.dibujo.Orbit, x: f32, y: f32, w: f32, h: f32, saltar: bool, mut c: Cercanas) -> bool {
+    let .Some(t) = p.topo else { return false }
     // Donde se juntan dos aristas se elige la esquina, para medir. Los vértices de una boca redonda son de una sola.
     if cara is .Some(f) {
         if f.corner {
             let una: Option<u64> = .None
-            for (i, u, v) in p.tramos {
-                if s.places[f.copy.to_u64()].point(u) != f.at && s.places[f.copy.to_u64()].point(v) != f.at { continue }
-                if una is .Some(j) { if i != j { return cara } }
-                una = .Some(i)
+            let lugar = s.places[f.copy.to_u64()]
+            for g in p.bultos {
+                if saltar && lugar.point(g.centro).sub(f.at).len() > (g.radio + t.tol) * lugar.veces { continue }
+                for n in g.desde..g.hasta {
+                    let (i, u, v) = p.tramos[n]
+                    if lugar.point(u) != f.at && lugar.point(v) != f.at { continue }
+                    if una is .Some(j) { if i != j { return true } }
+                    una = .Some(i)
+                }
             }
         }
     }
-    let mejor: f32 = 6.0
-    let vistas: Vec<Hit> = []
-    let cerca: Vec<(u64, u64, f32)> = []
     let raton = cam.ray(s, x, y, w, h)
     let desde_ojo = wide(raton.o)
     let hacia = wide(raton.d).unit()
@@ -361,9 +547,15 @@ fn Picker.clic_en(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: 
     for copia in 0..s.places.len() {
         if cara is .Some(f) { if f.copy.to_u64() != copia { continue } }
         let lugar = s.places[copia]
+        if saltar && s.grupo != 0u32 {
+            let al = lugar.point(wide(s.medio)).sub(desde_ojo)
+            let radio = s.alcance.to_f64() * lugar.veces * 1.001
+            if al.sub(hacia.mul(al.dot(hacia))).len() > radio + (al.len() + radio) * abre { continue }
+        }
         for g in p.bultos {
             let al = lugar.point(g.centro).sub(desde_ojo)
-            if saltar && al.sub(hacia.mul(al.dot(hacia))).len() > g.radio + (al.len() + g.radio) * abre { continue }
+            let radio = g.radio * lugar.veces
+            if saltar && al.sub(hacia.mul(al.dot(hacia))).len() > radio + (al.len() + radio) * abre { continue }
             for n in g.desde..g.hasta {
                 let (i, u, v) = p.tramos[n]
                 let e = t.edges[i]
@@ -373,7 +565,7 @@ fn Picker.clic_en(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: 
                 let .Some((ax, ay)) = cam.spot(s, a, w, h) else { continue }
                 let .Some((bx, by)) = cam.spot(s, b, w, h) else { continue }
                 let (d, k) = distancia(x, y, ax, ay, bx, by)
-                if d > mejor + 0.1 || d > 6.0 { continue }
+                if d > c.mejor + 0.1 || d > 6.0 { continue }
                 let px = ax + k * (bx - ax)
                 let py = ay + k * (by - ay)
                 let r = cam.ray(s, px, py, w, h)
@@ -383,27 +575,23 @@ fn Picker.clic_en(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, x: 
                 let plano = ab.sub(dir.mul(dir.dot(ab)))
                 let f = if plano.dot(plano) > 0.000000001 { std.f64.clamp(ojo.sub(a).dot(plano) / plano.dot(plano), 0.0, 1.0) } else { k.to_f64() }
                 let q = a.add(ab.mul(f))
-                if p.bajo_tapa(s, cam, (ax, ay), (bx, by), k, w, h) { continue }
+                if todo.bajo_tapa(st, cam, (ax, ay), (bx, by), k, w, h) { continue }
                 // No elegir por detrás de otra pared o de otra copia.
-                let tapado = false
-                for l in s.places {
-                    if p.tree.elegir(within(r, l), s) is .Some((_, z)) {
-                        if z.to_f64() * wide(r.d).len() + t.tol * 20.0 < q.sub(ojo).len() { tapado = true; break }
-                    }
-                }
-                if tapado { continue }
-                mejor = std.f32.min(mejor, d)
+                if todo.tapado(st, r, q.sub(ojo).len()) { continue }
+                c.mejor = std.f32.min(c.mejor, d)
                 let face = if cara is .Some(g) { g.face } else { e.a.to_u32() }
-                vistas.push(Hit { face, copy: copia.to_u32(), at: q, corner: false, edge: .Some(i) })
-                cerca.push((i, copia, d))
+                c.vistas.push(Hit { face, grupo: p.grupo, copy: copia.to_u32(), at: q, corner: false, edge: .Some(i) })
+                c.cerca.push((i, (p.grupo.to_u64() << 32u64) | copia, d))
             }
         }
     }
-    if unica(cerca) is .Some(k) { .Some(vistas[k]) } else { cara }
+    false
 }
 
 pub fn Picker.borde(p: Picker, doc: proyecto.Proyecto, h: Hit) -> Option<(u64, proyecto.Arista)> {
     let .Some(i) = h.edge else { return .None }
+    // Las aristas se nombran en el original, no en sus copias.
+    if h.grupo != p.grupo { return .None }
     let .Some(t) = p.topo else { return .None }
     for j in 0..doc.piezas.len() {
         let a = doc.piezas[j]
@@ -417,18 +605,20 @@ pub fn Picker.buscar(p: Picker, a: proyecto.Pieza, texto: str) -> Option<Hit> {
     let e = try { a.arista(texto)? } catch { _ => return .None }
     let lugar = motor.v3(a.x, a.y, a.z)
     let .Some(i) = (if a.torcida() { e.indice(a.enderezar(t, lugar), motor.v3(0.0, 0.0, 0.0)) } else { e.indice(t, lugar) }) else { return .None }
-    for (j, u, v) in p.tramos {
-        if i == j { return .Some(Hit { face: t.edges[i].a.to_u32(), edge: .Some(i), at: u.add(v).mul(0.5), corner: false }) }
-    }
-    .None
+    let (de, hasta) = p.de_borde.rango(i)
+    if de == hasta { return .None }
+    let (_, u, v) = p.tramos[p.de_borde.cuales[de].to_u64()]
+    .Some(Hit { face: t.edges[i].a.to_u32(), edge: .Some(i), at: u.add(v).mul(0.5), corner: false })
 }
 
 pub fn Picker.lineas(p: Picker, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, h: Hit, w: f32, alto: f32) -> Vec<(f32, f32, f32, f32)> {
     let out: Vec<(f32, f32, f32, f32)> = []
+    if h.grupo != p.grupo { let g = h.grupo.to_u64() - 1; return p.repetidas[g].lineas(s.repetidas[g], cam, h, w, alto) }
     let .Some(i) = h.edge else { return out }
     let lugar = s.places[h.copy.to_u64()]
-    for (j, u, v) in p.tramos {
-        if i != j { continue }
+    let (de, hasta) = p.de_borde.rango(i)
+    for k in de..hasta {
+        let (_, u, v) = p.tramos[p.de_borde.cuales[k].to_u64()]
         // De un tramo que cruza el corte se marca la parte que queda.
         let .Some((a, b)) = queda(s, lugar.point(u), lugar.point(v)) else { continue }
         let .Some((x, y)) = cam.spot(s, a, w, alto) else { continue }

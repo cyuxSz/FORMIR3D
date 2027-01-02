@@ -11,12 +11,31 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageChops
+try:
+    from PIL import Image, ImageChops
+except ImportError:
+    # La luz lineal se puede comparar sin Pillow.
+    Image = ImageChops = None
 
 AQUI = Path(__file__).resolve().parent
 BASE = AQUI.parent / "medir.formir"
 TARJETA = "Direct3D 12" if os.name == "nt" else "wgpu"
 PARES = ("tarjeta_cpu", "vulkan_cpu", "vulkan_tarjeta", "cpu_referencia")
+# Error relativo máximo de la luz lineal entre Vulkan y la otra tarjeta: la suma de las
+# diferencias absolutas entre la luz total. Sobre el suelo no depende de la exposición ni
+# del revelado. Con la misma semilla solo se esperan redondeos y algún camino desviado; un
+# 2 % es del orden de los dos niveles de PNG admitidos en tonos medios. Provisional, como los demás.
+TOPE_LUZ = 0.02
+# Suelo absoluto: diferencia media por canal, en luz lineal, que se admite siempre, en todo
+# el cuadro y en cada zona. Evita rechazar diferencias despreciables en lo casi negro.
+# Provisional, pendiente de medición.
+SUELO_LUZ = 0.002
+# Lado en puntos de las zonas. Las del borde pueden quedar más pequeñas.
+LADO_ZONA = 16
+# El mismo error relativo, medido dentro de cada zona de 16×16. Caza errores pequeños y muy
+# brillantes que se diluyen en la luz de todo el cuadro. Más holgado que el global porque un
+# camino desviado pesa más en pocos puntos. Provisional, pendiente de medición.
+TOPE_ZONA = 0.1
 
 
 def comprobar_luz(ruta, tamano, modo):
@@ -38,7 +57,65 @@ def comprobar_luz(ruta, tamano, modo):
         raise SystemExit(f"{modo} tiene {invalidos} puntos no válidos. Primero en {primero}")
 
 
+def error_luz(diferencia, luz, luz_vulkan):
+    # Si la otra tarjeta dio negro, cualquier luz de Vulkan cuenta como error completo.
+    escala = luz or luz_vulkan
+    return diferencia / escala if escala else 0.0
+
+
+def comparar_luz(op, tarjeta, vulkan, tamano):
+    # Ve lo que el PNG recorta o aplana, como las luces saturadas.
+    ancho, alto = tamano
+    if ancho < 1 or alto < 1:
+        raise SystemExit("No hay luz cruda que comparar")
+    comprobar_luz(tarjeta, tamano, "tarjeta")
+    comprobar_luz(vulkan, tamano, "vulkan")
+    base, otra = tarjeta.read_bytes(), vulkan.read_bytes()
+    diferencia = luz = luz_vulkan = maximo = 0.0
+    columnas = (ancho + LADO_ZONA - 1) // LADO_ZONA
+    filas = (alto + LADO_ZONA - 1) // LADO_ZONA
+    zonas = [[0.0, 0.0, 0.0] for _ in range(columnas * filas)]
+    for y in range(alto):
+        for i, x in enumerate(range(0, ancho, LADO_ZONA)):
+            zona = zonas[y // LADO_ZONA * columnas + i]
+            tramo = f"<{3 * min(LADO_ZONA, ancho - x)}f"
+            desde = 8 + 12 * (y * ancho + x)
+            for a, b in zip(struct.unpack_from(tramo, base, desde), struct.unpack_from(tramo, otra, desde)):
+                d = abs(b - a)
+                diferencia += d
+                luz += abs(a)
+                luz_vulkan += abs(b)
+                maximo = max(maximo, d)
+                zona[0] += d
+                zona[1] += abs(a)
+                zona[2] += abs(b)
+    error = error_luz(diferencia, luz, luz_vulkan)
+    print(f"luz_vulkan_tarjeta  error relativo {error:.6f}  tope {op.tope_luz:g}  máximo {maximo:.6f}"
+          f"  suelo {op.suelo_luz:g}")
+    fallos = []
+    if error > op.tope_luz and diferencia > op.suelo_luz * ancho * alto * 3:
+        fallos.append("luz_vulkan_tarjeta supera el tope del error relativo")
+    peor, donde, malas = 0.0, (0, 0), 0
+    for i, (d, a, b) in enumerate(zonas):
+        x, y = i % columnas * LADO_ZONA, i // columnas * LADO_ZONA
+        canales = 3 * min(LADO_ZONA, ancho - x) * min(LADO_ZONA, alto - y)
+        # Las zonas bajo el suelo no cuentan, tampoco al informar la peor.
+        if d <= op.suelo_luz * canales:
+            continue
+        e = error_luz(d, a, b)
+        if e > peor:
+            peor, donde = e, (x, y)
+        malas += e > op.tope_zona
+    print(f"luz_vulkan_tarjeta  peor zona {peor:.6f} en {donde}  tope {op.tope_zona:g}"
+          f"  zonas sobre el tope {malas}")
+    if malas:
+        fallos.append("luz_vulkan_tarjeta supera el tope del error por zona")
+    return fallos
+
+
 def foto(op, modo, carpeta, programa):
+    if Image is None:
+        raise SystemExit("Falta Pillow para comparar los PNG.")
     destino = carpeta / modo
     orden = [op.ejecutable, op.proyecto, "--toma", op.toma, destino, "--cuadro", "0",
              "--cps", "10", "--tamano", op.tamano, "--muestras", str(op.muestras), "--sin", "limpiar"]
@@ -113,6 +190,15 @@ def comparar(op, cpu, referencia, tarjeta, vulkan):
     return fallos
 
 
+def revisar(op, carpeta, programa):
+    # El PNG y la luz lineal se juzgan por separado.
+    fotos = (foto(op, m, carpeta, programa) for m in ("cpu", "referencia", "tarjeta", "vulkan"))
+    fallos = comparar(op, *fotos)
+    tamano = tuple(map(int, op.tamano.split("x")))
+    return fallos + comparar_luz(op, carpeta / "tarjeta" / "cuadro-0000.luz",
+                                 carpeta / "vulkan" / "cuadro-0000.luz", tamano)
+
+
 def caso(op, programa, carpeta):
     # Variantes temporales del mismo proyecto. Cada motor recibe la misma escena.
     proyecto = json.loads(BASE.read_text(encoding="utf-8"))
@@ -152,9 +238,18 @@ def main():
     limites.add_argument("--umbral", type=float, default=8, help="error a partir del cual contar puntos")
     limites.add_argument("--max-puntos", type=int, default=4, help="puntos admitidos sobre el umbral por pareja")
     limites.add_argument("--max-error", type=float, default=64, help="error máximo de un punto")
+    lineal = p.add_argument_group("Topes provisionales de la luz lineal de los .luz")
+    lineal.add_argument("--tope-luz", type=float, default=TOPE_LUZ,
+                        help="error relativo máximo entre Vulkan y la tarjeta (0.02 es un 2 %% de la luz total)")
+    lineal.add_argument("--tope-zona", type=float, default=TOPE_ZONA,
+                        help=f"error relativo máximo en cada zona de {LADO_ZONA}x{LADO_ZONA}")
+    lineal.add_argument("--suelo-luz", type=float, default=SUELO_LUZ,
+                        help="diferencia media por canal, en luz lineal, admitida siempre")
     op = p.parse_args()
     if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", op.tamano) or op.muestras < 1:
         p.error("Se necesitan dimensiones y muestras positivas.")
+    if any(not math.isfinite(v) or v < 0 for v in (op.tope_luz, op.tope_zona, op.suelo_luz)):
+        p.error("Los topes y el suelo de la luz deben ser números finitos y no negativos.")
     niveles = [op.umbral, op.max_error, op.holgura, *(getattr(op, "tope_" + n) for n in PARES)]
     if op.max_puntos < 0 or any(not 0 <= v <= 255 for v in niveles):
         p.error("Los niveles deben estar entre 0 y 255 y el número de puntos debe ser no negativo.")
@@ -174,8 +269,7 @@ def main():
             prueba = argparse.Namespace(**vars(op))
             if programa:
                 caso(prueba, programa, Path(tmp))
-            fotos = (foto(prueba, m, Path(tmp), programa) for m in ("cpu", "referencia", "tarjeta", "vulkan"))
-            for fallo in comparar(prueba, *fotos):
+            for fallo in revisar(prueba, Path(tmp), programa):
                 fallos.append(f"{programa or op.toma} — {fallo}")
     if fallos:
         raise SystemExit("\n".join(fallos))

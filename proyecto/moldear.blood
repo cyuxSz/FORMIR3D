@@ -1,0 +1,184 @@
+/// Aplica los controles de una pieza a su malla y a las juntas que la siguen.
+namespace proyecto
+
+/// Si algún control está fuera de su neutro.
+pub fn Pieza.moldea(a: Pieza) -> bool { if a.controles is .Some(j) { !j.en_neutro() } else { false } }
+
+/// Pone el valor de un control; `largo.espejo` es solo su lado reflejado. Si no sirve, queda como estaba.
+pub fn Proyecto.controlar(mut p: Proyecto, i: u64, que: str, valor: f64) fails { Falla } {
+    let .Some(j) = p.piezas[i].controles.clone() else { fail Falla.NoEsta { por: "${p.piezas[i].nombre} no tiene controles" } }
+    j.poner(que, valor)?
+    p.piezas[i].controles = .Some(j)
+}
+
+fn casa(patron: str, nombre: str) -> bool {
+    if patron.ends_with("*") { std.text.starts_with(nombre, patron[0..patron.len - 1].clone()) } else { patron == nombre }
+}
+
+/// Las líneas de una escultura que usa un control activo, con los puntos que tienen ahora.
+pub fn Pieza.lineas_de(a: Pieza, o: escultura.Obra) -> Vec<(str, Vec<motor.V3>)> {
+    let out: Vec<(str, Vec<motor.V3>)> = []
+    let .Some(j) = a.controles else { return out }
+    for c in j.lista {
+        if j.quieto(c) { continue }
+        for e in c.efectos {
+            if e.linea.len == 0 { continue }
+            let ya = false
+            for (n, _) in out { if n == e.linea { ya = true } }
+            if ya { continue }
+            try { out.push((e.linea.clone(), o.linea_pts(e.linea)?)) } catch { _ => {} }
+        }
+    }
+    out
+}
+
+/// Las zonas que se buscan en las caras: lo marcado, las de una jaula y los pasos enteros. Las partes no: esas se miden por su forma.
+priv fn Pieza.marcadas(a: Pieza) -> Vec<(str, Zona, bool)> {
+    let out: Vec<(str, Zona, bool)> = []
+    for s in a.pasos {
+        if s.nombre.len > 0 { out.push((s.nombre.clone(), Zona { paso: s.id }, true)) }
+        for (n, z) in s.zonas() { if z.marca != 0u16 || s.jaula.is_some() { out.push((n.clone(), z, false)) } }
+    }
+    out
+}
+
+priv fn Pieza.formas(a: Pieza) -> escultura.Formas {
+    let f = escultura.Formas {}
+    for s in a.pasos { if s.escultura is .Some(e) { f.sumar(e.partes) } }
+    f
+}
+
+priv fn Pieza.punto_jaula(a: Pieza, n: u64) -> Option<motor.V3> {
+    let i = a.pasos.len()
+    while i > 0 {
+        i -= 1
+        let s = a.pasos[i]
+        if s.jaula is .Some(e) { return if n > 0 && n <= e.puntos.len() { .Some(e.punto(n).add(motor.v3(s.x, s.y, s.z))) } else { .None } }
+    }
+    .None
+}
+
+/// Si un control activo pide mirar las caras de la malla.
+priv fn Pieza.mira_caras(a: Pieza, j: controles.Juego) -> bool {
+    for c in j.lista {
+        if j.quieto(c) { continue }
+        for e in c.efectos { for z in e.zona {
+            for (n, _, _) in a.marcadas() { if casa(z, n) { return true } }
+        } }
+    }
+    false
+}
+
+fn Pieza.campo(a: Pieza, m: motor.Mesh, lineas: Vec<(str, Vec<motor.V3>)>) -> controles.Campo fails { Falla } {
+    let j = a.controles.clone() ?? controles.Juego {}
+    let formas = a.formas()
+    let campo = controles.Campo { formas }
+    let marcadas = a.marcadas()
+    for c in j.lista {
+        if j.quieto(c) { continue }
+        let (propio, reflejado) = j.valores(c)
+        for k in 0..c.efectos.len() {
+            let e = c.efectos[k]
+            if e.dobla.is_some() { continue }
+            let quien = "${a.nombre}, control «${c.nombre}», efecto ${k + 1}"
+            let b = controles.Buscado { centro: motor.v3(0.0, 0.0, 0.0), grueso: e.radio ?? 0.0 }
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            let cuantos = 0.0f64
+            if e.zona.len() > 0 {
+                b.partes = std.Vec.filled<bool>(campo.formas.nombres.len(), false)
+                let delgada = 0.0f64
+                for z in e.zona {
+                    let hay = false
+                    for i in 0..b.partes.len() {
+                        if !casa(z, campo.formas.nombres[i]) { continue }
+                        hay = true
+                        if b.partes[i] { continue }
+                        b.partes[i] = true
+                        let (centro, talla) = campo.formas.talla(i)
+                        suma = suma.add(centro)
+                        cuantos += 1.0
+                        delgada += talla
+                    }
+                    for (n, zona, entero) in marcadas {
+                        if !casa(z, n) { continue }
+                        hay = true
+                        for f in 0..m.faces() {
+                            if entero { if m.tags[f].op.to_u64() != zona.paso { continue } } else if !zona.toca(m.tags[f]) { continue }
+                            for i in m.from(f)..m.to(f) { b.marcados.push(m.at(i)) }
+                        }
+                    }
+                    if !hay { fail Falla.NoSale { por: "$quien: no hay una parte ni una zona «$z»" } }
+                }
+                if cuantos > 0.0 { b.grueso = delgada / cuantos }
+                if b.marcados.len() > 0 && cuantos == 0.0 {
+                    let (lo, hi) = (b.marcados[0], b.marcados[0])
+                    for q in b.marcados { lo = lo.low(q); hi = hi.high(q) }
+                    suma = lo.add(hi).mul(0.5)
+                    cuantos = 1.0
+                    b.grueso = hi.sub(lo).len() * 0.25
+                }
+            }
+            if e.linea.len > 0 { for (n, pts) in lineas { if n == e.linea { b.cerca = pts.clone() } }; if b.cerca.len() == 0 { fail Falla.NoSale { por: "$quien: no hay una línea «${e.linea}»" } } }
+            for n in e.puntos { if a.punto_jaula(n) is .Some(q) { b.cerca.push(q) } else { fail Falla.NoSale { por: "$quien: la jaula no tiene el punto $n" } } }
+            for id in e.juntas { if j.hueso(id) is .Some(i) { let l = j.juntas[i].lugar; b.cerca.push(motor.v3(l[0], l[1], l[2])) } }
+            if e.en.len() == 3 { b.cerca.push(motor.v3(e.en[0], e.en[1], e.en[2])) }
+            if b.cerca.len() > 0 { suma = motor.v3(0.0, 0.0, 0.0); cuantos = b.cerca.len().to_f64(); for q in b.cerca { suma = suma.add(q) } }
+            if cuantos > 0.0 { b.centro = suma.mul(1.0 / cuantos) }
+            if propio != c.neutro { campo.agregar(e, propio - c.neutro, .None, b, c.tope()) }
+            if c.eje().is_some() && reflejado != c.neutro { campo.agregar(e, reflejado - c.neutro, c.eje(), b, c.tope()) }
+        }
+    }
+    campo
+}
+
+/// Mueve los puntos de la malla, derecha y sin escalar, a la forma que piden los controles. En neutro no la toca.
+pub fn Pieza.moldear(a: Pieza, mut m: motor.Mesh, lineas: Vec<(str, Vec<motor.V3>)>) fails { Falla } {
+    if !a.moldea() { return }
+    let campo = a.campo(m, lineas)?
+    let ds: Vec<f64> = []
+    for i in 0..m.pts.len() { m.pts[i] = campo.lleva(m.pts[i], false, mut ds) }
+}
+
+/// Adónde van unas juntas escritas sobre la forma neutra, en el lugar del proyecto.
+pub fn Pieza.llevar_juntas(a: Pieza, puntos: Vec<motor.V3>, letra: motor.Letter = motor.Letter {}) -> Vec<motor.V3> fails { Falla } {
+    if !a.moldea() { return puntos.clone() }
+    let j = a.controles.clone() ?? controles.Juego {}
+    let neutra = a.derecha()
+    neutra.controles = .None
+    let m = if a.mira_caras(j) { neutra.malla(letra)? } else { motor.Mesh.new() }
+    let lineas: Vec<(str, Vec<motor.V3>)> = []
+    let traza = false
+    for c in j.lista { if !j.quieto(c) { for e in c.efectos { if e.linea.len > 0 { traza = true } } } }
+    if traza { let (_, o) = neutra.obra(letra)?; lineas = a.lineas_de(o) }
+    let campo = a.campo(m, lineas)?
+    let ds: Vec<f64> = []
+    let out: Vec<motor.V3> = []
+    for p in puntos { out.push(a.fuera(campo.lleva(a.dentro(p), true, mut ds))) }
+    out
+}
+
+/// Lo que un control nombra y la pieza no tiene; vacío si está todo.
+pub fn Pieza.pega_controles(a: Pieza) -> str {
+    let .Some(j) = a.controles else { return "" }
+    let mal = j.pega()
+    if mal.len > 0 { return mal }
+    let nombres = a.formas().nombres.clone()
+    for (n, _, _) in a.marcadas() { nombres.push(n.clone()) }
+    let lineas: Vec<str> = []
+    for s in a.pasos { if s.escultura is .Some(e) { for r in e.reglas { if r.clase == "linea" { lineas.push(r.nombre.clone()) } } } }
+    let todos: Vec<(str, controles.Efecto)> = []
+    for c in j.lista { for e in c.efectos { todos.push((c.nombre.clone(), e.clone())) } }
+    for s in j.sigue { todos.push(("sigue ${s.junta}", s.efecto.clone())) }
+    for (quien, e) in todos {
+        {
+            for z in e.zona {
+                let hay = false
+                for n in nombres { if casa(z, n) { hay = true; break } }
+                if !hay { let cerca = parecido(z, nombres); return "el control «$quien» usa la zona «$z», que no existe${if cerca.len > 0 { "; ¿quisiste decir $cerca?" } else { "" }}" }
+            }
+            if e.linea.len > 0 && !lineas.contains(e.linea) { return "el control «$quien» usa la línea «${e.linea}», que no existe" }
+            for n in e.puntos { if a.punto_jaula(n).is_none() { return "el control «$quien» usa el punto $n de una jaula, que no existe" } }
+        }
+    }
+    ""
+}

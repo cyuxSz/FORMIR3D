@@ -1,340 +1,96 @@
-<img src="visor/recursos/icono.svg" alt="Logo de FORMIR3D: una hormiga inclinada" width="96">
+<div align="center">
 
-# FORMIR3D
+<img src="imagenes/portada.svg" alt="FORMIR. Build it. Print it. Film it. Play it." width="100%" />
 
-Constructor 3D para piezas y dispositivos: carcasas, soportes y partes que se imprimen. Está escrito en
-[Blood](https://github.com/anomalyco/blood) 0.0.24 y se encuentra en desarrollo. Tiene una ventana para ver las piezas de
-ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos en la ventana o con `formir --editar`.
+# FORMIR
 
-## Qué hace hoy
+**One model for parts, films and games.**
 
-- **Formas:** cajas, cilindros, cajas redondeadas, torneado y perfiles 2D con líneas, arcos y huecos.
-- **Barras:** redondas o rectangulares, por los puntos que digas y con esquinas en curva: asas, ganchos, conductos y canaletas.
-- **Torneados:** perillas, tapones y rodillos desde un perfil de radios y alturas.
-- **Cortes:** unir, restar e intersectar piezas.
-- **Tornillos:** agujeros M2, M2.5, M3 y M4 con paso, avellanado, cabeza cilíndrica, tuerca o inserto.
-- **Bordes:** bisel y redondeo de aristas rectas, de la boca de un agujero o avellanado, del pie de una torre, de un arco
-  suelto o de todo el contorno de una cara.
-- **Vaciado:** pared pareja, también con entrantes, torres y agujeros, con las caras que quieras abiertas y esquinas rectas o redondas.
-- **Armar:** las piezas encajan por sus puntos de unión y se dice dónde chocan, cuánto, y qué holgura tienen.
-- **Bloques para imprimir:** caja con tapa y broche, torre de tornillo, hueco de USB y rejilla. Se agregan como pasos normales.
-- **Texto:** en relieve o grabado, con ñ, acentos, letras con rabillo (Ą, Į) o que se tocan (Ąj) y el espacio entre letras que pide la fuente.
-- **Referencias:** una cara o arista se puede volver a encontrar después de otros cortes; si ya no existe o hay duda, avisa.
-- **Ventana:** lista de piezas, vista 3D con rejilla en milímetros, medidas, vistas fijas y exportación. Abre, cambia y guarda proyectos.
-- **Archivos:** STL y 3MF en milímetros, y GLB en metros. En un proyecto, el 3MF lleva cada pieza aparte con su nombre.
-- **Física:** caída, choques, roce y masa de las piezas con MuJoCo. Se simula una vez y queda como movimiento en el proyecto. Los resultados son estimados.
-- **Juegos y video:** un `.glb` con color, material y textura por pieza, superficies lisas, versiones ligeras para lejos y cuerpos de choque,
-  o la vuelta completa en imágenes. También figuras que se funden como barro, que solo se ven y no se imprimen.
+Shape a part, cut it, test it and save it for printing. That works today, from the terminal.<br />
+Films, games and AI on that same model are in development.
 
-## La ventana
+<img src="https://img.shields.io/badge/status-in%20development-e5402f?style=flat-square&labelColor=1b1b1d" alt="status: in development" />
+<a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%200.0.20-ffcb2e?style=flat-square&labelColor=1b1b1d" alt="written in Blood 0.0.20" /></a>
+<img src="https://img.shields.io/badge/STL%20%2B%203MF-2b6fd6?style=flat-square" alt="STL + 3MF" />
 
-```
-┌───────────────────────────────────────────────┐
-│ FORMIR3D  ☰ guardar  proyecto    modo paneles │
-├──────────┬───────────────────────┬────────────┤
-│ Piezas   │ ojo                   │ Pieza      │
-│          │       Vista 3D        │ Imagen     │
-│          │                       │ Módulos    │
-│ agregar… │ ejes             nota │            │
-└──────────┴───────────────────────┴────────────┘
-```
+<sub>**English** · [Español](docs/readme/README_es.md) · [Português (Brasil)](docs/readme/README_pt-BR.md) · [简体中文](docs/readme/README_zh.md) · [日本語](docs/readme/README_ja.md)</sub>
 
-| Ratón, dentro de la vista | Qué hace |
+<a href="#how-it-works">How it works</a> · <a href="#what-it-does-today">Today</a> · <a href="#where-it-is-going">What comes next</a> · <a href="#architecture">Architecture</a> · <a href="#try-it">Try it</a> · <a href="#translations">Translations</a>
+
+</div>
+
+## How it works
+
+<img src="imagenes/how-it-works.svg" alt="A profile becomes a closed mesh, gets cut, is tested with physics and is saved as STL or 3MF" width="100%" />
+
+A part moves through the engine and stays a **closed mesh** at every step. If an operation cannot give a correct result, it stops and says why. It never hands you a broken part.
+
+Physics is optional: you can go from the cuts straight to the file.
+
+| Folder | What is inside |
 |---|---|
-| Arrastrar una flecha X, Y o Z | Mueve el paso elegido o la pieza si no se eligió paso |
-| Arrastrar un punto de barra | Mueve ese punto en el plano de los dos ejes más visibles |
-| Izquierdo o central fuera de esos controles | Gira |
-| Derecho, Mayús + izquierdo o Mayús + central | Mueve |
-| Rueda o Ctrl + central | Acerca y aleja |
-| Doble clic | Encuadra la pieza |
-| Alt + clic | Elige la cara tapada que sigue detrás; al llegar al fondo vuelve al frente |
-| Ctrl + clic | Suma o quita una pieza de las elegidas, para agruparlas o alinearlas con la primera |
+| `motor/` | The engine: shapes, cuts, screws, edges and files. No interface |
+| `simulacion/` | Turns parts into physics scenes. Opens MuJoCo only while it simulates |
 
-| Tecla | Qué hace |
-|---|---|
-| `1` `3` `7` | Frente, derecha y arriba; con `Ctrl`, la vista opuesta |
-| `2` `4` `6` `8` | Gira 15° |
-| `Inicio`, `.` o `Ctrl+0` | Encuadra la pieza |
-| `C` | Pone o quita el corte |
-| `T` `N` | Oculta o muestra Piezas y Propiedades |
-| `A` `H` | Abre las notas para la IA; las oculta o las muestra |
-| `Ctrl+N` | Crea un proyecto con una caja; pide dónde guardarlo |
-| `Ctrl+O` | Abre un proyecto |
-| `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
-| `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
-| `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
-| `Esc` | Cierra el menú, cancela el arrastre o suelta la selección |
-| `Ctrl+D` | Duplica la pieza, o todo su grupo, a un lado |
-| `Ctrl+G` | Agrupa las piezas elegidas: después se mueven juntas |
-| `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
+## What it does today
 
-Con un proyecto abierto, la lista muestra sus piezas y sus pasos, y las medidas de lo elegido se pueden escribir.
-Debajo de la lista, **Agregar** abre un menú con cajas, cajas redondeadas, cilindros, barras redondas o rectangulares y torneados.
-Elige ahí **Unir** o **Quitar** antes de agregar el cuerpo. En Propiedades, pulsa el número del punto o pasa con **<** y **>**.
-**+ Punto** inserta después del elegido y **− Punto** lo borra. Los campos del perfil son radio y altura.
+<img src="imagenes/cuts.svg" alt="Join, subtract and intersect" width="100%" />
 
-Al arrastrar, la marca y las medidas anticipan el cambio en milímetros. El salto es de 1 mm o de 0.1 mm con Mayús.
-Soltar aplica el cambio y se deshace de una vez. Perder el ratón cancela el cambio. Los acabados se quedan en su sitio.
+- **Shapes.** Boxes, cylinders, rounded boxes, turned shapes and 2D profiles with lines, arcs and holes
+- **Cuts.** Join, subtract and intersect parts
+- **Screws.** M2, M2.5, M3 and M4 holes: clearance, countersunk, cap head, nut or insert
+- **Edges.** Bevels and rounds on straight edges
+- **References.** Finds the same face or edge again after other cuts, and tells you if it is gone or unclear
+- **Files.** STL and 3MF, in millimeters
+- **Physics.** Falls, collisions, friction and mass with MuJoCo. Results are estimates
 
-Un clic junto a una arista muestra las dos caras que separa. En **Acabado**, **Biselar** y **Redondear** trabajan esa arista.
-Con **Las iguales** trabajan todas las que separan esas dos caras, como `@todas` en una orden.
-Para cambiar la lista, elige el acabado, pulsa otra arista y usa **Agregar o quitar arista**. También puedes quitar una
-desde la lista del acabado. Lejos del borde se elige la cara. Dos clics en caras o esquinas permiten medir.
+## Where it is going
 
-Un agujero para tornillo, un texto,
-un redondeo, un bisel o un vaciado van en la cara elegida con un clic; sin cara, el agujero y el texto van arriba. Un paso del que depende otro no
-se borra hasta quitar ese otro. Si hay cambios sin guardar, la ventana pregunta antes de cerrar o de abrir otro.
+<img src="imagenes/roadmap.svg" alt="FORMIR and its four paths: parts today, films, games and AI in development" width="100%" />
 
-El **ojo** sobre la vista abre las vistas fijas, el corte y la opacidad.
+Only **Parts** is in this branch today. The window, `.glb` files for games, filmed shots with a moving camera and the Godot bridge are being built in the [open pull requests](https://github.com/cyuxSz/FORMIR3D/pulls). The AI tools that work on the same project are in development too.
 
-La **Opacidad** deja ver a través de la pieza elegida o, sin nada elegido, de todas. Se elige igual que siempre: la cara
-más cercana, aunque sea transparente.
+Modules install separately, so the app stays small.
 
-El **Corte** parte la pieza con un plano en X, Y o Z para ver por dentro: el deslizador lo mueve y el
-último botón quita el otro lado. La sección se ve rayada. Lo cortado no se puede elegir, y cortar no cambia lo que se guarda.
+## Architecture
 
-Para abrir en una pieza (1 a 17), una vista (`frente`, `derecha` o `arriba`), un corte (`x`, `y` o `z`), hasta
-2,000 copias y una opacidad (10 a 100):
+<img src="imagenes/architecture.svg" alt="You and an AI use the same commands. They reach general operations that change one project, and what you make is saved in your folders" width="100%" />
+
+You and an AI work on the same project with the **same commands**. FORMIR brings general operations: model, sculpt, paint, light, animate and add sound. It has no module for one object, one material or one style. Those are things you make, and they live in **your own folders** so you can use them again.
+
+<img src="imagenes/reuse.svg" alt="A phrase becomes commands, the commands become a model, it is checked and fixed, then saved in your folder" width="100%" />
+
+The AI checks its work with a photo and real measurements, fixes it and repeats. When you like the result, you save it and place it in another project.
+
+This is still being built and is not in this branch yet. The development version can already save simple parts from the terminal. Letting the AI save them, and saving textures too, comes next.
+
+## Try it
+
+There is no installer yet; you build it yourself. On Windows, use Git Bash. You need [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) next to its source code, and LLVM.
 
 ```sh
-./salida/formir3d --pieza 9 --vista arriba --corte x --copias 6 --opacidad 50
-./salida/formir3d --proyecto ejemplos/caja.formir
-./salida/formir3d --proyecto ejemplos/etiqueta.formir --paso 3
+git clone https://github.com/cyuxSz/FORMIR3D && cd FORMIR3D
+export BLOOD_DIR=/path/to/blood
+./construir.sh revisar        # check the code
+./construir.sh probar         # run the engine tests
+./construir.sh compilar       # create ./salida/motor
+./salida/motor 13 placa.3mf   # save a sample part (1 to 17)
 ```
 
-Un clic en una arista dice su largo y el ángulo que forman sus caras; en una redonda, su diámetro.
+The physics tests need MuJoCo 4.2.0. Copy `mujoco.dll` from its [official download](https://github.com/google-deepmind/mujoco/releases) to `simulacion/terceros/` and run `./construir.sh fisica`.
 
-Con un proyecto abierto, el panel derecho tiene tres pestañas:
+## Limits
 
-| Pestaña | Qué hay |
-|---|---|
-| Pieza | Medidas del paso elegido, girar, escalar, alinear, duplicar, agrupar, material, color, «Ver colores» y medir |
-| Imagen | La toma, su cámara y sus luces, su ambiente (espacio, interior o exterior), cada efecto con su interruptor y sus ajustes, y el render |
-| Módulos | Instalar, encender, apagar y quitar lo que va aparte. La descarga de internet viene apagada; encendida, baja solo lo que pides y lo comprueba antes de instalar |
+- Bevels and rounds do not follow curves
+- Heat-set insert sizes depend on the maker, so check them before printing
+- The parts have not been tested in a real print yet
 
-Pulsa **Terreno** para editar el primer terreno activo o crear **Prado** si no hay ninguno. Elige el terreno a la
-izquierda y el pincel, la capa, el radio y la fuerza a la derecha. Arrastra con el botón izquierdo para **Subir**,
-**Bajar**, **Alisar** o **Pintar**. Mantén `Mayús` al empezar para invertir Subir y Bajar o pintar pasto.
-`Esc` cancela la pasada. Al soltar, `Ctrl+Z` la deshace entera y `Ctrl+Y` la rehace. Pulsa **Terreno** para volver a las piezas.
+## Translations
 
-Pulsa **Esculpir** para trabajar la pieza elegida como si fuera barro. Se ve sola y sin girar; sin piezas, empiezas con una bola.
-Elige pincel, radio, fuerza y simetría a la derecha y arrastra sobre ella; fuera de la pieza, arrastrar gira la vista.
-**Jalar** estira hacia donde lleves el ratón. En **Inflar**, **Surco** y **Ruido**, `Mayús` al empezar invierte. `Esc` cancela la pasada y
-`Ctrl+Z` la quita entera. Cada pasada queda en el proyecto como un trazo, igual que con la orden `esculpir`, así que tú y una IA pueden seguir la misma pieza.
+I write in English and Spanish. The Portuguese, Chinese and Japanese versions were **translated by Claude, an AI**, and no native speaker has checked them yet.
 
-Pulsa **Notas** o `A`, haz clic en la pieza y escribe corto qué quieres ahí, como «mete cabello». Si arrastras desde el punto, la nota dice
-también hacia dónde y cuántos milímetros; `Mayús` deja la flecha sin enderezar. En un lugar vacío, arrastrar marca el tamaño de lo que falta.
-La nota guarda la pieza y la parte que señalaste y las sigue si cambian. Si no tenías otros cambios, se guarda sola y la IA la lee con
-`ver notas`; si los tenías, la lee cuando guardas. Al terminar, la IA la marca como lista: ahí la apruebas, contestas o la pides **Otra vez**.
-`H` las oculta y nunca salen en una imagen final ni en un archivo exportado.
+If you speak one of these languages and something sounds off, a pull request is very welcome. New languages are too. [How to contribute](CONTRIBUIR.md) (in Spanish).
 
-El menú ☰ crea, abre, guarda y exporta. La luna cambia a modo oscuro y el sol vuelve al claro; se recuerda para la próxima vez.
-En el ojo, **Daltonismo** cambia los colores de X, Y y Z por otros que se distinguen sin ver el rojo, el verde o el azul; también se recuerda.
-En la brújula, X es una línea seguida, Y va a rayas y Z a puntos.
+## License
 
-Un clic en una cara elige también su pieza: ya se puede mover con las flechas.
-
-**Usar esta vista** pone la cámara de la toma donde estás mirando y **Ver desde ahí** hace lo contrario. **+ Sol** y **+ Punto** ponen una luz
-en ese mismo lugar; al tocarla salen su fuerza, su tono y **Traer aquí**. La vista de la pieza no enseña materiales ni luces: usa **Ver un cuadro**.
-
-**Ver solo este efecto** filma un cuadro con ese efecto y sin los demás. Mientras se filma, sobre la vista se ve cuántos cuadros van, cuánto
-falta, la memoria y un botón para parar. Filmar necesita el módulo `pantalla`; los cuadros quedan en `<proyecto>.cuadros`.
-
-`--panel imagen` o `--panel modulos` abre esa pestaña, y `--efecto niebla`, los ajustes de ese efecto.
-`--tema claro` u `--tema oscuro` elige el modo y `--menu archivo`, `agregar`, `acabado` o `ver` abre ese menú.
-`--daltonismo` abre con esos colores. `--esculpir` abre la primera pieza lista para esculpir. `--notas` abre en las notas.
-
-Para ver un borde o un movimiento sin soltar el ratón, agrega `--arista "base.arriba|base.derecha"` o
-`--arrastre 5,0,0` al abrir un proyecto. `--paso` cuenta desde 1 en la primera pieza.
-
-## Medir 60 cuadros por segundo
-
-En Windows, con la ventana ya construida, ejecuta desde PowerShell:
-
-```powershell
-.\programas\medir-60.ps1 -Prueba
-.\programas\medir-60.ps1
-```
-
-La prueba usa 12 piezas y una vuelta. La medición usa 500 piezas y un millón de triángulos.
-Cada tramo reúne tres vueltas de 60 intervalos tras ocho cuadros de calentamiento por vuelta.
-Solo cumple si el p99 de **cada** tramo es como máximo 16,67 ms. Sin tarjeta física o sin terminar, no vale.
-El guion muestra una tabla y guarda `salida/medir-60.json`. La prueba guarda `medir-60-prueba.json` aparte.
-
-Se mide entre retornos correctos de Present. Con sincronía vertical, un monitor de 60 Hz pone el techo en 60 cuadros/s.
-El JSON separa el trabajo sin presentar, el dibujo hasta que termina la tarjeta (incluye espera) y la CPU total
-del hilo por tramo. No hay un reloj exclusivo de GPU. La memoria se expresa en bytes y el tamaño en píxeles.
-
-`formir medir-60` pide la misma medición. `formir medir-60 ultimo` y la herramienta MCP `buscar`
-con `{"que":"medir-60"}` leen el último resumen junto al ejecutable, sin abrir la ventana.
-
-## Editar sin ventana
-
-```sh
-./salida/formir --editar soporte.formir "pieza Soporte" "poner caja nombre=base ancho=60 fondo=30 alto=8"
-./salida/formir soporte.formir --aristas
-./salida/formir --editar soporte.formir "poner bisel largo=1 aristas=base.arriba|base.derecha"
-```
-
-Cada llamada guarda todos sus cambios juntos y conserva la versión anterior. Consulta las
-[órdenes y medidas](proyecto/FORMATO.md#editar-sin-ventana) o usa `formir --ayuda`.
-
-## Con una IA, o con tres órdenes
-
-```sh
-./salida/formir buscar mi.formir              # resumen corto, con ids
-./salida/formir hacer mi.formir "medir Caja/base ancho=80" "efecto abrir niebla densidad=0.4" "ambiente abrir exterior"
-./salida/formir hacer mi.formir deshacer      # deshace el grupo entero
-./salida/formir hacer campo.formir "terreno crear Prado desde=-64,-64 tamano=128,128 celda=1" "terreno subir Prado radio=8 fuerza=2 capa=forma puntos=0,0;2,0"
-./salida/formir hacer campo.formir "terreno pintar Prado radio=6 fuerza=0.6 capa=roca puntos=0,0"
-./salida/formir ver campo.formir terreno Prado
-./salida/formir ver mi.formir Caja            # números; agrega --imagen caja.png si hace falta verla
-./salida/formir ver mi.formir abrir segundos=0,1,2 angulos=camara,arriba --imagen lamina.png   # todo en una imagen
-./salida/formir --mcp mi.formir               # las tres por MCP, para ese proyecto
-```
-
-En `hacer`, usa `terreno crear`, `terreno ver` o `terreno quitar` seguido del nombre. Para `subir`, `bajar` y `alisar`,
-elige `capa=base`, `forma` o `detalle`. Para `pintar`, elige `pasto`, `tierra`, `roca` o `arena`.
-Cada par de coordenadas en `puntos=0,0;2,0` es una muestra de la misma pasada. La orden usa los puntos tal como los escribes.
-
-`hacer` aplica todas las órdenes o ninguna. `arreglar` solo aplica lo que no cambia la imagen; lo demás lo propone. Lo que se
-cambia en la ventana queda marcado como hecho a mano al guardar: ninguna orden lo cambia, y si lo intenta dice qué era. Se
-suelta en la pestaña Imagen.
-
-Con la ventana abierta en el mismo proyecto, lo que hace una orden aparece ahí en unos tres segundos y `Ctrl+Z` lo deshace entero. Si hay
-cambios sin guardar no se toca nada y al guardar se avisa. Las medidas van en milímetros y los ángulos, en grados. `ver` no
-escribe sobre una imagen que ya existe sin `--reemplazar`.
-
-## Escultura libre
-
-```sh
-./salida/formir hacer bicho.formir "escultura parte Bicho nombre=Cuerpo forma=bola centro=0,0,30 radios=20,30,18" "esculpir Bicho inflar en=Cuerpo.arriba radio=6 fuerza=2"
-./salida/formir ver bicho.formir Bicho --imagen bicho.png
-```
-
-La foto muestra frente y derecha arriba, atrás y esquina abajo. En cada casilla, las marcas indican cuartos.
-`en=foto:frente:0.5,0.5` señala el centro de la primera. Los trazos que nombran una zona la siguen al moverla.
-Para partir de una pieza existente usa `escultura desde Pieza detalle=1`. Por MCP pide a `buscar` «ayuda escultura» o «ayuda esculpir».
-
-Una `jaula` hace superficies lisas, como una carrocería, con pocos puntos. `vista=franjas` muestra reflejos para comprobar que corren sin quiebres:
-
-```sh
-./salida/formir hacer cofre.formir "jaula red Cofre filas=2 espejo=x grueso=2 puntos=0,0,40;60,0,30;0,90,44;60,90,30" "jaula ajustar Cofre detalle=2"
-./salida/formir ver cofre.formir Cofre angulos=esquina,arriba vista=franjas --imagen franjas.png
-```
-
-`jaula panel Cofre Tapa desde=arriba puntos=x,y;x,y;...` corta una puerta o un vidrio con su ranura y su bisel, y lo deja como pieza
-aparte que sigue a la jaula. Necesita una jaula cerrada.
-
-Una nota pegada dice qué cambiar y dónde, sin mandar una imagen. Sigue a su pieza cuando esta cambia:
-
-```sh
-./salida/formir hacer mesa.formir "nota poner Mesa/pata.abajo 'más larga' hacia=abajo mm=40"
-./salida/formir ver mesa.formir notas
-./salida/formir hacer mesa.formir "medir Mesa/pata alto=70" "nota 1 lista"
-./salida/formir hacer mesa.formir "nota 1 deshacer"
-```
-
-`nota 1 deshacer` regresa solo lo que se hizo por esa nota. Las notas no salen en imágenes ni en archivos exportados, y `--revisar`
-dice cuáles faltan.
-
-## Cómo funciona
-
-```
-perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bordes ──▶ STL / 3MF
-                            └──▶ simulacion ──▶ MuJoCo, abierto solo mientras se simula
-```
-
-- `motor/` no tiene interfaz. Cada operación entrega una malla cerrada o falla con su motivo; no devuelve piezas rotas.
-- `trazo/` comparte el dibujo entre la ventana, `orden` y `pantalla`. Solo depende de `motor` y de la biblioteca estándar.
-  `trazo/arbol.blood` busca qué triángulo toca un rayo. Los colores y las luces están en `trazo/tema.blood`.
-- `visor/` muestra la malla y la dibuja solo cuando algo cambia. Las letras de la ventana están en `visor/tinta.blood`.
-- `visor/gpu/` dibuja la vista en Windows con Direct3D 12, sin copiar la imagen por la RAM. Los shaders van ya compilados;
-  si cambias `vista.hlsl`, corre `sh visor/gpu/generar.sh`.
-- `trazo/dibujo.blood` dibuja la misma vista con el procesador. Se usa en Linux, cuando la tarjeta gráfica falla o con
-  `--procesador`. Con `--medir`, la app escribe quién dibujó cada imagen y cuánto tardó.
-- `visor/elegir.blood` encuentra la cara bajo el ratón y mide con la malla exacta: un clic da su área o su diámetro; otro,
-  la distancia, el ángulo o la separación entre ejes. Cerca de una esquina se toma la esquina. Esc suelta lo elegido.
-- El corte se resuelve por píxel, sin tocar la malla: si lo primero que se ve tras el plano es una cara por dentro, el plano
-  pasa ahí por el material y se pinta la tapa. Moverlo no vuelve a subir la pieza a la tarjeta.
-- Una pieza repetida se guarda una sola vez: cada copia solo lleva su lugar y su giro, y la tarjeta las dibuja todas en un
-  envío. Elegir y medir también distinguen de qué copia es cada cara.
-- Lo transparente se junta por píxel, se ordena de cerca a lejos y se mezcla sobre lo opaco: el orden de las piezas no cambia la
-  imagen. Cuentan las 32 capas más cercanas de cada píxel. Esa memoria solo existe mientras hay algo transparente.
-- `proyecto/` lee y guarda proyectos: piezas hechas de pasos con medidas, en texto, sin mallas. Guarda versiones, vuelve a una
-  anterior sin perder la actual, abre variantes que no se mezclan y dice qué pasos y medidas cambiaron. La ventana y la
-  terminal permiten agregar o quitar pasos y piezas y cambiar sus medidas. Al borrar se quitan también sus colores,
-  acabados y texturas. Los datos de módulos como la electrónica se conservan sin interpretarlos. El formato está en
-  [proyecto/FORMATO.md](proyecto/FORMATO.md). `versiones/` es el historial en disco y no sabe qué guarda.
-- `biblioteca/` tiene piezas y materiales listos para poner en un proyecto. [Cómo funciona](biblioteca/COMO-FUNCIONA.md).
-- `modulos/` instala, enciende y quita lo que no trae la base, como `pantalla`. [Cómo funciona](modulos/COMO-FUNCIONA.md).
-- `puente/` y `puentes/` ponen las piezas y arman escenas en un Godot abierto. Es un módulo aparte. [Cómo funciona](puentes/COMO-FUNCIONA.md).
-- `orden/` construye un proyecto sin abrir la ventana: saca STL, 3MF, GLB o una imagen y puede cambiar medidas al llamarla.
-- `revisor/` busca destellos, saltos y ruido en los cuadros de un video. [Cómo funciona](revisor/COMO-FUNCIONA.md).
-- `sonido/` hace por código los sonidos de un corto y los mezcla. Se instala aparte. [Cómo funciona](sonido/COMO-FUNCIONA.md).
-- `estudio/` es la ventana para oír, cambiar y revisar esos sonidos. Se instala aparte.
-- `espacio/` lleva esos sonidos a un lugar: distancia, paredes, rebotes y sala, para bocinas o audífonos. [Cómo se usa](espacio/README.md).
-- `pantalla/` prepara una copia de las piezas para verse en un juego o un video. Lo que se imprime no pasa por ahí. Los
-  detalles están en [pantalla/COMO-FUNCIONA.md](pantalla/COMO-FUNCIONA.md).
-- `escena/` guarda las tomas: qué hacen la cámara, las piezas y las luces en cada segundo. No depende de la ventana ni del dibujo.
-  `escena/efectos.blood` es la única lista de efectos y ajustes: de ahí salen la ventana, las órdenes y el MCP.
-- `corto/` guarda los planos, las capas, las transiciones y los sonidos de un video. [Cómo funciona](corto/COMO-FUNCIONA.md).
-- `fisica/` guarda en el proyecto qué piezas se mueven, su movimiento cuadro a cuadro y lo que se tocó. No necesita ningún motor para
-  verse. [Cómo funciona](fisica/COMO-FUNCIONA.md).
-- `simulacion/` traduce las piezas a escenas físicas. Limita la memoria de trabajo y suelta la biblioteca al terminar.
-
-## Usarlo
-
-Necesitas Git, `curl` y Clang (LLVM). En Windows usa Git Bash y ten también las herramientas de C++ de Visual Studio y
-Python, con el comando `python` disponible.
-
-```sh
-./construir.sh revisar    # revisa el código y las dependencias de la ventana
-./construir.sh probar     # pruebas del motor, el dibujo, la ventana, los proyectos y la terminal
-./construir.sh ventana    # crea ./salida/formir3d y ./salida/letras
-./construir.sh orden      # crea ./salida/formir, que construye proyectos desde la terminal
-./salida/formir ejemplos/placa.formir placa.stl placa.png --medida base.ancho=80
-./salida/formir ejemplos/placa.formir --espera ancho=60 --espera cuerpos=1   # comprueba cuánto mide
-./construir.sh pantalla   # crea ./salida/formir-pantalla, para juegos y video
-./construir.sh sonido   # crea ./salida/formir-sonido, los sonidos de un corto
-./construir.sh estudio  # crea ./salida/formir-estudio, su ventana
-./salida/formir biblioteca poner perilla mi.formir --con diametro=30   # una pieza lista, a la medida
-./salida/formir-pantalla ejemplos/etiqueta.formir etiqueta.glb --triangulos 2000
-./salida/formir-pantalla ejemplos/soporte.formir soporte.glb --lejos 2 --choque   # además, soporte-lejos1.glb y soporte-lejos2.glb
-./salida/formir-pantalla ejemplos/torre.formir torre.glb   # con textura de ladrillo
-./salida/formir-pantalla ejemplos/etiqueta.formir --giro vuelta --cuadros 120 --tamano 1280x720   # al final da la orden de ffmpeg
-./salida/formir-pantalla ejemplos/caja-abre.formir --tomas   # qué tomas trae el proyecto
-./salida/formir-pantalla ejemplos/caja-abre.formir --toma abrir toma --cps 30   # la cámara y las piezas se mueven
-./salida/formir revisar vuelta --cps 30 --cuadros 120
-./salida/formir funciones
-./salida/formir funcion revisar
-./construir.sh fisica     # crea ./salida/formir-fisica, con MuJoCo a su lado
-./salida/formir-fisica ejemplos/tornillos-caen.formir --simular --revisar
-./construir.sh paquetes   # arma ./salida/paquetes con los módulos ya compilados
-./salida/formir modulos instalar pantalla
-./salida/formir pantalla ejemplos/etiqueta.formir --giro vuelta
-./construir.sh compilar   # crea ./salida/motor, para la terminal
-./salida/motor 13 placa.3mf   # guarda una pieza de ejemplo (1 a 17)
-./salida/motor 13 placa.glb   # exporta glTF 2.0 binario en metros, con Y hacia arriba
-```
-
-Los materiales por fórmula (madera, ladrillo, metal...) llegan a un juego como imágenes si el proyecto lo pide en `pantalla`:
-`"hornear": { "cerca": 1, "tope": 2048, "sin": ["Muro"] }`. `cerca` es a cuántos metros debe verse nítida la pieza, `tope` el lado más
-grande de sus imágenes y `sin` las que se quedan con su color. En la ventana se enciende en **Módulos**, junto a **Llevar o actualizar**. Cada versión de `--lejos` lleva imágenes más chicas.
-
-La primera vez, `preparar.sh` descarga Blood 0.0.24 a `blood/`, comprueba que sea exactamente la versión esperada y le
-aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.24 ya preparado, indica su carpeta en `BLOOD_DIR`.
-
-Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
-[descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa
-`./construir.sh fisica`.
-
-## Límites
-
-- El bisel y el redondeo siguen curvas alrededor de una cara plana, no entre dos superficies curvas. Las paredes
-  de ese borde pueden tener distinta inclinación, pero no unas subir y otras bajar.
-- Las holguras de los bloques y el hueco de USB son supuestos: haz una prueba impresa antes.
-- Las medidas de insertos térmicos dependen del fabricante: compruébalas antes de imprimir.
-- Falta probar las piezas en una impresión real.
-
-El código de terceros y sus licencias están en [AVISOS.md](AVISOS.md).
+Free, with the source in plain sight. What you make is yours and you can sell it. The engine code cannot be copied into another program or redistributed. [LICENCIAS.md](LICENCIAS.md) explains each part, and third-party code is listed in [AVISOS.md](AVISOS.md) (both in Spanish).

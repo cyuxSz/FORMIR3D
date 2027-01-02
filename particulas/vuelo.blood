@@ -123,9 +123,54 @@ priv fn integrales(k: f64, t: f64, f: f64) -> (f64, f64) {
     (d, (t - d) / k)
 }
 
-/// La altura libre h + v d - g b equivale a escala * (h + v u - g u²/2),
-/// con u = d / escala. Así se cuentan los saltos en el tiempo de la parábola.
-priv fn altura(e: Emision, z: f64, v: f64, f: f64, d: f64, b: f64) -> (f64, f64) {
+/// Busca el impacto en la rama descendente y reinicia la misma ley de vuelo.
+priv fn rebotes(k: f64, g: f64, r: f64, h: f64, v: f64, tiempo: f64) -> (f64, f64) {
+    let t = tiempo
+    let alto = h
+    let sale = v
+    let n = 0u64
+    while true {
+        let fin = t
+        if alto == 0.0 { fin = std.f64.min(fin, 2.0 * std.f64.max(sale, 0.0) / g) }
+        let inicio = 0.0f64
+        let u = fin
+        // Newton desde arriba en tiempo, con bisección si se sale del intervalo.
+        for i in 0..64u64 {
+            let f = queda(k * u)
+            let (d, b) = integrales(k, u, f)
+            let z = alto + sale * d - g * b
+            let vz = sale * f - g * d
+            if z == 0.0 || u == 0.0 { break }
+            if z > 0.0 { inicio = u } else { fin = u }
+            let nuevo = if vz < 0.0 { u - z / vz } else { inicio }
+            if nuevo == u { break }
+            u = if nuevo > inicio && nuevo < fin { nuevo } else { (inicio + fin) * 0.5 }
+        }
+        let f = queda(k * u)
+        let (d, _) = integrales(k, u, f)
+        sale = (g * d - sale * f) * r
+        alto = 0.0
+        if sale <= 0.0 || 2.0 * sale <= g * (t - u) * (1.0 - r) { return (0.0, 0.0) }
+        t -= u
+        let queda_aire = queda(k * t)
+        let (avanza, cae) = integrales(k, t, queda_aire)
+        let z = sale * avanza - g * cae
+        if z > 0.0 || t == 0.0 { return (z, sale * queda_aire - g * avanza) }
+        n += 1
+        // En una cola casi elástica, cada salto corto pierde 2 k v² / (3 g).
+        // Integra esa pérdida entre saltos para no recorrer millones de impactos.
+        if n >= 512 && k * sale < 0.003 * g {
+            let (escala, _) = integrales(k / 3.0, t, queda(k * t / 3.0))
+            let factor = queda(k * t / 3.0)
+            if factor == 0.0 { return (0.0, 0.0) }
+            let (altura, velocidad) = saltos(sale, g, r, escala / factor)
+            return (altura * factor * factor, velocidad * factor)
+        }
+    }
+    (0.0, 0.0)
+}
+
+priv fn altura(e: Emision, z: f64, v: f64, f: f64, d: f64, b: f64, t: f64) -> (f64, f64) {
     let g = e.gravedad
     let avance = v * d - g * b
     let vz = v * f - g * d
@@ -136,30 +181,55 @@ priv fn altura(e: Emision, z: f64, v: f64, f: f64, d: f64, b: f64) -> (f64, f64)
     if s.rebote == 0.0 { return (s.z, 0.0) }
     if g == 0.0 { return (s.z - libre * s.rebote, -vz * s.rebote) }
     if d == 0.0 { return (s.z, -v * s.rebote) }
+    if e.freno > 0.0 {
+        let (alto, sube) = rebotes(e.freno, g, s.rebote, h, v, t)
+        return (s.z + alto, sube)
+    }
     let golpe = std.f64.sqrt(v * v + 2.0 * g * h)
     if golpe == 0.0 { return (s.z, 0.0) }
     let llega = if v < 0.0 { 2.0 * h / (golpe - v) } else { (golpe + v) / g }
-    let escala = 1.0f64
-    let cambio = 0.0f64
-    if e.freno > 0.0 {
-        // Raíz positiva de h escala² - (h - g b) escala - g d²/2 = 0 y su derivada.
-        let m = std.f64.max(h, g)
-        let a = h / m
-        let k = g / m
-        let c = a - k * b
-        let raiz = std.f64.sqrt(c * c + 2.0 * a * k * d * d)
-        escala = if c > 0.0 { (raiz + c) / (2.0 * a) } else { k * d * d / (raiz - c) }
-        cambio = k * d * (f - escala) / raiz
-    }
-    let u = d / escala
-    let (alto, sube) = saltos(golpe * s.rebote, g, s.rebote, std.f64.max(0.0, u - llega))
-    (s.z + escala * alto, cambio * alto + (f - cambio * u) * sube)
+    let (alto, sube) = saltos(golpe * s.rebote, g, s.rebote, std.f64.max(0.0, t - llega))
+    (s.z + alto, sube)
 }
 
 fn vuelo(e: Emision, p: motor.V3, v: motor.V3, t: f64) -> (motor.V3, motor.V3) {
     let f = queda(e.freno * t)
     let (d, b) = integrales(e.freno, t, f)
     let (avance, w) = aire(e, v, t, f, d)
-    let (z, vz) = altura(e, p.z, v.z, f, d, b)
+    let (z, vz) = altura(e, p.z, v.z, f, d, b, t)
     (motor.v3(p.x + avance.x, p.y + avance.y, z), motor.v3(w.x, w.y, vz))
+}
+
+/// Si `queda` está activo, se detiene donde toca el suelo y deja de girar.
+fn vuelo_en(e: Emision, p: motor.V3, v: motor.V3, t: f64) -> (motor.V3, motor.V3, f64) {
+    if !e.queda {
+        let (lugar, vel) = vuelo(e, p, v, t)
+        return (lugar, vel, t)
+    }
+    let .Some(s) = e.suelo else {
+        let (lugar, vel) = vuelo(e, p, v, t)
+        return (lugar, vel, t)
+    }
+    let f = queda(e.freno * t)
+    let (d, b) = integrales(e.freno, t, f)
+    let g = e.gravedad
+    let h = std.f64.max(p.z - s.z, 0.0)
+    let libre = h + v.z * d - g * b
+    let vz = v.z * f - g * d
+    if libre > 0.0 || vz > 0.0 {
+        let (avance, w) = aire(e, v, t, f, d)
+        return (motor.v3(p.x + avance.x, p.y + avance.y, std.f64.max(s.z, p.z + v.z * d - g * b)), motor.v3(w.x, w.y, vz), t)
+    }
+    let lo = 0.0
+    let hi = t
+    for _ in 0..40u64 {
+        let m = 0.5 * (lo + hi)
+        let fm = queda(e.freno * m)
+        let (dm, bm) = integrales(e.freno, m, fm)
+        if h + v.z * dm - g * bm > 0.0 { lo = m } else { hi = m }
+    }
+    let fc = queda(e.freno * lo)
+    let (dc, _) = integrales(e.freno, lo, fc)
+    let (avance, _) = aire(e, v, lo, fc, dc)
+    (motor.v3(p.x + avance.x, p.y + avance.y, s.z), motor.v3(0.0, 0.0, 0.0), lo)
 }

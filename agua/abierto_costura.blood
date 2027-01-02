@@ -1,0 +1,94 @@
+namespace agua
+
+@derive(Copy)
+struct PuntoMar { p: motor.V3, n: motor.V3, v: motor.V3, contacto: u32 }
+
+priv fn muestra_piel(s: Superficie, i: u64) -> PuntoMar {
+    let n = if i < s.normales.len() { s.normales[i] } else { motor.v3(0.0, 0.0, 1.0) }
+    let v = if i < s.velocidades.len() { s.velocidades[i] } else { motor.v3(0.0, 0.0, 0.0) }
+    PuntoMar { p: s.puntos[i], n, v, contacto: if i < s.contacto.len() { s.contacto[i] } else { 0u32 } }
+}
+
+priv fn mezcla_mar(a: PuntoMar, b: PuntoMar, t: f64) -> PuntoMar {
+    PuntoMar { p: a.p.add(b.p.sub(a.p).mul(t)), n: a.n.add(b.n.sub(a.n).mul(t)),
+        v: a.v.add(b.v.sub(a.v).mul(t)), contacto: if t < 0.5 { a.contacto } else { b.contacto } }
+}
+
+// Sutherland y Hodgman: también pasan las caras verticales y las que miran abajo.
+priv fn corta_mar(pol: Vec<PuntoMar>, eje: motor.V3, limite: f64) -> Vec<PuntoMar> {
+    let out: Vec<PuntoMar> = []
+    if pol.len() == 0 { return out }
+    let a = pol[pol.len()-1]
+    let d = a.p.dot(eje)-limite
+    for b in pol {
+        let e = b.p.dot(eje)-limite
+        if (d < 0.0 && e > 0.0) || (d > 0.0 && e < 0.0) { out.push(mezcla_mar(a, b, d/(d-e))) }
+        if e >= 0.0 { out.push(b) }
+        a = b; d = e
+    }
+    out
+}
+
+/// Dibujo del mar local. La piel debe cubrir la zona de unión. En el contorno
+/// coincide con la arista lineal del mar, incluso entre dos muestras.
+pub fn Abierto.coser_3d(b: Abierto, m: Mar, piel: Superficie, o: motor.V3, paso: f64, nx: u64, ny: u64) -> Superficie {
+    let s = b.piel_mar(m, o, paso, nx, ny)
+    if piel.caras.len() == 0 { return s }
+    let lo = b.origen.add(motor.v3(b.lado, b.lado, 0.0)).sub(o).mul(1.0/paso)
+    let hi = b.origen.add(motor.v3((b.nx-1).to_f64(), (b.ny-1).to_f64(), 0.0).mul(b.lado)).sub(o).mul(1.0/paso)
+    let x0 = motor.most(0.0, std.f64.ceil(lo.x))
+    let y0 = motor.most(0.0, std.f64.ceil(lo.y))
+    let x1 = motor.least(nx.to_f64(), std.f64.floor(hi.x))
+    let y1 = motor.least(ny.to_f64(), std.f64.floor(hi.y))
+    if x0 >= x1 || y0 >= y1 { return s }
+    let k = 0u64
+    for j in 0..ny { for i in 0..nx {
+        if i >= x0.to_u64() && i < x1.to_u64() && j >= y0.to_u64() && j < y1.to_u64() { continue }
+        for t in 0..6u64 { s.caras[k] = s.caras[6*(j*nx+i)+t]; k += 1 }
+    } }
+    s.caras.truncate(k)
+    let ex = motor.v3(1.0, 0.0, 0.0)
+    let ey = motor.v3(0.0, 1.0, 0.0)
+    for t in 0..piel.caras.len()/3 {
+        let tri: Vec<PuntoMar> = []
+        for l in 0..3u64 { tri.push(muestra_piel(piel, piel.caras[t*3+l].to_u64())) }
+        let a = tri[0].p.low(tri[1].p).low(tri[2].p).sub(o).mul(1.0/paso)
+        let c = tri[0].p.high(tri[1].p).high(tri[2].p).sub(o).mul(1.0/paso)
+        if c.x < x0 || c.y < y0 || a.x >= x1 || a.y >= y1 { continue }
+        let i0 = motor.most(x0, a.x).to_u64()
+        let j0 = motor.most(y0, a.y).to_u64()
+        let i1 = motor.least(x1, c.x+1.0).to_u64()
+        let j1 = motor.least(y1, c.y+1.0).to_u64()
+        for j in j0..j1 { for i in i0..i1 {
+            let l = i+j*(nx+1)
+            let p = s.puntos[l]
+            let fin = s.puntos[l+nx+2]
+            let u = corta_mar(tri, ex, p.x)
+            let v = corta_mar(u, ex.mul(-1.0), 0.0-fin.x)
+            let w = corta_mar(v, ey, p.y)
+            let pol = corta_mar(w, ey.mul(-1.0), 0.0-fin.y)
+            if pol.len() < 3 { continue }
+            let base = s.puntos.len()
+            for q in pol {
+                let dx = (q.p.x-p.x)/paso
+                let dy = (q.p.y-p.y)/paso
+                let fondo = mezcla_mar(mezcla_mar(muestra_piel(s, l), muestra_piel(s, l+1), dx),
+                    mezcla_mar(muestra_piel(s, l+nx+1), muestra_piel(s, l+nx+2), dx), dy)
+                let x = i.to_f64()+dx
+                let y = j.to_f64()+dy
+                let dist = motor.least(motor.least(x-x0, x1-x), motor.least(y-y0, y1-y))*paso
+                let nuevo = mezcla_mar(fondo, q, rampa_mar(dist/b.ancho))
+                s.puntos.push(nuevo.p); s.normales.push(nuevo.n.unit())
+                s.velocidades.push(nuevo.v); s.contacto.push(nuevo.contacto)
+            }
+            for f in 2..pol.len() {
+                let h = s.puntos[base+f-1].sub(s.puntos[base])
+                let g = s.puntos[base+f].sub(s.puntos[base])
+                if h.cross(g).len() > 1.0e-16 {
+                    s.caras.push(base.to_u32()); s.caras.push((base+f-1).to_u32()); s.caras.push((base+f).to_u32())
+                }
+            }
+        } }
+    }
+    s
+}

@@ -56,14 +56,36 @@ def abrir(ruta):
     piezas, choques = [], []
     formas = g.get("extensions", {}).get("OMI_physics_shape", {}).get("shapes", [])
 
-    def ver(k, mueve):
+    def por(a, b):
+        return [sum(a[k * 4 + r] * b[c * 4 + k] for k in range(4)) for c in range(4) for r in range(4)]
+
+    def local(o):
+        if "matrix" in o:
+            return list(o["matrix"])
+        t = o.get("translation", [0, 0, 0])
+        x, y, z, w = o.get("rotation", [0, 0, 0, 1])
+        sx, sy, sz = o.get("scale", [1, 1, 1])
+        xx, yy, zz, xy, xz, yz = x * x, y * y, z * z, x * y, x * z, y * z
+        wx, wy, wz = w * x, w * y, w * z
+        return [
+            (1 - 2 * (yy + zz)) * sx, (2 * (xy + wz)) * sx, (2 * (xz - wy)) * sx, 0,
+            (2 * (xy - wz)) * sy, (1 - 2 * (xx + zz)) * sy, (2 * (yz + wx)) * sy, 0,
+            (2 * (xz + wy)) * sz, (2 * (yz - wx)) * sz, (1 - 2 * (xx + yy)) * sz, 0,
+            t[0], t[1], t[2], 1,
+        ]
+
+    def punto(m, v):
+        x, y, z = v
+        return [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14]]
+
+    def ver(k, padre):
         o = g["nodes"][k]
-        t = [a + b for a, b in zip(mueve, o.get("translation", [0, 0, 0]))]
+        m = por(padre, local(o))
         if "mesh" in o:
             puntos, caras, mats, uv = [], [], [], False
             for p in g["meshes"][o["mesh"]]["primitives"]:
                 base = len(puntos)
-                puntos += [[a + b for a, b in zip(v, t)] for v in bloque(p["attributes"]["POSITION"])]
+                puntos += [punto(m, v) for v in bloque(p["attributes"]["POSITION"])]
                 i = bloque(p["indices"])
                 caras += [[base + x for x in i[j:j + 3]] for j in range(0, len(i), 3)]
                 if "material" in p:
@@ -73,18 +95,21 @@ def abrir(ruta):
         cuerpo = o.get("extensions", {}).get("OMI_physics_body")
         if cuerpo:
             f = formas[cuerpo["collider"]["shape"]]
-            x, y, z, w = o.get("rotation", [0, 0, 0, 1])
-            c = {"nombre": o["name"], "centro": t, "eje": [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)]}
+            centro, arriba = punto(m, [0, 0, 0]), punto(m, [0, 1, 0])
+            eje = [arriba[i] - centro[i] for i in range(3)]
+            largo = (eje[0] ** 2 + eje[1] ** 2 + eje[2] ** 2) ** 0.5 or 1
+            c = {"nombre": o["name"], "centro": centro, "eje": [eje[0] / largo, eje[1] / largo, eje[2] / largo]}
             if f["type"] == "box":
                 c["caja"] = f["box"]["size"]
             else:
                 c["cilindro"] = [f["cylinder"]["radius"], f["cylinder"]["height"]]
             choques.append(c)
         for h in o.get("children", []):
-            ver(h, t)
+            ver(h, m)
 
+    identidad = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
     for k in g["scenes"][g["scene"]]["nodes"]:
-        ver(k, [0, 0, 0])
+        ver(k, identidad)
     return {"piezas": piezas, "choques": choques}
 
 

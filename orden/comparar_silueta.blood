@@ -6,9 +6,13 @@ priv struct Comparacion {
     pieza: Vec<u8>,
     valor: f64,
     total: u64,
+    marco: Marco,
+    lente: Lente = Lente {},
+    cuadro: Cuadro = Cuadro {},
 }
 
-priv fn normalizar(m: Mascara, lado: u64) -> Vec<u8> {
+/// Izquierda, derecha, arriba y abajo de lo que no es fondo.
+priv fn caja_tinta(m: Mascara) -> (u64, u64, u64, u64) {
     let izq = m.w
     let der: u64 = 0
     let cima = m.h
@@ -20,14 +24,23 @@ priv fn normalizar(m: Mascara, lado: u64) -> Vec<u8> {
         cima = std.num.min(cima, i / m.w)
         pie = std.num.max(pie, i / m.w + 1)
     }
-    let k = escala_silueta((der - izq).to_f32(), (pie - cima).to_f32(), lado)
+    (izq, der, cima, pie)
+}
+
+priv fn normalizar(m: Mascara, lado: u64, c: Cuadro = Cuadro {}) -> Vec<u8> {
+    let (izq, der, cima, pie) = caja_tinta(m)
+    if der <= izq { return std.Vec.filled<u8>(lado * lado, 0u8) }
+    let k = escala_silueta((der - izq).to_f32(), (pie - cima).to_f32(), lado) / c.lado.to_f32()
     let centro = lado.to_f32() * 0.5
+    let mayor = std.num.max(der - izq, pie - cima).to_f32()
+    let medio_x = (izq + der).to_f32() * 0.5 + c.x.to_f32() * mayor
+    let medio_y = (cima + pie).to_f32() * 0.5 + c.y.to_f32() * mayor
     let tinta = std.Vec.filled<u8>(lado * lado, 0u8)
     for y in 0..lado {
-        let v = (cima + pie).to_f32() * 0.5 + (y.to_f32() + 0.5 - centro) / k
+        let v = medio_y + (y.to_f32() + 0.5 - centro) / k
         if v < 0.0 || v >= m.h.to_f32() { continue }
         for x in 0..lado {
-            let u = (izq + der).to_f32() * 0.5 + (x.to_f32() + 0.5 - centro) / k
+            let u = medio_x + (x.to_f32() + 0.5 - centro) / k
             if u >= 0.0 && u < m.w.to_f32() { tinta[y * lado + x] = m.tinta[v.to_u64() * m.w + u.to_u64()] }
         }
     }
@@ -64,11 +77,45 @@ priv fn la_mejor(notas: Vec<f64>) -> u64 {
     mejor
 }
 
+const MUCHOS_TRIANGULOS: u64 = 120000
+const CELDAS_LIGERA: u64 = 128
+
+/// La misma forma con menos puntos, solo para buscar la cámara: junta los que caen en la misma celda. Lo que se dice se mide con la completa.
+priv fn aligerar(m: motor.Mesh, indices: Vec<u32>, lo: motor.V3, hi: motor.V3) -> (motor.Mesh, Vec<u32>) {
+    let out = motor.Mesh.new()
+    let t = hi.sub(lo)
+    let paso = std.f64.max(t.x, std.f64.max(t.y, t.z)) / (CELDAS_LIGERA - 1).to_f64()
+    let celda = std.Vec.filled<u32>(CELDAS_LIGERA * CELDAS_LIGERA * CELDAS_LIGERA, 0u32)
+    let va: Vec<u32> = []
+    va.reserve(m.pts.len())
+    for p in m.pts {
+        let q = p.sub(lo).mul(1.0 / paso)
+        let i = (q.z.to_u64() * CELDAS_LIGERA + q.y.to_u64()) * CELDAS_LIGERA + q.x.to_u64()
+        if celda[i] == 0u32 { out.pts.push(p); celda[i] = out.pts.len().to_u32() }
+        va.push(celda[i] - 1u32)
+    }
+    let quedan: Vec<u32> = []
+    for j in 0..indices.len() / 3 {
+        let a = va[indices[j * 3].to_u64()]
+        let b = va[indices[j * 3 + 1].to_u64()]
+        let c = va[indices[j * 3 + 2].to_u64()]
+        if a != b && b != c && a != c { quedan.push(a); quedan.push(b); quedan.push(c) }
+    }
+    (out, quedan)
+}
+
 priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>) -> Option<Comparacion> needs { std.tasks.Tasks } {
-    let (lo, hi) = m.bounds()
-    let s = trazo.dibujo.Solid { center: trazo.dibujo.narrow(lo.add(hi).mul(0.5)), radius: (hi.sub(lo).len() / 2.0).to_f32() }
     let indices: Vec<u32> = []
     m.triangles(mut indices)
+    if indices.len() / 3 <= MUCHOS_TRIANGULOS { return comparar_con(m, indices, m, indices, mascara, cerca) }
+    let (lo, hi) = m.bounds()
+    let (ligera, pocos) = aligerar(m, indices, lo, hi)
+    comparar_con(m, indices, ligera, pocos, mascara, cerca)
+}
+
+priv fn comparar_con(m: motor.Mesh, indices: Vec<u32>, ligera: motor.Mesh, pocos: Vec<u32>, mascara: Mascara, cerca: Option<Angulo>) -> Option<Comparacion> needs { std.tasks.Tasks } {
+    let (lo, hi) = m.bounds()
+    let s = trazo.dibujo.Solid { center: trazo.dibujo.narrow(lo.add(hi).mul(0.5)), radius: (hi.sub(lo).len() / 2.0).to_f32() }
     if s.radius <= 0.0 || indices.len() == 0 { return .None }
     let foto = normalizar(mascara, LADO_SILUETA)
     if !foto.contains(1u8) { return .None }
@@ -80,7 +127,7 @@ priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>)
         for altura in [0.0f64, 20.0, -20.0, 40.0, -40.0, 60.0, -60.0] {
             for i in 0..18u64 { vistas.push(Angulo { nombre: "", giro: i.to_f64() * 20.0, altura }) }
         }
-        let notas = notas_vistas(m, indices, s, normalizar(mascara, 96), 96, vistas, true)
+        let notas = notas_vistas(ligera, pocos, s, normalizar(mascara, 96), 96, vistas, true)
         for _ in 0..INTENTOS {
             let k = la_mejor(notas)
             salidas.push(vistas[k].clone())
@@ -93,13 +140,15 @@ priv fn comparar_silueta(m: motor.Mesh, mascara: Mascara, cerca: Option<Angulo>)
     let mejor = salidas[0].clone()
     let nota = -2.0f64
     for salida in salidas {
-        let (a, n) = afinar_vista(m, indices, s, foto, salida, libre)
+        let (a, n) = afinar_vista(ligera, pocos, s, foto, salida, libre)
         if n > nota { nota = n; mejor = a.clone() }
     }
-    let pieza = proyectar(m.pts, indices, s, mejor, LADO_SILUETA)
+    let marco = Marco {}
+    let pieza = proyectar_en(m.pts, indices, s, mejor, LADO_SILUETA, mut marco)
     if !pieza.contains(1u8) { return .None }
     let (valor, total) = coincidencia(foto, pieza)
-    .Some(Comparacion { angulo: mejor, referencia: foto, pieza, valor, total })
+    let simple = Comparacion { angulo: mejor, referencia: foto, pieza, valor, total, marco }
+    .Some(igualar_camara(m, indices, ligera, pocos, s, mascara, move simple, cerca))
 }
 
 priv fn afinar_vista(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, desde: Angulo, libre: bool) -> (Angulo, f64) needs { std.tasks.Tasks } {

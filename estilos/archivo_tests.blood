@@ -1,0 +1,569 @@
+namespace estilos_tests
+
+test "guardar y leer un estilo completo no pierde ningún campo" {
+    provide { std.sys.MemFs } {
+        let e = inventado("a")?
+        e.intencion = "El rojo avisa peligro y la línea marca el peso."
+        e.significados = [
+            estilos.Significado { color: "acento", significa: "peligro", piezas: ["Heroe"] },
+            estilos.Significado { color: "#2050a0", significa: "calma", piezas: ["Fondo"] }
+        ]
+        e.licencias = ["color:Mesa"]
+        e.a_mano = ["linea.grosor", "movimiento.cada", "camara.lente"]
+        e.movimiento.grupos = [estilos.RitmoGrupo { nombre: "capa", piezas: ["Capa", "Bufanda"], cada: 3, desfase: 1 }]
+        e.movimiento.impacto.cuadros = [12, 28]
+        e.movimiento.impacto.dura = 2
+        let vid = estilos.guardar_estilo("propio.json", e, "completo", 100)?
+        assert vid == 1
+        let leido = estilos.abrir_estilo("propio.json")?
+        assert leido == e
+        assert estilos.historial_estilo("propio.json")?.versiones.len() == 1
+    }
+}
+
+test "lo hecho a mano queda marcado, una propuesta que lo toca se rechaza nombrando el campo y solo el usuario lo libera" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let base = inventado("a")?
+        let _ = estilos.guardar_estilo("mio.json", base, "inicio", 10)?
+
+        // El usuario cambia grosor de línea y ritmo: quedan marcados en a_mano.
+        let editado = estilos.editar_campos(base, [("linea.grosor", "5.5"), ("movimiento.cada", "3")], false)?
+        assert editado.a_mano.contains("linea.grosor") && editado.a_mano.contains("movimiento.cada")
+        let _ = estilos.guardar_estilo("mio.json", editado, "mano", 20)?
+
+        // Una propuesta de IA que toca linea.grosor es rechazada y dice exactamente qué campo es.
+        let fallo = try { let _ = estilos.editar_campos(editado, [("linea.grosor", "2.0")], true)?; "" } catch { f => f.por }
+        assert fallo.contains("linea.grosor") && fallo.contains("a mano")
+
+        // Una propuesta que toca otro campo (grano) sí pasa y conserva las marcas a_mano.
+        let ok = estilos.editar_campos(editado, [("grano", "0.25")], true)?
+        assert ok.grano == 0.25 && ok.linea.grosor == 5.5 && ok.a_mano.contains("linea.grosor")
+
+        // Por MCP: editar corre siempre como propuesta (rechaza pisar a_mano) y liberar está prohibido.
+        let (bien_pisa, msg_pisa) = estilos.cumplir_mcp(["editar mio.json linea.grosor=1.5"], ".", "", 30)
+        assert !bien_pisa && msg_pisa.contains("linea.grosor")
+        let (bien_lib, msg_lib) = estilos.cumplir_mcp(["liberar mio.json linea.grosor"], ".", "", 31)
+        assert !bien_lib && msg_lib.contains("usuario")
+
+        // El usuario sí puede liberar el campo desde la CLI y entonces una propuesta ya puede cambiarlo.
+        let s_lib = estilos.correr(["liberar", "mio.json", "linea.grosor"], "", 40)
+        assert s_lib.codigo == 0u8
+        let (bien_despues, _) = estilos.cumplir_mcp(["editar mio.json linea.grosor=2.5"], ".", "", 50)
+        assert bien_despues
+        let final = estilos.abrir_estilo("mio.json")?
+        assert final.linea.grosor == 2.5 && final.a_mano.contains("movimiento.cada") && !final.a_mano.contains("linea.grosor")
+    }
+}
+
+test "aplicar estilo a un proyecto y a un plano de un corto, con mezcla en cero igual al render normal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Mesa\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":200,\"fondo\":200,\"alto\":4}}]},{\"nombre\":\"Cubo\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":20,\"fondo\":20,\"alto\":20},\"z\":4}]}]}")?
+        p.poner(pantalla.MODULO, "{\"colores\":{\"Mesa\":\"#807060\",\"Cubo\":\"#d04030\"},\"imagen\":{\"va\":{\"muestras\":4,\"rebotes\":1}}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[80,-100,60],\"hacia\":[0,0,10],\"abertura\":35}],\"luces\":[{\"tipo\":\"sol\",\"direccion\":[-1,-1,2],\"color\":\"#ffffff\",\"fuerza\":1.5}]}]}")?
+        std.sys.Fs.write("escena.formir", std.bytes.of_str(p.a_texto()))?
+        let e = inventado("d")?
+        let _ = estilos.guardar_estilo("oleo.json", e, "fabrica", 10)?
+
+        // Asignar estilo a la toma en el módulo estilos del proyecto.
+        let s1 = estilos.correr(["aplicar", "escena.formir", "va", "oleo.json", "--mezcla", "0.75", "--personaje", "Cubo"], "", 20)
+        assert s1.codigo == 0u8 && s1.texto.contains("oleo.json")
+        let p2 = proyecto.historia.abrir("escena.formir")?
+        assert p2.modulo("estilos").is_some()
+
+        // Crear un corto de dos planos y aplicar estilo solo al plano 1.
+        let c = corto.Corto {
+            nombre: "Prueba", cuadros_por_segundo: 24, ancho: 64, alto: 48, siguiente: 5
+            planos: [
+                corto.Plano { id: 1, nombre: "uno", entra: 0, sale: 1, capas: [corto.Capa { id: 2, tipo: "toma", archivo: "escena.formir", toma: "va" }] },
+                corto.Plano { id: 3, nombre: "dos", entra: 0, sale: 1, capas: [corto.Capa { id: 4, tipo: "toma", archivo: "escena.formir", toma: "va" }] }
+            ]
+        }
+        std.sys.Fs.write("mi.corto", std.bytes.of_str(c.a_texto()))?
+        let sc = estilos.correr(["aplicar-corto", "mi.corto", "uno", "oleo.json", "--mezcla", "0.5"], "", 30)
+        assert sc.codigo == 0u8 && std.sys.Fs.exists("mi.corto.estilos.json")?
+
+        // Filmar el corto con mezcla 0 debe coincidir byte por byte con pantalla.Filmacion.
+        let copia_c = c.clone()
+        let film = pantalla.Filmacion.abrir(move copia_c, "", "")?
+        let normal0 = film.cuadro(0)?
+        let r_cero = estilos.correr(["corto", "mi.corto", "uno", "oleo.json", "out_cero", "--desde", "0", "--hasta", "0", "--mezcla", "0"], "", 40)
+        assert r_cero.codigo == 0u8
+        let dec0 = image.png_decode(std.sys.Fs.read("out_cero/cuadro-0000.png")?, image.Caps { max_pixels: 100000 }, .Libpng)?
+        assert dec0.pixels == normal0
+
+        // Con mezcla 1 el plano 1 cambia y el plano 2 (no estilizado) queda igual al normal.
+        let r_uno = estilos.correr(["corto", "mi.corto", "uno", "oleo.json", "out_uno", "--desde", "0", "--hasta", "1", "--mezcla", "1"], "", 50)
+        assert r_uno.codigo == 0u8
+        let dec_est = image.png_decode(std.sys.Fs.read("out_uno/cuadro-0000.png")?, image.Caps { max_pixels: 100000 }, .Libpng)?
+        let dec_p2 = image.png_decode(std.sys.Fs.read("out_uno/cuadro-0001.png")?, image.Caps { max_pixels: 100000 }, .Libpng)?
+        assert dec_est.pixels != normal0 && dec_p2.pixels == film.cuadro(1)?
+    }
+}
+
+test "las órdenes por MCP confinan rutas y permiten proponer cámara y revisar intención" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let (ok_esc, _) = estilos.cumplir_mcp(["nuevo ../afuera.json"], "dir", "", 10)
+        assert !ok_esc
+        let (ok_new, txt) = estilos.cumplir_mcp(["nuevo d.json", "editar d.json nombre=Prueba", "ver d.json", "revisar d.json"], "dir", "", 20)
+        assert ok_new && txt.contains("Prueba")
+        std.sys.Fs.write("dir/a.formir", std.bytes.of_str(proyecto_camara()?.a_texto()))?
+        let (ok_cam, cam) = estilos.cumplir_mcp(["proponer-camara a.formir va d.json --sujeto Robot"], "dir", "", 25)
+        assert ok_cam && cam.contains("Propuestas de cámara para «va»")
+        let (ok_pintar, msg) = estilos.cumplir_mcp(["pintar a.formir t d.json x.png"], "dir", "", 30)
+        assert !ok_pintar && msg.contains("terminal")
+    }
+}
+
+test "los ejemplos se leen con los mismos controles que cualquier estilo" {
+    provide { std.sys.SystemFs } {
+        let lista: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("apps/estilos/ejemplos")? } catch { _ => [] }
+        let leidos: u64 = 0
+        for x in lista { if x.name.ends_with(".json") { assert estilos.abrir_estilo("apps/estilos/ejemplos/${x.name}")?.nombre.len() > 0; leidos += 1 } }
+        assert leidos == 8
+    }
+}
+
+test "una propuesta distingue dos semillas consecutivas desde dos elevado a 53" {
+    let e = estilos.Estilo { nombre: "azar", semilla: 9007199254740992u64, a_mano: ["semilla"] }
+    let fallo = try { let _ = estilos.editar_campos(e, [("semilla", "9007199254740993")], true)?; "" } catch { f => f.por }
+    assert fallo.contains("semilla") && fallo.contains("a mano")
+}
+
+test "ni nuevo ni volver por MCP sustituyen un campo manual" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let base = inventado("vacio")?
+        let _ = estilos.guardar_estilo("a.json", base, "inicio", 1)?
+        let e = estilos.editar_campos(base, [("grano", "0.5")], false)?
+        let _ = estilos.guardar_estilo("a.json", e, "mano", 2)?
+        for orden in ["nuevo a.json", "volver a.json 1"] {
+            let (ok, _) = estilos.cumplir_mcp([orden.clone()], ".", "", 3)
+            assert !ok && estilos.abrir_estilo("a.json")? == e
+        }
+    }
+}
+
+test "el guardado no crea un estilo que exceda el límite de lectura" {
+    provide { std.sys.MemFs } {
+        let texto = "x"
+        for _ in 0..20u64 { let copia = texto.clone(); texto.push(copia) }
+        let e = estilos.Estilo { nombre: "grande", licencias: [texto] }
+        let fallo = try { let _ = estilos.guardar_estilo("a.json", e, "inicio", 1)?; false } catch { _ => true }
+        assert fallo && !std.sys.Fs.exists("a.json")?
+    }
+}
+
+test "las órdenes y rutas en intención son texto y los campos desconocidos se rechazan" {
+    let e = estilos.de_texto("{\"nombre\":\"prueba\",\"intencion\":\"nuevo accion ../otro.json\"}")?
+    assert e.intencion == "nuevo accion ../otro.json"
+    let fallo = try { let _ = estilos.de_texto("{\"nombre\":\"x\",\"pixel\":{\"archivo\":\"../otro.json\"}}")?; false } catch { _ => true }
+    assert fallo
+}
+
+test "confirmar el valor de fábrica también lo fija frente a propuestas" {
+    let e = estilos.editar_campos(inventado("vacio")?, [("grano", "0"), ("impacto.cuadros", "ninguno")], false)?
+    assert e.a_mano.contains("grano") && e.a_mano.contains("movimiento.impacto.cuadros")
+    let fallo = try { let _ = estilos.editar_campos(e, [("impacto.cuadros", "2")], true)?; false } catch { _ => true }
+    assert fallo
+}
+
+priv fn escribir(ruta: str, texto: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(ruta, std.bytes.of_str(texto))? }
+priv fn leer_png(ruta: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let d = image.png_decode(std.sys.Fs.read(ruta)?, image.Caps { max_pixels: 100000 }, .Libpng)?
+    d.pixels.clone()
+}
+priv fn orden(texto: str) -> estilos.Salida needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tarjeta.Luz } {
+    let args: Vec<str> = []
+    for x in std.text.split(texto, " ") { if x.len() > 0 { args.push(x.clone()) } }
+    estilos.correr(args, "", 10)
+}
+priv fn gris(v: u8, mitad: bool) -> Vec<u8> fails { image.Error } {
+    let b = std.Vec.filled<u8>(32 * 24 * 4, v)
+    for i in 0..768u64 { b[i * 4 + 3] = if mitad && i % 32 >= 16 { 0u8 } else { 255u8 } }
+    image.png_encode(image.Image { w: 32u32, h: 24u32, pixels: b })?
+}
+priv fn corto_chico() -> corto.Corto { corto.Corto { ancho: 32, alto: 24, cuadros_por_segundo: 8 } }
+priv fn capa_de(archivo: str, toma: str = "t") -> corto.Capa { corto.Capa { tipo: "toma", archivo: archivo.clone(), toma: toma.clone() } }
+/// Dos estilos baratos y distintos, y la escena base en p.formir.
+priv fn preparar() needs { std.sys.Fs } fails { std.sys.IoError, proyecto.Falla, estilos.Falla } {
+    escribir("p.formir", proyecto_base(0.0)?.a_texto())?
+    let _ = estilos.guardar_estilo("a.json", estilos.Estilo { nombre: "uno", grano: 1.0, saturacion: 0.0 }, "x", 1)?
+    let _ = estilos.guardar_estilo("b.json", estilos.Estilo { nombre: "dos", luz: 0.2, vineta: 1.0 }, "x", 1)?
+}
+/// El cuadro k de una toma sola, como lo dibujaría el corto.
+priv fn suelto(archivo: str, toma: str, estilo: str, k: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, tarjeta.Luz } fails { std.sys.IoError, image.Error } {
+    let _ = orden("pintar $archivo $toma $estilo suelto.png --tamano 32x24 --cps 8 --cuadro $k")
+    leer_png("suelto.png")?
+}
+priv fn planeta(ritmo: u64) -> str {
+    "{\"formato\":1,\"piezas\":[],\"modulos\":[{\"nombre\":\"pantalla\",\"datos\":{\"figuras\":[{\"nombre\":\"Mundo\",\"detalle\":4,\"partes\":[{\"nombre\":\"mar\",\"tipo\":\"bola\",\"medidas\":{\"diametro\":100}}]}],\"materiales\":{\"Mundo\":{\"tipo\":\"planeta\",\"mundo\":{\"familia\":\"tierra\",\"semilla\":2,\"ritmo\":$ritmo}}},\"imagen\":{\"va\":{\"ambiente\":\"espacio\",\"muestras\":4,\"rebotes\":0}}}},{\"nombre\":\"escena\",\"datos\":{\"tomas\":[{\"nombre\":\"va\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[50,-140,40],\"hacia\":[0,0,0],\"abertura\":40}],\"luces\":[{\"tipo\":\"sol\",\"direccion\":[1,-0.8,0.3],\"fuerza\":4}]}]}}]}"
+}
+
+test "pintar carga el mapa de entorno y parte las piezas que se rompen" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        let hdr = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 5\n")
+        for _ in 0..20u64 { hdr.push(128u8) }
+        std.sys.Fs.write("cielo.hdr", hdr)?
+        let p = proyecto.Proyecto.nuevo()
+        let a = p.pieza("Roca")
+        let _ = p.paso(a, "roca", .Unir, [100.0, 4.0, 20.0, 8.0], motor.v3(0.0, 0.0, 0.0))?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"a\",\"segundos\":2,\"camara\":[{\"segundo\":0,\"desde\":[0,-260,60],\"hacia\":[0,0,0],\"abertura\":30}],\"luces\":[{\"tipo\":\"sol\",\"direccion\":[1,1,-0.5],\"fuerza\":3}]}]}")?
+        p.poner(pantalla.MODULO, "{\"imagen\":{\"a\":{\"muestras\":4,\"rebotes\":1,\"entorno\":{\"mapa\":{\"archivo\":\"cielo.hdr\"}}}}}")?
+        p.poner("fisica", "{\"simulaciones\":[{\"toma\":\"a\",\"roturas\":[{\"pieza\":\"Roca\",\"trozos\":6,\"trocitos\":0}],\"grabado\":{\"cuadros\":241,\"caminos\":[{\"pieza\":\"Roca\",\"centro\":[0,0,0],\"claves\":[[0,0,0,0,1,0,0,0]]}],\"quiebres\":[{\"pieza\":\"Roca\",\"cuadro\":120,\"punto\":[0,-40,0]}]}}]}")?
+        escribir("r.formir", p.a_texto())?
+        let esc = pantalla.Escena.de(p)?
+        esc.cargar("", "a")?
+        esc.partir(p, "a")?
+        let cajas = esc.cajas()
+        assert cajas.len() > 1
+        let r = pantalla.Rodaje.final(esc, escena.leer(p, cajas, 32.0 / 24.0)?[0].clone())?
+        assert orden("pintar r.formir a a.json f.png --tamano 32x24 --mezcla 0").codigo == 0u8
+        assert leer_png("f.png")? == r.cuadro_normal(0, 24, 32, 24)
+        // Se puede pedir un trozo o la pieza entera.
+        for n in ["Roca#0", "Roca"] { assert orden("pintar r.formir a a.json g.png --tamano 32x24 --personaje $n").codigo == 0u8 }
+        assert estilos.hay_pieza(cajas, "Roca") && !estilos.marcadas(cajas, ["Roca"]).contains(false)
+        assert !estilos.marcadas(cajas, []).contains(true) && !estilos.hay_pieza([], "Roca")
+    }
+    assert estilos.es_de("Roca", "Roca") && estilos.es_de("Roca#12", "Roca")
+    for n in ["Roca#", "Roca#x", "Rocas#1", "Roc", ""] { assert !estilos.es_de(n, "Roca") }
+}
+
+test "un corto con estilo conserva las capas de encima, los cambios y la cámara seguida" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        std.sys.Fs.write("mitad.png", gris(200u8, true)?)?
+        escribir("q.formir", proyecto_base(60.0)?.a_texto())?
+        let c = corto_chico()
+        let _ = c.agregar(corto.Plano { nombre: "uno", sale: 1, capas: [capa_de("p.formir"), corto.Capa { tipo: "imagen", archivo: "mitad.png" }] })?
+        let dos = c.agregar(corto.Plano { nombre: "dos", sale: 4, capas: [capa_de("q.formir")] })?
+        c.unir(dos, corto.Transicion { tipo: "sigue", cuadros: 3 })?
+        escribir("c.corto", c.a_texto())?
+        assert orden("corto c.corto todos a.json sale --hasta 1").codigo == 0u8
+        let img = leer_png("sale/cuadro-0000.png")?
+        let sola = suelto("p.formir", "t", "a.json", 0)?
+        assert img[0] == 200u8 && img[1] == 200u8 && img[124] == sola[124] && img[125] == sola[125]
+        // La cámara del segundo plano arranca donde iba la del primero.
+        let f = pantalla.Filmacion.abrir(c.clone(), "", "")?
+        let r = f.prestar(1, 0)?
+        let cajas = r.toma.sus_cajas()
+        let seguida = estilos.rodar_cuadro(estilos.abrir_estilo("a.json")?, mut r, cajas, [], [], 1.0, 0, 8, 32, 24)?
+        assert leer_png("sale/cuadro-0001.png")? == seguida && seguida != suelto("q.formir", "t", "a.json", 0)?
+        // Sin estilo queda como en pantalla.
+        assert orden("corto c.corto todos a.json cero --hasta 1 --mezcla 0").codigo == 0u8
+        let n = pantalla.Filmacion.abrir(c.clone(), "", "")?
+        assert leer_png("cero/cuadro-0000.png")? == n.cuadro(0)? && leer_png("cero/cuadro-0001.png")? == n.cuadro(1)?
+
+        escribir("m.formir", planeta(0))?
+        let d = corto_chico()
+        let _ = d.agregar(corto.Plano { sale: 1, capas: [capa_de("m.formir", "va")] })?
+        let otro = d.agregar(corto.Plano { sale: 1, capas: [capa_de("m.formir", "va")] })?
+        d.ajustar(otro, "Mundo", [corto.AjusteVisual { campo: "familia", valor: "volcanico" }], false)?
+        escribir("d.corto", d.a_texto())?
+        assert orden("corto d.corto todos a.json mundos").codigo == 0u8
+        assert leer_png("mundos/cuadro-0000.png")? != leer_png("mundos/cuadro-0001.png")?
+    }
+}
+
+test "en un fundido cada plano se pesa una vez y con su estilo" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        std.sys.Fs.write("g.png", gris(200u8, false)?)?
+        let c = corto_chico()
+        let uno = c.agregar(corto.Plano { nombre: "uno", sale: 3, capas: [corto.Capa { tipo: "imagen", archivo: "g.png" }] })?
+        let dos = c.agregar(corto.Plano { nombre: "dos", sale: 3, capas: [capa_de("p.formir")] })?
+        c.unir(uno, corto.Transicion { tipo: "fundido", cuadros: 3 })?
+        c.unir(dos, corto.Transicion { tipo: "fundido", cuadros: 3 })?
+        escribir("c.corto", c.a_texto())?
+        assert orden("corto c.corto todos a.json sale --hasta 0").codigo == 0u8
+        assert leer_png("sale/cuadro-0000.png")?[0] == 50u8
+        assert orden("corto c.corto dos a.json sale --desde 4 --hasta 4").codigo == 0u8
+        let img = leer_png("sale/cuadro-0004.png")?
+        let sola = suelto("p.formir", "t", "a.json", 1)?
+        for i in 0..img.len() {
+            if i % 4 == 3 { continue }
+            assert std.f64.abs(img[i].to_f64() - (100.0 + sola[i].to_f64() * 0.5)) <= 1.0
+        }
+    }
+}
+
+test "pintar y corto usan el estilo asignado y el que se da a mano manda" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        let c = corto_chico()
+        let _ = c.agregar(corto.Plano { nombre: "uno", sale: 1, capas: [capa_de("p.formir")] })?
+        let _ = c.agregar(corto.Plano { nombre: "dos", sale: 1, capas: [capa_de("p.formir")] })?
+        escribir("c.corto", c.a_texto())?
+        let nada = orden("pintar p.formir t f.png --tamano 32x24")
+        assert nada.codigo == 1u8 && nada.texto.contains("no tiene un estilo asignado")
+        let nadie = orden("corto c.corto todos sale")
+        assert nadie.codigo == 1u8 && nadie.texto.contains("no hay un estilo asignado") && !std.sys.Fs.exists("sale")?
+        let a = suelto("p.formir", "t", "a.json", 0)?
+        let b = suelto("p.formir", "t", "b.json", 0)?
+        assert a != b
+
+        assert orden("aplicar p.formir t a.json").codigo == 0u8
+        assert orden("pintar p.formir t f.png --tamano 32x24 --cps 8 --cuadro 0").codigo == 0u8 && leer_png("f.png")? == a
+        assert orden("pintar p.formir t b.json f.png --tamano 32x24 --cps 8 --cuadro 0").codigo == 0u8 && leer_png("f.png")? == b
+        // La asignación del plano manda sobre la de la toma.
+        assert orden("aplicar-corto c.corto dos b.json").codigo == 0u8
+        assert orden("corto c.corto todos sale").codigo == 0u8
+        assert leer_png("sale/cuadro-0000.png")? == a && leer_png("sale/cuadro-0001.png")? == b
+        assert orden("corto c.corto todos a.json mano").codigo == 0u8 && leer_png("mano/cuadro-0001.png")? == a
+
+        // Se respeta la mezcla guardada, salvo que la orden diga otra.
+        assert orden("aplicar p.formir t a.json --mezcla 0").codigo == 0u8
+        assert orden("pintar p.formir t f.png --tamano 32x24 --cps 8 --cuadro 0").codigo == 0u8
+        let normal = leer_png("f.png")?
+        assert normal != a
+        assert orden("pintar p.formir t f.png --tamano 32x24 --cps 8 --cuadro 0 --mezcla 1").codigo == 0u8 && leer_png("f.png")? == a
+        assert orden("corto c.corto todos otra --sin estilo").codigo == 0u8
+        assert leer_png("otra/cuadro-0000.png")? == normal && leer_png("otra/cuadro-0001.png")? == normal
+        assert orden("aplicar p.formir t quitar").codigo == 0u8
+        assert orden("pintar p.formir t f.png --tamano 32x24").codigo == 1u8
+        escribir("v.corto", corto_chico().a_texto())?
+        assert orden("corto v.corto todos sale").texto.contains("el corto no tiene planos")
+    }
+}
+
+/// La carpeta t y el historial de h.json son enlaces a otra parte.
+priv layer Enlazada: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let s = std.sys.Fs.stat(path)?
+        if std.text.ends_with(path, "/t") || std.text.ends_with(path, "h.json.historial") { s.kind = std.sys.FileKind.Symlink }
+        s
+    }
+    ..
+}
+
+test "no se guarda ni se lee a través de un enlace" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        std.sys.Fs.make_dir_all("d/t")?
+        std.sys.Fs.make_dir_all("d/h.json.historial")?
+        let _ = estilos.guardar_estilo("d/h.json", estilos.Estilo { nombre: "h" }, "x", 1)?
+        let c = estilos.Carpetas { proyecto: "d/t", mios: "" }
+        let e = estilos.Estilo { nombre: "h" }
+        assert c.listar()?.len() == 0
+        provide { Enlazada } {
+            let por = try { let _ = c.destino(e, false)?; "" } catch { f => f.por }
+            assert por.contains("es un enlace")
+            assert try { let _ = c.listar()?; false } catch { _ => true }
+            let (ok, txt) = estilos.cumplir_mcp(["nuevo t/x.json"], "d", "", 2)
+            assert !ok && txt.contains("es un enlace") && !std.sys.Fs.exists("d/t/x.json")?
+            // También el historial.
+            assert try { let _ = estilos.ruta_en_carpeta("d", "h.json")?; false } catch { _ => true }
+            let otra = estilos.Carpetas { proyecto: "d", mios: "" }
+            assert try { let _ = otra.destino(e, false)?; false } catch { _ => true }
+            // Lo que no existe o es de verdad pasa.
+            assert estilos.ruta_en_carpeta("d", "nueva/x.json")? == "d/nueva/x.json"
+            assert estilos.ruta_en_carpeta("", "d/t/x.json")? == "d/t/x.json"
+        }
+    }
+}
+
+test "las asignaciones de un corto que no se entienden no se pisan y las anteriores se respaldan" {
+    provide { std.sys.MemFs } {
+        let c = corto_chico()
+        let _ = c.agregar(corto.Plano { nombre: "uno", sale: 1, capas: [capa_de("p.formir")] })?
+        escribir("c.corto", c.a_texto())?
+        let a = estilos.Asignacion { estilo: "a.json" }
+        for malo in ["{\"futuro\":1}", "{", ""] {
+            escribir("c.corto.estilos.json", malo)?
+            let por = try { let _ = estilos.asignar_a_corto("c.corto", "uno", .Some(a.clone()), 5)?; "" } catch { f => f.por }
+            assert por.contains("no se entienden") && std.sys.Fs.read("c.corto.estilos.json")? == std.bytes.of_str(malo)
+        }
+        escribir("c.corto.estilos.json", "{\"planos\":{\"#9\":{\"estilo\":\"viejo.json\"}}}")?
+        let _ = estilos.asignar_a_corto("c.corto", "uno", .Some(a.clone()), 6)?
+        let h = estilos.historial_estilo("c.corto.estilos.json")?
+        assert h.versiones.len() == 2 && h.versiones[1].resumen == "antes de editar"
+        // Lo ya respaldado no se repite.
+        let _ = estilos.asignar_a_corto("c.corto", "uno", .None, 7)?
+        assert estilos.historial_estilo("c.corto.estilos.json")?.versiones.len() == 3
+        let b = std.sys.Fs.read("c.corto.estilos.json")?
+        assert std.text.from_utf8_lossy(b.view_of()).contains("viejo.json")
+    }
+}
+
+test "cada capa del corto reutiliza su rodaje" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        let c = corto_chico()
+        let _ = c.agregar(corto.Plano { sale: 3, capas: [capa_de("p.formir")] })?
+        let _ = c.agregar(corto.Plano { sale: 1 })?
+        let id = c.planos[0].capas[0].id
+        let f = pantalla.Filmacion.abrir(c.clone(), "", "")?
+        assert f.tomas_de(0) == [0] && f.tomas_de(1).len() == 0 && f.tomas_de(2).len() == 0
+        assert try { let _ = f.prestar(0, 1)?; false } catch { _ => true }
+        assert f.toma_de(0, 0)?.nombre == "t"
+        let r = f.prestar(0, 0)?
+        r.toma.nombre = "marcado"
+        let hecha = std.Vec.filled<u8>(32 * 24 * 4, 255u8)
+        f.devolver(id, move r, move hecha)
+        assert f.cuadro(0)? == std.Vec.filled<u8>(32 * 24 * 4, 255u8)
+        // La imagen prestada vale un solo cuadro; el rodaje sigue siendo el mismo.
+        assert f.cuadro(1)? != std.Vec.filled<u8>(32 * 24 * 4, 255u8)
+        let otra = f.prestar(0, 0)?
+        assert otra.toma.nombre == "marcado"
+        let vacia: Vec<u8> = []
+        f.devolver(id, move otra, move vacia)
+        // Un tramo sale igual que dentro del corto entero.
+        escribir("c.corto", c.a_texto())?
+        assert orden("corto c.corto todos a.json todo --hasta 2").codigo == 0u8
+        assert orden("corto c.corto todos a.json parte --desde 2 --hasta 2").codigo == 0u8
+        assert leer_png("parte/cuadro-0002.png")? == leer_png("todo/cuadro-0002.png")?
+    }
+}
+
+test "en un corto basta que la pieza esté en un plano y la que falta se dice antes de dibujar" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        escribir("q.formir", proyecto_camara()?.a_texto())?
+        let c = corto_chico()
+        let _ = c.agregar(corto.Plano { nombre: "uno", sale: 1, capas: [capa_de("p.formir")] })?
+        let _ = c.agregar(corto.Plano { nombre: "dos", sale: 1, capas: [capa_de("q.formir", "va")] })?
+        escribir("c.corto", c.a_texto())?
+        assert orden("corto c.corto todos a.json sale --personaje Cubo --piezas Robot").codigo == 0u8
+        // Donde no está Robot queda la imagen normal.
+        let n = pantalla.Filmacion.abrir(c.clone(), "", "")?
+        assert leer_png("sale/cuadro-0000.png")? == n.cuadro(0)?
+        assert std.sys.Fs.exists("sale/cuadro-0001.png")?
+        for o in ["todos a.json nada --personaje Nadie", "dos a.json nada --piezas Cubo"] {
+            let s = orden("corto c.corto $o")
+            assert s.codigo == 1u8 && s.texto.contains("no hay una pieza") && !std.sys.Fs.exists("nada")?
+        }
+    }
+}
+
+test "un mundo animado también se mueve en los planos del estilo" {
+    provide { std.tasks.PoolTasks, tarjeta.Luz } {
+        for ritmo in [0u64, 40] {
+            let p = proyecto.de_texto(planeta(ritmo))?
+            let esc = pantalla.Escena.de(p)?
+            let r = pantalla.Rodaje.final(esc, escena.leer(p, esc.cajas(), 1.0)?[0].clone())?
+            let l0 = std.Vec.filled<f32>(32 * 32 * 3, 0.0f32)
+            let l1 = l0.clone()
+            let a = r.planos(0.0, 32, 32, move l0)?
+            let b = r.planos(1.0, 32, 32, move l1)?
+            let cambia: f64 = 0.0
+            for i in 0..1024u64 { cambia += a.color(i).sub(b.color(i)).len() }
+            if ritmo == 0 { assert cambia == 0.0 } else { assert cambia > 0.0 }
+        }
+    }
+}
+
+test "una toma sin imagen dice cómo dársela" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        let p = proyecto_base(0.0)?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"va\",\"segundos\":2}]}")?
+        escribir("q.formir", p.a_texto())?
+        for o in ["f.png", "f.png --cuadro 0", "sale --cuadro 0"] {
+            let s = orden("pintar q.formir va a.json $o --tamano 16x16")
+            assert s.codigo == 1u8 && s.texto.contains("ambiente va exterior")
+        }
+    }
+}
+
+test "las muestras y el tamaño tienen tope" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        for (o, dice) in [("--muestras 0", "--muestras va de 1 a 65536"), ("--muestras 65537", "--muestras va de 1 a 65536"), ("--muestras 1000000000", "--muestras va de 1 a 65536"),
+            ("--tamano 4096x4096", "demasiado grande"), ("--tamano 3840x2162", "demasiado grande"),
+            ("--muestras 1", "ese archivo no existe"), ("--muestras 65536", "ese archivo no existe"), ("--tamano 3840x2160", "ese archivo no existe"), ("--tamano 16x16", "ese archivo no existe")] {
+            assert orden("pintar p.formir t e.json f.png $o").texto.contains(dice)
+        }
+        preparar()?
+        let c = corto.Corto { ancho: 3840, alto: 3840 }
+        let _ = c.agregar(corto.Plano { sale: 1, capas: [capa_de("p.formir")] })?
+        escribir("c.corto", c.a_texto())?
+        assert orden("corto c.corto todos a.json sale").texto.contains("demasiado grande") && !std.sys.Fs.exists("sale")?
+    }
+}
+
+test "con luz guardada el cuadro da el segundo y las combinaciones que no van se rechazan" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        // La luz es la misma en los tres: solo un paso que mira los planos deja ver el segundo.
+        let _ = estilos.guardar_estilo("a.json", estilos.Estilo { nombre: "uno", linea: estilos.Linea { grosor: 2.0, fondo: 1.0 } }, "x", 1)?
+        let (p, esc, cajas, toma) = escena_movil()?
+        assert esc.cajas().len() == cajas.len() && toma.nombre == "va"
+        escribir("m.formir", p.a_texto())?
+        let base = "pintar m.formir va a.json"
+        assert orden("$base f.png --tamano 24x16 --luz l.bin --cps 4 --cuadro 3").codigo == 0u8
+        assert orden("$base g.png --tamano 24x16 --luz l.bin --segundo 0.75").codigo == 0u8
+        assert orden("$base h.png --tamano 24x16 --luz l.bin").codigo == 0u8
+        assert leer_png("f.png")? == leer_png("g.png")? && leer_png("f.png")? != leer_png("h.png")?
+        assert orden("$base sale --tamano 24x16 --cuadro 0-0").codigo == 0u8 && std.sys.Fs.exists("sale/cuadro-0000.png")?
+        let vieja = std.Vec.filled<u8>(48 * 32 * 3 * 4, 0u8)
+        std.sys.Fs.write("vieja.bin", vieja)?
+        let rancia = orden("$base rancia.png --tamano 24x16 --luz vieja.bin")
+        assert rancia.codigo == 1u8 && rancia.texto.contains("vuelve a calcularla") && !std.sys.Fs.exists("rancia.png")?
+        let otra = orden("$base otra.png --tamano 16x24 --luz l.bin")
+        assert otra.codigo == 1u8 && otra.texto.contains("vuelve a calcularla") && !std.sys.Fs.exists("otra.png")?
+        for (o, dice) in [("x.png --cuadro 0-23", "un solo --cuadro"), ("x.png --cuadro 3 --segundo 1", "no van juntos"), ("nada --luz l.bin", "una sola imagen .png"), ("nada --segundo 0", "una sola imagen .png")] {
+            let s = orden("$base $o")
+            assert s.codigo == 1u8 && s.texto.contains(dice)
+        }
+        assert !std.sys.Fs.exists("x.png")? && !std.sys.Fs.exists("nada")?
+    }
+}
+
+test "el estilo asignado se abre junto al proyecto, sin salir ni seguir enlaces" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        preparar()?
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.make_dir_all("d/t")?
+        escribir("d/p.formir", proyecto_base(0.0)?.a_texto())?
+        let _ = estilos.guardar_estilo("d/a.json", estilos.Estilo { nombre: "junto", grano: 1.0, saturacion: 0.0 }, "x", 1)?
+        let _ = estilos.guardar_estilo("a.json", estilos.Estilo { nombre: "fuera", luz: 0.2, vineta: 1.0 }, "x", 1)?
+        let _ = estilos.guardar_estilo("d/t/z.json", estilos.Estilo { nombre: "z" }, "x", 2)?
+        assert orden("aplicar d/p.formir t a.json").codigo == 0u8
+        assert orden("pintar d/p.formir t d/a.json cerca.png --tamano 32x24 --cps 8 --cuadro 0").codigo == 0u8
+        assert orden("pintar d/p.formir t a.json lejos.png --tamano 32x24 --cps 8 --cuadro 0").codigo == 0u8
+        let asignada = orden("pintar d/p.formir t asig.png --tamano 32x24 --cps 8 --cuadro 0")
+        assert asignada.codigo == 0u8 && leer_png("asig.png")? == leer_png("cerca.png")? && leer_png("asig.png")? != leer_png("lejos.png")?
+        for malo in ["../a.json", "/a.json", "C:/a.json"] {
+            assert orden("aplicar p.formir t $malo").codigo == 1u8
+        }
+        provide { Enlazada } {
+            let s = orden("aplicar d/p.formir t t/z.json")
+            assert s.codigo == 1u8 && s.texto.contains("enlace")
+        }
+    }
+}
+
+test "una foto suelta y --luz siguen el mismo cuadro que la carpeta" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, tarjeta.Luz } {
+        let (p, _, _, _) = escena_movil()?
+        escribir("m.formir", p.a_texto())?
+        let _ = estilos.guardar_estilo("s.json", estilos.Estilo { nombre: "sacude", movimiento: estilos.Movimiento { sacudida: estilos.Sacudida { fuerza: 4.0, ritmo: 1.0 } } }, "x", 1)?
+        let base = "pintar m.formir va s.json"
+        assert orden("$base f.png --tamano 24x16 --cps 4").codigo == 0u8
+        assert orden("$base g.png --tamano 24x16 --cps 4 --cuadro 0").codigo == 0u8
+        assert leer_png("f.png")? == leer_png("g.png")?
+        assert orden("$base h.png --tamano 24x16 --cps 4 --luz l.bin --cuadro 3").codigo == 0u8
+        assert orden("$base i.png --tamano 24x16 --cps 4 --cuadro 3").codigo == 0u8
+        assert leer_png("h.png")? == leer_png("i.png")?
+        assert orden("$base j.png --tamano 24x16 --cps 4 --luz l.bin --segundo 0.75").codigo == 0u8
+        assert leer_png("j.png")? == leer_png("h.png")?
+        let _ = estilos.guardar_estilo("n.json", estilos.Estilo { nombre: "quieto" }, "x", 1)?
+        assert orden("pintar m.formir va n.json k.png --tamano 24x16 --cps 4 --cuadro 3").codigo == 0u8
+        assert leer_png("i.png")? != leer_png("k.png")?
+    }
+}
+
+test "los nombres cortos de lo fijado a mano protegen y se liberan, y los desconocidos se rechazan" {
+    let e = estilos.editar_campos(inventado("vacio")?, [("grupo", "g:2:0:Cubo"), ("significado", "acento:peligro")], false)?
+    assert e.a_mano.contains("movimiento.grupos") && e.a_mano.contains("significados")
+    assert estilos.liberar_a_mano(mut e, "grupo") && estilos.liberar_a_mano(mut e, "significado") && e.a_mano.len() == 0
+    assert !estilos.liberar_a_mano(mut e, "grupo") && !estilos.liberar_a_mano(mut e, "") && !estilos.liberar_a_mano(mut e, "todo")
+    let base = todos("\"a_mano\":[\"impacto.cuadros\",\"grupo\"]")?
+    assert estilos.pisados_a_mano(base, base).len() == 0
+    let otra = base.clone()
+    otra.movimiento.impacto.cuadros = [3]
+    assert estilos.pisados_a_mano(base, otra) == ["impacto.cuadros"]
+    assert try { let _ = estilos.editar_campos(base, [("grupo", "g:2:0:Cubo")], true)?; false } catch { _ => true }
+    assert estilos.liberar_a_mano(mut otra, "movimiento.impacto.cuadros") && otra.a_mano == ["grupo"]
+    for m in ["nada", "linea.nada", "a_mano"] {
+        let por = try { let _ = todos("\"a_mano\":[\"$m\"]")?; "" } catch { f => f.por }
+        assert por.contains("no es un campo del estilo")
+    }
+}

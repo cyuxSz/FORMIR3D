@@ -1,0 +1,726 @@
+/// Del texto de una receta a la lista que se calcula. Cada línea es `nombre = operador campo=valor …` o `nombre = cuenta`.
+/// Una cuenta lleva números, perillas del material (`escala`, `desgaste`…), pasos de antes y + - * / ( ) min max abs mod distancia, sin espacios.
+/// Antes de trazar se simplifica: lo constante se calcula una vez, lo repetido se junta y lo que no llega a la salida se quita.
+namespace pantalla
+
+@derive(Copy)
+priv struct ParteCuenta { gana: f64, ref: u32 }
+/// Una cuenta a medio hacer: un número más varios pasos, cada uno con su ganancia. Aquí `ref` es el número del paso por ocho más el canal.
+priv struct CuentaReceta { fijo: f64 = 0.0, partes: Vec<ParteCuenta> = [] }
+priv struct NombradoReceta { nombre: str, vale: CuentaReceta, celda: bool = false }
+priv struct TallerReceta {
+    ops: Vec<procesos.Operacion> = []
+    nombres: Vec<NombradoReceta> = []
+    perillas: Vec<(str, f64)> = []
+    tonos: CuentaReceta = CuentaReceta {}
+    mates: CuentaReceta = CuentaReceta {}
+    alturas: CuentaReceta = CuentaReceta {}
+    sal: u32 = 0u32
+}
+priv struct LectorReceta { texto: str, va: u64 = 0 }
+
+/// Los campos de cada operador, los mismos que enseña `campos receta`.
+const RECETA_CAMPOS: [(str, str); 8] = [
+    ("escala", "en mide semilla fuerza color aspereza alto pieza"),
+    ("ruido", "en mide corre capas sal pierde filtra peso"), ("celdas", "en forma ancho alto desfase varia redondo gasto tope sal peso")
+    ("trama", "en forma ancho alto pierde peso"), ("rampa", "de desde hasta abajo arriba filtra forma peso")
+    ("mezcla", "a b t modo peso"), ("deformar", "en x y z escala gira peso"), ("salida", "color aspereza metal alto mueve promedia")
+]
+
+priv fn mal_receta(que: str) -> Falla { Falla { por: "receta: $que" } }
+priv fn solo_fijo(v: f64) -> CuentaReceta { CuentaReceta { fijo: v } }
+priv fn de_paso(k: u64, canal: u32) -> CuentaReceta { CuentaReceta { partes: [ParteCuenta { gana: 1.0, ref: k.to_u32() * 8u32 + canal }] } }
+priv fn CuentaReceta.copia(a: CuentaReceta) -> CuentaReceta { CuentaReceta { fijo: a.fijo, partes: a.partes.clone() } }
+priv fn CuentaReceta.por(a: CuentaReceta, k: f64) -> CuentaReceta {
+    let out = solo_fijo(a.fijo * k)
+    if k != 0.0 { for x in a.partes { out.partes.push(ParteCuenta { gana: x.gana * k, ref: x.ref }) } }
+    out
+}
+priv fn CuentaReceta.suma(a: CuentaReceta, b: CuentaReceta) -> CuentaReceta {
+    let out = a.copia()
+    out.fijo += b.fijo
+    for x in b.partes {
+        let ya = false
+        for i in 0..out.partes.len() { if out.partes[i].ref == x.ref { out.partes[i] = ParteCuenta { gana: out.partes[i].gana + x.gana, ref: x.ref }; ya = true } }
+        if !ya { out.partes.push(x) }
+    }
+    let queda: Vec<ParteCuenta> = []
+    for x in out.partes { if x.gana != 0.0 { queda.push(x) } }
+    out.partes = queda
+    out
+}
+
+/// Agrega el paso o da el que ya hacía lo mismo. Sin entradas que cambien, da el número.
+priv fn TallerReceta.pone(mut t: TallerReceta, o: procesos.Operacion) -> CuentaReceta {
+    if o.gana[3] == 0.0 && o.base[3] <= 0.0 { return solo_fijo(0.0) }
+    if o.gana == [0.0, 0.0, 0.0, 0.0] {
+        if o.op == R_RAMPA && o.k[2] == 0.0 {
+            let x = std.f64.clamp((o.base[0] - o.k[0]) / (o.k[1] - o.k[0]), 0.0, 1.0)
+            if o.modo == 0u32 { x = suave01(x) }
+            return solo_fijo(mezclado(o.base[1], o.base[2], x) * o.base[3])
+        }
+        if o.op == R_MEZCLA {
+            let (a, b, c) = (o.base[0], o.base[1], o.base[2])
+            return solo_fijo(o.base[3] * (if o.modo == 0u32 { mezclado(a, b, c) } else if o.modo == 1u32 { a + b + c } else if o.modo == 2u32 { a * b * c } else if o.modo == 3u32 { std.f64.min(a, b) } else if o.modo == 4u32 { std.f64.max(a, b) } else if o.modo == 5u32 { residuo(a, b) } else { std.f64.sqrt(a * a + b * b + c * c) }))
+        }
+    }
+    for i in 0..t.ops.len() { if t.ops[i] == o { return de_paso(i + R_PUESTOS, 0u32) } }
+    t.ops.push(o)
+    de_paso(t.ops.len() - 1 + R_PUESTOS, 0u32)
+}
+
+/// Mete una cuenta en una entrada del paso. Si junta varios pasos, antes los suma.
+priv fn TallerReceta.mete(mut t: TallerReceta, mut o: procesos.Operacion, cual: u64, c: CuentaReceta) {
+    let x = c.copia()
+    while x.partes.len() > 1 {
+        let s = procesos.Operacion { op: R_MEZCLA, modo: 1u32 }
+        let n = std.num.min(x.partes.len(), 3u64)
+        for i in 0..n { s.gana[i] = x.partes[i].gana; s.refs[i] = x.partes[i].ref }
+        let resto = solo_fijo(x.fijo)
+        for i in n..x.partes.len() { resto.partes.push(x.partes[i]) }
+        x = t.pone(s).suma(resto)
+    }
+    o.base[cual] = x.fijo
+    o.gana[cual] = if x.partes.len() > 0 { x.partes[0].gana } else { 0.0 }
+    o.refs[cual] = if x.partes.len() > 0 { x.partes[0].ref } else { 0u32 }
+}
+priv fn TallerReceta.dos(mut t: TallerReceta, a: CuentaReceta, b: CuentaReceta, modo: u32) -> CuentaReceta {
+    let o = procesos.Operacion { op: R_MEZCLA, modo }
+    t.mete(mut o, 0, a)
+    t.mete(mut o, 1, b)
+    if modo == 2u32 { o.base[2] = 1.0 }
+    t.pone(o)
+}
+priv fn TallerReceta.producto(mut t: TallerReceta, a: CuentaReceta, b: CuentaReceta) -> CuentaReceta {
+    if a.partes.len() == 0 { return b.por(a.fijo) }
+    if b.partes.len() == 0 { return a.por(b.fijo) }
+    t.dos(a, b, 2u32)
+}
+
+priv fn LectorReceta.hay(l: LectorReceta, c: u8) -> bool { l.va < l.texto.len && l.texto.byte(l.va) == c }
+priv fn es_letra(c: u8) -> bool { (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 95u8 || c >= 128u8 }
+priv fn es_cifra(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn TallerReceta.suma_de(mut t: TallerReceta, mut l: LectorReceta, hondo: u64) -> CuentaReceta fails { Falla } {
+    if hondo > 24 { fail mal_receta("demasiados paréntesis en «${l.texto}»") }
+    let a = t.producto_de(mut l, hondo)?
+    while l.hay(43u8) || l.hay(45u8) {
+        let menos = l.hay(45u8)
+        l.va += 1
+        let b = t.producto_de(mut l, hondo)?
+        a = a.suma(b.por(if menos { -1.0 } else { 1.0 }))
+    }
+    a
+}
+priv fn TallerReceta.producto_de(mut t: TallerReceta, mut l: LectorReceta, hondo: u64) -> CuentaReceta fails { Falla } {
+    let a = t.uno_de(mut l, hondo)?
+    while l.hay(42u8) || l.hay(47u8) {
+        let parte = l.hay(47u8)
+        l.va += 1
+        let b = t.uno_de(mut l, hondo)?
+        if parte {
+            if b.partes.len() > 0 { fail mal_receta("en «${l.texto}» solo se divide entre números y perillas") }
+            if b.fijo == 0.0 { fail mal_receta("«${l.texto}» divide entre 0") }
+            a = a.por(1.0 / b.fijo)
+        } else { a = t.producto(a, b) }
+    }
+    a
+}
+priv fn TallerReceta.uno_de(mut t: TallerReceta, mut l: LectorReceta, hondo: u64) -> CuentaReceta fails { Falla } {
+    if l.va >= l.texto.len { fail mal_receta("falta algo en «${l.texto}»") }
+    let c = l.texto.byte(l.va)
+    if c == 45u8 { l.va += 1; return t.uno_de(mut l, hondo + 1)?.por(-1.0) }
+    if c == 40u8 {
+        l.va += 1
+        let a = t.suma_de(mut l, hondo + 1)?
+        if !l.hay(41u8) { fail mal_receta("falta cerrar un paréntesis en «${l.texto}»") }
+        l.va += 1
+        return a
+    }
+    if c == 35u8 {
+        if l.va + 7 > l.texto.len { fail mal_receta("un color lleva seis cifras: «${l.texto}»") }
+        let x = rgb(color(l.texto[l.va..l.va + 7])?)
+        l.va += 7
+        return t.pone(procesos.Operacion { op: R_DEFORMAR, base: [x.x, x.y, x.z, 1.0], k: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0] })
+    }
+    let desde = l.va
+    if es_cifra(c) || c == 46u8 {
+        while l.va < l.texto.len && (es_cifra(l.texto.byte(l.va)) || l.hay(46u8)) { l.va += 1 }
+        let s = l.texto[desde..l.va]
+        let v = try { std.num.parse_f64(s)? } catch { _ => fail mal_receta("«$s» no es un número") }
+        if !std.f64.is_finite(v) { fail mal_receta("«$s» no es finito") }
+        return solo_fijo(v)
+    }
+    if !es_letra(c) { fail mal_receta("no se entiende «${l.texto}»") }
+    while l.va < l.texto.len && (es_letra(l.texto.byte(l.va)) || es_cifra(l.texto.byte(l.va))) { l.va += 1 }
+    let nombre = l.texto[desde..l.va].clone()
+    if (nombre == "min" || nombre == "max") && l.hay(40u8) {
+        l.va += 1
+        let a = t.suma_de(mut l, hondo + 1)?
+        if !l.hay(44u8) { fail mal_receta("$nombre lleva dos valores: $nombre(a,b)") }
+        l.va += 1
+        let b = t.suma_de(mut l, hondo + 1)?
+        if !l.hay(41u8) { fail mal_receta("falta cerrar un paréntesis en «${l.texto}»") }
+        l.va += 1
+        return t.dos(a, b, if nombre == "min" { 3u32 } else { 4u32 })
+    }
+    if (nombre == "abs" || nombre == "mod" || nombre == "distancia") && l.hay(40u8) {
+        l.va += 1
+        let v: Vec<CuentaReceta> = [t.suma_de(mut l, hondo + 1)?]
+        while l.hay(44u8) { l.va += 1; v.push(t.suma_de(mut l, hondo + 1)?) }
+        if !l.hay(41u8) { fail mal_receta("falta cerrar un paréntesis en «${l.texto}»") }
+        l.va += 1
+        if nombre == "abs" {
+            if v.len() != 1 { fail mal_receta("abs lleva un valor: abs(a)") }
+            return t.dos(v[0], v[0].por(-1.0), 4u32)
+        }
+        if nombre == "mod" {
+            if v.len() != 2 { fail mal_receta("mod lleva dos valores: mod(a,b)") }
+            if v[1].partes.len() == 0 && v[1].fijo == 0.0 { fail mal_receta("«${l.texto}» divide entre 0") }
+            return t.dos(v[0], v[1], 5u32)
+        }
+        if v.len() != 2 && v.len() != 3 { fail mal_receta("distancia lleva dos o tres valores: distancia(x,y,z)") }
+        let o = procesos.Operacion { op: R_MEZCLA, modo: 6u32 }
+        for i in 0..v.len() { t.mete(mut o, i, v[i]) }
+        return t.pone(o)
+    }
+    for (n, v) in t.perillas { if n == nombre { return solo_fijo(v) } }
+    let canal = 0u32
+    let pide = ""
+    if l.hay(46u8) {
+        l.va += 1
+        let k = l.va
+        while l.va < l.texto.len && es_letra(l.texto.byte(l.va)) { l.va += 1 }
+        pide = l.texto[k..l.va].clone()
+        canal = if pide == "x" || pide == "a" || pide == "borde" { 1u32 } else if pide == "y" || pide == "b" || pide == "u" { 2u32 } else if pide == "z" || pide == "c" || pide == "v" { 3u32 } else if pide == "d" || pide == "numero" { 4u32 } else { 0u32 }
+        if canal == 0u32 { fail mal_receta("«$nombre.$pide» no existe; usa x y z, a b c d, o borde u v numero de unas celdas") }
+    }
+    for (n, k, suyo) in [("lugar", 0u64, 0u32), ("cara", 1, 0u32), ("color", 2, 0u32), ("otro", 3, 0u32), ("mira", 4, 0u32), ("filo", 1, 4u32), ("aspereza", 2, 4u32), ("metal", 3, 4u32), ("arriba", 4, 4u32)] {
+        if n == nombre { return de_paso(k, if suyo > 0u32 { suyo } else { canal }) }
+    }
+    for x in t.nombres {
+        if x.nombre != nombre { continue }
+        if x.celda && canal == 0u32 { fail mal_receta("de «$nombre» di qué: $nombre.borde, .u, .v o .numero") }
+        let out = solo_fijo(x.vale.fijo)
+        for p in x.vale.partes { out.partes.push(ParteCuenta { gana: p.gana, ref: if canal > 0u32 && p.ref % 8u32 == 0u32 { p.ref + canal } else { p.ref } }) }
+        return out
+    }
+    let hay: Vec<str> = ["lugar", "cara", "color", "otro", "filo", "arriba"]
+    for x in t.nombres { hay.push(x.nombre.clone()) }
+    for (n, _) in t.perillas { hay.push(n.clone()) }
+    let cerca = proyecto.parecido(nombre, hay)
+    fail mal_receta("«$nombre» no existe o va después${if cerca.len > 0 { "; ¿quisiste decir $cerca?" } else { "" }}")
+}
+priv fn TallerReceta.cuenta(mut t: TallerReceta, texto: str) -> CuentaReceta fails { Falla } {
+    let l = LectorReceta { texto: texto.clone() }
+    let out = t.suma_de(mut l, 0)?
+    if l.va < l.texto.len { fail mal_receta("sobra «${l.texto[l.va..l.texto.len]}» en «$texto»") }
+    out
+}
+priv fn TallerReceta.numero(mut t: TallerReceta, texto: str, que: str) -> f64 fails { Falla } {
+    let c = t.cuenta(texto)?
+    if c.partes.len() > 0 { fail mal_receta("$que lleva un número o una perilla, no otro paso") }
+    if !(std.f64.abs(c.fijo) < 1.0e12) { fail mal_receta("$que se sale de rango") }
+    c.fijo
+}
+priv fn TallerReceta.tres(mut t: TallerReceta, texto: str, que: str) -> [f64; 3] fails { Falla } {
+    let v = std.text.split(texto, ",")
+    if v.len() == 1 { let x = t.numero(v[0], que)?; return [x, x, x] }
+    if v.len() != 3 { fail mal_receta("$que lleva uno o tres números") }
+    [t.numero(v[0], que)?, t.numero(v[1], que)?, t.numero(v[2], que)?]
+}
+
+priv fn partes_de(linea: str) -> Vec<str> { let out: Vec<str> = []; for x in std.text.split(linea, " ") { if x.len > 0 { out.push(x.clone()) } }; out }
+/// Si la línea lleva operador. `x = escala`, sin campos, sigue siendo la cuenta con esa perilla.
+priv fn lleva_operador(v: Vec<str>) -> bool {
+    if v[2] == "escala" && v.len() == 3 { return false }
+    for (n, _) in RECETA_CAMPOS { if n == v[2] { return true } }
+    false
+}
+
+/// Une una receta con sus cambios. `grano mide=4` cambia un campo, `grano = …` todo el paso, `-grano` lo quita y un nombre nuevo entra antes de la salida.
+pub fn juntar_receta(base: Vec<str>, cambios: Vec<str>) -> Vec<str> fails { Falla } {
+    let out = base.clone()
+    for c in cambios {
+        let v = partes_de(c)
+        if v.len() == 0 { continue }
+        let quita = v[0].starts_with("-")
+        let nombre = if quita { v[0][1..v[0].len].clone() } else { v[0].clone() }
+        let en = out.len()
+        let fin = out.len()
+        for i in 0..out.len() { let s = partes_de(out[i]); if s.len() > 0 { if s[0] == nombre { en = i }; if s[0] == "salida" { fin = i } } }
+        if quita {
+            if en == out.len() { fail mal_receta("no hay un paso «$nombre» que quitar") }
+            let _ = try { out.remove(en)? } catch { _ => "" }
+            continue
+        }
+        if v.len() < 2 { fail mal_receta("a «$nombre» le falta qué cambiar") }
+        if v[1] == "=" { if en < out.len() { out[en] = std.text.join(v, " ") } else { meter_linea(mut out, fin, std.text.join(v, " ")) }; continue }
+        if en == out.len() {
+            if nombre != "salida" { fail mal_receta("no hay un paso «$nombre»; para uno nuevo escribe «$nombre = ruido …»") }
+            out.push(std.text.join(v, " "))
+            continue
+        }
+        let s = partes_de(out[en])
+        let desde: u64 = if nombre == "salida" { 1 } else { 3 }
+        if s.len() > 2 && nombre != "salida" && !lleva_operador(s) { fail mal_receta("«$nombre» es una cuenta: escríbela completa, $nombre = …") }
+        for i in 1..v.len() {
+            let .Some(k) = signo_igual(v[i]) else { fail mal_receta("escribe campo=valor en «$c»") }
+            let ya = false
+            for j in desde..s.len() { if s[j].starts_with(v[i][0..k + 1]) { s[j] = v[i].clone(); ya = true } }
+            if !ya { s.push(v[i].clone()) }
+        }
+        out[en] = std.text.join(s, " ")
+    }
+    out
+}
+/// Guarda un cambio junto a los que ya había, sin repetir el paso.
+pub fn Materia.cambiar_receta(mut m: Materia, linea: str) fails { Falla } {
+    let v = partes_de(linea)
+    if v.len() == 0 { fail mal_receta("falta el cambio") }
+    let quita = v[0].starts_with("-")
+    let nombre = if quita { v[0][1..v[0].len].clone() } else { v[0].clone() }
+    let queda: Vec<str> = []
+    let posicion = m.pasos.len()
+    let suya: Vec<str> = []
+    for x in m.pasos { let s = partes_de(x); if s.len() > 0 && (s[0] == nombre || s[0] == "-$nombre") { if suya.len() == 0 { posicion = queda.len() }; suya.push(x.clone()) } else { queda.push(x.clone()) } }
+    let entera = v.len() > 1 && v[1] == "="
+    if quita {
+        let base = receta_de_fabrica(if m.receta.len > 0 { m.receta.clone() } else { "liso" })?
+        let de_fabrica = false
+        for x in base { if partes_de(x)[0] == nombre { de_fabrica = true } }
+        if !de_fabrica && suya.len() == 0 { fail mal_receta("no hay un paso «$nombre» que quitar") }
+        if de_fabrica { queda.push("-$nombre") }
+    } else if entera || suya.len() == 0 { meter_linea(mut queda, posicion, std.text.join(v, " ")) } else {
+        // Un campo suelto entra en la línea que ya estaba.
+        let s = partes_de(suya[0])
+        if s[0].starts_with("-") { fail mal_receta("el paso «$nombre» está quitado; escríbelo completo") }
+        for i in 1..v.len() {
+            let .Some(k) = signo_igual(v[i]) else { fail mal_receta("escribe campo=valor en «$linea»") }
+            let ya = false
+            for j in 1..s.len() { if s[j] != "=" && s[j].starts_with(v[i][0..k + 1]) { s[j] = v[i].clone(); ya = true } }
+            if !ya { s.push(v[i].clone()) }
+        }
+        meter_linea(mut queda, posicion, std.text.join(s, " "))
+    }
+    m.pasos = queda
+}
+priv fn meter_linea(mut out: Vec<str>, en: u64, linea: str) {
+    let nueva: Vec<str> = []
+    for i in 0..en { nueva.push(out[i].clone()) }
+    nueva.push(linea.clone())
+    for i in en..out.len() { nueva.push(out[i].clone()) }
+    out = nueva
+}
+priv fn signo_igual(x: str) -> Option<u64> { for i in 1..x.len { if x.byte(i) == 61u8 { return .Some(i) } }; .None }
+
+priv fn dice_receta(campos: Vec<(str, str)>, n: str, si_no: str) -> str { for (c, v) in campos { if c == n { return v.clone() } }; si_no.clone() }
+
+priv fn TallerReceta.paso(mut t: TallerReceta, op: str, campos: Vec<(str, str)>) -> (CuentaReceta, Option<procesos.Operacion>) fails { Falla } {
+    let permitidos: Vec<str> = []
+    for (n, lista) in RECETA_CAMPOS { if n == op { permitidos = std.text.split(lista, " ") } }
+    for (n, _) in campos { if !permitidos.contains(n) { fail mal_receta("$op no lleva «$n»; lleva ${std.text.join(permitidos, ", ")}") } }
+    let o = procesos.Operacion { op: R_SALIDA }
+    if op == "salida" {
+        t.mete(mut o, 0, t.cuenta(dice_receta(campos, "color", "color"))?.suma(t.tonos))
+        t.mete(mut o, 1, t.cuenta(dice_receta(campos, "aspereza", "aspereza"))?.suma(t.mates))
+        t.mete(mut o, 2, t.cuenta(dice_receta(campos, "metal", "metal"))?)
+        t.mete(mut o, 3, t.cuenta(dice_receta(campos, "alto", "0"))?.suma(t.alturas))
+        o.k[0] = t.numero(dice_receta(campos, "mueve", "0"), "mueve")?
+        if o.k[0] != 0.0 && o.k[0] != 1.0 { fail mal_receta("mueve es 0 o 1") }
+        o.k[1] = t.numero(dice_receta(campos, "promedia", "1"), "promedia")?
+        if o.k[1] != 0.0 && o.k[1] != 1.0 { fail mal_receta("promedia es 0 o 1") }
+        return (solo_fijo(0.0), .Some(o))
+    }
+    t.mete(mut o, 3, t.cuenta(dice_receta(campos, "peso", "1"))?)
+    let forma = dice_receta(campos, "forma", "")
+    let azar = false
+    if op != "rampa" && op != "mezcla" {
+        let en = dice_receta(campos, "en", if op == "deformar" { "lugar" } else { "cara" })
+        if op == "deformar" && en == "nada" { o.en = 0u32 } else {
+            let c = t.cuenta(en)?
+            if c.fijo != 0.0 || c.partes.len() != 1 { fail mal_receta("«en=$en» debe ser un lugar: cara, lugar u otro paso de deformar") }
+            if c.partes[0].gana != 1.0 { fail mal_receta("«en=$en» va sin cuentas; para agrandar usa deformar") }
+            o.en = c.partes[0].ref
+            azar = op == "ruido" && o.en % 8u32 == 4u32
+            if azar {
+                let k = (o.en / 8u32).to_u64()
+                if k < R_PUESTOS || t.ops[k - R_PUESTOS].op != R_CELDAS { fail mal_receta("«en=$en» debe ser el numero de unas celdas") }
+            }
+            if o.en % 8u32 != 0u32 && !azar { fail mal_receta("«en=$en» debe ser un lugar completo") }
+        }
+    }
+    let sal = t.numero(dice_receta(campos, "sal", "0"), "sal")?
+    if !(sal >= 0.0 && sal <= 4000000000.0) { fail mal_receta("sal va de 0 a 4000000000") }
+    if op == "ruido" || op == "celdas" { o.sal = sal.to_u32().wrapping_add(t.sal) }
+    if op == "ruido" {
+        o.op = R_RUIDO
+        if azar {
+            // Cada sal da otras cuatro suertes de la misma celda. La semilla ya entró en la clave.
+            if sal > 15.0 { fail mal_receta("con .numero, sal va de 0 a 15") }
+            o.modo = 1u32
+            o.sal = sal.to_u32()
+        } else {
+            let mide = t.tres(dice_receta(campos, "mide", "escala"), "mide")?
+            let corre = t.tres(dice_receta(campos, "corre", "0"), "corre")?
+            for i in 0..3u64 {
+                if !(mide[i] >= 0.00001) { fail mal_receta("mide va desde 0.00001 mm") }
+                o.k[i] = 1.0 / mide[i]
+                o.k[3 + i] = corre[i]
+                o.k[6] = std.f64.max(o.k[6], o.k[i])
+            }
+            // Sobre una cara no hay tercer eje que cuente para lo fino.
+            if o.en == 8u32 { o.k[6] = std.f64.max(o.k[0], o.k[1]) }
+            let filtra = t.numero(dice_receta(campos, "filtra", "1"), "filtra")?
+            if !(filtra >= 0.0) { fail mal_receta("filtra va desde 0") }
+            o.k[6] = o.k[6] * filtra
+            let capas = t.numero(dice_receta(campos, "capas", "1"), "capas")?
+            if !(capas >= 1.0 && capas <= 7.0) { fail mal_receta("capas va de 1 a 7") }
+            o.capas = capas.to_u32()
+            t.mete(mut o, 0, t.cuenta(dice_receta(campos, "pierde", "0"))?)
+        }
+    } else if op == "celdas" {
+        o.op = R_CELDAS
+        o.modo = if forma == "" || forma == "hiladas" { 0u32 } else if forma == "sueltas" { 1u32 } else if forma == "bolas" { 2u32 } else { fail mal_receta("celdas forma=hiladas, sueltas o bolas") }
+        o.k[0] = t.numero(dice_receta(campos, "ancho", "escala"), "ancho")?
+        o.k[1] = t.numero(dice_receta(campos, "alto", dice_receta(campos, "ancho", "escala")), "alto")?
+        if !(o.k[0] >= 0.00001 && o.k[1] >= 0.00001) { fail mal_receta("ancho y alto van desde 0.00001 mm") }
+        let fabrica = if o.modo == 2u32 { "0.4" } else { "0" }
+        for (k, n, suyo, tope) in [(2u64, "desfase", "0", 1.0f64), (3, "varia", "0", 1.0), (4, "redondo", fabrica, 0.5), (5, "gasto", "0", 10.0), (6, "tope", "0.5", 0.5)] {
+            o.k[k] = t.numero(dice_receta(campos, n, suyo), n)?
+            if !(o.k[k] >= 0.0 && o.k[k] <= tope) { fail mal_receta("$n va de 0 a ${proyecto.cifra(tope)}") }
+        }
+    } else if op == "trama" {
+        o.op = R_TRAMA
+        o.modo = if forma == "" || forma == "ondas" { 0u32 } else if forma == "tejido" { 1u32 } else if forma == "lineas" { 2u32 } else { fail mal_receta("trama forma=ondas, tejido o lineas") }
+        o.k[0] = t.numero(dice_receta(campos, "ancho", "escala"), "ancho")?
+        o.k[1] = t.numero(dice_receta(campos, "alto", dice_receta(campos, "ancho", "escala")), "alto")?
+        if !(o.k[0] >= 0.00001 && o.k[1] >= 0.00001) { fail mal_receta("ancho y alto van desde 0.00001 mm") }
+        t.mete(mut o, 0, t.cuenta(dice_receta(campos, "pierde", "0"))?)
+    } else if op == "rampa" {
+        o.op = R_RAMPA
+        o.modo = if forma == "" || forma == "suave" { 0u32 } else if forma == "recta" { 1u32 } else { fail mal_receta("rampa forma=suave o recta") }
+        t.mete(mut o, 0, t.cuenta(dice_receta(campos, "de", ""))?)
+        t.mete(mut o, 1, t.cuenta(dice_receta(campos, "abajo", "0"))?)
+        t.mete(mut o, 2, t.cuenta(dice_receta(campos, "arriba", "1"))?)
+        o.k[0] = t.numero(dice_receta(campos, "desde", "0"), "desde")?
+        o.k[1] = t.numero(dice_receta(campos, "hasta", "1"), "hasta")?
+        o.k[2] = t.numero(dice_receta(campos, "filtra", "0"), "filtra")?
+        if o.k[0].to_f32() == o.k[1].to_f32() { fail mal_receta("en una rampa desde y hasta deben ser distintos; en la tarjeta ${proyecto.cifra(o.k[0])} y ${proyecto.cifra(o.k[1])} quedan iguales") }
+        if !(o.k[2] >= 0.0) { fail mal_receta("filtra va desde 0") }
+    } else if op == "mezcla" {
+        o.op = R_MEZCLA
+        let modo = dice_receta(campos, "modo", "entre")
+        o.modo = if modo == "entre" { 0u32 } else if modo == "suma" { 1u32 } else if modo == "por" { 2u32 } else if modo == "menor" { 3u32 } else if modo == "mayor" { 4u32 } else if modo == "residuo" { 5u32 } else if modo == "distancia" { 6u32 } else { fail mal_receta("mezcla modo=entre, suma, por, menor, mayor, residuo o distancia") }
+        t.mete(mut o, 0, t.cuenta(dice_receta(campos, "a", ""))?)
+        t.mete(mut o, 1, t.cuenta(dice_receta(campos, "b", ""))?)
+        t.mete(mut o, 2, t.cuenta(dice_receta(campos, "t", if o.modo == 2u32 { "1" } else if o.modo == 0u32 { "0.5" } else { "0" }))?)
+    } else {
+        o.op = R_DEFORMAR
+        t.mete(mut o, 0, t.cuenta(dice_receta(campos, "x", "0"))?)
+        t.mete(mut o, 1, t.cuenta(dice_receta(campos, "y", "0"))?)
+        t.mete(mut o, 2, t.cuenta(dice_receta(campos, "z", "0"))?)
+        let escala = t.tres(if dice_receta(campos, "en", "") == "nada" { "0" } else { dice_receta(campos, "escala", "1") }, "escala")?
+        for i in 0..3u64 { o.k[i] = escala[i] }
+        let gira = t.numero(dice_receta(campos, "gira", "0"), "gira")? * PI / 180.0
+        o.k[3] = std.f64.cos(gira)
+        o.k[4] = std.f64.sin(gira)
+    }
+    (t.pone(o), .None)
+}
+
+/// Un producto de dos que solo usa otro producto entra en él: un paso menos.
+priv fn TallerReceta.junta_productos(mut t: TallerReceta) {
+    for i in 0..t.ops.len() {
+        let o = t.ops[i]
+        if o.op != R_MEZCLA || o.modo != 2u32 || o.gana[2] != 0.0 { continue }
+        for lado in 0..2u64 {
+            if o.base[lado] != 0.0 || o.refs[lado] % 8u32 != 0u32 { continue }
+            let k = (o.refs[lado] / 8u32).to_u64()
+            if k < R_PUESTOS { continue }
+            let y = t.ops[k - R_PUESTOS]
+            if y.op != R_MEZCLA || y.modo != 2u32 || y.gana[2] != 0.0 || y.base[3] != 1.0 || y.gana[3] != 0.0 { continue }
+            let usos: u64 = 0
+            for x in t.ops { for j in 0..4u64 { if x.gana[j] != 0.0 && (x.refs[j] / 8u32).to_u64() == k { usos += 1 } }; if x.op != R_MEZCLA && x.op != R_RAMPA && x.op != R_SALIDA && (x.en / 8u32).to_u64() == k { usos += 1 } }
+            if usos != 1 { continue }
+            let veces = o.gana[lado] * y.base[2] * o.base[2]
+            o.base[lado] = y.base[0] * veces
+            o.gana[lado] = y.gana[0] * veces
+            o.refs[lado] = y.refs[0]
+            o.base[2] = y.base[1]
+            o.gana[2] = y.gana[1]
+            o.refs[2] = y.refs[1]
+            t.ops[i] = o
+            break
+        }
+    }
+}
+
+priv fn usa_pasos(o: procesos.Operacion) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..4u64 { if o.gana[j] != 0.0 { out.push((o.refs[j] / 8u32).to_u64()) } }
+    if o.op == R_RUIDO || o.op == R_CELDAS || o.op == R_TRAMA || o.op == R_DEFORMAR { out.push((o.en / 8u32).to_u64()) }
+    out
+}
+/// Los pasos de los que depende `desde`, él incluido.
+priv fn alcanza(ops: Vec<procesos.Operacion>, desde: Vec<u64>) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(ops.len() + R_PUESTOS, false)
+    for k in desde { out[k] = true }
+    for n in 0..ops.len() {
+        let i = ops.len() - 1 - n
+        if !out[i + R_PUESTOS] { continue }
+        for k in usa_pasos(ops[i]) { out[k] = true }
+    }
+    out
+}
+
+/// Ordena primero lo que pide la altura, quita lo que nadie usa y reparte los lugares donde se guarda cada paso.
+priv fn TallerReceta.ordenar(mut t: TallerReceta, mut r: procesos.Receta) fails { Falla } {
+    t.junta_productos()
+    let n = t.ops.len()
+    let salida = t.ops[n - 1]
+    let alto = alcanza(t.ops, if salida.gana[3] != 0.0 { [(salida.refs[3] / 8u32).to_u64()] } else { [] })
+    let sirve = alcanza(t.ops, [n - 1 + R_PUESTOS])
+    let orden: Vec<u64> = []
+    for i in 0..n { if alto[i + R_PUESTOS] { orden.push(i) } }
+    r.altos = orden.len()
+    for i in 0..n { if sirve[i + R_PUESTOS] && !alto[i + R_PUESTOS] { orden.push(i) } }
+    if orden.len() > R_TOPE { fail mal_receta("lleva ${orden.len()} pasos ya simplificados y caben $R_TOPE") }
+    let hasta = std.Vec.filled<u64>(n + R_PUESTOS, 0)
+    for j in 0..orden.len() { for k in usa_pasos(t.ops[orden[j]]) { hasta[k] = j } }
+    let lugar = std.Vec.filled<u64>(n + R_PUESTOS, 0)
+    for k in 0..R_PUESTOS { lugar[k] = k }
+    let dueno = std.Vec.filled<u64>(R_LUGARES, 0)
+    for j in 0..orden.len() {
+        let o = t.ops[orden[j]]
+        for i in 0..4u64 { o.refs[i] = if o.gana[i] != 0.0 { lugar[(o.refs[i] / 8u32).to_u64()].to_u32() | ((o.refs[i] % 8u32) << 5u32) } else { 0u32 } }
+        o.en = lugar[(o.en / 8u32).to_u64()].to_u32() | ((o.en % 8u32) << 5u32)
+        if j + 1 < orden.len() {
+            let libre = R_LUGARES
+            for k in R_PUESTOS..R_LUGARES { if dueno[k] == 0 || hasta[dueno[k]] <= j { libre = k; break } }
+            if libre == R_LUGARES { fail mal_receta("guarda demasiados pasos a la vez; junta algunos") }
+            dueno[libre] = orden[j] + R_PUESTOS
+            lugar[orden[j] + R_PUESTOS] = libre
+            o.destino = libre.to_u32()
+        }
+        r.grafo.push(o)
+    }
+}
+
+/// Si solo deja la pieza como estaba.
+fn grafo_liso(r: procesos.Receta) -> bool {
+    if r.grafo.len() != 1 { return false }
+    let o = r.grafo[0]
+    o.gana == [1.0, 1.0, 1.0, 0.0] && o.base == [0.0, 0.0, 0.0, 0.0] && o.refs == [2u32, 130u32, 131u32, 0u32]
+}
+
+/// Las líneas completas de la receta de este material, con sus cambios puestos.
+pub fn Materia.lineas_receta(m: Materia) -> Vec<str> fails { Falla } { juntar_receta(receta_de_fabrica(if m.receta.len > 0 { m.receta.clone() } else { "liso" })?, m.pasos)? }
+
+/// Los mismos límites que el render, para quien pone el material sin dibujarlo.
+pub fn Materia.vale(m: Materia, donde: str) fails { Falla } {
+    let _ = m.hacer(donde)?
+    if m.tipo == "receta" { let _ = try { m.compilar(Toque { color: parejo(0.5), metal: 0.0, aspereza: 0.8 })? } catch { f => fail Falla { por: "$donde: ${f.por}" } } }
+}
+
+/// Recetas mal escritas: el archivo se abre igual; `--revisar` y `hacer` dicen el paso.
+pub fn avisos_recetas_de(p: proyecto.Proyecto) -> str {
+    let out = ""
+    if p.modulo(MODULO) is .None { return out }
+    let datos = try { datos_de(p)? } catch { _ => return out }
+    for (k, m) in datos.materiales.entries() {
+        if m.tipo != "receta" { continue }
+        try { m.vale("material de «$k»")? } catch { f => out.push("Aviso. ${f.por}\n") }
+    }
+    out
+}
+
+struct MedidaReceta { nombre: str, mm: f64, pieza: bool, semilla: u32 }
+
+fn Materia.compilar(m: Materia, base: Toque) -> procesos.Receta fails { Falla } {
+    let medidas: Vec<MedidaReceta> = []
+    m.con_medidas(base, mut medidas)?
+}
+
+fn Materia.con_medidas(m: Materia, base: Toque, mut medidas: Vec<MedidaReceta>) -> procesos.Receta fails { Falla } {
+    let r = procesos.Receta { material: procesos.Acabado { color: base.color, metal: base.metal, aspereza: base.aspereza }, pasos: [], semilla: m.semilla }
+    let sal = ((m.semilla & 0xffffffffu64) ^ (m.semilla >> 32u64)).wrapping_mul(101u64)
+    let t = TallerReceta { sal: (sal & 0xffffffffu64).to_u32(), perillas: [("escala", m.escala), ("desgaste", m.desgaste), ("variedad", m.variedad), ("humedad", m.humedad), ("poros", m.poros), ("piedras", m.piedras), ("cimbra", m.cimbra), ("nudos", m.nudos), ("largo", m.largo)] }
+    let ultima: Option<procesos.Operacion> = .None
+    let lineas = m.lineas_receta()?
+    if lineas.len() > 200 { fail mal_receta("lleva más de 200 líneas") }
+    for linea in lineas {
+        let v = partes_de(linea)
+        if v.len() == 0 { continue }
+        if ultima.is_some() { fail mal_receta("la salida va al final") }
+        let fin = v[0] == "salida"
+        let op = if fin { "salida" } else if v.len() > 2 && v[1] == "=" { v[2].clone() } else { fail mal_receta("escribe nombre = operador campo=valor, no «$linea»") }
+        if !fin {
+            for i in 0..v[0].len { if !es_letra(v[0].byte(i)) && !es_cifra(v[0].byte(i)) { fail mal_receta("«${v[0]}» lleva solo letras, cifras y _") } }
+            if !es_letra(v[0].byte(0)) { fail mal_receta("«${v[0]}» debe empezar con letra") }
+            let tomado = ["min", "max", "abs", "mod", "distancia", "lugar", "cara", "color", "otro", "mira", "filo", "aspereza", "metal", "arriba", "nada"].to_vec().contains(v[0])
+            for (n, _) in t.perillas { if n == v[0] { tomado = true } }
+            for x in t.nombres { if x.nombre == v[0] { tomado = true } }
+            if tomado { fail mal_receta("el nombre «${v[0]}» ya está tomado") }
+        }
+        try {
+            if !fin && !lleva_operador(v) {
+                if v.len() > 3 { fail Falla { por: "una cuenta va sin espacios, o falta un operador: escala, ruido, celdas, trama, rampa, mezcla o deformar" } }
+                t.nombres.push(NombradoReceta { nombre: v[0].clone(), vale: t.cuenta(op)? })
+                continue
+            }
+            let campos: Vec<(str, str)> = []
+            for i in (if fin { 1u64 } else { 3u64 })..v.len() {
+                let .Some(k) = signo_igual(v[i]) else { fail Falla { por: "escribe campo=valor, no «${v[i]}»" } }
+                for (n, _) in campos { if n == v[i][0..k] { fail Falla { por: "se repite «$n»" } } }
+                campos.push((v[i][0..k].clone(), v[i][k + 1..v[i].len].clone()))
+            }
+            // Una sola muestra alimenta las tres salidas. El filtro usa la misma
+            // amplitud de altura que el relieve, incluido el peso del paso.
+            if op == "escala" {
+                for (n, _) in campos { if !std.text.split(RECETA_CAMPOS[0].1, " ").contains(n) { fail mal_receta("escala no lleva «$n»") } }
+                let fuerza = t.numero(dice_receta(campos, "fuerza", "1"), "fuerza")?
+                let pieza = t.numero(dice_receta(campos, "pieza", "1"), "pieza")?
+                if fuerza < 0.0 { fail mal_receta("fuerza va desde 0") }
+                if pieza != 0.0 && pieza != 1.0 { fail mal_receta("pieza es 0 o 1") }
+                let tono = t.numero(dice_receta(campos, "color", "0"), "color")?
+                let mate = t.numero(dice_receta(campos, "aspereza", "0"), "aspereza")?
+                let alto = t.numero(dice_receta(campos, "alto", "0"), "alto")?
+                let mide = dice_receta(campos, "mide", "escala")
+                let en = dice_receta(campos, "en", "lugar")
+                if en.contains(".") { fail mal_receta("escala necesita un lugar completo") }
+                // Las escalas redondas miran una rejilla ladeada: derecha, las manchas salen cuadradas. Una estirada conserva su veta.
+                let donde = en.clone()
+                if !mide.contains(",") && (en == "lugar" || en == "cara") {
+                    donde = "·$en"
+                    let ya = false
+                    for x in t.nombres { if x.nombre == donde { ya = true } }
+                    if !ya {
+                        // Los tres ejes quedan perpendiculares y dos de ellos crecen 8 %: las manchas no se alargan.
+                        let g = 33.0 * PI / 180.0
+                        let (x, _) = t.paso("deformar", if en == "cara" { [("en", "cara"), ("gira", "33")] } else { [("en", "lugar"), ("gira", "33"), ("x", "lugar.z*${0.4 * std.f64.cos(g)}"), ("y", "lugar.z*${0.4 * std.f64.sin(g)}"), ("z", "-0.4*lugar.x")] })?
+                        t.nombres.push(NombradoReceta { nombre: donde.clone(), vale: x })
+                    }
+                }
+                let semilla = dice_receta(campos, "semilla", "0")
+                let sal_paso = t.numero(semilla, "semilla")?
+                if std.f64.floor(sal_paso) != sal_paso { fail mal_receta("semilla debe ser entera") }
+                let (x, _) = t.paso("ruido", [("en", donde), ("mide", mide.clone()), ("sal", semilla), ("peso", dice_receta(campos, "fuerza", "1")), ("pierde", dice_receta(campos, "alto", "0"))])?
+                if fuerza > 0.0 {
+                    let d = t.tres(mide, "mide")?
+                    medidas.push(MedidaReceta { nombre: v[0].clone(), mm: std.f64.min(std.f64.min(d[0], d[1]), if en == "cara" { d[0] } else { d[2] }), pieza: pieza == 1.0, semilla: sal_paso.to_u32() })
+                    t.tonos = t.tonos.suma(x.por(tono))
+                    t.mates = t.mates.suma(x.por(mate))
+                    t.alturas = t.alturas.suma(x.por(alto))
+                }
+                t.nombres.push(NombradoReceta { nombre: v[0].clone(), vale: x })
+                continue
+            }
+            let (vale, sale) = t.paso(op, campos)?
+            if fin { ultima = sale } else { t.nombres.push(NombradoReceta { nombre: v[0].clone(), vale, celda: op == "celdas" }) }
+        } catch { f => fail Falla { por: if f.por.starts_with("receta: ") { "receta, paso «${v[0]}»: ${f.por[8..f.por.len]}" } else { "receta, paso «${v[0]}»: ${f.por}" } } }
+    }
+    let .Some(o) = ultima else { fail mal_receta("falta la línea de salida: salida color=… aspereza=… alto=…") }
+    t.ops.push(o)
+    t.ordenar(mut r)?
+    r.mueve = o.k[0] == 1.0 && (r.altos > 0 || o.gana[3] != 0.0 || o.base[3] != 0.0)
+    r.promedia = o.k[1] == 1.0
+    r
+}
+
+fn Materia.medidas_receta(m: Materia) -> Vec<MedidaReceta> {
+    let medidas: Vec<MedidaReceta> = []
+    if m.tipo == "receta" && m.pasos.len() > 0 {
+        let hay = false
+        for paso in m.pasos { if paso.contains("escala") { hay = true; break } }
+        if !hay { return medidas }
+        let _ = try { m.con_medidas(Toque { color: parejo(0.5), metal: 0.0, aspereza: 0.8 }, mut medidas)? } catch { _ => return [] }
+    }
+    medidas
+}
+
+/// Desde tantas piezas con el mismo azar por pieza, se reparten esas variantes: no se nota y la memoria no crece con cada copia.
+const VARIANTES: u32 = 256u32
+
+/// Una pieza con otra semilla en cada escala: qué materiales ya se hicieron para cada suerte.
+priv struct VariaEscalas { por: Vec<Vec<MedidaReceta>>, hechos: std.Map<str, u32> }
+
+priv fn VariaEscalas.cambia(v: VariaEscalas, e: Escena, t: Tinta) -> bool {
+    if t.materia is .Some(k) { if v.por[k.to_u64()].len() > 0 { return true } }
+    if t.capas is .Some(c) {
+        for x in e.capas[c.to_u64()] { if x.escrita.material is .Some(m) { for d in m.medidas_receta() { if d.pieza { return true } } } }
+    }
+    false
+}
+
+/// El mismo material con la suerte de una pieza.
+priv fn Materia.con_suerte(m: Materia, medidas: Vec<MedidaReceta>, sal: u32) -> Materia {
+    let out = m.clone()
+    // Va como un cambio más al final: sirve igual si el paso está escrito en varias líneas.
+    for d in medidas { if d.pieza { out.pasos.push("${d.nombre} semilla=${pcg32(sal ^ d.semilla) % 4000000001u32}") } }
+    out
+}
+
+priv fn VariaEscalas.tinta(mut v: VariaEscalas, mut e: Escena, id: u32, sal: u32) -> u32 {
+    if v.hechos.lookup("$id $sal") is .Some(ya) { return ya }
+    let t = e.tintas[id.to_u64()]
+    if t.materia is .Some(k) {
+        if v.por[k.to_u64()].len() > 0 {
+            t.materia = .Some(e.materias.len().to_u32())
+            e.materias.push(e.materias[k.to_u64()].con_suerte(v.por[k.to_u64()], sal))
+        }
+    }
+    if t.capas is .Some(c) {
+        let lista = e.capas[c.to_u64()].clone()
+        for i in 0..lista.len() {
+            if lista[i].escrita.material is .Some(m) { lista[i].escrita.material = .Some(m.con_suerte(m.medidas_receta(), sal)) }
+        }
+        t.capas = .Some(e.capas.len().to_u32())
+        e.capas.push(move lista)
+    }
+    let nueva = e.tintas.len().to_u32()
+    e.tintas.push(t)
+    v.hechos.insert("$id $sal", nueva)
+    nueva
+}
+
+/// Dos piezas con la misma receta no salen iguales. Las copias que comparten colores siguen juntas si les toca la misma suerte.
+fn Escena.variar_escalas(mut e: Escena) {
+    let v = VariaEscalas { por: [], hechos: std.Map.new<str, u32>() }
+    for m in e.materias {
+        let fila: Vec<MedidaReceta> = []
+        for d in m.medidas_receta() { if d.pieza { fila.push(d.clone()) } }
+        v.por.push(move fila)
+    }
+    let varian: Vec<bool> = []
+    let hay = false
+    for t in e.tintas { let x = v.cambia(e, t); varian.push(x); hay = hay || x }
+    if !hay { return }
+    // Por cosa dueña de colores: si alguno cambia. Sus copias cambian igual.
+    let duenas: Vec<bool> = []
+    for c in e.cosas { let x = false; let antes = 4294967295u32; for id in c.tintas { if id != antes { antes = id; if varian[id.to_u64()] { x = true; break } } }; duenas.push(x) }
+    let cuantas: u64 = 0
+    for i in 0..e.cosas.len() { if duenas[e.cosas[i].ropa ?? i] { cuantas += 1 } }
+    let originales = std.Map.new<u64, Vec<u32>>()
+    for c in e.cosas { if c.ropa is .Some(k) { if duenas[k] && originales.lookup(k).is_none() { originales.insert(k, e.cosas[k].tintas.clone()) } } }
+    let vestidas = std.Map.new<str, u64>()
+    for i in 0..e.cosas.len() {
+        let k = e.cosas[i].ropa ?? i
+        if !duenas[k] { continue }
+        let sal = 0u32
+        for j in 0..e.cosas[i].nombre.len { sal = pcg32(sal ^ e.cosas[i].nombre.byte(j).to_u32()) }
+        if cuantas > VARIANTES.to_u64() { sal = pcg32(sal % VARIANTES) }
+        if vestidas.lookup("$k $sal") is .Some(ya) { e.cosas[i].ropa = .Some(ya); e.cosas[i].tintas = []; continue }
+        let ids = if originales.lookup(k) is .Some(x) { x.clone() } else { e.cosas[i].tintas.clone() }
+        let (antes, puesta) = (4294967295u32, 0u32)
+        for f in 0..ids.len() {
+            let id = ids[f]
+            if !varian[id.to_u64()] { continue }
+            if id != antes { antes = id; puesta = v.tinta(mut e, id, sal) }
+            ids[f] = puesta
+        }
+        e.cosas[i].ropa = .None
+        e.cosas[i].tintas = move ids
+        vestidas.insert("$k $sal", i)
+    }
+}

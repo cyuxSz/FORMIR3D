@@ -120,6 +120,7 @@ generar_rayquery sencillo exponer_tarjeta "" no rayos.inc:RAYOS vuelta.inc mater
 generar_rayquery completo exponer_tarjeta_completo exponer_tarjeta_completo no rayos.inc:RAYOS modo.inc:COMPLETO vuelta.inc materia.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc
 generar_rayquery rapida exponer_tarjeta_rapida exponer_tarjeta_rapida no rayos.inc:RAYOS modo.inc:COMPLETO vuelta.inc materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
 generar_rayquery amplio exponer_tarjeta_amplio exponer_tarjeta_amplio no rayos.inc:RAYOS modo.inc:AMPLIO vuelta.inc materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:10
+generar_rayquery imagen exponer_tarjeta_imagen exponer_tarjeta_imagen no rayos.inc:RAYOS modo.inc:AMPLIO vuelta.inc materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:12
 
 # Programas principales de unidad.inc (con parejas)
 generar_rayquery pareja_sencillo exponer_tarjeta "" si rayos.inc:RAYOS vuelta.inc materia.inc camino.inc
@@ -165,7 +166,7 @@ if [ "$fallaron" -gt 0 ]; then
 fi
 # Publicar el juego de luz solo si pasó la validación completa.
 "$PY" "$AQUI/huellas.py" --guardar "$obra" "$origen" || exit 1
-for nombre in sencillo completo amplio rapida; do
+for nombre in sencillo completo amplio rapida imagen; do
   cp "$obra/$nombre.spv" "$AQUI/$nombre.spv" || exit 1
 done
 cp "$obra/huellas.inc" "$AQUI/huellas.inc" || exit 1

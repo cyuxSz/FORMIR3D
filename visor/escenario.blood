@@ -9,6 +9,8 @@ pub enum Armado {
     Iluminar
     /// Copia la pieza, o todo su grupo, a su derecha.
     Duplicar
+    /// Copia que sigue al original.
+    Ligar
     /// Un cuarto de vuelta sobre X, Y o Z.
     Girar { eje: u64 }
     /// Alinea las elegidas con la primera, o una sola con el cero. `como` es el lugar en `proyecto.ALINEA`.
@@ -17,9 +19,18 @@ pub enum Armado {
     Tocar { x: f32, y: f32, w: f32, h: f32 }
     Agrupar
     Separar
+    /// Deja de seguir al original: la copia, o solo lo elegido de adentro.
+    Soltar
+    /// Elige las que se llaman igual en los conjuntos hermanos.
+    Iguales
+    /// Deja elegidos los primeros niveles de la ruta, o elige un conjunto o una copia de la lista.
+    Nivel { n: u64 }
+    Nodo { id: u64 }
     /// Uno de `proyecto.MATERIALES`, o uno de `COLORES`.
     Material { n: u64 }
     Color { n: u64 }
+    /// El material va a esa zona de la pieza, o a todo lo elegido si va vacía.
+    Zona { nombre: str }
     /// Otra clave de la cámara.
     Clave { sigue: bool }
     /// Mira desde la clave elegida, o la pone donde se está mirando.
@@ -33,6 +44,11 @@ pub enum Armado {
     Fuerza { id: u64, parte: f32 }
     Tono { id: u64, n: u64 }
     Apagar { id: u64 }
+    /// Dobla la pieza elegida con ese esqueleto, o la deja rígida.
+    Doblar { nombre: str }
+    Rigida { nombre: str }
+    Suave { nombre: str, parte: f32 }
+    Volumen { nombre: str, parte: f32 }
 }
 
 pub const COLORES: [(str, u32); 8] = [("#f4f1ea", 0xf4f1eau32), ("#8d8f94", 0x8d8f94u32), ("#1b1b1d", 0x1b1b1du32), ("#e5402f", 0xe5402fu32), ("#ffcb2e", 0xffcb2eu32), ("#3f9a5b", 0x3f9a5bu32), ("#2b6fd6", 0x2b6fd6u32), ("#7a4a2b", 0x7a4a2bu32)]
@@ -48,14 +64,6 @@ pub fn de_vista(c: trazo.dibujo.Orbit) -> escena.Camara {
     let fuera = motor.v3(std.f64.cos(alto) * std.f64.cos(yaw), std.f64.cos(alto) * std.f64.sin(yaw), std.f64.sin(alto))
     let hacia = motor.v3(c.to.x.to_f64(), c.to.y.to_f64(), c.to.z.to_f64())
     escena.Camara { desde: hacia.add(fuera.mul(c.dist.to_f64())), hacia, derecha: motor.v3(-std.f64.sin(yaw), std.f64.cos(yaw), 0.0), abertura: 2.0 * std.f64.atan2(0.5, c.lens.to_f64()) / GRADO }
-}
-
-/// La vista de la ventana que ve lo mismo que esa cámara.
-pub fn a_vista(c: escena.Camara) -> trazo.dibujo.Orbit {
-    let fuera = c.frente().mul(-1.0)
-    let yaw = std.f64.atan2(-c.derecha.x, c.derecha.y)
-    let plano = fuera.x * std.f64.cos(yaw) + fuera.y * std.f64.sin(yaw)
-    trazo.dibujo.Orbit { yaw: yaw.to_f32(), pitch: std.f64.atan2(fuera.z, plano).to_f32(), dist: c.hacia.sub(c.desde).len().to_f32(), to: trazo.dibujo.narrow(c.hacia), lens: (0.5 / c.pendiente()).to_f32() }
 }
 
 /// La toma elegida por su id, sus claves de cámara y cuál está elegida.
@@ -81,7 +89,7 @@ fn App.lejania(s: App, l: escena.Luz) -> f64 {
 /// Pone una luz donde se está mirando.
 priv fn llevada(l: escena.Luz, c: escena.Camara) -> escena.Luz {
     let o = l
-    if l.tipo == .Sol { o.direccion = c.frente().mul(-1.0) } else { o.lugar = c.desde; if l.cono > 0.0 { o.direccion = c.frente() } }
+    if l.tipo == .Sol { o.direccion = c.frente().mul(-1.0) } else { o.lugar = c.desde; if l.cono > 0.0 || l.ancho > 0.0 { o.direccion = c.frente() } }
     o
 }
 
@@ -89,6 +97,7 @@ priv fn llevada(l: escena.Luz, c: escena.Camara) -> escena.Luz {
 priv fn App.ancho_de(s: App, ids: Vec<u64>) -> f64 {
     let lo: f64 = 1.0e30
     let hi: f64 = -1.0e30
+    if visor.vecinos.juntas(s.piezas, ids) is .Some(c) { return c.hi.x - c.lo.x }
     for a in s.doc.p.piezas {
         if !ids.contains(a.id) { continue }
         try {
@@ -100,12 +109,103 @@ priv fn App.ancho_de(s: App, ids: Vec<u64>) -> f64 {
     if hi > lo { hi - lo } else { visor.edicion.NUEVA }
 }
 
-/// Elegir algo de otra pieza la elige a ella; así se mueve sin buscarla en la lista.
+/// Elegir algo de otra pieza la elige a ella; así se mueve sin buscarla en la lista. El material irá a la zona que se tocó.
 fn App.seguir_pieza(mut s: App, h: Option<visor.elegir.Hit>) {
     let .Some(k) = h else { return }
     if !s.doc.hay() { return }
-    if s.picker.pieza(s.doc.p, k) is .Some(i) { if i != s.doc.pieza { s.doc.elegir(i, .None) } }
+    if s.picker.pieza(s.doc.p, k) is .Some(i) {
+        let _ = s.doc.tocar(s.camino_de(k, i), i, false)
+        s.doc.apuntar(if s.doc.p.van_con(s.doc.cadena) == [s.doc.p.piezas[i].id] { s.picker.zona(s.doc.p.piezas[i], k) } else { "" })
+        s.enmarcar()
+    }
 }
+
+/// Lo que se ve en esa cara: dónde va en `piezas`. Nada si la malla no es la del proyecto.
+fn App.sitio_de(s: App, h: visor.elegir.Hit) -> Option<u64> {
+    if h.grupo != 0u32 { for k in 0..s.piezas.len() { if s.piezas[k].en == .Some((h.grupo, h.copy)) { return .Some(k) } }; return .None }
+    let .Some(f) = s.picker.cara(h) else { return .None }
+    for k in 0..s.piezas.len() { if f >= s.piezas[k].tramo.f0 && f < s.piezas[k].tramo.f1 { return .Some(k) } }
+    .None
+}
+/// El camino hasta lo que se tocó, de afuera hacia adentro.
+fn App.camino_de(s: App, h: visor.elegir.Hit, pieza: u64) -> Vec<u64> {
+    if s.sitio_de(h) is .Some(k) { return s.doc.p.cadena(s.piezas[k].id, s.piezas[k].camino) }
+    s.doc.p.cadena(s.doc.p.piezas[pieza].id, [])
+}
+/// La caja de lo elegido, para dibujarla. Una pieza suelta no la lleva: ya se ve cuál es.
+fn App.enmarcar(mut s: App) {
+    let c = s.doc.cadena
+    let caja: Option<visor.vecinos.Caja> = .None
+    if c.len() > 1 || (c.len() == 1 && s.doc.p.buscar(c[0]).is_none()) {
+        for x in s.piezas {
+            let suyo = s.doc.p.cadena(x.id, x.camino)
+            if suyo.len() < c.len() { continue }
+            suyo.truncate(c.len())
+            if suyo != c { continue }
+            caja = .Some(if caja is .Some(y) { visor.vecinos.Caja { lo: y.lo.low(x.lo), hi: y.hi.high(x.hi) } } else { visor.vecinos.Caja { lo: x.lo, hi: x.hi } })
+        }
+    }
+    s.marco = caja
+}
+/// Las doce aristas de esa caja en la pantalla.
+fn App.lineas_marco(s: App, w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    let .Some(c) = s.marco else { return out }
+    let v = visor.arrastre.Vista { cam: s.cam, w, h, copia: s.copia }
+    for k in 0..8u64 {
+        let a = motor.v3(if k & 1 == 0 { c.lo.x } else { c.hi.x }, if k & 2 == 0 { c.lo.y } else { c.hi.y }, if k & 4 == 0 { c.lo.z } else { c.hi.z })
+        for e in 0..3u64 {
+            if (k >> e) & 1 == 1 { continue }
+            let b = motor.v3(if e == 0 { c.hi.x } else { a.x }, if e == 1 { c.hi.y } else { a.y }, if e == 2 { c.hi.z } else { a.z })
+            let .Some((x, y)) = v.ver(s.solid, a) else { continue }
+            let .Some((z, t)) = v.ver(s.solid, b) else { continue }
+            out.push((x, y, z, t))
+        }
+    }
+    out
+}
+/// Doble clic: entra un nivel en lo elegido. Falso si no hay a dónde entrar.
+fn App.entrar(mut s: App, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !s.doc.hay() || s.ocupada { return false }
+    let .Some(k) = s.picker.hit(s.solid, s.cam, x, y, w, h) else { return false }
+    let .Some(i) = s.picker.pieza(s.doc.p, k) else { return false }
+    if !s.doc.tocar(s.camino_de(k, i), i, true) { return false }
+    s.enmarcar()
+    s.note = s.doc.p.ruta_de(s.doc.cadena)
+    s.dirty = true
+    true
+}
+
+/// Dónde se está: cada nivel se toca para volver a él.
+fn ruta_arriba(s: App, mut v: ui.View<Msg>) {
+    let c = s.doc.cadena
+    if c.len() == 0 || (c.len() == 1 && s.doc.p.buscar(c[0]).is_some()) { return }
+    let t = s.tema()
+    let card = v.style(ui.Style { bg: .Some(visor.tinta.ink(t.paper)), radius: 6.0 })
+    let raya = v.style(letter(13.0, visor.tinta.TEXT, t.muted))
+    v.row("ruta", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, gap: 3.0, pad: .xy(5.0, 0.0), style: card }) { mut v =>
+        // Si es muy hondo se ven los últimos; los de afuera se alcanzan con Esc.
+        for k in (if c.len() > 5 { c.len() - 5 } else { 0 })..c.len() {
+            if k > 0 { v.text_box("raya$k", if k + 5 == c.len() { "…/" } else { "/" }, .Hug, .Fixed(18.0), raya) }
+            let n = s.doc.p.nombre_en(c[k])
+            chip(mut v, t, "nivel$k", n, "Elegir $n. Doble clic en la vista entra un nivel y Esc sube", std.f32.min(std.f32.max(proyecto.notas.letras(n).to_f32() * 8.5 + 18.0, 44.0), 170.0), k + 1 == c.len(), .Armar { que: .Nivel { n: k + 1 } })
+        }
+    }
+}
+
+/// Los conjuntos y las copias ligadas, debajo de las piezas.
+fn nodos(s: App, mut v: ui.View<Msg>, w: f32) {
+    let t = s.tema()
+    let p = s.doc.p
+    if p.conjuntos.len() + p.copias.len() == 0 { return }
+    let este = if s.doc.cadena.len() > 0 { s.doc.cadena[s.doc.cadena.len() - 1] } else { 0 }
+    renglon(mut v, t, "losnodos", "Conjuntos y copias ligadas", w)
+    let n: u64 = 0
+    for c in p.conjuntos { if n >= NODOS { break }; n += 1; chip(mut v, t, "nodo${c.id}", p.ruta(c.id), "Elegir el conjunto ${c.nombre}", w, c.id == este, .Armar { que: .Nodo { id: c.id } }) }
+    for c in p.copias { if n >= NODOS { break }; n += 1; chip(mut v, t, "nodo${c.id}", "Ligada: ${p.ruta(c.id)}", "Elegir la copia ligada ${c.nombre}", w, c.id == este, .Armar { que: .Nodo { id: c.id } }) }
+    if p.conjuntos.len() + p.copias.len() > n { renglon(mut v, t, "masnodos", "y ${p.conjuntos.len() + p.copias.len() - n} más, con un clic en la vista", w) }
+}
+const NODOS: u64 = 60
 
 fn App.armar(mut s: App, que: Armado) {
     if !s.doc.hay() { return }
@@ -114,22 +214,37 @@ fn App.armar(mut s: App, que: Armado) {
         .Iluminar => { s.luces = !s.luces }
         .Duplicar => {
             if s.doc.pieza >= s.doc.p.piezas.len() { return }
-            let ids = s.doc.p.juntas(s.doc.p.piezas[s.doc.pieza].id)
+            let ids = s.doc.van()
+            if ids.len() == 0 { s.note = "No cambia: suelta primero esa parte de la copia"; return }
             let why = s.doc.duplicar(ids, std.f64.ceil(s.ancho_de(ids)) + 10.0)
+            s.changed(why)
+            s.fit = why.len == 0
+        }
+        .Ligar => {
+            if s.doc.pieza >= s.doc.p.piezas.len() { return }
+            let ids = s.doc.van()
+            let why = s.doc.ligar(std.f64.ceil(s.ancho_de(ids)) + 10.0)
             s.changed(why)
             s.fit = why.len == 0
         }
         .Tocar { x, y, w, h } => {
             let .Some(k) = s.picker.hit(s.solid, s.cam, x, y, w, h) else { return }
             let .Some(i) = s.picker.pieza(s.doc.p, k) else { return }
-            s.doc.sumar(i)
+            let copia: u64 = if s.sitio_de(k) is .Some(j) { if s.piezas[j].camino.len() > 0 { s.piezas[j].id } else { 0 } } else { 0 }
+            s.doc.sumar(i, copia)
+            s.enmarcar()
             s.note = "${s.doc.varias.len()} piezas elegidas"
         }
         .Girar { eje } => { let why = s.doc.torcer(eje, 90.0); s.changed(why) }
         .Alinear { eje, como } => { if como < proyecto.ALINEA.len { let (_, a) = proyecto.ALINEA[como]; let why = s.doc.alinear(eje, a, s.com.letra); s.changed(why) } }
         .Agrupar => { let why = s.doc.agrupar(); s.arreglado(why) }
-        .Separar => { let why = s.doc.separar(); s.arreglado(why) }
+        .Separar => { let why = s.doc.separar(); s.arreglado(why); s.enmarcar() }
+        .Soltar => { let why = s.doc.desligar(); s.changed(why) }
+        .Iguales => { let n = s.doc.iguales(); s.note = if n > 1 { "$n elegidas" } else { "No hay otra con ese nombre en los conjuntos de al lado" } }
+        .Nivel { n } => { s.doc.ir_a(n); s.enmarcar(); s.dirty = true }
+        .Nodo { id } => { s.doc.elegir_nodo(id); s.enmarcar(); s.dirty = true }
         .Material { n } => { if n < proyecto.MATERIALES.len { let why = s.doc.vestir(proyecto.MATERIALES[n].clave, ""); s.arreglado(why) } }
+        .Zona { nombre } => { s.doc.apuntar(nombre) }
         .Color { n } => { if n < COLORES.len { let why = s.doc.vestir("", COLORES[n].0); s.arreglado(why) } }
         _ => { try { s.rodar(que)? } catch { f => { s.note = "No cambia: ${f.por}" } } }
     }
@@ -151,7 +266,7 @@ priv fn App.rodar(mut s: App, que: Armado) fails { escena.Falla } {
         .Mirar => {
             for t in escena.de(p, 16.0 / 9.0, s.com.letra)? {
                 if t.id != toma { continue }
-                s.cam = a_vista(t.vista(if claves.len() > 0 { claves[i].segundo } else { 0.0 }))
+                s.cam = pantalla.orbita(t.vista(if claves.len() > 0 { claves[i].segundo } else { 0.0 }))
                 s.fit = false
                 s.salto += 1
                 s.dirty = true
@@ -179,6 +294,10 @@ priv fn App.rodar(mut s: App, que: Armado) fails { escena.Falla } {
         }
         .Tono { id, n } => { if n >= TONOS.len { return }; let l = g.ver_luz(id)?; l.color = TONOS[n].1; g.cambiar_luz(id, l)? }
         .Apagar { id } => { g.quitar(id)?; s.com.luz = 0 }
+        .Doblar { nombre } => { s.piel_pieza(mut g, toma, nombre, true, .None, .None)?; clave = "" }
+        .Rigida { nombre } => { s.piel_pieza(mut g, toma, nombre, false, .None, .None)?; clave = "" }
+        .Suave { nombre, parte } => { s.piel_pieza(mut g, toma, nombre, true, .Some(centesimas(parte)), .None)?; clave = "piel/$nombre/suave" }
+        .Volumen { nombre, parte } => { s.piel_pieza(mut g, toma, nombre, true, .None, .Some(centesimas(parte)))?; clave = "piel/$nombre/volumen" }
         _ => return
     }
     g.en(mut p)?
@@ -186,6 +305,32 @@ priv fn App.rodar(mut s: App, que: Armado) fails { escena.Falla } {
     let _ = escena.de(p, 16.0 / 9.0, s.com.letra)?
     s.note = ""
     s.doc.datos(p, clave)
+}
+
+/// Cuántas zonas se ofrecen con botón. Las demás se eligen con un clic en la vista.
+const ZONAS_A_LA_VISTA: u64 = 12
+
+/// A dónde va el material: todo lo elegido o una de las zonas de la pieza.
+priv fn destino_material(d: visor.edicion.Abierto, mut v: ui.View<Msg>, t: visor.tinta.Tema, w: f32) {
+    let nombres: Vec<str> = [""]
+    let puesta = d.apuntada()
+    let todas = d.p.piezas[d.pieza].zonas()
+    if todas.len() == 0 { return }
+    if puesta.len > 0 { nombres.push(puesta.clone()) }
+    for (n, _) in todas { if n != puesta && nombres.len() <= ZONAS_A_LA_VISTA { nombres.push(n.clone()) } }
+    let mitad = (w - 4.0) / 2.0
+    let f: u64 = 0
+    while f * 2 < nombres.len() {
+        v.row("zona$f", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
+            for k in f * 2..std.num.min(f * 2 + 2, nombres.len()) {
+                let n = nombres[k].clone()
+                let todo = if d.paso.is_none() { "Toda la pieza" } else { "Todo el paso" }
+                chip(mut v, t, "z$k", if n.len == 0 { todo } else { n.clone() }, if n.len == 0 { "El material va a todo lo elegido" } else { "El material va solo a la zona $n" }, mitad, puesta == n, .Armar { que: .Zona { nombre: n.clone() } })
+            }
+        }
+        f += 1
+    }
+    if todas.len() > ZONAS_A_LA_VISTA { renglon(mut v, t, "maszonas", "Las otras, con un clic en la vista", w) }
 }
 
 /// Copiar, agrupar y el material de lo elegido, debajo de sus medidas.
@@ -199,6 +344,11 @@ fn aspecto(s: App, mut v: ui.View<Msg>, w: f32) {
     v.row("armado", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
         chip(mut v, t, "duplicar", "Duplicar", "Copiar a un lado, con todo su grupo (Ctrl+D)", mitad, false, .Armar { que: .Duplicar })
         if d.varias.len() > 1 { chip(mut v, t, "agrupar", "Agrupar ${d.varias.len()}", "Las piezas elegidas se moverán juntas (Ctrl+G)", mitad, true, .Armar { que: .Agrupar }) } else if grupo.is_some() { chip(mut v, t, "separar", "Separar", "Deshacer el grupo sin mover sus piezas", mitad, false, .Armar { que: .Separar }) }
+    }
+    v.row("ligar", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v => chip(mut v, t, "ligada", "Copia ligada", "Copia con su conjunto que cambia junto con el original (Ctrl+Shift+D)", if d.cadena.len() > 1 { mitad } else { w }, false, .Armar { que: .Ligar }); if d.cadena.len() > 1 { chip(mut v, t, "iguales", "Las iguales", "Elegir las que se llaman igual en los conjuntos de al lado", mitad, false, .Armar { que: .Iguales }) } }
+    if d.p.dentro_de(d.cadena).is_some() {
+        v.row("soltar", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v => chip(mut v, t, "suelta", if d.ligado_adentro() { "Soltar solo esta parte" } else { "Soltar del original" }, "Deja de seguir al original y se puede cambiar aparte", w, false, .Armar { que: .Soltar }) }
+        if d.ligado_adentro() { renglon(mut v, t, "esligada", "Aquí solo cambia su color", w) }
     }
     if d.paso.is_none() {
         v.row("vueltas", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
@@ -217,10 +367,12 @@ fn aspecto(s: App, mut v: ui.View<Msg>, w: f32) {
         }
     } else if d.paso.is_none() { chip(mut v, t, "piso", "Apoyar en el piso", "Bajarla o subirla hasta que toque Z = 0, con su grupo", w, false, .Armar { que: .Alinear { eje: 2, como: 0 } }) }
     if grupo is .Some(g) { renglon(mut v, t, "grupo", "Va con ${g.nombre}, de ${g.piezas.len()} piezas", w) }
+    piel_en_panel(s, mut v, w)
     let quien = d.quien()
     let puesto = d.p.material_de(quien)
     let (color, _) = d.p.aspecto(quien)
     heading(mut v, t, "mat", "Material", 13.0, 32.0)
+    destino_material(d, mut v, t, w)
     v.row("pintar", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v => chip(mut v, t, "colores", "Ver colores", "Mostrar los colores del proyecto en la vista 3D", w, s.colores, .Armar { que: .Pintar }) }
     for f in 0..3u64 {
         v.row("mat$f", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
@@ -257,6 +409,7 @@ fn camara_y_luces(s: App, mut v: ui.View<Msg>, w: f32) {
         chip(mut v, t, "mirar", "Ver desde ahí", "Mirar la escena como la cámara", mitad, false, .Armar { que: .Mirar })
         chip(mut v, t, "fijar", "Usar esta vista", "La cámara verá lo que se ve ahora", mitad, false, .Armar { que: .Fijar })
     }
+    if claves.len() > 0 { hoja(s, mut v, "camh", "Todos sus campos", .Camara { toma, segundo: claves[i].segundo }, w) }
     heading(mut v, t, "luzt", "Luces", 13.0, 32.0)
     v.row("luzv", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v => chip(mut v, t, "verluz", "Ver sus luces", "Alumbrar la vista 3D con las luces de la toma, sin sombras", w, s.luces, .Armar { que: .Iluminar }) }
     let pistas = try { g.pistas(toma)? } catch { _ => return }
@@ -283,10 +436,69 @@ fn camara_y_luces(s: App, mut v: ui.View<Msg>, w: f32) {
             chip(mut v, t, "llevar", "Traer aquí", "La luz sale de donde se está mirando", mitad, false, .Armar { que: .Llevar { id } })
             chip(mut v, t, "quitar", "Quitar", "Quitar esta luz", mitad, false, .Armar { que: .Apagar { id } })
         }
+        hoja(s, mut v, "luzh$id", "Todos sus campos", .Luz { id }, w)
     }
     if n == 0 { renglon(mut v, t, "luzn", "Luz de estudio", w) }
     v.row("luzm", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 4.0 }) { mut v =>
         chip(mut v, t, "sol", "+ Sol", "Un sol desde donde se está mirando", mitad, false, .Armar { que: .Alumbrar { sol: true } })
         chip(mut v, t, "punto", "+ Punto", "Una lámpara donde se está mirando", mitad, false, .Armar { que: .Alumbrar { sol: false } })
+    }
+}
+
+priv fn centesimas(parte: f32) -> f64 { std.f64.floor(std.f64.clamp(parte.to_f64(), 0.0, 1.0) * 100.0 + 0.5) / 100.0 }
+
+priv fn tramo_esqueleto(e: escena.Esqueleto) -> bool {
+    for j in e.juntas {
+        let .Some(p) = j.padre else { continue }
+        for k in e.juntas { if k.id == p && k.lugar != j.lugar { return true } }
+    }
+    false
+}
+
+priv fn pieza_de_junta(e: escena.Esqueleto, pieza: str) -> bool {
+    for j in e.juntas { if j.pieza == pieza { return true } }
+    false
+}
+
+priv fn piel_puesta(e: escena.Esqueleto, pieza: str) -> Option<escena.PielDe> {
+    for p in e.piel { if p.pieza == pieza { return .Some(p.clone()) } }
+    .None
+}
+
+/// Pone, cambia o quita la piel de la pieza elegida. Si no puede, no cambia nada.
+priv fn App.piel_pieza(s: App, mut g: escena.Guion, toma: u64, nombre: str, poner: bool, suave: Option<f64>, volumen: Option<f64>) fails { escena.Falla } {
+    if s.doc.pieza >= s.doc.p.piezas.len() { fail escena.Falla { por: "no hay una pieza elegida" } }
+    if s.solid.places.len() > 1 { fail escena.Falla { por: "«${s.doc.p.piezas[s.doc.pieza].nombre}» está en varias copias" } }
+    let pieza = s.doc.p.piezas[s.doc.pieza].nombre.clone()
+    if poner {
+        let p = escena.PielDe { pieza: pieza.clone(), suave, volumen }
+        g.poner_piel(toma, nombre, p)?
+    } else { g.quitar_piel(toma, nombre, pieza)? }
+}
+
+/// Botones y deslizadores de la piel, en el panel de la pieza elegida.
+fn piel_en_panel(s: App, mut v: ui.View<Msg>, w: f32) {
+    let t = s.tema()
+    if s.doc.pieza >= s.doc.p.piezas.len() { return }
+    let g = try { escena.Guion.de(s.doc.p)? } catch { _ => return }
+    let toma = s.toma()
+    let id: Option<u64> = .None
+    for f in g.fichas() { if f.nombre == toma { id = .Some(f.id) } }
+    let .Some(cual) = id else { return }
+    let pieza = s.doc.p.piezas[s.doc.pieza].nombre.clone()
+    let huesos = try { g.ver_esqueletos(cual)? } catch { _ => return }
+    for e in huesos {
+        if !tramo_esqueleto(e) || pieza_de_junta(e, pieza) { continue }
+        if piel_puesta(e, pieza) is .Some(p) {
+            chip(mut v, t, "rigida${e.nombre}", "Dejar rígida", "La pieza deja de doblarse con ${e.nombre}", w, false, .Armar { que: .Rigida { nombre: e.nombre.clone() } })
+            let suave = p.suave ?? 0.5
+            let volumen = p.volumen ?? 1.0
+            measure(mut v, t, "suave${e.nombre}", "Suavidad", cifra_corta(suave), .None)
+            slider(mut v, t, "suaves${e.nombre}", "Suavidad de ${e.nombre}", suave.to_f32(), w) { parte => .Armar { que: .Suave { nombre: e.nombre.clone(), parte } } }
+            measure(mut v, t, "vol${e.nombre}", "Volumen", cifra_corta(volumen), .None)
+            slider(mut v, t, "vols${e.nombre}", "Volumen de ${e.nombre}", volumen.to_f32(), w) { parte => .Armar { que: .Volumen { nombre: e.nombre.clone(), parte } } }
+        } else {
+            chip(mut v, t, "doblar${e.nombre}", "Doblar con ${e.nombre}", "La pieza se dobla con el esqueleto ${e.nombre}", w, false, .Armar { que: .Doblar { nombre: e.nombre.clone() } })
+        }
     }
 }

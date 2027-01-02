@@ -44,10 +44,18 @@ pub struct Luz {
     pub tamano: f64 = 0.0
     /// Los grados que abre un punto que solo alumbra hacia `direccion`; 0 alumbra a todos lados.
     pub cono: f64 = 0.0
+    /// Un panel: un punto que mide `ancho` por `alto` y alumbra hacia `direccion`, girado `giro` grados sobre su frente. En 0 no lo es.
+    pub ancho: f64 = 0.0, pub alto: f64 = 0.0, pub giro: f64 = 0.0
 }
 
 /// Extremos de la pieza ya en su sitio, antes de la toma.
-pub struct Caja { pub nombre: str, pub bajo: motor.V3, pub alto: motor.V3, relieve: Option<Relieve> = .None }
+pub struct Caja { pub nombre: str, pub bajo: motor.V3, pub alto: motor.V3, relieve: Option<Relieve> = .None, malla: Option<MallaCaja> = .None
+    /// Su cero, su giro y su escala en el proyecto. Los leen las reglas.
+    sitio: motor.V3 = O, giro: motor.V3 = O, escala: f64 = 1.0
+}
+
+/// La malla en reposo de una pieza con piel. Solo se guarda mientras se arma la toma.
+struct MallaCaja { puntos: Vec<motor.V3> = [], esquinas: Vec<u64> = [] }
 
 /// Cómo se va de una clave a la siguiente. `Suave` pasa por las claves sin frenar; las demás van derecho de una a otra: parejo, quieto
 /// hasta el salto, arrancando despacio o llegando despacio.
@@ -61,6 +69,12 @@ struct Movimiento {
     /// Qué hace en un andar, si es parte de uno, y la caja que recorre entonces.
     papel: Option<(u64, Papel)> = .None
     cubre: Option<(motor.V3, motor.V3)> = .None
+    /// Su esqueleto y su lugar en él, si la mueve una junta.
+    hueso: Option<(u64, u64)> = .None
+    /// Su esqueleto y su piel, si se dobla. La forma ya va en el mundo.
+    piel: Option<(u64, u64)> = .None
+    /// Cuál de `Toma.guiadas` es, si una regla la mueve o la gira.
+    guiada: Option<u64> = .None
 }
 
 /// Lo que se le agrega a las claves de la cámara. Los estados del brazo se guardan cada `CADA` pasos: ningún cuadro depende del anterior.
@@ -70,11 +84,13 @@ struct Brio {
     lleva: str = "", pisada: f64 = 0.0
     estados: Vec<EstadoBrazo> = []
     pisadas: Vec<Pisada> = []
+    exceso_pisadas: bool = false
 }
 const CADA: u64 = 8
 struct Foco { luz: Luz, tiempos: Vec<f64> = [], curvas: Vec<Curva> = [], fuerzas: Vec<f64> = [] }
 
 pub struct Toma {
+    pub fluidos: Vec<fisica.Fluido> = []
     /// 0 si el proyecto no le puso.
     pub id: u64 = 0, pub nombre: str, pub segundos: f64
     aspecto: f64 = 1.0
@@ -82,11 +98,26 @@ pub struct Toma {
     cajas: Vec<Caja> = [], movimientos: Vec<Movimiento> = [], focos: Vec<Foco> = []
     /// Si las luces se escribieron en el proyecto o son las de siempre.
     propias: bool = false
+    /// Si la cámara se puso sola para ver todo lo que se mueve.
+    encuadrada: bool = false
     brio: Brio = Brio {}
     empalme: Option<Empalme> = .None
-    marchas: Vec<Marcha> = []
+    marchas: Vec<Marcha> = [], huesos: Vec<Huesos> = []
+    /// Acciones del proyecto. Vacío deja las poses como hasta ahora.
+    acciones: Vec<esqueleto.Accion> = []
+    usos_acciones: Vec<str> = []
     /// La simulación de esta toma, para saber en qué segundo va si hay cámara lenta.
     simulacion: Option<fisica.Simulacion> = .None
+    /// Viento, remolino, atracción y corriente. Vacío no mueve las partículas.
+    pub empujes: Vec<fisica.Empuje> = []
+    /// Un instante que se sostiene en todos los segundos, si se pidió.
+    sostenido: Option<Instante> = .None
+    /// Campos con claves. Vacío deja el proyecto como está escrito.
+    carriles: Vec<Carril> = []
+    /// Reglas de una línea, ya en orden de cuenta. Vacío no cambia los campos.
+    reglas: Vec<ReglaViva> = [], sitios: Vec<SitioRegla> = [], caminos: Vec<CaminoRegla> = [], guiadas: Vec<Guiada> = []
+    /// El id de cada luz, en el mismo orden que `focos`. 0 si es la de estudio.
+    pub ids_luz: Vec<u64> = []
 }
 
 @derive(Eq, Show)
@@ -228,6 +259,13 @@ pub fn Toma.vista(t: Toma, s: f64) -> Camara {
     let c = t.camaras[k.j]
     let d = t.camaras[if k.j + 1 < t.camaras.len() { k.j + 1 } else { k.j }]
     let r = Camara { desde: k.punto(a.desde, b.desde, c.desde, d.desde), hacia: k.punto(a.hacia, b.hacia, c.hacia, d.hacia), abertura: k.valor(a.abertura, b.abertura, c.abertura, d.abertura), derecha: b.derecha }
+    // Las dos curvas pueden cruzarse aunque ambas claves miren al mismo lado.
+    let mira = r.hacia.sub(r.desde)
+    if mira.len() < 1.0e-8 || (mira.dot(b.frente()) <= 0.0 && mira.dot(c.frente()) <= 0.0) {
+        let rumbo = b.frente().mul(1.0 - k.u).add(c.frente().mul(k.u)).unit()
+        let fondo = b.hacia.sub(b.desde).len() * (1.0 - k.u) + c.hacia.sub(c.desde).len() * k.u
+        r.hacia = r.desde.add(rumbo.mul(fondo))
+    }
     if !t.rectos[k.i] { if horizonte(r.frente()) is .Some(x) { if horizonte(b.frente()) is .Some(y) { r.derecha = if y.dot(b.derecha) < 0.0 { x.mul(-1.0) } else { x } } } }
     r
 }
@@ -260,6 +298,7 @@ priv fn Toma.actividad_pieza(t: Toma, pieza: u64, s: f64) -> f64 {
 
 fn Toma.preparar_pisadas(mut t: Toma) {
     t.brio.pisadas = []
+    t.brio.exceso_pisadas = false
     if t.brio.pisada <= 0.0 { return }
     if t.brio.lleva.len() > 0 {
         for m in t.marchas {
@@ -295,6 +334,7 @@ fn Toma.preparar_pisadas(mut t: Toma) {
         let dy = p.y - prev.y
         let paso = std.f64.sqrt(dx * dx + dy * dy)
         let nueva = dist + paso
+        if nueva >= zancada * 65536.5 { t.brio.exceso_pisadas = true; return }
         while nueva >= meta && paso > 1.0e-12 {
             let u = (meta - dist) / paso
             let s = s0 + (s1 - s0) * u
@@ -324,6 +364,7 @@ fn Toma.pesar(mut t: Toma) {
 
 /// La cámara que filma: la de las claves con su montura, su peso, su temblor y su soporte.
 fn Toma.camara_en(t: Toma, s: f64) -> Camara {
+    if t.sostenido is .Some(i) { return i.camara }
     let c = t.montada(s)
     if t.brio.estados.len() > 0 {
         let k = std.num.min(std.f64.floor(motor.most(s, 0.0) * PASOS_BRAZO).to_u64() / CADA, t.brio.estados.len() - 1)
@@ -379,7 +420,7 @@ pub fn Toma.cortes(t: Toma) -> Vec<f64> {
 /// Pisadas que golpean la cámara (por `lleva` o a pie con `mano`), ordenadas por segundo.
 pub fn Toma.pisadas(t: Toma) -> Vec<Pisada> { t.brio.pisadas.clone() }
 
-/// Apaga lo que se le agrega a una toma: `peso`, `vibracion`, `soporte`, `pisadas`, `lente` y `andar`.
+/// Apaga lo que se le agrega a una toma: `peso`, `vibracion`, `soporte`, `pisadas`, `lente`, `andar`, `pistas` y `reglas`.
 pub fn Toma.apagar(mut t: Toma, que: str) {
     if que == "peso" { t.brio.peso = 0.0 }
     if que == "vibracion" { t.brio.vibracion = 0.0 }
@@ -387,11 +428,27 @@ pub fn Toma.apagar(mut t: Toma, que: str) {
     if que == "pisadas" { t.brio.lleva = ""; t.brio.pisada = 0.0 }
     if que == "lente" { t.brio.lente = 0.0 }
     if que == "andar" { for i in 0..t.marchas.len() { t.marchas[i].apagada = true } }
-    if que == "peso" || que == "soporte" || que == "lente" || que == "andar" || que == "pisadas" {
+    let habia = t.reglas.len() > 0
+    if que == "pistas" { t.carriles = [] }
+    if habia && (que == "reglas" || que == "pistas") {
+        try { t.atar_reglas(if que == "reglas" { [] } else { t.reglas.clone() }, true, "")? } catch { _ => {} }
+        if t.encuadrada {
+            t.tiempos = []
+            t.curvas = []
+            t.camaras = []
+            t.rectos = []
+            t.encuadrar(t.aspecto)
+        }
+    }
+    if habia && que == "andar" { t.preparar_reglas() }
+    if (habia && (que == "reglas" || que == "pistas")) || que == "peso" || que == "soporte" || que == "lente" || que == "andar" || que == "pisadas" {
         t.preparar_pisadas()
         t.pesar()
     }
 }
+
+/// Las cajas de sus piezas, en el orden de `Instante.piezas`.
+pub fn Toma.sus_cajas(t: Toma) -> Vec<Caja> { t.cajas.clone() }
 
 pub fn Toma.cual_pieza(t: Toma, nombre: str) -> Option<u64> {
     for i in 0..t.cajas.len() { if t.cajas[i].nombre == nombre { return .Some(i) } }
@@ -411,13 +468,48 @@ fn lugar_de(p: fisica.Pista, segundo: f64) -> Lugar {
 /// El segundo de la simulación que se ve en ese segundo de la toma.
 pub fn Toma.reloj(t: Toma, s: f64) -> f64 { if t.simulacion is .Some(x) { x.reloj(s) } else { s } }
 
+/// El segundo de la toma en que se ve ese segundo de la simulación: lo contrario de `reloj`.
+pub fn Toma.de_reloj(t: Toma, r: f64) -> f64 {
+    let .Some(x) = t.simulacion else { return r }
+    if x.tiempo.len() == 0 { return r }
+    let lo = 0.0
+    let hi = t.segundos
+    if r <= x.reloj(lo) { return lo }
+    if r >= x.reloj(hi) { return hi }
+    for _ in 0..50u64 {
+        let m = 0.5 * (lo + hi)
+        if x.reloj(m) < r { lo = m } else { hi = m }
+    }
+    hi
+}
+
+/// Dónde va una sola pieza en un segundo de la simulación, sin resolver las demás. Sin simulación es el de la toma.
+pub fn Toma.pieza_en_reloj(t: Toma, i: u64, r: f64) -> Lugar {
+    if i >= t.movimientos.len() { return Lugar {} }
+    if t.sostenido.is_none() { if t.movimientos[i].grabada is .Some(p) { return lugar_de(p, r) } }
+    t.pieza_en(i, t.de_reloj(r))
+}
+
 pub fn Toma.semilla_viento(t: Toma, propia: u64) -> u64 {
     if t.simulacion is .Some(x) { x.semilla } else { propia }
 }
 
 fn Toma.pieza_en(t: Toma, i: u64, s: f64) -> Lugar {
+    if t.sostenido is .Some(x) { return x.piezas[i] }
+    let l = t.pieza_suelta(i, s)
+    if t.movimientos[i].grabada.is_none() { if t.movimientos[i].guiada is .Some(g) {
+        let vals = try { t.contar_reglas(s)? } catch { _ => return l }
+        return t.guiar(t.guiadas[g], l, vals)
+    } }
+    l
+}
+
+/// Lo mismo, sin contar las reglas.
+fn Toma.pieza_suelta(t: Toma, i: u64, s: f64) -> Lugar {
     if t.movimientos[i].grabada is .Some(p) { return lugar_de(p, t.reloj(s)) }
     if t.movimientos[i].papel is .Some((m, papel)) { return t.marchas[m].lugar(papel, t.movimientos[i], s) }
+    if t.movimientos[i].piel.is_some() { return Lugar {} }
+    if t.movimientos[i].hueso is .Some((e, k)) { return t.huesos[e].lugares(s)[k] }
     t.movimientos[i].en(s)
 }
 
@@ -437,22 +529,54 @@ fn Movimiento.en(m: Movimiento, s: f64) -> Lugar {
 /// Agrega una pieza que no se mueve.
 pub fn Toma.agregar_caja(mut t: Toma, nombre: str, bajo: motor.V3, alto: motor.V3) { t.cajas.push(Caja { nombre: nombre.clone(), bajo, alto }); t.movimientos.push(Movimiento {}) }
 
-/// Si la persona le puso claves a esa pieza.
+/// Si la persona le puso claves a esa pieza o la mueve una regla o una junta.
 pub fn Toma.se_mueve(t: Toma, pieza: str) -> bool {
-    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].tiempos.len() > 0 } }
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].tiempos.len() > 0 || t.movimientos[i].guiada.is_some() || t.movimientos[i].hueso.is_some() || t.movimientos[i].piel.is_some() } }
     false
 }
 
-/// Dónde va la pieza por sus claves, sin contar lo simulado.
+/// Dónde va la pieza por sus claves, sin contar lo simulado. Las que lleva una junta salen de `llevadas`.
 pub fn Toma.a_mano(t: Toma, pieza: str, segundo: f64) -> Lugar {
-    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza { return t.movimientos[i].en(segundo) } }
+    for i in 0..t.cajas.len() { if t.cajas[i].nombre == pieza {
+        let l = t.movimientos[i].en(segundo)
+        if t.movimientos[i].guiada is .Some(g) { return try { t.guiar(t.guiadas[g], l, t.contar_reglas(segundo)?) } catch { _ => l } }
+        return l
+    } }
     Lugar {}
 }
 
+/// Deja la cámara, las piezas y las luces quietas en ese instante, en cualquier segundo; con `.None` vuelven a moverse.
+/// Si no trae un lugar por pieza, no se sostiene.
+pub fn Toma.sostener(mut t: Toma, i: Option<Instante>) {
+    t.sostenido = .None
+    if i is .Some(x) { if x.piezas.len() == t.movimientos.len() { t.sostenido = .Some(x.clone()) } }
+}
+
 pub fn Toma.en(t: Toma, segundo: f64) -> Instante {
-    let out = Instante { camara: t.camara_en(segundo) }
-    for i in 0..t.movimientos.len() { out.piezas.push(t.pieza_en(i, segundo)) }
+    if t.sostenido is .Some(x) { return x.clone() }
+    let out = Instante { camara: t.camara_en(segundo), piezas: t.piezas_en(segundo) }
     for f in t.focos { out.luces.push(f.luz_en(segundo)) }
+    if t.carriles.len() > 0 { t.mover_campos(mut out, segundo) }
+    out
+}
+
+fn Toma.piezas_en(t: Toma, segundo: f64) -> Vec<Lugar> {
+    if t.sostenido is .Some(x) { return x.piezas.clone() }
+    let out: Vec<Lugar> = []
+    // Un esqueleto se resuelve una vez y no por cada pieza.
+    let poses: Vec<Vec<Lugar>> = []
+    for h in t.huesos { poses.push(h.lugares(segundo)) }
+    // Las reglas se cuentan una vez para todas las piezas.
+    let vals = if t.guiadas.len() > 0 { try { t.contar_reglas(segundo)? } catch { _ => [] } } else { [] }
+    for i in 0..t.movimientos.len() {
+        let m = t.movimientos[i]
+        if m.grabada.is_none() {
+            if m.guiada is .Some(g) { if vals.len() > 0 { out.push(t.guiar(t.guiadas[g], t.pieza_suelta(i, segundo), vals)); continue } }
+            if m.piel.is_some() { out.push(Lugar {}); continue }
+            if m.hueso is .Some((e, k)) { out.push(poses[e][k]); continue }
+        }
+        out.push(t.pieza_suelta(i, segundo))
+    }
     out
 }
 
@@ -461,6 +585,7 @@ pub fn Toma.en(t: Toma, segundo: f64) -> Instante {
 pub fn Toma.calculada(t: Toma, pieza: u64, segundo: f64) -> bool {
     if pieza >= t.movimientos.len() { return false }
     let m = t.movimientos[pieza]
+    if m.guiada.is_some() { return true }
     if m.papel is .Some(p) { match p.1 { .Muslo(_) => { return true }, .Canilla(_) => { return true }, .Planta(_) => { return true }, _ => {} } }
     for k in 1..m.tiempos.len() {
         if m.tiempos[k] - m.tiempos[k - 1] < 0.0168 && segundo > m.tiempos[k - 1] - 0.02 && segundo < m.tiempos[k] + 0.02 { return true }

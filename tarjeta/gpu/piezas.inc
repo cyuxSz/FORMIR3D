@@ -4,9 +4,14 @@
 typedef struct { Vertices v; uint32_t pieza; } Local;
 typedef D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS EntradaAS;
 typedef D3D12_RAYTRACING_INSTANCE_DESC Instancia;
+// Una copia de la pieza `de`: la misma malla puesta con estos ejes y este origen.
+typedef struct { uint32_t pieza, de; float m[3][4]; } Liga;
 typedef struct {
     Caja caja;
     size_t inicio, n;
+    // Con `liga`, no tiene malla propia: usa la de la pieza número `de` de la lista.
+    const Liga *liga;
+    size_t de;
     uint32_t id;
     // `viva`: cambia de forma seguido (una tela, un grupo de partículas). No se compacta: habría que hacerlo en cada cuadro.
     bool sucia, actualizar, viva;
@@ -22,6 +27,43 @@ static struct {
     bool habilitada;
     uint64_t hechas, ajustes, altas, compactas, antes, bytes, subidos;
 } P;
+
+static struct { Liga *l; size_t n; bool cambio; } F;
+
+static void ligas_soltar(void) {
+    free(F.l);
+    F.l = NULL;
+    F.n = 0;
+    F.cambio = true;
+}
+// Van antes que las caras, en orden de pieza. Si no hay memoria, cada pieza lleva su malla.
+static void ligas_poner(const Liga *l, size_t n) {
+    if (n == F.n && (!n || !memcmp(l, F.l, n * sizeof *l))) return;
+    // Las piezas apuntan a la lista vieja: se arman otra vez con las caras que siguen.
+    piezas_soltar();
+    R.n = 0;
+    ligas_soltar();
+    if (!n || !(F.l = malloc(n * sizeof *l))) return;
+    memcpy(F.l, l, n * sizeof *l);
+    F.n = n;
+}
+static PiezaAS *pieza_de(uint32_t id) {
+    size_t a = 0, b = P.n;
+    while (a < b) {
+        size_t m = (a + b) / 2;
+        if (P.p[m].id < id) a = m + 1; else b = m;
+    }
+    return a < P.n && P.p[a].id == id ? &P.p[a] : NULL;
+}
+static void piezas_ligar(void) {
+    for (size_t i = 0; i < F.n; i++) {
+        PiezaAS *p = pieza_de(F.l[i].pieza), *q = pieza_de(F.l[i].de);
+        if (!p || !q || p == q || p->n != q->n || q->liga) continue;
+        p->liga = &F.l[i];
+        p->de = (size_t)(q - P.p);
+    }
+    F.cambio = false;
+}
 
 static void piezas_soltar(void) {
     for (size_t i = 0; i < P.n; i++) g_soltar(&P.p[i].caja);
@@ -61,13 +103,14 @@ static bool pieza_forma(PiezaAS *p, const Local *v, bool nueva) {
 
 // Con la misma partición, solo se invalidan las piezas cuyos vértices locales cambian.
 static bool piezas_locales(const Local *v, size_t n) {
-    if (!R.disp || !n || n > (1u << 24)) return false;
+    if (!R.disp || !n || n > UINT32_MAX / 3) return false;
     size_t grupos = 1;
     for (size_t i = 1; i < n; i++) {
         if (v[i].pieza < v[i-1].pieza) return false;
-        grupos += v[i].pieza != v[i-1].pieza;
+        // InstanceID lleva 24 bits y dice en qué triángulo empieza la pieza.
+        if (v[i].pieza != v[i-1].pieza) { if (i >> 24) return false; grupos++; }
     }
-    bool nueva = n != R.n || grupos != P.n;
+    bool nueva = n != R.n || grupos != P.n || F.cambio;
     for (size_t i = 0; !nueva && i < P.n; i++) {
         PiezaAS *p = &P.p[i];
         nueva = p->id != v[p->inicio].pieza || p->id != v[p->inicio+p->n-1].pieza;
@@ -88,8 +131,9 @@ static bool piezas_locales(const Local *v, size_t n) {
             while (i < n && v[i].pieza == p->id) i++;
             p->n = i - p->inicio;
         }
+        piezas_ligar();
     }
-    for (size_t i = 0; i < P.n; i++) if (!pieza_forma(&P.p[i], v + P.p[i].inicio, nueva)) return false;
+    for (size_t i = 0; i < P.n; i++) if (!P.p[i].liga && !pieza_forma(&P.p[i], v + P.p[i].inicio, nueva)) return false;
     return true;
 }
 
@@ -100,7 +144,7 @@ static bool piezas_cambiar(size_t desde, const Local *v, size_t n) {
     while (i < P.n && P.p[i].inicio < desde) i++;
     for (size_t j = 0; j < n;) {
         PiezaAS *p = i < P.n ? &P.p[i++] : NULL;
-        if (!p || p->inicio != desde + j || p->n > n - j) return false;
+        if (!p || p->liga || p->inicio != desde + j || p->n > n - j) return false;
         for (size_t k = 0; k < p->n; k++) if (v[j + k].pieza != p->id) return false;
         p->viva = true;
         if (!pieza_forma(p, v + j, false)) return false;
@@ -115,7 +159,13 @@ static bool piezas_marcos(const void *datos, size_t n) {
         if (p->id >= n) return false;
         float m[4][4], t[3][4];
         memcpy(m, (const uint8_t *)datos + 80ull * p->id, sizeof m);
-        for (int j = 0; j < 3; j++) for (int k = 0; k < 4; k++) t[j][k] = m[k][j];
+        for (int j = 0; j < 3; j++) for (int k = 0; k < 4; k++) {
+            if (!p->liga) { t[j][k] = m[k][j]; continue; }
+            // Primero a su lugar de copia y luego lo que la mueva la toma.
+            double x = k == 3 ? m[3][j] : 0;
+            for (int h = 0; h < 3; h++) x += (double)m[h][j] * p->liga->m[h][k];
+            t[j][k] = (float)x;
+        }
         if (memcmp(t, p->instancia.Transform, sizeof t)) R.pendiente = true;
         memcpy(p->instancia.Transform, t, sizeof t);
         p->instancia.InstanceID = (UINT)p->inicio;
@@ -260,7 +310,7 @@ static bool piezas_armar(void) {
         p->sucia = false;
         P.antes += p->original;
         P.bytes += p->caja.bytes;
-        p->instancia.AccelerationStructure = direccion(p->caja);
+        p->instancia.AccelerationStructure = direccion(p->liga ? P.p[p->de].caja : p->caja);
         ((Instancia *)mapa)[i] = p->instancia;
     }
     ID3D12Resource_Unmap(sube, 0, NULL);

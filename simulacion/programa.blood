@@ -4,7 +4,7 @@ namespace simulacion
 const USO: str = "Uso: formir-fisica proyecto.formir [\"orden\" ...] [--simular [TOMA]] [--revisar] [--contactos TOMA [--json]]\nSin nada más, dice qué física tiene. Con órdenes, aplica todas o ninguna. --simular calcula y guarda el movimiento en el proyecto.\nÓrdenes:"
 const TOPE: u64 = 16777216
 
-pub struct Salida { pub codigo: u8, pub texto: str }
+pub struct Salida { pub codigo: u8, pub texto: str, pub avisos: bool = false }
 priv fn mal(t: str) -> Salida { Salida { codigo: 1, texto: t.clone() } }
 priv fn duda(t: str) -> Salida { Salida { codigo: 2, texto: "$t\n$USO\n${fisica.ORDENES}" } }
 
@@ -13,7 +13,7 @@ priv fn cifras(v: f64) -> str { if v == 0.0 { return "0" }; let k = std.f64.pow(
 priv fn dos(v: f64) -> str { proyecto.cifra(std.f64.floor(v * 100.0 + 0.5) / 100.0) }
 
 /// `biblioteca` es dónde está el motor y `letras`, la carpeta de las fuentes.
-pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Salida needs { std.sys.Fs, Puente } {
+pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Salida needs { std.sys.Fs, Puente, std.tasks.Tasks } {
     if args.len() == 0 { return duda("Falta el proyecto.") }
     let ruta = args[0]
     let ordenes: Vec<str> = []
@@ -39,16 +39,15 @@ pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Sali
         std.sys.IoError { kind, .. } => return mal("$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
         f => return mal("$ruta: ${f.texto()}"),
     }
-    let letra = motor.Letter {}
-    if p.lleva_texto() { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+    let letra = p.letra(letras, ruta)
     let out = ""
     try {
         let f = fisica.leer(p)?
-        for o in ordenes { try { f.ordenar(o)? } catch { x => return Salida { codigo: 2, texto: "$o: ${x.por}. No se cambió nada." } } }
+        for o in ordenes { try { f.ordenar(o)?; f.vestir(mut p)? } catch { x => return Salida { codigo: 2, texto: "$o: ${x.por}. No se cambió nada." } } }
         let armadas = if simular || revisar { armar(p, letra)? } else { std.Vec.new<Armada>() }
         if simular {
             f.en(mut p)?
-            out.push(simular_en(mut f, p, armadas, cual, biblioteca)?)
+            out.push(simular_en(mut f, mut p, armadas, cual, biblioteca, ruta, letra)?)
         }
         if simular || ordenes.len() > 0 {
             f.en(mut p)?
@@ -63,13 +62,24 @@ pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Sali
             let nombres: Vec<str> = []
             for a in armadas { nombres.push(a.nombre.clone()) }
             let avisos = f.avisos(p, nombres)
+            if p.modulo("escena") is .Some(texto) && texto.contains("\"reaccion\"") {
+            let gu = escena.Guion.de(p)?
+            let tomas = escena.de(p, 16.0/9.0, letra)?
+            for ficha in gu.fichas() {
+                for e in gu.ver_esqueletos(ficha.id)? {
+                    if !e.reaccion.is_some() { continue }
+                    for t in tomas { if t.nombre == ficha.nombre { for a in t.revisar_reaccion(e) { avisos.push(a.clone()) } } }
+                }
+            }
+            }
             for a in avisos { out.push("$a\n") }
-            if avisos.len() > 0 { return Salida { codigo: 1, texto: out } }
+            if avisos.len() > 0 { return Salida { codigo: 1, texto: out, avisos: true } }
             out.push("Sin avisos\n")
         }
         if out.len == 0 || ordenes.len() > 0 { out.push(f.resumen()) }
         Salida { codigo: 0, texto: out }
     } catch {
+        escena.Falla { por } => mal("$ruta: $por"),
         fisica.Falla { por } => mal("$ruta: $por"),
         Falla { por } => mal("$ruta: $por"),
         std.sys.IoError { kind, .. } => mal("$ruta: ${proyecto.reason(kind)}"),
@@ -77,11 +87,53 @@ pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Sali
     }
 }
 
-priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Armada>, cual: str, biblioteca: str) -> str needs { Puente } fails { Falla } {
-    let cajas: Vec<escena.Caja> = []
-    let pisos = escena.suelos(p)
-    for a in armadas { cajas.push(escena.Caja.de(a.nombre, a.malla, motor.v3(0.0, 0.0, 0.0), pisos)) }
-    let tomas = try { escena.leer(p, cajas, 16.0 / 9.0)? } catch { x => fail Falla { por: x.por } }
+/// Si la toma mueve una copia, entra a la física como las piezas. Un terreno que se mueve no encierra volumen.
+priv fn armadas_de_toma(p: proyecto.Proyecto, armadas: Vec<Armada>, toma: escena.Toma, letra: motor.Letter) -> Vec<Armada> fails { Falla } {
+    let out = armadas.clone()
+    let hay = std.Map.new<str, bool>()
+    for a in out { hay.insert(a.nombre.clone(), true) }
+    let todas = try { p.puestas()? } catch { f => fail Falla { por: f.texto() } }
+    let formas = proyecto.formas_de(todas)
+    for q in todas {
+        if q.copia == 0 { continue }
+        let n = p.nombre_de(q)
+        if hay.lookup(n.clone()).is_some() || !toma.se_mueve(n.clone()) { continue }
+        let (m, _, _) = try { formas.hacer(p, q, letra)? } catch { f => fail Falla { por: f.texto() } }
+        q.acomodar(mut m)
+        m.move_by(q.lugar)
+        out.push(Armada { nombre: n.clone(), malla: move m })
+        hay.insert(n, true)
+    }
+    let terrenos = try { escena.terrenos_de(p)? } catch { f => fail Falla { por: f.por.clone() } }
+    for t in terrenos {
+        if !t.activo || hay.lookup(t.nombre.clone()).is_some() || !toma.se_mueve(t.nombre.clone()) { continue }
+        fail Falla { por: "la simulación no mueve el terreno «${t.nombre}»; quita la regla que lo mueve o deja el terreno quieto" }
+    }
+    out
+}
+
+priv fn simular_en(mut f: fisica.Fisica, mut p: proyecto.Proyecto, armadas: Vec<Armada>, cual: str, biblioteca: str, ruta: str, letra: motor.Letter) -> str needs { Puente, std.tasks.Tasks, std.sys.Fs } fails { Falla } {
+    let guion = try {
+        let gu = escena.Guion.de(p)?
+        let cambio = false
+        for t in gu.fichas() {
+            if cual.len > 0 && t.nombre != cual { continue }
+            for original in gu.ver_esqueletos(t.id)? {
+                let .Some(r) = original.reaccion else { continue }
+                let e = original.clone()
+                let limpia = r.clone()
+                limpia.cuadros = []
+                limpia.cambios = []
+                e.reaccion = .Some(limpia)
+                gu.articular(t.id,e)?
+                cambio = true
+                if !f.de_toma(t.nombre).is_some() { f.simulaciones.push(fisica.Simulacion { toma: t.nombre.clone(), motor: "jolt", grabado: .None }) }
+            }
+        }
+        if cambio { gu.en(mut p)? }
+        gu
+    } catch { x => fail Falla { por: x.por } }
+    let tomas = try { escena.de(p, 16.0 / 9.0, letra)? } catch { x => fail Falla { por: x.por } }
     let out = ""
     let hechas: u64 = 0
     for i in 0..f.simulaciones.len() {
@@ -90,9 +142,44 @@ priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Arma
         let k: u64 = 0
         while k < tomas.len() && tomas[k].nombre != s.toma { k += 1 }
         if k == tomas.len() { fail Falla { por: "no hay una toma «${s.toma}» en el proyecto" } }
-        try { abrir_para(s, biblioteca)? } catch { SimError.Library(por) => fail Falla { por: "$por. Instala el módulo de física: lo ya guardado se sigue viendo sin él" }, _ => fail Falla { por: "no se abrió el motor" } }
+        let lista: Vec<escena.Esqueleto> = []
+        for ficha in guion.fichas() {
+            if ficha.nombre == s.toma { lista = try { guion.ver_esqueletos(ficha.id)? } catch { x => fail Falla { por: x.por } } }
+        }
+        let reacciona = false
+        for e in lista { if e.reaccion.is_some() { reacciona = true } }
+        let solo = reacciona && s.cuerpos.len() == 0 && s.telas.len() == 0
+        if !solo {
+            let falta = try { abrir_para(s, biblioteca)?; "" } catch { SimError.Library(por) => por.clone(), _ => "no se abrió el motor" }
+            if falta.len > 0 {
+                if !reacciona { fail Falla { por: "$falta. Instala el módulo de física: lo ya guardado se sigue viendo sin él" } }
+                out.push("${s.toma}: $falta. Se usa la pose actuada.\n")
+                hechas += 1
+                continue
+            }
+        }
         let m = Medida {}
-        let g = grabar(armadas, s, tomas[k], mut m)?
+        let vasos = vertidos_de(p, s.toma)?
+        let antes = tomas[k].sin_grabar()
+        let suyas = armadas_de_toma(p, armadas, antes.clone(), letra)?
+        let g = if solo { fisica.Grabado { motor: "jolt", cps: s.cps, cuadros: std.f64.ceil(antes.segundos*s.cps).to_u64()+1 } } else { grabar(suyas, s, antes, mut m, vasos, "$ruta.liquidos")? }
+        if reacciona {
+            let disponible = try { abrir_motor("jolt", biblioteca)?; true } catch { _ => false }
+            for original in lista {
+                let .Some(config) = original.reaccion else { continue }
+                let e = original.clone()
+                let r = config.clone()
+                let datos = try { antes.objetivos(e,r,mut g)? } catch { x => fail Falla { por: x.por } }
+                let codigo = if disponible { Puente.reaccion(mut datos) } else { -4 }
+                if codigo == -4 { out.push("Falta Jolt con motores de juntas para ${e.nombre}. Se usa la pose actuada.\n"); continue }
+                if codigo != 0 { fail Falla { por: "Jolt no pudo articular ${e.nombre} ($codigo)" } }
+                try { antes.recoger(e,mut r,datos)? } catch { x => fail Falla { por: x.por } }
+                e.reaccion = .Some(move r)
+                try { guion.articular(antes.id,e)? } catch { x => fail Falla { por: x.por } }
+            }
+            g.contactos.sort_by(|a: fisica.Contacto, b: fisica.Contacto| -> Ordering { motor.order_key(a.desde).cmp(motor.order_key(b.desde)) })
+            try { guion.en(mut p)? } catch { x => fail Falla { por: x.por } }
+        }
         g.huella = f.huella(p, i)
         out.push("${s.toma}: ${m.cuerpos} piezas sueltas, ${g.cuadros} cuadros en ${dos(m.segundos)} s con ${s.motor}; ${m.pasos} pasos de ${proyecto.cifra(std.f64.floor(m.dt * 1.0e6 + 0.5) / 1000.0)} ms; ${g.contactos.len()} contactos; lo más encimado ${dos(g.encimado)} mm\n")
         if m.granos > 0 {
@@ -109,7 +196,7 @@ priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Arma
 }
 
 pub fn main() -> u8 {
-    provide { Puente, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
+    provide { std.tasks.PoolTasks, Puente, motor.Memoria, std.sys.SystemFs, proyecto.ConMemoria, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
         let windows = std.os.target() is .Windows
         let kind = if windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
         let casa = try { std.path.parent_in(kind, std.os.self_path()?)? } catch { _ => "." }

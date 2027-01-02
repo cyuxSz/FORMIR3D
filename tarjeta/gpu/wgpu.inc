@@ -59,9 +59,9 @@ static bool g_envia(WGPUCommandEncoder enc) {
     WGPUCommandBuffer orden = wgpuCommandEncoderFinish(enc, NULL);
     al_enviar();
     if (orden && !fallo) wgpuQueueSubmit(G->cola, 1, &orden);
-    uint64_t inicio = instante();
+    uint64_t inicio = inicio_espera();
     wgpuDevicePoll(G->disp, true, NULL);
-    if (etapas.activa) etapas.espera += ahora() - inicio;
+    fin_espera(inicio);
     if (orden) wgpuCommandBufferRelease(orden);
     wgpuCommandEncoderRelease(enc);
     return !fallo;
@@ -147,8 +147,9 @@ static bool g_paso(Paso *p, const char *nombre, Codigo c) {
 static void g_tiempos(void) {
     size_t bytes = reloj.n * PASO_MARCA;
     uint64_t *p = malloc(bytes);
-    if (!p) return;
+    if (!p) { reloj.parcial = true; return; }
     if (g_leer(&marcas, p, bytes)) sumar_marcas(p, p_wgpuQueueGetTimestampPeriod(G->cola) / 1000.0);
+    else reloj.parcial = true;
     free(p);
 }
 // Una imagen cuadrada para los pasos con `mapa`.

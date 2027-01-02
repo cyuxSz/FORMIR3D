@@ -1,0 +1,161 @@
+namespace agua
+
+/// Propiedades por volumen. Color y fracción son concentraciones.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Materia {
+    pub densidad: f64 = 1000.0, pub viscosidad: f64 = 0.001, pub tension: f64 = 0.072
+    pub color: motor.V3 = motor.V3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub fraccion: f64 = 0.0
+    /// Difusividad en m²/s. Cero aísla la fase.
+    pub difusion: f64 = 0.0
+    /// Bingham regularizado: esfuerzo en Pa y tiempo de regularización en s.
+    pub fluencia: f64 = 0.0, pub tiempo: f64 = 100.0
+    /// Grados Celsius, tasa de enfriamiento (1/s) y pendiente de ln(mu) al enfriar (1/K).
+    pub temperatura: f64 = 20.0, pub ambiente: f64 = 20.0, pub referencia: f64 = 20.0
+    pub enfriamiento: f64 = 0.0, pub sensibilidad: f64 = 0.0
+}
+
+priv fn Materia.valida(m: Materia) -> bool {
+    m.densidad > 0.0 && m.viscosidad >= 0.0 && m.tension >= 0.0 && m.difusion >= 0.0 && m.fluencia >= 0.0 && m.tiempo > 0.0 && m.enfriamiento >= 0.0 && m.sensibilidad >= 0.0 &&
+        (m.densidad+m.viscosidad+m.tension+m.difusion+m.fluencia+m.tiempo+m.enfriamiento+m.sensibilidad+std.f64.abs(m.temperatura)+std.f64.abs(m.ambiente)+std.f64.abs(m.referencia)) < 1.0e100
+}
+
+fn Liquido.base_materia(l: Liquido) -> Materia {
+    Materia { densidad: l.a.densidad, viscosidad: l.a.viscosidad, tension: l.a.tension }
+}
+
+pub fn Liquido.material(l: Liquido, i: u64) -> Materia {
+    if l.materias.len() == 0 { l.base_materia() } else { l.materias[i] }
+}
+
+pub fn Liquido.asignar(mut l: Liquido, desde: u64, hasta: u64, m: Materia) fails { FallaLiquido } {
+    if hasta > l.pos.len() || desde > hasta || !m.valida() {
+        fail FallaLiquido { por: "intervalo o propiedades del líquido inválidos" }
+    }
+    if l.materias.len() == 0 { l.materias = std.Vec.filled<Materia>(l.pos.len(),l.base_materia()) }
+    for i in desde..hasta { l.materias[i] = m }
+}
+
+fn Materia.aparente(m: Materia, corte: f64) -> f64 {
+    let mu = m.viscosidad
+    if m.sensibilidad > 0.0 { mu *= std.f64.exp(std.f64.clamp(m.sensibilidad*(m.referencia-m.temperatura),-30.0,30.0)) }
+    if m.fluencia == 0.0 { return mu }
+    mu + m.fluencia / std.f64.sqrt(corte*corte + 1.0/(m.tiempo*m.tiempo))
+}
+
+fn Liquido.corte_local(l: Liquido, i: u64) -> f64 {
+    let (a,b,c) = (l.cx[i].vector(),l.cy[i].vector(),l.cz[i].vector())
+    let (x,y,z) = (a.y+b.x,a.z+c.x,b.z+c.y)
+    std.f64.sqrt(2.0*(a.x*a.x+b.y*b.y+c.z*c.z)+x*x+y*y+z*z)
+}
+
+struct Propiedades { rho: Vec<f64> = [], mu: Vec<f64> = [], sigma: Vec<f64> = [], beta: Vec<f64> = [] }
+
+fn Liquido.propiedades(l: Liquido, en: Vec<motor.V3>) -> Propiedades {
+    let g = l.r.g
+    let n = g.todos()
+    let cero = std.Vec.filled<f64>(n,0.0)
+    let p = Propiedades { rho: cero.clone(), mu: cero.clone(), sigma: cero, beta: std.Vec.filled<f64>(3*n,1.0) }
+    for i in 0..l.pos.len() {
+        let c = g.de(l.muestra(en,i))
+        let m = l.materias[i]
+        let f = 1.0/l.r.cuenta[c].to_f64()
+        p.rho[c] += f*m.densidad/l.a.densidad
+        p.mu[c] += f*m.aparente(l.corte_local(i))
+        p.sigma[c] += f*m.tension
+    }
+    for c in 0..g.len() {
+        if p.rho[c] <= 0.0 { continue }
+        for e in 0..3u64 { for lado in 0..2u64 {
+            let v = if lado == 0 { g.previo(c,e) } else { g.sigue(c,e) }
+            let z = e*n + (if lado == 0 { c } else { v })
+            let b = if p.rho[v] > 0.0 { 2.0/(p.rho[c]+p.rho[v]) } else { 1.0/p.rho[c] }
+            let a = l.r.ab[z].to_f64()
+            if a > 0.0 { p.beta[z] = (a*b).to_f32().to_f64()/a }
+        } }
+    }
+    p
+}
+
+fn Liquido.sistema(l: Liquido) -> Sistema {
+    let caras = l.r.ab.clone()
+    for z in 0..caras.len() { caras[z] = (caras[z].to_f64()*l.r.prop.beta[z]).to_f32() }
+    let s = Sistema.armar(l.r.g,caras,l.r.cuenta,l.r.fi)
+    if l.atrapa { s.detectar(l.r.g,caras,l.r.fi) }
+    s
+}
+
+/// Intercambio simétrico de volúmenes iguales, incluso con distinto número
+/// de muestras por celda. Seis vecinos más la mezcla dentro de cada celda.
+fn Liquido.difundir(mut l: Liquido, en: Vec<motor.V3>, dt: f64) fails { FallaLiquido } {
+    let d: f64 = 0.0
+    for i in 0..l.materias.len() {
+        let m = l.materias[i]
+        d = motor.most(d,m.difusion)
+        if m.enfriamiento > 0.0 {
+            l.materias[i].temperatura = m.ambiente+(m.temperatura-m.ambiente)*std.f64.exp(0.0-m.enfriamiento*dt)
+        }
+    }
+    if d <= 0.0 { return }
+    let g = l.r.g
+    let h2 = g.h*g.h
+    let pasos = std.f64.ceil(7.0*d*dt/h2)
+    if pasos > 1024.0 { fail FallaLiquido { por: "difusión demasiado rápida para este paso" } }
+    let cabeza = std.Vec.filled<u64>(g.todos(),l.pos.len())
+    let otro = std.Vec.filled<u64>(l.pos.len(),l.pos.len())
+    for i in 0..l.pos.len() {
+        let c = g.de(l.muestra(en,i))
+        otro[i] = cabeza[c]; cabeza[c] = i
+    }
+    for _ in 0..pasos.to_u64() {
+        let antes = l.materias.clone()
+        for i in 0..l.pos.len() {
+            let a = antes[i]
+            if a.difusion == 0.0 { continue }
+            let c = g.de(l.muestra(en,i))
+            let m = a
+            for k in 0..7u64 {
+                let e = k/2
+                let v = if k == 6 { c } else if k%2 == 0 { g.previo(c,e) } else { g.sigue(c,e) }
+                if cabeza[v] == l.pos.len() { continue }
+                let ab = if k == 6 { 1.0 } else { l.r.ab[e*g.todos()+(if k%2 == 0 { c } else { v })].to_f64() }
+                let f = ab*dt/(h2*pasos*motor.most(l.r.cuenta[c].to_f64(),l.r.cuenta[v].to_f64()))
+                let j = cabeza[v]
+                while j < l.pos.len() {
+                    let b = antes[j]
+                    let w = f*2.0*a.difusion*b.difusion/(a.difusion+b.difusion)
+                    m.densidad += w*(b.densidad-a.densidad)
+                    m.viscosidad += w*(b.viscosidad-a.viscosidad)
+                    m.tension += w*(b.tension-a.tension)
+                    m.fraccion += w*(b.fraccion-a.fraccion)
+                    m.temperatura += w*(b.temperatura-a.temperatura)
+                    m.color = m.color.add(b.color.sub(a.color).mul(w))
+                    j = otro[j]
+                }
+            }
+            l.materias[i] = m
+        }
+    }
+}
+
+/// Sección opcional del estado. Ausente equivale a la configuración antigua.
+@derive(std.Json)
+pub struct EstadoMezcla { pub reservas: Vec<ReservaGas> = [], pub aire: bool = false, pub materias: Vec<Materia> = [] }
+
+pub fn Liquido.estado_mezcla(l: Liquido) -> EstadoMezcla {
+    EstadoMezcla { reservas: l.reservas.clone(), aire: l.atrapa, materias: l.materias.clone() }
+}
+
+pub fn Liquido.retomar_mezcla(mut l: Liquido, move estado: EstadoMezcla) fails { FallaLiquido } {
+    if estado.materias.len() > 0 && estado.materias.len() != l.pos.len() {
+        fail FallaLiquido { por: "faltan propiedades de partículas" }
+    }
+    for m in estado.materias {
+        if !m.valida() {
+            fail FallaLiquido { por: "propiedades del líquido inválidas" }
+        }
+    }
+    l.atrapa = estado.aire
+    l.reservas = move estado.reservas
+    l.materias = move estado.materias
+}

@@ -20,48 +20,129 @@ priv fn cubrir_filas(mut tinta: Vec<u8>, lado: u64, p: trazo.dibujo.F3, q: trazo
     if a.y > b.y { let t = a; a = b; b = t }
     if b.y > c.y { let t = b; b = c; c = t }
     if a.y > b.y { let t = a; a = b; b = t }
-    let desde = (a.y + 0.5).to_u64()
-    let hasta = (c.y + 0.5).to_u64()
+    // Con el encuadre movido, la pieza puede salirse del cuadro.
+    let tope = lado.to_f32()
+    let desde = std.f32.clamp(a.y + 0.5, 0.0, tope).to_u64()
+    let hasta = std.f32.clamp(c.y + 0.5, 0.0, tope).to_u64()
     if desde == hasta { return }
     for y in desde..hasta {
         let v = y.to_f32() + 0.5
         let x = corte_fila(a, c, v)
         let u = if v <= b.y { corte_fila(a, b, v) } else { corte_fila(b, c, v) }
-        let inicio = (std.f32.min(x, u) + 0.5).to_u64()
-        let fin = (std.f32.max(x, u) + 0.5).to_u64()
+        let inicio = std.f32.clamp(std.f32.min(x, u) + 0.5, 0.0, tope).to_u64()
+        let fin = std.f32.clamp(std.f32.max(x, u) + 0.5, 0.0, tope).to_u64()
         for j in inicio..fin { tinta[y * lado + j] = 1u8 }
     }
 }
 
+/// Lleva un lugar de la silueta, de 0 a 1, a la casilla de la foto: `x + u * kx + v * gx`, `y + v * ky + u * gy`.
+priv struct Marco { x: f64 = 0.0, y: f64 = 0.0, kx: f64 = 1.0, ky: f64 = 1.0, gx: f64 = 0.0, gy: f64 = 0.0 }
+
+/// Lo que una cámara de verdad tiene además del ángulo. De fábrica es la cámara de las fotos de la app.
+/// `ladeo` en grados; `lejos` multiplica la distancia, con el lente que conserva el tamaño; `zoom`, `dx` y `dy` encuadran, en lados de la foto.
+@derive(Copy)
+priv struct Lente { ladeo: f64 = 0.0, lejos: f64 = 1.0, zoom: f64 = 1.0, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+/// Qué parte del plano cabe en la máscara. La unidad es el lado mayor de la foto y el cero, su centro.
+@derive(Copy)
+priv struct Cuadro { x: f64 = 0.0, y: f64 = 0.0, lado: f64 = 1.0 }
+
 priv fn proyectar(puntos: Vec<motor.V3>, indices: Vec<u32>, s: trazo.dibujo.Solid, a: Angulo, lado: u64) -> Vec<u8> {
+    let marco = Marco {}
+    proyectar_en(puntos, indices, s, a, lado, mut marco)
+}
+
+priv fn proyectar_en(puntos: Vec<motor.V3>, indices: Vec<u32>, s: trazo.dibujo.Solid, a: Angulo, lado: u64, mut marco: Marco, l: Lente = Lente {}, c: Cuadro = Cuadro {}) -> Vec<u8> {
     let vista: Vec<trazo.dibujo.F3> = []
-    let cam = encuadrar(puntos, s, a, mut vista)
     let tinta = std.Vec.filled<u8>(lado * lado, 0u8)
-    let izq = 1.0e20f32
-    let der = -1.0e20f32
-    let cima = izq
-    let pie = der
-    for i in 0..vista.len() {
-        let p = vista[i]
-        let z = cam.dist - p.z
-        let x = p.x / z
-        let y = (0.0f32 - p.y) / z
-        izq = std.f32.min(izq, x)
-        der = std.f32.max(der, x)
-        cima = std.f32.min(cima, y)
-        pie = std.f32.max(pie, y)
-        vista[i] = trazo.dibujo.f3(x, y, 0.0)
-    }
-    if der <= izq || pie <= cima { return tinta }
-    let k = escala_silueta(der - izq, pie - cima, lado)
-    let centro = lado.to_f32() * 0.5
-    for i in 0..vista.len() {
-        let p = vista[i]
-        vista[i] = trazo.dibujo.f3(centro + (p.x - (izq + der) * 0.5) * k, centro + (p.y - (cima + pie) * 0.5) * k, 0.0)
-    }
+    if !en_cuadro(puntos, s, a, lado, mut marco, l, c, mut vista) { return tinta }
     for t in 0..indices.len() / 3 {
         let j = t * 3
         cubrir_filas(mut tinta, lado, vista[indices[j].to_u64()], vista[indices[j + 1].to_u64()], vista[indices[j + 2].to_u64()])
     }
     tinta
+}
+
+/// Los puntos en píxeles de la máscara, con su distancia a la cámara en z. Falso si no queda nada que ver.
+priv fn en_cuadro(puntos: Vec<motor.V3>, s: trazo.dibujo.Solid, a: Angulo, lado: u64, mut marco: Marco, l: Lente, c: Cuadro, mut vista: Vec<trazo.dibujo.F3>) -> bool {
+    let cam = encuadrar(puntos, s, a, mut vista)
+    let dist = std.f32.max(cam.dist * l.lejos.to_f32(), s.radius * 1.1)
+    let lejos = (dist / cam.dist).to_f64()
+    let izq = 1.0e20f32
+    let der = -1.0e20f32
+    let cima = izq
+    let pie = der
+    let angulo = l.ladeo * 0.017453292519943295
+    let cs = std.f64.cos(angulo)
+    let sn = std.f64.sin(angulo)
+    let cf = cs.to_f32()
+    let sf = sn.to_f32()
+    for i in 0..vista.len() {
+        let p = vista[i]
+        let z = dist - p.z
+        let x = p.x / z
+        let y = (0.0f32 - p.y) / z
+        if l.ladeo != 0.0 { let g = cf * x - sf * y; y = sf * x + cf * y; x = g }
+        izq = std.f32.min(izq, x)
+        der = std.f32.max(der, x)
+        cima = std.f32.min(cima, y)
+        pie = std.f32.max(pie, y)
+        vista[i] = trazo.dibujo.f3(x, y, z)
+    }
+    if der <= izq || pie <= cima { return false }
+    let centro = lado.to_f32() * 0.5
+    let mx = (izq + der) * 0.5
+    let my = (cima + pie) * 0.5
+    let k = escala_silueta(der - izq, pie - cima, lado) * (l.zoom / c.lado).to_f32()
+    // El centro de la pieza, en píxeles.
+    let px = centro + ((l.dx - c.x) / c.lado).to_f32() * (lado - 4).to_f32()
+    let py = centro + ((l.dy - c.y) / c.lado).to_f32() * (lado - 4).to_f32()
+    let paso = (lado.to_f32() / k).to_f64()
+    let u0 = mx.to_f64() - (px / k).to_f64()
+    let v0 = my.to_f64() - (py / k).to_f64()
+    let ly = cam.lens.to_f64() * lejos
+    let lx = ly * CASILLA_ALTO.to_f64() / CASILLA_ANCHO.to_f64()
+    marco = Marco {
+        x: 0.5 + lx * (cs * u0 + sn * v0), kx: lx * cs * paso, gx: lx * sn * paso,
+        y: 0.5 + ly * (cs * v0 - sn * u0), ky: ly * cs * paso, gy: 0.0 - ly * sn * paso,
+    }
+    for i in 0..vista.len() {
+        let p = vista[i]
+        vista[i] = trazo.dibujo.f3(px + (p.x - mx) * k, py + (p.y - my) * k, p.z)
+    }
+    true
+}
+
+/// De qué parte es cada píxel, contando desde 1; cero es fondo. Gana la que queda delante.
+priv fn partes_en(puntos: Vec<motor.V3>, indices: Vec<u32>, de: Vec<u32>, s: trazo.dibujo.Solid, a: Angulo, lado: u64, l: Lente, c: Cuadro) -> Vec<u32> {
+    let vista: Vec<trazo.dibujo.F3> = []
+    let marco = Marco {}
+    let out = std.Vec.filled<u32>(lado * lado, 0u32)
+    if !en_cuadro(puntos, s, a, lado, mut marco, l, c, mut vista) { return out }
+    let fondo = std.Vec.filled<f32>(lado * lado, 1.0e20f32)
+    for t in 0..indices.len() / 3 {
+        let p = vista[indices[t * 3].to_u64()]
+        let q = vista[indices[t * 3 + 1].to_u64()]
+        let r = vista[indices[t * 3 + 2].to_u64()]
+        let area = (q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y)
+        if std.f32.abs(area) < 0.000001 { continue }
+        let tope = lado.to_f32()
+        let x0 = std.f32.clamp(std.f32.min(p.x, std.f32.min(q.x, r.x)) - 0.5, 0.0, tope).to_u64()
+        let x1 = std.num.min(lado, std.f32.clamp(std.f32.max(p.x, std.f32.max(q.x, r.x)) + 1.0, 0.0, tope).to_u64())
+        let y0 = std.f32.clamp(std.f32.min(p.y, std.f32.min(q.y, r.y)) - 0.5, 0.0, tope).to_u64()
+        let y1 = std.num.min(lado, std.f32.clamp(std.f32.max(p.y, std.f32.max(q.y, r.y)) + 1.0, 0.0, tope).to_u64())
+        for y in y0..y1 {
+            let v = y.to_f32() + 0.5
+            for x in x0..x1 {
+                let u = x.to_f32() + 0.5
+                let w1 = ((u - p.x) * (r.y - p.y) - (r.x - p.x) * (v - p.y)) / area
+                let w2 = ((q.x - p.x) * (v - p.y) - (u - p.x) * (q.y - p.y)) / area
+                if w1 < 0.0 || w2 < 0.0 || w1 + w2 > 1.0 { continue }
+                let z = p.z + (q.z - p.z) * w1 + (r.z - p.z) * w2
+                let i = y * lado + x
+                if z < fondo[i] { fondo[i] = z; out[i] = de[t] + 1u32 }
+            }
+        }
+    }
+    out
 }

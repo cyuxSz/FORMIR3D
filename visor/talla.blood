@@ -1,7 +1,10 @@
 /// Esculpir una pieza con el ratón. Se ve sola y sin girar; cada pasada es un trazo del proyecto, igual al de la orden `esculpir`.
 namespace visor.vista
 
-const NOMBRES_TALLA: [str; 7] = ["Jalar", "Inflar", "Alisar", "Pellizcar", "Aplanar", "Surco", "Ruido"]
+/// En el orden de `escultura.PINCELES`.
+const NOMBRES_TALLA: [str; 13] = ["Jalar", "Inflar", "Alisar", "Pellizcar", "Aplanar", "Surco", "Ruido", "Relieve", "Barro", "Pliegue", "Raspar", "Rellenar", "Capa"]
+/// Los que se ofrecen: el relieve pide un dibujo y va por orden.
+const MODOS_TALLA: [u64; 12] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]
 /// El radio menor y el mayor, en partes de lo que mide la pieza.
 const RADIO_FINO: f64 = 0.004
 const RADIO_ANCHO: f64 = 0.25
@@ -15,6 +18,10 @@ pub struct Talla {
     paso: u64 = 0
     nombre: str = ""
     obra: Vec<escultura.Obra> = []
+    /// Con disco, la ventana pide el punto guardado de la pieza antes de entrar.
+    disco: bool = false
+    pide: bool = false
+    puntos: Vec<(proyecto.Pieza, escultura.Guardada)> = []
     buscador: escultura.Buscador = escultura.Buscador {}
     /// El proyecto con el paso recién puesto: solo cuenta si se da un trazo.
     previo: Vec<proyecto.Proyecto> = []
@@ -26,6 +33,11 @@ pub struct Talla {
     radio: f64 = 0.0
     fuerza: f64 = 0.5
     espejo: [bool; 3] = [false, false, false]
+    /// Su lugar en `escultura.CAIDAS`, o el que sigue para una curva que a medio camino vale `medio`. Sin elegir, la del pincel.
+    caida: Option<u64> = .None
+    medio: f64 = 0.8
+    /// Jalar sin agregar volumen y alisar sin encoger.
+    conserva: bool = false
     cursor: Option<(motor.V3, motor.V3)> = .None
     pixel: Option<(f32, f32)> = .None
     w: f32 = 0.0, h: f32 = 0.0
@@ -66,7 +78,7 @@ priv fn piel_entera(o: escultura.Obra) -> trazo.dibujo.Solid {
 }
 
 priv fn App.salir_talla(mut s: App) {
-    s.talla = Talla { modo: s.talla.modo, fuerza: s.talla.fuerza, espejo: s.talla.espejo }
+    s.talla = Talla { modo: s.talla.modo, fuerza: s.talla.fuerza, espejo: s.talla.espejo, caida: s.talla.caida, medio: s.talla.medio, conserva: s.talla.conserva }
     s.drag = .None
     s.build = true
     s.fit = true
@@ -93,6 +105,17 @@ priv fn con_talla(p: proyecto.Proyecto, i: u64, letra: motor.Letter) -> (proyect
     (q, id)
 }
 
+/// Entra a esculpir si se pidió, con el punto guardado de la pieza elegida si lo hay.
+fn App.entrar_con_punto(mut s: App, sello: str) needs { std.sys.Fs } {
+    if !s.talla.pide { return }
+    if s.doc.pieza < s.doc.p.piezas.len() {
+        let a = s.doc.p.piezas[s.doc.pieza].clone()
+        if proyecto.guardadas.punto(s.doc.ruta, a, sello) is .Some(g) { s.talla.puntos = []; s.talla.puntos.push((a, move g)) }
+    }
+    update(mut s, .ModoTalla)
+    s.talla.pide = false
+}
+
 priv fn App.entrar_talla(mut s: App) fails { proyecto.Falla } {
     let primera = !s.talla.activo
     let p = s.doc.p.clone()
@@ -107,7 +130,10 @@ priv fn App.entrar_talla(mut s: App) fails { proyecto.Falla } {
         previo.push(p.clone())
     }
     let .Some(k) = p.buscar(id) else { return }
-    let (paso, obra) = p.piezas[k].obra(s.com.letra)?
+    // Si el disco tiene el punto de esta escultura, solo se repite lo que le falta.
+    let punto: Option<escultura.Guardada> = .None
+    if s.talla.puntos.len() > 0 { let (suya, g) = try { s.talla.puntos.swap_remove(0)? } catch { _ => return }; if suya == p.piezas[k] { punto = .Some(move g) }; s.talla.puntos = [] }
+    let (paso, obra) = p.piezas[k].obra_desde(s.com.letra, move punto)?
     let solido = piel_entera(obra)
     let (lo, hi) = obra.malla().bounds()
     if !primera { lo = lo.low(s.talla.lo); hi = hi.high(s.talla.hi) }
@@ -147,11 +173,17 @@ priv fn radio_talla(parte: f64, tamano: f64) -> f64 {
 }
 priv fn parte_radio(a: Talla) -> f32 { std.f64.sqrt(std.f64.clamp((a.radio / a.tamano - RADIO_FINO) / (RADIO_ANCHO - RADIO_FINO), 0.0, 1.0)).to_f32() }
 
-/// Inflar, surco y ruido van en mm y crecen con el radio; los demás, en fracción.
-priv fn Talla.en_mm(a: Talla) -> bool { a.modo == 1 || a.modo >= 5 }
+/// Los que van en mm crecen con el radio; los demás llevan una fracción.
+priv fn Talla.en_mm(a: Talla) -> bool { !escultura.va_en_parte(escultura.PINCELES[a.modo]) }
 fn Talla.golpe(a: Talla) -> f64 {
     if a.modo == 0 { 1.0 } else if a.en_mm() { std.f64.max(medido(a.fuerza * a.radio * 0.5, 1000000.0), 0.000001) } else { a.fuerza }
 }
+
+fn Talla.apaga(a: Talla) -> str {
+    let .Some(i) = a.caida else { return escultura.caida_de_fabrica(escultura.PINCELES[a.modo]) }
+    if i < escultura.CAIDAS.len { escultura.CAIDAS[i].clone() } else { "0:1,0.5:${proyecto.cifra(a.medio)},1:0" }
+}
+priv fn Talla.puede_conservar(a: Talla) -> bool { a.modo == 0 || a.modo == 2 }
 
 priv fn Talla.simetria(a: Talla) -> str {
     let out = ""
@@ -298,6 +330,7 @@ fn App.fin_talla(mut s: App, aceptar: bool) {
 priv fn App.igualar_talla(mut s: App) fails { proyecto.Falla } {
     if s.doc.p.buscar(s.talla.pieza) is .Some(i) {
         if talla_de(s.doc.p.piezas[i]) is .Some(j) {
+            s.talla.paso = j
             if s.doc.p.piezas[i].pasos[j].escultura is .Some(e) {
                 let mia = s.talla.obra[0].escrita()
                 if mia == e { return }
@@ -334,7 +367,7 @@ priv fn App.seguir_raton(mut s: App, x: f32, y: f32) {
 priv fn App.empezar_trazo(mut s: App, x: f32, y: f32, invertir: bool, q: motor.V3) fails { escultura.Falla } {
     let a = s.talla.golpe()
     s.talla.trazo = escultura.Trazo { id: s.talla.obra[0].escrita().siguiente(), pincel: escultura.PINCELES[s.talla.modo].clone(), zona: "", puntos: [terna_piel(q)],
-        radio: s.talla.radio, fuerza: if invertir && s.talla.en_mm() { -a } else { a }, simetria: s.talla.simetria(), semilla: if s.talla.modo == 6 { 1 } else { 0 } }
+        radio: s.talla.radio, fuerza: if invertir && s.talla.en_mm() { -a } else { a }, caida: s.talla.apaga(), conserva: if s.talla.conserva && s.talla.puede_conservar() { .Some(true) } else { .None }, simetria: s.talla.simetria(), semilla: if s.talla.modo == 6 { 1 } else { 0 } }
     s.talla.frente = ancho_v(s.rayo_talla(s.talla.w * 0.5, s.talla.h * 0.5).d).unit()
     s.talla.arrastra = true
     s.talla.puesto = false
@@ -359,7 +392,8 @@ fn App.gesto_talla(mut s: App, msg: Msg) -> bool fails { escultura.Falla, proyec
         return true
     }
     if msg is .ModoTalla {
-        if s.talla.activo { s.salir_talla() } else if s.doc.hay() {
+        if s.talla.activo { s.salir_talla() } else if s.talla.disco && !s.talla.pide { s.talla.pide = true; s.stale = true } else if s.doc.hay() {
+            s.talla.pide = false
             if s.suelo.activo { s.salir_suelo() }
             s.entrar_talla()?
         }
@@ -383,8 +417,11 @@ fn App.gesto_talla(mut s: App, msg: Msg) -> bool fails { escultura.Falla, proyec
             s.talla.cursor = s.toca_piel(s.rayo_talla(x, y))
         }
         .Leave => { s.talla.cursor = .None; s.talla.pixel = .None }
-        .Pincel { i } => { if i < 7 { s.talla.modo = i } }
+        .Pincel { i } => { if MODOS_TALLA.to_vec().contains(i) { s.talla.modo = i } }
         .Espejo { i } => { if i < 3 { s.talla.espejo[i] = !s.talla.espejo[i] } }
+        .Caida { i } => { if i <= escultura.CAIDAS.len { s.talla.caida = .Some(i) } }
+        .Medio { parte } => { s.talla.medio = medido(std.f64.clamp(parte.to_f64(), 0.0, 1.0), 100.0) }
+        .Conserva => { s.talla.conserva = !s.talla.conserva }
         .Radio { parte } => { s.talla.radio = radio_talla(std.f64.clamp(parte.to_f64(), 0.0, 1.0), s.talla.tamano) }
         .Fuerza { parte } => { s.talla.fuerza = medido(std.f64.clamp(parte.to_f64(), 0.01, 1.0), 100.0) }
         .Undo | .Redo => {
@@ -399,7 +436,7 @@ fn App.gesto_talla(mut s: App, msg: Msg) -> bool fails { escultura.Falla, proyec
             return false
         }
         .Comodo { que } => { return !(que is .Leer || que is .Latir || que is .Parar || que is .Cerrar) }
-        .Tick | .Up | .Release { .. } | .Lost | .New | .Open | .Quit | .Answer { .. } | .Stay | .Theme | .Keep | .Menu { .. } | .Clear => { return false }
+        .Tick | .Up | .Release { .. } | .Lost | .New | .Open | .Quit | .Answer { .. } | .Stay | .Theme | .Keep | .Menu { .. } | .Clear | .Vivo => { return false }
         _ => {}
     }
     true
@@ -431,14 +468,32 @@ fn aro_talla(a: Talla, s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, w: f32, h
 
 fn cinceles(a: Talla, mut v: ui.View<Msg>, t: visor.tinta.Tema, w: f32) {
     heading(mut v, t, "titulo", "Esculpir", 15.0, 28.0)
-    let iconos: [visor.iconos.Icon; 7] = [.Top, .Add, .Fillet, .Bevel, .Finish, .Hole, .Star]
-    for i in 0..7u64 { tool(mut v, t, "p$i", iconos[i], NOMBRES_TALLA[i], "", w, a.modo == i, .Pincel { i }) }
+    let iconos: [visor.iconos.Icon; 13] = [.Top, .Add, .Fillet, .Bevel, .Finish, .Hole, .Star, .Film, .Round, .Beam, .Lathe, .Disk, .Shell]
+    let medio = (w - 4.0) / 2.0
+    for j in 0..(MODOS_TALLA.len + 1) / 2 {
+        v.row("pinceles$j", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 4.0, align: .Center }) { mut v =>
+            for k in j * 2..std.num.min(j * 2 + 2, MODOS_TALLA.len) { let i = MODOS_TALLA[k]; tool(mut v, t, "p$i", iconos[i], NOMBRES_TALLA[i], "", medio, a.modo == i, .Pincel { i }) }
+        }
+    }
     measure(mut v, t, "r", "Radio", "${cifra_corta(a.radio)} mm", .None)
     slider(mut v, t, "radio", "Radio", parte_radio(a), w) { parte => .Radio { parte } }
     if a.modo != 0 {
         measure(mut v, t, "f", "Fuerza", if a.en_mm() { "${cifra_corta(a.golpe())} mm" } else { cifra_corta(a.fuerza) }, .None)
         slider(mut v, t, "fuerza", "Fuerza", a.fuerza.to_f32(), w) { parte => .Fuerza { parte } }
     }
+    heading(mut v, t, "caida", "Caída", 13.0, 24.0)
+    let ahora = a.apaga()
+    let curva = a.caida == .Some(escultura.CAIDAS.len)
+    v.row("caidas", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 3.0 }) { mut v =>
+        let uno = (w - 12.0) / 5.0
+        for i in 0..escultura.CAIDAS.len { chip(mut v, t, "c$i", ["Suave", "Recta", "Punta", "Plana"][i], "Cómo se apaga hacia la orilla", uno, !curva && ahora == escultura.CAIDAS[i], .Caida { i }) }
+        chip(mut v, t, "curva", "Curva", "Elige cuánto mueve a medio camino", uno, curva, .Caida { i: escultura.CAIDAS.len })
+    }
+    if curva {
+        measure(mut v, t, "m", "A medio camino", cifra_corta(a.medio), .None)
+        slider(mut v, t, "medio", "A medio camino", a.medio.to_f32(), w) { parte => .Medio { parte } }
+    }
+    if a.puede_conservar() { chip(mut v, t, "conserva", if a.modo == 0 { "Sin agregar volumen" } else { "Sin encoger" }, "Conserva el volumen de la pieza", w, a.conserva, .Conserva) }
     heading(mut v, t, "espejo", "Simetría", 13.0, 24.0)
     v.row("ejes", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 4.0 }) { mut v =>
         for i in 0..3u64 { chip(mut v, t, "e$i", ["X", "Y", "Z"][i], "Repetir del otro lado", (w - 8.0) / 3.0, a.espejo[i], .Espejo { i }) }

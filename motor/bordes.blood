@@ -7,19 +7,81 @@ namespace motor
 pub fn bevel(m: Mesh, edges: Vec<EdgePick>, d: f64, op: u32, around: Vec<Pick> = []) -> Mesh fails { CutError } { finish(m, edges, around, d, 0, op)? }
 
 /// Redondeo de radio `r`, con `segs` tramos por vuelta completa. De las caras `around` trabaja todo el borde de afuera.
-pub fn fillet(m: Mesh, edges: Vec<EdgePick>, r: f64, segs: u64, op: u32, around: Vec<Pick> = []) -> Mesh fails { CutError } {
+pub fn fillet(m: Mesh, edges: Vec<EdgePick>, r: f64, segs: u64, op: u32, around: Vec<Pick> = [], medio: f64 = 0.0, suave: bool = false) -> Mesh fails { CutError } {
     if segs < 8 || segs > 512 { fail CutError.BadSize }
-    finish(m, edges, around, r, segs, op)?
+    if medio < 0.0 || !std.f64.is_finite(medio) { fail CutError.BadSize }
+    finish(m, edges, around, r, segs, op,medio,suave)?
 }
 
 /// Primer número de superficie de los bordes completos, lejos de los de las aristas rectas.
 priv const RIM_PART: u64 = 65536
 
-priv fn finish(m: Mesh, edges: Vec<EdgePick>, around: Vec<Pick>, size: f64, segs: u64, op: u32) -> Mesh fails { CutError } {
+priv fn finish(m: Mesh, edges: Vec<EdgePick>, around: Vec<Pick>, size: f64, segs: u64, op: u32, medio: f64 = 0.0, suave: bool = false) -> Mesh fails { CutError } {
     if !(size > 0.0) || !std.f64.is_finite(size) { fail CutError.BadSize }
     let used: Vec<u32> = []
     ops_of(m, mut used)
     if used.contains(op) { fail CutError.RepeatedOp }
+    if medio > 0.0 || suave {
+        if edges.len() == 0 || around.len() > 0 { fail CutError.OpenRim }
+        let t = Topo.of(m)?
+        let ids: Vec<u64> = []
+        for e in edges { ids.push(t.edge(e)?) }
+        return t.empalme(ids,size,segs,op,medio,suave)?
+    }
+    let entrantes: Vec<u64> = []
+    if segs > 0 && edges.len() > 0 && around.len() == 0 {
+        let t = Topo.of(m)?
+        let curvas: Vec<u64> = []
+        for k in edges {
+            let i = t.edge(k)?
+            let e = t.edges[i]
+            if t.patches[e.a].tag.kind == .Round && t.patches[e.b].tag.kind == .Round && !curvas.contains(i) { curvas.push(i) }
+        }
+        if curvas.len() == edges.len() { return t.empalme(curvas,size,segs,op)? }
+        let planos = true
+        for p in t.patches { if p.tag.kind != .Flat { planos = false } }
+        if planos && edges.len() >= 3 {
+            for j in 0..edges.len() {
+                let e = t.edges[t.edge(edges[j])?]
+                if t.patches[e.a].dir.cross(t.patches[e.b].dir).dot(e.q.sub(e.p)) < 0.0 { entrantes.push(j) }
+            }
+        }
+        if planos && entrantes.len() == 0 && edges.len() == t.edges.len() {
+            let ids: Vec<u64> = []
+            for e in edges { let j = t.edge(e)?; if !ids.contains(j) { ids.push(j) } }
+            if ids.len() == edges.len() { return t.empalme(ids,size,segs,op)? }
+        }
+        if edges.len() == 1 {
+            let i = t.edge(edges[0])?
+            let e = t.edges[i]
+            if !e.straight && t.patches[e.a].tag.kind != t.patches[e.b].tag.kind {
+                let curva = if t.patches[e.a].tag.kind == .Round { e.a } else { e.b }
+                let (ini,fin) = t.pieces(curva)
+                let grado = std.Vec.filled<u32>(m.pts.len(),0u32)
+                let orilla = std.Vec.filled<bool>(m.pts.len(),false)
+                for w in t.wires {
+                    for h in [w.a.to_u64(),w.b.to_u64()] {
+                        orilla[h] = true
+                        if w.edge == i { grado[h] += 1u32 }
+                    }
+                }
+                let cerrado = true
+                for n in grado { if n != 0u32 && n != 2u32 { cerrado = false; break } }
+                if cerrado {
+                    for k in ini..fin {
+                        let f = t.piece(k)
+                        for j in m.from(f)..m.to(f) {
+                            if !orilla[m.idx[j].to_u64()] { return t.empalme([i],size,segs,op)? }
+                        }
+                    }
+                }
+                return try { finish_round(t,i,size,segs,Tag { op,part:RIM_PART.to_u32() })? } catch { err => {
+                    if err == .NotClean { fail err }
+                    try { t.empalme([i],size,segs,op)? } catch { _ => { fail err } }
+                } }
+            }
+        }
+    }
     let cur = m.clone_flat()
     let done = std.Vec.filled<bool>(edges.len(), false)
     let faces = once(m, edges, around, mut done)?
@@ -31,6 +93,15 @@ priv fn finish(m: Mesh, edges: Vec<EdgePick>, around: Vec<Pick>, size: f64, segs
         for d in done { if d { now += 1 } }
         if now == last { break }
         last = now
+    }
+    for i in entrantes {
+        if !done[i] {
+            cur = finish_one(cur,edges[i],size,segs,Tag { op,part:i.to_u32()*8u32 })?
+            done[i] = true
+        }
+    }
+    if entrantes.len() > 0 {
+        cur = continuar_entrante(cur,edges,mut done,size,segs,op)?
     }
     for i in 0..edges.len() { if !done[i] { cur = finish_one(cur, edges[i], size, segs, Tag { op, part: i.to_u32() * 8u32 })? } }
     for i in 0..faces.len() { cur = finish_outline(cur, faces[i], size, segs, Tag { op, part: (RIM_PART * (edges.len() + i + 1)).to_u32() })? }
@@ -258,4 +329,75 @@ priv fn common(a: Vec<P2>, b: Vec<P2>) -> Vec<P2> {
         cur = Line { x, y, c: -(x * s.x + y * s.y) }.keep(cur)
     }
     cur
+}
+
+/// Distancia útil entre filos que se miran en una cara. Cada filo
+/// consume r tan(giro/2) y los dos comparten el espacio si se eligen.
+fn Topo.ancho_filos(t: Topo, ids: Vec<u64>) -> (f64,V3) {
+    let limite = 1e100
+    let sitio = t.edges[ids[0]].p
+    for w in t.wires {
+        if !ids.contains(w.edge) { continue }
+        let p = t.m.pts[w.a.to_u64()]
+        let d = t.m.pts[w.b.to_u64()].sub(p)
+        let u = d.unit()
+        let a = t.m.normal(w.f.to_u64())
+        let b = t.m.normal(w.g.to_u64())
+        let uso = a.cross(b).len()/most(1e-12,1.0+a.dot(b))
+        for h in t.wires {
+            if h.edge == w.edge { continue }
+            let x = t.of[h.f.to_u64()]
+            let y = t.of[h.g.to_u64()]
+            if x != t.of[w.f.to_u64()] && x != t.of[w.g.to_u64()] && y != t.of[w.f.to_u64()] && y != t.of[w.g.to_u64()] { continue }
+            let q = t.m.pts[h.a.to_u64()]
+            let e = t.m.pts[h.b.to_u64()].sub(q)
+            if std.f64.abs(e.unit().dot(u)) < 0.999999 { continue }
+            let l = q.sub(p).dot(u)
+            let r = l+e.dot(u)
+            let inicio = most(0.0,least(l,r))
+            let fin = least(d.len(),most(l,r))
+            if fin <= inicio { continue }
+            let total = uso
+            if ids.contains(h.edge) {
+                let c = t.m.normal(h.f.to_u64())
+                let g = t.m.normal(h.g.to_u64())
+                total += c.cross(g).len()/most(1e-12,1.0+c.dot(g))
+            }
+            let ancho = q.sub(p).cross(u).len()
+            if total > 0.0 && ancho > t.tol && ancho < limite*total {
+                limite = ancho/total
+                sitio = q.add(u.mul((inicio+fin)*0.5-l))
+            }
+        }
+    }
+    (limite,sitio)
+}
+
+/// Se llama sólo tras rechazar el pedido. La cota ofrecida se prueba
+/// sobre la entrada intacta, con el mismo conjunto de filos y caras.
+pub fn radio_posible(m: Mesh, edges: Vec<EdgePick>, around: Vec<Pick>, pedido: f64, segs: u64, op: u32, medio: f64 = 0.0, suave: bool = false) -> str fails { CutError } {
+    let t = Topo.of(m)?
+    let ids: Vec<u64> = []
+    for e in edges { ids.push(t.edge(e)?) }
+    for cara in around {
+        let i = t.face(cara)?
+        for j in 0..t.edges.len() { if t.edges[j].a == i || t.edges[j].b == i { ids.push(j) } }
+    }
+    if ids.len() == 0 { return "" }
+    let (ancho,p) = t.ancho_filos(ids)
+    let arriba = least(ancho,pedido)
+    let abajo = 0.0
+    let segundo = 0.0
+    for _ in 0..24 {
+        let r = std.f64.floor(500.0*(arriba+abajo))/1000.0
+        if r <= abajo { break }
+        let otro = std.f64.floor(1000.0*medio*r/pedido)/1000.0
+        if medio > 0.0 && otro <= 0.0 { break }
+        let cabe = try { let f = fillet(m,edges,r,segs,op,around,otro,suave)?; f.open_edges().len() == 0 && !f.cruces_barrido() } catch { _ => false }
+        if cabe { abajo = r; segundo = otro } else { arriba = r }
+    }
+    if abajo <= 0.0 { return "" }
+    let lugar = if ancho <= pedido { "borde opuesto" } else { "inicio del filo elegido" }
+    let extra = if segundo > 0.0 { " y radio_medio=$segundo mm" } else { "" }
+    ". Cabe un radio de $abajo mm$extra ($lugar en ${p.x}, ${p.y}, ${p.z} mm)"
 }

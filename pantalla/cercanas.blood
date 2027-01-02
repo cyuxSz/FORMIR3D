@@ -1,0 +1,243 @@
+/// Las piezas que alumbran y las muchas lámparas, en un solo árbol: cada punto prueba la que más le aporta.
+/// Hasta `SUELTAS` lámparas se prueban una por una, como siempre. Sin piezas que alumbren y con pocas lámparas aquí no hay nada.
+namespace pantalla
+
+/// Con más lámparas que estas, o con una pieza que alumbre, todas van al árbol.
+const SUELTAS: u64 = 32
+/// Desde aquí, qué luz del árbol se elige en cada choque. Los siguientes 20, qué punto de ella.
+const BUSCA_LUZ: u64 = 2400
+const EN_LUZ: u64 = 2420
+/// Lo mismo para el aire de la niebla.
+const LUZ_NIEBLA: u64 = 2440
+/// En una superficie se prueba una luz de cada lado del árbol: desde aquí, los dos números de la segunda en cada choque.
+const OTRA_RAMA: u64 = 2442
+/// El primer número de una cara se guarda en dos partes: un f32 cuenta sin saltos hasta 16 millones.
+const MILLON: u32 = 1048576u32
+
+/// Una cara que alumbra. `varia`: lleva imagen, pintura o capas, y su luz se lee en cada punto.
+@derive(Copy)
+struct Emisor { tri: u32, luz: motor.V3, varia: bool = false }
+
+struct Cercanas {
+    /// Si en este instante hay algo que elegir.
+    vivo: bool = false
+    /// Las caras, en orden de número, y detrás las lámparas que no van sueltas.
+    caras: Vec<Emisor> = []
+    lamparas: u64 = 0
+    arbol: trazo.cercana.Arbol = trazo.cercana.Arbol {}
+    /// De qué pose, aspecto, forma y lámparas es.
+    pose: u64 = 0
+    aspecto: u64 = 0
+    forma: u64 = 0
+    previas: Vec<trazo.lampara.Bombilla> = []
+}
+
+/// La luz elegida: su tono ya va entre la probabilidad de haber salido, en unidades de lámpara.
+@derive(Copy)
+struct Cercana { mira: motor.V3, hasta: f64, tono: motor.V3, cual: u64, cara: bool, densidad: f64 = 0.0 }
+
+priv fn misma(a: trazo.lampara.Bombilla, b: trazo.lampara.Bombilla) -> bool {
+    a.sol == b.sol && a.lugar == b.lugar && a.hacia == b.hacia && a.tono == b.tono && a.radio == b.radio && a.ancho == b.ancho && a.alto == b.alto
+}
+
+fn Plato.alumbran_piezas(s: Plato) -> bool {
+    if s.imagen.luz_propia != 1 || s.imagen.rebotes == 0 { return false }
+    for p in s.pintadas { if brillo(p.luz) > 0.0 { return true } }
+    false
+}
+
+/// Por aquí entran las luces de un efecto, como los bloques calientes del fuego: van a la misma lista que las de la toma.
+/// Quien las suma responde de no contar además esa luz al seguir un rayo. Se llama después de `alumbrar` y antes de `repartir_luces`.
+/// Dice cuántas entraron.
+fn Plato.sumar_luces(mut s: Plato, luces: Vec<trazo.lampara.Bombilla>) -> u64 {
+    let antes = s.luces.len()
+    for l in luces { if brillo(l.tono) > 0.0 && s.luces.len() < escena.TOPE_LUCES { s.luces.push(l) } }
+    s.luces.len() - antes
+}
+
+/// Deja lista la elección de luces de este instante. Va después de poner las piezas, las lámparas y los efectos.
+fn Plato.repartir_luces(mut s: Plato) {
+    s.cercanas.vivo = false
+    s.sueltas = s.luces.len()
+    if s.todas_sueltas { return }
+    let piezas = s.alumbran_piezas()
+    if s.luces.len() <= SUELTAS && !piezas { return }
+    // Con planetas o aire el sol lleva sus propias reglas: se queda entre las sueltas.
+    s.sueltas = 0
+    if s.mundos.len() > 0 || s.aires.len() > 0 {
+        let orden: Vec<trazo.lampara.Bombilla> = []
+        for l in s.luces { if l.sol { orden.push(l) } }
+        s.sueltas = orden.len()
+        for l in s.luces { if !l.sol { orden.push(l) } }
+        s.luces = orden
+    }
+    let igual = s.cercanas.arbol.nudos.len() > 0 && s.cercanas.pose == s.pose && s.cercanas.aspecto == s.veces_aspecto && s.cercanas.forma == s.veces_forma && s.cercanas.previas.len() == s.luces.len()
+    if igual { for i in 0..s.luces.len() { if !misma(s.luces[i], s.cercanas.previas[i]) { igual = false; break } } }
+    if !igual {
+        let bultos: Vec<trazo.cercana.Bulto> = []
+        s.cercanas.caras = []
+        if piezas { s.juntar_caras(mut bultos) }
+        s.cercanas.lamparas = 0
+        for i in s.sueltas..s.luces.len() { bultos.push(bulto_de(s.luces[i])); s.cercanas.lamparas += 1 }
+        s.cercanas.arbol = trazo.cercana.Arbol.de(bultos)
+        s.cercanas.pose = s.pose
+        s.cercanas.aspecto = s.veces_aspecto
+        s.cercanas.forma = s.veces_forma
+        s.cercanas.previas = s.luces.clone()
+    }
+    s.cercanas.vivo = s.cercanas.arbol.nudos.len() > 0
+}
+
+priv fn bulto_de(l: trazo.lampara.Bombilla) -> trazo.cercana.Bulto {
+    if l.sol { return trazo.cercana.Bulto.de_sol(l.hacia, l.radio, brillo(l.tono)) }
+    let r = motor.v3(l.radio, l.radio, l.radio)
+    let abre = if l.ancho > 0.0 { 1.0 } else if l.dentro > -1.5 { l.fuera } else { -1.0 }
+    trazo.cercana.Bulto { lo: l.lugar.sub(r), hi: l.lugar.add(r), eje: l.hacia.unit(), abre, fuerza: brillo(l.tono) * CERCA * CERCA }
+}
+
+/// Las caras con luz propia, cada una con su área. Las copias ligadas ya traen las suyas.
+priv fn Plato.juntar_caras(mut s: Plato, mut bultos: Vec<trazo.cercana.Bulto>) {
+    let sirve: Vec<bool> = []
+    // Un mundo saca su luz de su dibujo y el agua no brilla: a esas se llega por azar, como antes.
+    for p in s.pintadas { sirve.push(brillo(p.luz) > 0.0 && !p.agua && p.materia.clase != .Planeta) }
+    for tri in 0..s.tinta.len() {
+        let cual = s.tinta[tri].to_u64()
+        if !sirve[cual] || s.efectos.vuela(s.pieza[tri].to_u64()) { continue }
+        let (fa, fb, fc) = s.solido.triangle(tri)
+        let (a, b, c) = (amplio(fa), amplio(fb), amplio(fc))
+        let g = b.sub(a).cross(c.sub(a))
+        let doble = g.len()
+        if !(doble > 1.0e-9) { continue }
+        // El foco dibujado donde hay una lámpara ya alumbra con ella.
+        let centro = a.add(b).add(c).mul(1.0 / 3.0)
+        let es_foco = false
+        for l in s.luces { if !l.sol && l.radio > 0.0 && centro.sub(l.lugar).len() < l.radio * 3.0 { es_foco = true; break } }
+        if es_foco { continue }
+        let luz = s.pintadas[cual].luz
+        let varia = (tri < s.apoyo.len() && s.apoyo[tri] != 0u32) || s.pintura.len() > 0 || (cual < s.detalles.len() && s.detalles[cual].activo)
+        s.cercanas.caras.push(Emisor { tri: tri.to_u32(), luz, varia })
+        bultos.push(trazo.cercana.Bulto { lo: a.low(b).low(c), hi: a.high(b).high(c), eje: g.mul(1.0 / doble), abre: 1.0, fuerza: brillo(luz) * doble * 0.5 / PI })
+    }
+}
+
+/// El lugar de una cara en la lista, o nada si no está.
+fn Cercanas.lugar(c: Cercanas, tri: u64) -> Option<u64> {
+    let desde: u64 = 0
+    let hasta = c.caras.len()
+    while desde < hasta {
+        let m = (desde + hasta) / 2
+        let t = c.caras[m].tri.to_u64()
+        if t == tri { return .Some(m) }
+        if t < tri { desde = m + 1 } else { hasta = m }
+    }
+    .None
+}
+
+/// Elige una luz para `p` y un punto de ella. `n` en cero es un punto del aire. Con `rama` 1 o 2, solo de ese lado del árbol.
+fn Plato.cercana(s: Plato, p: motor.V3, n: motor.V3, elige: f64, u: f64, v: f64, rama: u64 = 0) -> Option<Cercana> {
+    let (cual, sale) = s.cercanas.arbol.sortear(p, n, elige, rama)
+    if cual == trazo.cercana.NINGUNA || !(sale > 0.0) { return .None }
+    let k = cual.to_u64()
+    if k >= s.cercanas.caras.len() {
+        let i = s.sueltas + k - s.cercanas.caras.len()
+        let (mira, hasta, tono) = s.luces[i].desde(p, u, v)
+        return .Some(Cercana { mira, hasta, tono: tono.mul(1.0 / sale), cual: i, cara: false })
+    }
+    let e = s.cercanas.caras[k]
+    let (fa, fb, fc) = s.solido.triangle(e.tri.to_u64())
+    let a = amplio(fa)
+    let ab = amplio(fb).sub(a)
+    let ac = amplio(fc).sub(a)
+    // Un punto parejo en la cara.
+    let r = std.f64.sqrt(u)
+    let va = a.sub(p).add(ab.mul(r * (1.0 - v))).add(ac.mul(r * v))
+    let hasta = va.len()
+    if !(hasta > 0.0) { return .None }
+    let mira = va.mul(1.0 / hasta)
+    // Dos veces el área por el coseno con que se ve.
+    let visto = std.f64.abs(ab.cross(ac).dot(mira))
+    if !(visto > 0.0) { return .None }
+    let densidad = sale * 2.0 * hasta * hasta / visto
+    .Some(Cercana { mira, hasta, tono: (if e.varia { parejo(1.0) } else { e.luz }).mul(1.0 / (PI * densidad)), cual: k, cara: true, densidad })
+}
+
+/// La densidad con que `cercana` habría elegido, desde `p`, el punto donde cayó el rayo.
+fn Plato.densidad_cara(s: Plato, cual: u64, p: motor.V3, n: motor.V3, d: motor.V3, lejos: f64, partida: bool) -> f64 {
+    let (fa, fb, fc) = s.solido.triangle(s.cercanas.caras[cual].tri.to_u64())
+    let a = amplio(fa)
+    let visto = std.f64.abs(amplio(fb).sub(a).cross(amplio(fc).sub(a)).dot(d))
+    if !(visto > 0.0) { return 0.0 }
+    s.cercanas.arbol.probable(cual, p, n, partida) * 2.0 * lejos * lejos / visto
+}
+
+/// Cuánta luz de una cara llega. Si algo dobla el camino no se atraviesa nada: esa luz la trae el rebote.
+fn Plato.llega_cara(s: Plato, c: Choque, tri: u64, p: motor.V3, x: Cercana, mut paso: trazo.arbol.Paso, ancho: f64) -> motor.V3 {
+    if !s.despejada(p, x, mut paso) { return parejo(0.0) }
+    let deja = s.llega_a(c, tri, p, x.mira, x.hasta, s.luces.len(), mut paso, ancho)
+    if brillo(deja) > 0.0 { por_canal(deja, s.luz_de_cara(p, x, ancho)) } else { deja }
+}
+
+/// Detrás de agua o de un vidrio lleno el camino se dobla: ahí la luz de una pieza solo se busca en línea despejada.
+/// Lo que llega cruzando o rebotando por dentro lo encuentra el camino, y cuenta entero. Así no falta ni va dos veces.
+@inline
+fn Plato.dobla_luz(s: Plato) -> bool { s.aguas.len() > 0 || s.con_medios() }
+
+priv fn Plato.despejada(s: Plato, p: motor.V3, x: Cercana, mut paso: trazo.arbol.Paso) -> bool {
+    if !s.dobla_luz() { return true }
+    if lugar_pila(paso.medios, 0) == 0 { return s.libre(p, x.mira, x.hasta, s.luces.len(), mut paso) }
+    // Desde dentro de un vidrio también cuenta su dorso, que un rayo de sombra no ve.
+    let e = margen(p)
+    if x.hasta <= 2.0 * e { return true }
+    let pila = paso.medios
+    s.buscar_medio(p, x.mira, e, x.hasta - e, pila, mut paso) is .None
+}
+
+/// Cuánta luz de la elegida llega a un punto del aire o de una fibra.
+fn Plato.llega_cercana(s: Plato, p: motor.V3, x: Cercana, mut paso: trazo.arbol.Paso, ancho: f64) -> motor.V3 {
+    if !x.cara { return s.llega(p, x.mira, x.hasta, x.cual, mut paso, ancho) }
+    if !s.despejada(p, x, mut paso) { return parejo(0.0) }
+    let deja = s.llega(p, x.mira, x.hasta, s.luces.len(), mut paso, ancho)
+    if brillo(deja) > 0.0 { por_canal(deja, s.luz_de_cara(p, x, ancho)) } else { deja }
+}
+
+/// Lo que falta multiplicar cuando la imagen o la pintura tiñen la luz de ese punto.
+fn Plato.luz_de_cara(s: Plato, p: motor.V3, x: Cercana, ancho: f64) -> motor.V3 {
+    if !x.cara || !s.cercanas.caras[x.cual].varia { return parejo(1.0) }
+    s.chocar(s.cercanas.caras[x.cual].tri.to_u64(), p, x.mira, x.hasta, false, false, Reparto { punto: 0, muestra: 0u32 }, ancho).luz
+}
+
+/// El árbol y sus caras como los lee la tarjeta, detrás de las lámparas sueltas: un encabezado, las demás lámparas, los nudos y las caras.
+/// Los números de lugar viajan como f32, que los guarda exactos.
+fn Plato.cercanas_planas(s: Plato, mut out: Vec<tarjeta.Lampara>, lamparas: Vec<tarjeta.Lampara>) {
+    let arbol = s.cercanas.arbol
+    let primera = s.sueltas + 1
+    let nudos = primera + lamparas.len()
+    let caras = nudos + arbol.nudos.len()
+    let cero = corto3(parejo(0.0))
+    out.push(tarjeta.Lampara { lugar: corto3(motor.v3(nudos.to_f64(), caras.to_f64(), s.cercanas.caras.len().to_f64())), radio: lamparas.len().to_f64().to_f32(), hacia: cero, dentro: 0.0f32, tono: cero, fuera: 0.0f32, sol: 0u32 })
+    for l in lamparas { out.push(l) }
+    for x in arbol.nudos {
+        out.push(tarjeta.Lampara {
+            lugar: corto3(x.a.centro), radio: x.a.radio.to_f32(), hacia: corto3(motor.v3(x.a.abre, x.a.fuerza, x.b.abre)), dentro: x.b.fuerza.to_f32()
+            tono: corto3(x.b.centro), fuera: x.b.radio.to_f32(), sol: x.a.junto
+            n0: x.b.junto.to_f64().to_f32().to_bits(), n1: rama_plana(x.ra), n2: rama_plana(x.rb)
+        })
+    }
+    for i in 0..s.cercanas.caras.len() {
+        let e = s.cercanas.caras[i]
+        let (fa, fb, fc) = s.solido.triangle(e.tri.to_u64())
+        let a = amplio(fa)
+        // Con imagen o capas la tarjeta lee la luz en el punto elegido.
+        let luz = if e.varia { parejo(1.0) } else { e.luz }
+        out.push(tarjeta.Lampara {
+            lugar: fa, radio: luz.x.to_f32(), hacia: corto3(amplio(fb).sub(a)), dentro: luz.y.to_f32(), tono: corto3(amplio(fc).sub(a)), fuera: luz.z.to_f32()
+            sol: arbol.huellas[i], n0: (e.tri % MILLON).to_f64().to_f32().to_bits(), n1: (e.tri / MILLON).to_f64().to_f32().to_bits(), n2: (if e.varia { 1.0f32 } else { 0.0f32 }).to_bits()
+        })
+    }
+}
+
+/// Una luz va en negativo y desde -1.
+priv fn rama_plana(k: u32) -> u32 {
+    let n = if k >= trazo.cercana.HOJA { -1.0 - (k ^ trazo.cercana.HOJA).to_f64() } else { k.to_f64() }
+    n.to_f32().to_bits()
+}

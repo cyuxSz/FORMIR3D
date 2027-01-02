@@ -1,0 +1,622 @@
+namespace motor
+
+/// En cada vértice corta las caras por su plano tangente y comparte
+/// los puntos de contacto entre las bandas que llegan a la esquina.
+struct Contacto { cara: u32, n: V3, id: u32 = 0 }
+struct Encuentro { caras: Vec<Contacto> = [], grado: u64 = 0, radio: f64 = 0.0, vecinos: Vec<u64> = [], signo: f64 = 0.0, centro: V3, lados: Vec<Vec<u32>> = [] }
+
+fn Encuentro.sitio(e: Encuentro, f: u32) -> u64 {
+    for i in 0..e.caras.len() { if e.caras[i].cara == f { return i } }
+    e.caras.len()
+}
+
+fn Topo.empalme(t: Topo, elegidas: Vec<u64>, radio: f64, segs: u64, op: u32, medio: f64 = 0.0, suave: bool = false) -> Mesh fails { CutError } {
+    let m = t.m.clone_flat()
+    let cero = v3(0.0,0.0,0.0)
+    let v: Vec<Encuentro> = []
+    for _ in m.pts { v.push(Encuentro { centro: cero, radio }) }
+    for w in t.wires {
+        if !elegidas.contains(w.edge) { continue }
+        for k in [w.a.to_u64(),w.b.to_u64()] {
+            v[k].grado += 1
+            v[k].vecinos.push(if k == w.a.to_u64() { w.b.to_u64() } else { w.a.to_u64() })
+            let giro = m.normal(w.f.to_u64()).cross(m.normal(w.g.to_u64())).dot(m.pts[w.b.to_u64()].sub(m.pts[w.a.to_u64()]))
+            let signo: f64 = if giro < 0.0 { -1.0 } else { 1.0 }
+            if v[k].signo != 0.0 && v[k].signo != signo { fail CutError.NoCorner }
+            v[k].signo = signo
+            for f in [w.f.to_u64(),w.g.to_u64()] {
+                let id = t.of[f]
+                if v[k].sitio(id) == v[k].caras.len() { v[k].caras.push(Contacto { cara: id, n: cero }) }
+            }
+        }
+    }
+    for f in 0..m.faces() {
+        for j in m.from(f)..m.to(f) {
+            let k = m.idx[j].to_u64()
+            if v[k].grado == 0 { continue }
+            let i = v[k].sitio(t.of[f])
+            if i == v[k].caras.len() { fail CutError.OpenRim }
+            v[k].caras[i].n = v[k].caras[i].n.add(m.normal(f))
+        }
+    }
+    if medio > 0.0 || suave {
+        for e in v { if e.grado != 0 && e.grado != 2 { fail CutError.OpenRim } }
+        if medio > 0.0 { radios_de_vuelta(m,mut v,radio,medio)? }
+    }
+    let soportes: Vec<SoporteBola> = []
+    for i in 0..t.patches.len() {
+        let usar = false
+        for j in elegidas { if t.edges[j].a == i || t.edges[j].b == i { usar = true } }
+        if usar { soportes.push(t.soporte(i)) } else { soportes.push(SoporteBola {}) }
+    }
+    for k in 0..v.len() {
+        if v[k].grado == 0 { continue }
+        if v[k].grado != v[k].caras.len() || v[k].grado < 2 || v[k].grado > 3 { fail CutError.OpenRim }
+        for i in 0..v[k].grado { v[k].caras[i].n = v[k].caras[i].n.unit() }
+        let a = v[k].caras[0].n
+        let b = v[k].caras[1].n
+        let c = if v[k].grado == 3 { v[k].caras[2].n } else { a.cross(b).unit() }
+        let det = a.dot(b.cross(c))
+        if std.f64.abs(det) < 0.00001 { fail CutError.NoCorner }
+        let suma = b.cross(c).add(c.cross(a))
+        if v[k].grado == 3 { suma = suma.add(a.cross(b)) }
+        v[k].centro = m.pts[k].sub(suma.mul(v[k].signo*v[k].radio/det))
+        if v[k].grado == 2 && (soportes[v[k].caras[0].cara.to_u64()].ajustada || soportes[v[k].caras[1].cara.to_u64()].ajustada) {
+            let guia = limpiar_estacion(t.m,k,v[k],soportes,c)?
+            v[k].centro = v[k].centro.add(guia.sub(t.m.pts[k]))
+            let (centro,x,y) = rodar_bola(soportes[v[k].caras[0].cara.to_u64()],soportes[v[k].caras[1].cara.to_u64()],v[k].centro,c,-v[k].radio*v[k].signo)?
+            v[k].centro = centro
+            v[k].caras[0].n = x.n
+            v[k].caras[1].n = y.n
+        }
+        if t.estorbo_bola(v[k]).is_some() { fail CutError.NoRoom }
+        for i in 0..v[k].grado {
+            let q = v[k].centro.add(v[k].caras[i].n.mul(v[k].radio*v[k].signo))
+            v[k].caras[i].id = if i == 0 { k.to_u32() } else { m.pts.len().to_u32() }
+            if i == 0 { m.pts[k] = q } else { m.pts.push(q) }
+        }
+    }
+    let recortar: Vec<u32> = []
+    for f in 0..m.faces() {
+        for j in m.from(f)..m.to(f) {
+            let k = m.idx[j].to_u64()
+            if v[k].grado > 0 { m.idx[j] = v[k].caras[v[k].sitio(t.of[f])].id }
+        }
+        if m.normal(f).dot(t.m.normal(f)) <= 0.0 && !recortar.contains(t.of[f]) { recortar.push(t.of[f]) }
+    }
+    let insertados: Vec<CorteRiel> = []
+    if recortar.len() > 0 { m = t.cortar_rieles(m,v,recortar,soportes,mut insertados)? }
+    let arcos = std.Map.new<u64,Vec<u32>>()
+    for w in t.wires {
+        if !elegidas.contains(w.edge) { continue }
+        let tag = Tag { op, part: w.edge.to_u32(), kind: .Round }
+        let bandas: Vec<Vec<u32>> = []
+        for k in [w.a.to_u64(),w.b.to_u64()] {
+            let e = v[k]
+            let a = e.caras[e.sitio(t.of[w.f.to_u64()])]
+            let b = e.caras[e.sitio(t.of[w.g.to_u64()])]
+            let clave = k*t.edges.len()+w.edge
+            let arco: Vec<u32> = []
+            if arcos.lookup(clave) is .Some(ya) {
+                if ya[0] == a.id { arco = ya.clone() } else { for i in 0..ya.len() { arco.push(ya[ya.len()-1-i]) } }
+            } else {
+                let n = segs/4
+                arco.push(a.id)
+                for i in 1..n {
+                    let u = i.to_f64()/n.to_f64()
+                    arco.push(m.pts.len().to_u32())
+                    let x = a.n.mul(e.radio*e.signo)
+                    let y = b.n.mul(e.radio*e.signo)
+                    let d = if suave { perfil_quinto(x,y,u) } else { x.mul(1.0-u).add(y.mul(u)).unit().mul(e.radio) }
+                    m.pts.push(e.centro.add(d))
+                }
+                arco.push(b.id)
+                arcos.insert(clave,arco.clone())
+            }
+            if e.grado == 3 {
+                let lado: Vec<u32> = []
+                if k == w.a.to_u64() { for j in 0..arco.len() { lado.push(arco[arco.len()-1-j]) } } else { lado = arco.clone() }
+                v[k].lados.push(move lado)
+            }
+            bandas.push(arco)
+        }
+        let x = bandas[0]
+        let y = bandas[1]
+        for i in 1..x.len() {
+            if i == 1 { m.borde_banda(x[0],y[0],x[i],y[i],tag,insertados) }
+            else if i+1 == x.len() { m.borde_banda(y[i],x[i],y[i-1],x[i-1],tag,insertados) }
+            else {
+                m.trio_curvo(y[i-1],x[i-1],x[i],tag)
+                m.trio_curvo(y[i-1],x[i],y[i],tag)
+            }
+        }
+    }
+    for k in 0..v.len() {
+        if v[k].grado == 3 { m.esquina_esferica(v[k],radio,Tag { op,part:(t.edges.len()+k).to_u32(),kind:.Round })? }
+    }
+    if recortar.len() > 0 {
+        let usados = std.Vec.filled<u32>(m.pts.len(),4294967295u32)
+        let puntos: Vec<V3> = []
+        for j in 0..m.idx.len() {
+            let i = m.idx[j].to_u64()
+            if usados[i] == 4294967295u32 {
+                usados[i] = puntos.len().to_u32()
+                puntos.push(m.pts[i])
+            }
+            m.idx[j] = usados[i]
+        }
+        m.pts = move puntos
+    }
+    if m.open_edges().len() > 0 { fail CutError.OpenRim }
+    if m.cruces_barrido() { fail CutError.NotClean }
+    m
+}
+
+fn Mesh.trio_curvo(mut m: Mesh, a: u32,b: u32,c: u32,tag: Tag) {
+    m.idx.push(a); m.idx.push(b); m.idx.push(c)
+    m.ends.push(m.idx.len().to_u32())
+    m.tags.push(tag)
+}
+/// Cuádrica local implícita. La derivada en la dirección de referencia
+/// vale uno en el vértice; así el ajuste no admite la solución nula.
+struct ParcheBola { p: V3, n: V3, u: V3, v: V3, coef: Vec<f64> }
+struct SoporteBola { ajustada: bool = false, parches: Vec<ParcheBola> = [], tris: Vec<u64> = [] }
+@derive(Copy) struct PieBola { p: V3, n: V3, menor: f64 = 0.0, mayor: f64 = 0.0 }
+
+fn ajustar_bola(p: V3, n: V3, vecinos: Vec<V3>) -> ParcheBola {
+    let eje = if std.f64.abs(n.x) < 0.8 { v3(1.0,0.0,0.0) } else { v3(0.0,1.0,0.0) }
+    let u = n.cross(eje).unit()
+    let v = n.cross(u)
+    let h = std.Vec.filled<f64>(72,0.0)
+    for q in vecinos {
+        let d = q.sub(p)
+        let x = d.dot(u)
+        let y = d.dot(v)
+        let z = d.dot(n)
+        let fila = [x,y,x*x,y*y,z*z,x*y,y*z,z*x,-z]
+        let peso = 1.0 / most(0.00000001,d.dot(d))
+        for i in 0..8 { for j in 0..9 { h[i*9+j] += fila[i]*fila[j]*peso } }
+    }
+    let coef = std.Vec.filled<f64>(8,0.0)
+    if vecinos.len() >= 10 {
+        for i in 0..8 { h[i*9+i] += 0.00000000001 }
+        for i in 0..8 {
+            let piv = h[i*9+i]
+            for j in i..9 { h[i*9+j] /= piv }
+            for k in 0..8 {
+                if k == i { continue }
+                let a = h[k*9+i]
+                for j in i..9 { h[k*9+j] -= a*h[i*9+j] }
+            }
+        }
+        for i in 0..8 { coef[i] = h[i*9+8] }
+    }
+    ParcheBola { p,n,u,v,coef }
+}
+
+fn ParcheBola.pie(q: ParcheBola, centro: V3) -> PieBola {
+    let a = q.coef
+    let p = centro.sub(q.n.mul(centro.sub(q.p).dot(q.n)))
+    let n = q.n
+    let escala = 1.0
+    for _ in 0..12 {
+        let d = p.sub(q.p)
+        let x = d.dot(q.u)
+        let y = d.dot(q.v)
+        let z = d.dot(q.n)
+        let dx = a[2]*x + a[5]*y + a[7]*z
+        let dy = a[3]*y + a[6]*z
+        let dz = a[4]*z
+        let f = x*(a[0]+dx)+y*(a[1]+dy)+z*(1.0+dz)
+        let g = q.u.mul(a[0]+dx+a[2]*x).add(q.v.mul(a[1]+dy+a[3]*y+a[5]*x)).add(q.n.mul(1.0+2.0*dz+a[6]*y+a[7]*x))
+        n = g.unit()
+        escala = most(g.len(),1e-12)
+        let nuevo = centro.sub(n.mul(centro.sub(p).dot(n)+f/most(g.len(),1e-12)))
+        let error = nuevo.sub(p).len()
+        p = nuevo
+        if error < 1e-10 { break }
+    }
+    let u = n.cross(if n.x.abs() < 0.8 { v3(1.0,0.0,0.0) } else { v3(0.0,1.0,0.0) }).unit()
+    let v = n.cross(u)
+    let x = q.segunda(u)/escala
+    let y = q.segunda(v)/escala
+    let xy = (q.segunda(u.add(v))/escala-x-y)*0.5
+    let media = (x+y)*0.5
+    let delta = std.f64.hypot((x-y)*0.5,xy)
+    PieBola { p,n,menor:media-delta,mayor:media+delta }
+}
+
+fn Topo.soporte(t: Topo, cara: u64) -> SoporteBola {
+    let s = SoporteBola {}
+    let ids = std.Map.new<u32,u64>()
+    let cerca: Vec<Vec<u64>> = []
+    let normales: Vec<V3> = []
+    let ps: Vec<V3> = []
+    let (inicio,fin) = t.pieces(cara)
+    for k in inicio..fin {
+        let f = t.piece(k)
+        let pol: Vec<u64> = []
+        for j in t.m.from(f)..t.m.to(f) {
+            let id = t.m.idx[j]
+            let i = ps.len()
+            if ids.lookup(id) is .Some(pos) { i = pos } else {
+                ids.insert(id,i)
+                cerca.push([])
+                normales.push(v3(0.0,0.0,0.0))
+                ps.push(t.m.at(j))
+            }
+            normales[i] = normales[i].add(t.m.normal(f))
+            pol.push(i)
+        }
+        for i in pol { for j in pol { if i != j && !cerca[i].contains(j) { cerca[i].push(j) } } }
+        for j in 2..pol.len() { s.tris.push(pol[0]); s.tris.push(pol[j-1]); s.tris.push(pol[j]) }
+    }
+    for i in 0..ps.len() {
+        let vecinos: Vec<V3> = []
+        if t.patches[cara].tag.kind == .Round {
+            let grupo = cerca[i].clone()
+            for j in cerca[i] { for k in cerca[j] { if k != i && !grupo.contains(k) { grupo.push(k) } } }
+            for j in grupo { vecinos.push(ps[j]) }
+        }
+        if vecinos.len() >= 10 { s.ajustada = true }
+        s.parches.push(ajustar_bola(ps[i],normales[i].unit(),vecinos))
+    }
+    s
+}
+
+fn SoporteBola.pie(s: SoporteBola, c: V3) -> PieBola {
+    let mejor = 1e100
+    let pos: u64 = 0
+    let pesos = v3(1.0,0.0,0.0)
+    for k in 0..s.tris.len()/3 {
+        let i = k*3
+        let p = s.parches[s.tris[i]].p
+        let u = s.parches[s.tris[i+1]].p.sub(p)
+        let v = s.parches[s.tris[i+2]].p.sub(p)
+        let w = u.cross(v)
+        let d = c.sub(p)
+        let det = w.dot(w)
+        if det == 0.0 { continue }
+        let x = d.cross(v).dot(w)/det
+        let y = u.cross(d).dot(w)/det
+        if x < 0.0 || y < 0.0 || x+y > 1.0 {
+            let b = 1e100
+            for j in 0..3 {
+                let a = s.parches[s.tris[i+j]].p
+                let e = s.parches[s.tris[i+(j+1)%3]].p.sub(a)
+                let l = least(1.0,most(0.0,c.sub(a).dot(e)/e.dot(e)))
+                let dist = c.sub(a).sub(e.mul(l)).len()
+                if dist < b {
+                    b = dist
+                    x = if j == 0 { l } else if j == 1 { 1.0-l } else { 0.0 }
+                    y = if j == 1 { l } else if j == 2 { 1.0-l } else { 0.0 }
+                }
+            }
+        }
+        let dist = d.sub(u.mul(x)).sub(v.mul(y)).len()
+        if dist < mejor { mejor = dist; pos = i; pesos = v3(1.0-x-y,x,y) }
+    }
+    let p = v3(0.0,0.0,0.0)
+    let n = p
+    let menor = 0.0
+    let mayor = 0.0
+    let peso = [pesos.x,pesos.y,pesos.z]
+    for i in 0..3 {
+        let q = s.parches[s.tris[pos+i]].pie(c)
+        p = p.add(q.p.mul(peso[i]))
+        n = n.add(q.n.mul(peso[i]))
+        menor += q.menor*peso[i]
+        mayor += q.mayor*peso[i]
+    }
+    PieBola { p,n:n.unit(),menor,mayor }
+}
+
+fn rodar_bola(a: SoporteBola,b: SoporteBola,pred: V3,t: V3,r: f64) -> (V3,PieBola,PieBola) fails { CutError } {
+    let c = pred
+    for _ in 0..12 {
+        let x = a.pie(c)
+        let y = b.pie(c)
+        let u = y.n.cross(t)
+        let v = t.cross(x.n)
+        let w = x.n.cross(y.n)
+        let det = x.n.dot(u)
+        if std.f64.abs(det) < 0.00001 { fail CutError.NoCorner }
+        let paso = u.mul(c.sub(x.p).dot(x.n)-r).add(v.mul(c.sub(y.p).dot(y.n)-r)).add(w.mul(c.sub(pred).dot(t))).mul(1.0/det)
+        if paso.len() < 1e-9 {
+            for pie in [x,y] {
+                if 1.0+r*pie.menor <= 0.0 || 1.0+r*pie.mayor <= 0.0 { fail CutError.NoRoom }
+            }
+            return (c,x,y)
+        }
+        c = c.sub(paso)
+    }
+    fail CutError.NoRoom
+}
+
+/// Filas paralelas al primer arco. El contorno se toma de las tres
+/// bandas y sólo los puntos interiores se proyectan sobre la esfera.
+fn Mesh.esquina_esferica(mut m: Mesh,e: Encuentro,r: f64,tag: Tag) fails { CutError } {
+    if e.lados.len() != 3 { fail CutError.NoCorner }
+    let ab = e.lados[0]
+    let n = ab.len()-1
+    let j = if e.lados[1][0] == ab[n] { 1u64 } else { 2u64 }
+    let bc = e.lados[j]
+    let ca = e.lados[3-j]
+    if ab[n] != bc[0] || bc[n] != ca[0] || ca[n] != ab[0] { fail CutError.NoCorner }
+    let a = m.pts[ab[0].to_u64()].sub(e.centro)
+    let b = m.pts[bc[0].to_u64()].sub(e.centro)
+    let c = m.pts[ca[0].to_u64()].sub(e.centro)
+    let previa = ab.clone()
+    for i in 1..n+1 {
+        let fila: Vec<u32> = []
+        for k in 0..n-i+1 {
+            if k == 0 { fila.push(ca[n-i]) } else if k == n-i { fila.push(bc[i]) } else {
+                let d = a.mul((n-i-k).to_f64()).add(b.mul(k.to_f64())).add(c.mul(i.to_f64()))
+                fila.push(m.pts.len().to_u32())
+                m.pts.push(e.centro.add(d.unit().mul(r)))
+            }
+            m.trio_curvo(previa[k],previa[k+1],fila[k],tag)
+            if k > 0 { m.trio_curvo(previa[k],fila[k],fila[k-1],tag) }
+        }
+        previa = move fila
+    }
+}
+
+/// Una vuelta por componente, desde el primer punto. La pendiente
+/// se anula en la unión y a media longitud.
+fn radios_de_vuelta(m: Mesh,mut v: Vec<Encuentro>,a: f64,b: f64) fails { CutError } {
+    let visto = std.Vec.filled<bool>(v.len(),false)
+    for i in 0..v.len() {
+        if visto[i] || v[i].grado == 0 { continue }
+        let j = i
+        let previo = v.len()
+        let largo = 0.0
+        let orden: Vec<u64> = []
+        let s: Vec<f64> = []
+        while !visto[j] {
+            visto[j] = true
+            orden.push(j)
+            s.push(largo)
+            let h = if v[j].vecinos[0] == previo { v[j].vecinos[1] } else { v[j].vecinos[0] }
+            largo += m.pts[j].sub(m.pts[h]).len()
+            previo = j
+            j = h
+        }
+        if j != i || largo <= 0.0 { fail CutError.OpenRim }
+        for k in 0..orden.len() {
+            let u = 0.5*(1.0-std.f64.cos(6.283185307179586*s[k]/largo))
+            v[orden[k]].radio = a+(b-a)*u
+        }
+    }
+}
+
+/// Bézier de grado cinco. Los tres controles de cada extremo están
+/// sobre la tangente, espaciados por igual.
+fn perfil_quinto(x: V3,y: V3,u: f64) -> V3 {
+    let q = x.add(y).mul(x.dot(x)/most(1e-15,x.dot(x.add(y))))
+    let a = q.sub(x).mul(0.32)
+    let b = q.sub(y).mul(0.32)
+    let p = [x,x.add(a),x.add(a.mul(2.0)),y.add(b.mul(2.0)),y.add(b),y]
+    for i in 1..6 { for j in 0..6-i { p[j] = p[j].mul(1.0-u).add(p[j+1].mul(u)) } }
+    p[0]
+}
+
+/// Se interpola con las longitudes opuestas para no desplazar una
+/// muestra de un tramo recto aunque los vecinos estén desiguales.
+fn limpiar_estacion(m: Mesh,k: u64,e: Encuentro,s: Vec<SoporteBola>,t: V3) -> V3 fails { CutError } {
+    let p = m.pts[k]
+    let a = m.pts[e.vecinos[0]].sub(p)
+    let b = m.pts[e.vecinos[1]].sub(p)
+    let limite = least(0.05,0.02*e.radio)
+    let d = a.mul(b.len()).add(b.mul(a.len())).mul(1.0/(a.len()+b.len()))
+    let pred = p.add(d.unit().mul(least(limite,d.len())))
+    let (q,_,_) = rodar_bola(s[e.caras[0].cara.to_u64()],s[e.caras[1].cara.to_u64()],pred,t,0.0)?
+    if q.sub(p).len() <= limite { q } else { p }
+}
+
+/// Distancia a polígonos convexos de otras superficies, incluyendo
+/// los bordes cuando la proyección cae fuera.
+fn Topo.estorbo_bola(t: Topo,e: Encuentro) -> Option<V3> {
+    let c = e.centro
+    let r = e.radio-t.tol
+    for f in 0..t.m.faces() {
+        if e.sitio(t.of[f]) < e.caras.len() { continue }
+        let n = t.m.normal(f)
+        let h = c.sub(t.m.at(t.m.from(f))).dot(n)
+        if h.abs() >= r { continue }
+        let dentro = true
+        for j in t.m.from(f)..t.m.to(f) {
+            let a = t.m.at(j)
+            let b = t.m.at(if j+1 == t.m.to(f) { t.m.from(f) } else { j+1 })
+            let d = b.sub(a)
+            if d.cross(c.sub(a)).dot(n) < 0.0 { dentro = false }
+            let pie = a.add(d.mul(least(1.0,most(0.0,c.sub(a).dot(d)/d.dot(d)))))
+            if pie.sub(c).len() < r { return .Some(pie) }
+        }
+        if dentro { return .Some(c.sub(n.mul(h))) }
+    }
+    .None
+}
+
+/// Segunda derivada de la ecuación implícita a lo largo de d.
+/// Restringida al plano tangente da las dos curvaturas principales.
+fn ParcheBola.segunda(q: ParcheBola,d: V3) -> f64 {
+    let x = d.dot(q.u)
+    let y = d.dot(q.v)
+    let z = d.dot(q.n)
+    let a = q.coef
+    2.0*(a[2]*x*x+a[3]*y*y+a[4]*z*z+a[5]*x*y+a[6]*y*z+a[7]*z*x)
+}
+
+@derive(Copy) struct CorteRiel { a: u32,b: u32,id: u32,u: f64 }
+
+/// El orden del riel en la banda es el inverso del de la cara.
+fn Mesh.borde_banda(mut m: Mesh,a: u32,b: u32,p: u32,q: u32,tag: Tag,cortes: Vec<CorteRiel>) {
+    let fila: Vec<CorteRiel> = []
+    for c in cortes { if c.a == a && c.b == b { fila.push(c) } }
+    fila.sort_unstable_by({ x,y => order_key(x.u).cmp(order_key(y.u)) })
+    let previo = a
+    let punta = p
+    for c in fila {
+        if c.u > 0.5 && punta == p {
+            m.trio_curvo(previo,p,q,tag)
+            punta = q
+        }
+        m.trio_curvo(c.id,previo,punta,tag)
+        previo = c.id
+    }
+    m.trio_curvo(b,previo,punta,tag)
+    if punta == p { m.trio_curvo(b,p,q,tag) }
+}
+
+fn Mesh.punto_riel(mut m: Mesh,p: V3,riel: Vec<u64>,sig: Vec<u64>,v: Vec<Encuentro>,cara: u32,s: Vec<SoporteBola>,mut cortes: Vec<CorteRiel>) -> CorteRiel fails { CutError } {
+    let cerca = 1e100
+    let h = riel[0]
+    let u = 0.0
+    for j in riel {
+        let k = sig[j]
+        let a = m.pts[v[j].caras[v[j].sitio(cara)].id.to_u64()]
+        let d = m.pts[v[k].caras[v[k].sitio(cara)].id.to_u64()].sub(a)
+        let w = least(1.0,most(0.0,p.sub(a).dot(d)/d.dot(d)))
+        let error = p.sub(a).sub(d.mul(w)).len()
+        if error < cerca { cerca = error; h = j; u = w }
+    }
+    let l = sig[h]
+    let i = v[h].sitio(cara)
+    let a = v[h].caras[i].id
+    let b = v[l].caras[v[l].sitio(cara)].id
+    let largo = m.pts[a.to_u64()].sub(m.pts[b.to_u64()]).len()
+    if largo*u <= 0.001 { return CorteRiel { a,b,id:a,u:0.0 } }
+    if largo*(1.0-u) <= 0.001 {
+        let j = sig[l]
+        return CorteRiel { a:b,b:v[j].caras[v[j].sitio(cara)].id,id:b,u:0.0 }
+    }
+    for c in cortes { if c.a == a && c.b == b && largo*(c.u-u).abs() <= 0.001 { return c } }
+    let t = v[l].centro.sub(v[h].centro)
+    let r = (v[h].radio*(1.0-u)+v[l].radio*u)*v[h].signo
+    let (centro,x,_) = rodar_bola(s[cara.to_u64()],s[v[h].caras[1-i].cara.to_u64()],v[h].centro.add(t.mul(u)),t.unit(),-r)?
+    let c = CorteRiel { a,b,id:m.pts.len().to_u32(),u }
+    m.pts.push(centro.add(x.n.mul(r)))
+    cortes.push(c)
+    c
+}
+
+fn Topo.cortar_rieles(t: Topo,base: Mesh,v: Vec<Encuentro>,caras: Vec<u32>,s: Vec<SoporteBola>,mut insertados: Vec<CorteRiel>) -> Mesh fails { CutError } {
+    let m = Mesh { pts:base.pts.clone() }
+    let cortes = std.Map.new<u64,CorteRiel>()
+    let bloqueados = std.Vec.filled<bool>(v.len(),false)
+    let unidos = std.Map.new<u32,u32>()
+    for f in 0..base.faces() {
+        if caras.contains(t.of[f]) { continue }
+        for j in t.m.from(f)..t.m.to(f) { bloqueados[t.m.idx[j].to_u64()] = true }
+        for j in base.from(f)..base.to(f) { m.idx.push(base.idx[j]) }
+        m.ends.push(m.idx.len().to_u32())
+        m.tags.push(base.tags[f])
+    }
+    for cara in caras {
+        let riel: Vec<u64> = []
+        let sig = std.Vec.filled<u64>(v.len(),v.len())
+        let siguiente = std.Map.new<u32,u32>()
+        for w in t.wires {
+            if cara != t.of[w.f.to_u64()] && cara != t.of[w.g.to_u64()] { continue }
+            let rev = cara == t.of[w.g.to_u64()]
+            let a = if rev { w.b.to_u64() } else { w.a.to_u64() }
+            let b = if rev { w.a.to_u64() } else { w.b.to_u64() }
+            if v[a].grado == 0 && v[b].grado == 0 { continue }
+            if v[a].grado != 2 || v[b].grado != 2 { fail CutError.NoCorner }
+            riel.push(a)
+            sig[a] = b
+            siguiente.insert(v[a].caras[v[a].sitio(cara)].id,v[b].caras[v[b].sitio(cara)].id)
+        }
+        if riel.len() == 0 { fail CutError.NoRoom }
+        let lado = std.Vec.filled<f64>(v.len(),1e100)
+        let (ini,fin) = t.pieces(cara.to_u64())
+        for k in ini..fin {
+            let f = t.piece(k)
+            for j in t.m.from(f)..t.m.to(f) {
+                let i = t.m.idx[j].to_u64()
+                if lado[i] != 1e100 { continue }
+                let p = t.m.pts[i]
+                let cerca = 1e100
+                for h in riel {
+                    let l = sig[h]
+                    let a = t.m.pts[h]
+                    let dir = t.m.pts[l].sub(a)
+                    let u = least(1.0,most(0.0,p.sub(a).dot(dir)/dir.dot(dir)))
+                    let pie = a.add(dir.mul(u))
+                    let d = p.sub(pie).len()
+                    if d >= cerca { continue }
+                    cerca = d
+                    let b = base.pts[v[h].caras[v[h].sitio(cara)].id.to_u64()]
+                    let c = base.pts[v[l].caras[v[l].sitio(cara)].id.to_u64()]
+                    // En el plano (avance, distancia al filo) el riel une
+                    // los dos anchos de contacto. orientar conserva el signo.
+                    let izq = P2 { x:0.0,y:b.sub(a).len() }
+                    let der = P2 { x:1.0,y:c.sub(t.m.pts[l]).len() }
+                    lado[i] = orientar(izq,der,P2 { x:u,y:d })
+                }
+                if lado[i].abs() < 0.001 {
+                    lado[i] = 0.0
+                    let c = m.punto_riel(p,riel,sig,v,cara,s,mut insertados)?
+                    cortes.insert(i*v.len()+i,c)
+                    if bloqueados[i] {
+                        if m.pts[c.id.to_u64()].sub(p).len() > 0.001 { fail CutError.NoRoom }
+                        m.pts[c.id.to_u64()] = p
+                        unidos.insert(i.to_u32(),c.id)
+                    }
+                }
+            }
+        }
+        for k in ini..fin {
+            let f = t.piece(k)
+            let pol: Vec<u32> = []
+            let bordes: Vec<CorteRiel> = []
+            let sale: u64 = 0
+            for j in t.m.from(f)..t.m.to(f) {
+                let a = t.m.idx[j].to_u64()
+                let b = t.m.idx[if j+1 == t.m.to(f) { t.m.from(f) } else { j+1 }].to_u64()
+                if lado[a] > 0.0 { pol.push(a.to_u32()) }
+                if lado[a] == 0.0 {
+                    if cortes.lookup(a*v.len()+a) is .Some(c) { pol.push(c.id) }
+                }
+                if (lado[a] < 0.0) == (lado[b] < 0.0) { continue }
+                let clave = if a < b { a*v.len()+b } else { b*v.len()+a }
+                if lado[a] == 0.0 { clave = a*v.len()+a }
+                if lado[b] == 0.0 { clave = b*v.len()+b }
+                if cortes.lookup(clave) is .Some(c) { bordes.push(c) } else {
+                    let u = lado[a]/(lado[a]-lado[b])
+                    let p = t.m.pts[a].mul(1.0-u).add(t.m.pts[b].mul(u))
+                    let c = m.punto_riel(p,riel,sig,v,cara,s,mut insertados)?
+                    cortes.insert(clave,c)
+                    bordes.push(c)
+                }
+                if lado[a] >= 0.0 { sale = bordes.len()-1 }
+                if lado[a] != 0.0 && lado[b] != 0.0 { pol.push(bordes[bordes.len()-1].id) }
+            }
+            if bordes.len() > 2 { fail CutError.NoRoom }
+            let ids: Vec<u32> = []
+            for id in pol {
+                if ids.contains(id) { continue }
+                ids.push(id)
+                if bordes.len() != 2 || id != bordes[sale].id { continue }
+                let x = bordes[sale]
+                let y = bordes[1-sale]
+                let h = x.a
+                while h != y.a {
+                    let .Some(q) = siguiente.lookup(h) else { fail CutError.OpenRim }
+                    h = q
+                    if h == y.id { break }
+                    if ids.contains(h) { fail CutError.NoRoom }
+                    ids.push(h)
+                }
+            }
+            if ids.len() >= 3 {
+                for id in ids { m.idx.push(id) }
+                m.ends.push(m.idx.len().to_u32())
+                m.tags.push(t.m.tags[f])
+            }
+        }
+    }
+    for j in 0..m.idx.len() { if unidos.lookup(m.idx[j]) is .Some(id) { m.idx[j] = id } }
+    m
+}

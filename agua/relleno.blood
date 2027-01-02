@@ -1,0 +1,288 @@
+/// Una lámina que se estira separa sus partículas y la piel se agujeraría mucho antes que el agua: a dos separaciones todavía mide un cuarto
+/// de la separación. Aquí se ponen puntos intermedios solo para dibujar; la simulación, la masa y el volumen de la piel no cambian.
+/// Adaptado de las láminas de Ando, Thürey y Tsuruno (2012), que parten partículas dentro de la simulación.
+namespace agua
+
+/// Hasta dónde se une una lámina, en separaciones. Ahí el agua mide un veinteavo de la separación.
+const ALCANCE_LAMINA: f64 = 4.5
+/// En metros. Más delgada que esto una lámina de agua de verdad ya se rompió: ahí los huecos son suyos.
+const ROMPE_LAMINA: f64 = 0.00005
+/// Una capa completa tiene veinte vecinas a 2.5 separaciones y el agua honda sesenta y cinco. Queda margen para las que se juntan a lo
+/// largo mientras se abren a lo ancho.
+const VECINAS_LAMINA: u64 = 28
+
+/// La dirección en la que una lámina no tiene a nadie. Nada si lo de alrededor no es una lámina: un hilo, una gota o rocío.
+priv fn plano_de(en: Vec<motor.V3>, v: Vecindad, i: u64, r: f64) -> Option<motor.V3> {
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    let (x, y, z, media) = (cero, cero, cero, cero)
+    let n: f64 = 0.0
+    for c in v.cerca(en[i], r) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            let d = en[k - 1].sub(en[i])
+            k = v.otro[k - 1].to_u64()
+            if d.dot(d) >= r * r { continue }
+            n += 1.0
+            media = media.add(d)
+            x = x.add(d.mul(d.x)); y = y.add(d.mul(d.y)); z = z.add(d.mul(d.z))
+        }
+    }
+    if n < 6.0 { return .None }
+    media = media.mul(1.0 / n)
+    x = x.mul(1.0 / n).sub(media.mul(media.x)); y = y.mul(1.0 / n).sub(media.mul(media.y)); z = z.mul(1.0 / n).sub(media.mul(media.z))
+    let traza = x.x + y.y + z.z
+    // Los cofactores apuntan a la dirección más delgada si las otras dos son anchas.
+    let (a, b, c) = (y.cross(z), z.cross(x), x.cross(y))
+    let pares = a.x + b.y + c.z
+    if !(pares > 0.06 * traza * traza) { return .None }
+    let normal = if a.len() >= b.len() && a.len() >= c.len() { a } else if b.len() >= c.len() { b } else { c }
+    normal = normal.unit()
+    for _ in 0..3u64 { normal = motor.v3(a.dot(normal), b.dot(normal), c.dot(normal)).unit() }
+    let grueso = normal.dot(motor.v3(x.dot(normal), y.dot(normal), z.dot(normal)))
+    if grueso > 0.035 * traza { .None } else { .Some(normal) }
+}
+
+@derive(Copy)
+struct EnLamina { n: motor.V3, es: bool }
+
+/// El mismo líquido con los puntos que faltan para que sus láminas se vean enteras. Nada si no hay láminas abiertas.
+fn Liquido.rellenado(l: Liquido, v: Vecindad, paralelo: bool) -> Option<Liquido> needs { std.tasks.Tasks } {
+    let s = l.separa()
+    let pocas = std.Vec.filled<bool>(l.pos.len(), false)
+    en_partes<bool>(paralelo, mut pocas.view_of_mut(), 512, |b: u64, mut parte: [bool]| -> () {
+        for j in 0..parte.len() {
+            let p = l.pos[b * 512 + j]
+            let n: u64 = 0
+            for c in v.cerca(p, 2.5 * s) {
+                let k = v.primero[c].to_u64()
+                while k > 0 { if l.pos[k - 1].sub(p).len() < 2.5 * s { n += 1 }; k = v.otro[k - 1].to_u64() }
+                if n > VECINAS_LAMINA { break }
+            }
+            parte[j] = n <= VECINAS_LAMINA
+        }
+    })
+    let en: Vec<motor.V3> = []
+    let quien: Vec<u32> = []
+    for i in 0..pocas.len() { if pocas[i] { en.push(l.pos[i]); quien.push(i.to_u32()) } }
+    if en.len() < 6 { return .None }
+    // Cada partícula cubre d² con su volumen s³: el grosor es s³/d².
+    let r = motor.least(ALCANCE_LAMINA, std.f64.sqrt(s / ROMPE_LAMINA)) * s
+    if r < 1.25 * s { return .None }
+    // La casilla de la vecindad mide 2.5 veces lo que se le da. Si no cabe, la piel sale como antes.
+    let w = try { Vecindad.de(en, r / 2.5, l.a.memoria * 0.25)? } catch { _ => return .None }
+    let plano = std.Vec.filled<EnLamina>(en.len(), EnLamina { n: motor.v3(0.0, 0.0, 0.0), es: false })
+    en_partes<EnLamina>(paralelo, mut plano.view_of_mut(), 256, |b: u64, mut parte: [EnLamina]| -> () {
+        for j in 0..parte.len() { if plano_de(en, w, b * 256 + j, r) is .Some(n) { parte[j] = EnLamina { n, es: true } } }
+    })
+    let tandas: Vec<u64> = []
+    for k in 0..(en.len() + 255) / 256 { tandas.push(k) }
+    let parejas = std.tasks.par_map_dynamic<u64, Vec<(u32, u32)>>(tandas.view_of(), 1, |k: u64| -> Vec<(u32, u32)> {
+        let out: Vec<(u32, u32)> = []
+        for i in k * 256..std.num.min((k + 1) * 256, en.len()) {
+            if !plano[i].es { continue }
+            for c in w.cerca(en[i], r) {
+                let z = w.primero[c].to_u64()
+                while z > 0 {
+                    let j = z - 1
+                    z = w.otro[j].to_u64()
+                    if j <= i || !plano[j].es { continue }
+                    let d = en[j].sub(en[i])
+                    let largo = d.len()
+                    // A menos de eso la piel ya las une; y las dos tienen que ser de la misma lámina.
+                    if largo < 1.25 * s || largo >= r || std.f64.abs(plano[i].n.dot(plano[j].n)) < 0.7 { continue }
+                    if motor.most(std.f64.abs(d.dot(plano[i].n)), std.f64.abs(d.dot(plano[j].n))) > 0.35 * largo { continue }
+                    if hueco_libre(en, w, i, j, en[i].add(d.mul(0.5)), largo * 0.5) { out.push((quien[i], quien[j])) }
+                }
+            }
+        }
+        out
+    })
+    let out: Option<Liquido> = .None
+    let m = Liquido.nuevo(l.a)
+    let hay = false
+    for lista in parejas { for (i, j) in lista {
+        if !hay { hay = true; m.pos = l.pos.clone(); m.vel = l.vel.clone(); m.cx = l.cx.clone(); m.cy = l.cy.clone(); m.cz = l.cz.clone(); m.masa = l.masa.clone() }
+        let (a, b) = (i.to_u64(), j.to_u64())
+        m.nacer(l.pos[a].add(l.pos[b]).mul(0.5), l.vel[a].add(l.vel[b]).mul(0.5))
+        if m.masa.len() > 0 { m.masa[m.masa.len() - 1] = (0.5 * (l.lleva(a) + l.lleva(b))).to_f32() }
+    } }
+    if hay { out = .Some(move m) }
+    out
+}
+
+/// Si en la bola que tiene a las dos en sus orillas no hay nadie más: son vecinas directas.
+priv fn hueco_libre(en: Vec<motor.V3>, w: Vecindad, i: u64, j: u64, centro: motor.V3, radio: f64) -> bool {
+    for c in w.cerca(centro, radio) {
+        let k = w.primero[c].to_u64()
+        while k > 0 {
+            if k - 1 != i && k - 1 != j && en[k - 1].sub(centro).len() < radio * 0.96 { return false }
+            k = w.otro[k - 1].to_u64()
+        }
+    }
+    true
+}
+
+/// Cada cuántos pasos se revisa dónde faltan y dónde sobran partículas.
+const CADA_PARTE: u64 = 2
+/// Lo menos que lleva una partida.
+const MENOR_MASA: f64 = 0.25
+/// Desde qué separación ya dejan huecos en la rejilla.
+const ABRE_PARTE: f64 = 1.5
+
+/// Parte en dos a las partículas de una lámina o un hilo que se estira y junta a las partidas que vuelven a agua honda.
+pub fn Liquido.partir(mut l: Liquido, activo: bool) { l.parte = activo }
+
+/// Lo que recuerda una partícula de cómo cambia la velocidad a su alrededor, aplicado a un tramo.
+@inline
+fn Liquido.gira(l: Liquido, i: u64, d: motor.V3) -> motor.V3 { motor.v3(l.cx[i].vector().dot(d), l.cy[i].vector().dot(d), l.cz[i].vector().dot(d)) }
+
+/// Hacia dónde partirla y cuánto se aparta cada mitad. Cero si no hace falta.
+priv fn Liquido.tramo(l: Liquido, v: Vecindad, i: u64) -> motor.V3 {
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    if l.lleva(i) < 2.0 * MENOR_MASA || l.r.marca[l.r.g.de(l.pos[i])] != 0u8 { return cero }
+    let s = l.separa()
+    let (x, y, z, media) = (cero, cero, cero, cero)
+    let n: f64 = 0.0
+    for c in v.cerca(l.pos[i], 2.5 * s) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            let d = l.pos[k - 1].sub(l.pos[i]).mul(1.0 / s)
+            k = v.otro[k - 1].to_u64()
+            if d.dot(d) >= 6.25 { continue }
+            n += 1.0
+            media = media.add(d)
+            x = x.add(d.mul(d.x)); y = y.add(d.mul(d.y)); z = z.add(d.mul(d.z))
+        }
+        if n > VECINAS_LAMINA.to_f64() { return cero }
+    }
+    if n < 3.0 { return cero }
+    media = media.mul(1.0 / n)
+    x = x.mul(1.0 / n).sub(media.mul(media.x)); y = y.mul(1.0 / n).sub(media.mul(media.y)); z = z.mul(1.0 / n).sub(media.mul(media.z))
+    let traza = x.x + y.y + z.z
+    // El rocío anda por todos lados: ahí no hay nada que se estire.
+    if 27.0 * x.dot(y.cross(z)) > 0.35 * traza * traza * traza { return cero }
+    // La forma dice por dónde hay agua y la velocidad, hacia dónde se estira. Juntas dan el eje; la traza evita que gane el que se encoge.
+    let (a, b, c) = (l.cx[i].vector(), l.cy[i].vector(), l.cz[i].vector())
+    let tira = std.f64.sqrt(a.dot(a) + b.dot(b) + c.dot(c)) + 1.0e-12
+    let (p, q) = (1.0 / traza, 0.25 / tira)
+    let ex = x.mul(p).add(motor.v3(2.0 * a.x, a.y + b.x, a.z + c.x).mul(q)); ex.x += 0.5
+    let ey = y.mul(p).add(motor.v3(a.y + b.x, 2.0 * b.y, b.z + c.y).mul(q)); ey.y += 0.5
+    let ez = z.mul(p).add(motor.v3(a.z + c.x, b.z + c.y, 2.0 * c.z).mul(q)); ez.z += 0.5
+    let eje = if ex.len() >= ey.len() && ex.len() >= ez.len() { ex } else if ey.len() >= ez.len() { ey } else { ez }
+    for _ in 0..12u64 { eje = eje.unit(); eje = motor.v3(ex.dot(eje), ey.dot(eje), ez.dot(eje)) }
+    eje = eje.unit()
+    // La vecina más cercana adelante y la de atrás, a menos de 45 grados del eje.
+    let (sigue, antes) = (2.5f64, 2.5f64)
+    for c in v.cerca(l.pos[i], 2.5 * s) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            let d = l.pos[k - 1].sub(l.pos[i]).mul(1.0 / s)
+            k = v.otro[k - 1].to_u64()
+            let r = d.len()
+            let t = d.dot(eje)
+            if r <= 0.0 || std.f64.abs(t) < 0.7 * r { continue }
+            if t > 0.0 { sigue = motor.least(sigue, r) } else { antes = motor.least(antes, r) }
+        }
+    }
+    // Sin nadie de un lado es una punta: crecería sola.
+    if sigue >= 2.5 || antes >= 2.5 || sigue + antes < 2.0 * ABRE_PARTE { return cero }
+    eje.mul(motor.least(0.125 * (sigue + antes), 0.5) * s)
+}
+
+/// La partida más cercana con la que cabe en una entera, más uno, si ya las rodea agua honda.
+priv fn Liquido.pareja(l: Liquido, v: Vecindad, i: u64) -> u32 {
+    let m = l.lleva(i)
+    if m >= 1.0 { return 0u32 }
+    let s = l.separa()
+    let (n, mejor, quien) = (0.0f64, 1.44 * s * s, 0u32)
+    for c in v.cerca(l.pos[i], 2.5 * s) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            let j = k - 1
+            k = v.otro[j].to_u64()
+            let d = l.pos[j].sub(l.pos[i])
+            let r = d.dot(d)
+            if r >= 6.25 * s * s { continue }
+            n += l.lleva(j)
+            if j != i && r < mejor && m + l.lleva(j) <= 1.0 { mejor = r; quien = (j + 1).to_u32() }
+        }
+    }
+    if n > 1.3 * VECINAS_LAMINA.to_f64() { quien } else { 0u32 }
+}
+
+/// Conserva masa, impulso y giro. Adaptado de Ando, Thürey y Tsuruno (2012); el giro propio, de Jiang, Schroeder y Teran (2015).
+/// Con peso lineal entre nudos la inercia de cada partícula, promediada en el cuadrito, es h²/6.
+fn Liquido.remuestrear(mut l: Liquido) needs { std.tasks.Tasks } {
+    let n = l.pos.len()
+    if n < 3 || l.materias.len() > 0 { return }
+    let v = try { Vecindad.de(l.pos, l.separa(), l.a.memoria * 0.1)? } catch { _ => return }
+    let inercia = l.a.lado * l.a.lado / 6.0
+    if l.masa.len() > 0 {
+        let con = std.Vec.filled<u32>(n, 0u32)
+        std.tasks.par_for_chunks_mut<u32>(mut con.view_of_mut(), 512, |b: u64, mut parte: [u32]| -> () {
+            for j in 0..parte.len() { parte[j] = l.pareja(v, b * 512 + j) }
+        })
+        let hay = false
+        for i in 0..n {
+            let j = con[i].to_u64()
+            // Solo si las dos se eligieron: no depende del orden.
+            if j <= i + 1 || con[j - 1].to_u64() != i + 1 { continue }
+            l.juntar(i, j - 1, inercia)
+            hay = true
+        }
+        if hay { l.quitar_vacias(); v = try { Vecindad.de(l.pos, l.separa(), l.a.memoria * 0.1)? } catch { _ => return } }
+    }
+    let m = l.pos.len()
+    let tramos = std.Vec.filled<motor.V3>(m, motor.v3(0.0, 0.0, 0.0))
+    std.tasks.par_for_chunks_mut<motor.V3>(mut tramos.view_of_mut(), 512, |b: u64, mut parte: [motor.V3]| -> () {
+        for j in 0..parte.len() { parte[j] = l.tramo(v, b * 512 + j) }
+    })
+    for i in 0..m {
+        if tramos[i].dot(tramos[i]) <= 0.0 { continue }
+        // Que partir no llene la memoria que necesita la cuenta.
+        if (l.pos.len() + 1).to_f64() * POR_PARTICULA > 0.35 * l.a.memoria { break }
+        if l.masa.len() == 0 { l.masa = std.Vec.filled<f32>(l.pos.len(), 1.0f32) }
+        l.dividir(i, tramos[i], inercia)
+    }
+}
+
+fn Liquido.dividir(mut l: Liquido, i: u64, d: motor.V3, inercia: f64) {
+    let (p, v, m) = (l.pos[i], l.vel[i], l.masa[i] * 0.5f32)
+    let g = l.gira(i, d)
+    // Lo que giran las dos mitades una alrededor de la otra sale del giro propio.
+    let e = d.mul(1.0 / inercia)
+    l.cx[i] = afin(l.cx[i].vector().sub(e.mul(g.x))); l.cy[i] = afin(l.cy[i].vector().sub(e.mul(g.y))); l.cz[i] = afin(l.cz[i].vector().sub(e.mul(g.z)))
+    l.pos[i] = p.sub(d); l.vel[i] = v.sub(g); l.masa[i] = m
+    l.nacer(p.add(d), v.add(g))
+    let j = l.pos.len() - 1
+    l.cx[j] = l.cx[i]; l.cy[j] = l.cy[i]; l.cz[j] = l.cz[i]; l.masa[j] = m
+    if l.acel.len() == l.pos.len() { l.acel[j] = l.acel[i] }
+}
+
+/// Deja en `i` lo de las dos. La otra queda sin masa.
+fn Liquido.juntar(mut l: Liquido, i: u64, j: u64, inercia: f64) {
+    let (a, b) = (l.lleva(i), l.lleva(j))
+    let (pa, pb) = (a / (a + b), b / (a + b))
+    let d = l.pos[j].sub(l.pos[i])
+    // Las dos distancias al centro quedan en la reducida pa·pb.
+    let u = l.vel[j].sub(l.vel[i]).mul(pa * pb / inercia)
+    l.pos[i] = l.pos[i].add(d.mul(pb))
+    l.vel[i] = l.vel[i].mul(pa).add(l.vel[j].mul(pb))
+    l.cx[i] = afin(l.cx[i].vector().mul(pa).add(l.cx[j].vector().mul(pb)).add(d.mul(u.x)))
+    l.cy[i] = afin(l.cy[i].vector().mul(pa).add(l.cy[j].vector().mul(pb)).add(d.mul(u.y)))
+    l.cz[i] = afin(l.cz[i].vector().mul(pa).add(l.cz[j].vector().mul(pb)).add(d.mul(u.z)))
+    if l.acel.len() == l.pos.len() { l.acel[i] = afin(l.acel[i].vector().mul(pa).add(l.acel[j].vector().mul(pb))) }
+    l.masa[i] = (a + b).to_f32(); l.masa[j] = 0.0f32
+}
+
+fn Liquido.quitar_vacias(mut l: Liquido) {
+    let k: u64 = 0
+    let historia = l.acel.len() == l.pos.len()
+    for i in 0..l.pos.len() {
+        if l.masa[i] <= 0.0f32 { continue }
+        if k < i { l.pos[k] = l.pos[i]; l.vel[k] = l.vel[i]; l.masa[k] = l.masa[i]; l.cx[k] = l.cx[i]; l.cy[k] = l.cy[i]; l.cz[k] = l.cz[i]; if historia { l.acel[k] = l.acel[i] } }
+        k += 1
+    }
+    l.pos.truncate(k); l.vel.truncate(k); l.masa.truncate(k); l.cx.truncate(k); l.cy.truncate(k); l.cz.truncate(k)
+    if historia { l.acel.truncate(k) }
+}
