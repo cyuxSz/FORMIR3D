@@ -1,0 +1,158 @@
+/// El humo, el vapor y el polvo con forma dentro del camino de la luz. Un rayo puede chocar en el aire antes de llegar a una pieza: ahí
+/// recibe la luz de una lámpara, con las sombras de lo demás, y sigue hacia otro lado. De eso salen los haces de sol y la sombra del humo.
+namespace pantalla
+
+const VOLUMENES: u64 = 16
+/// Tramos con los que se mide el humo para guiar al limpiador: basta con ver su forma.
+const PASOS_DE_GUIA: u64 = 12
+
+fn Imagen.revisar_volumenes(m: Imagen, donde: str) fails { Falla } {
+    m.revisar_aspectos(donde)?
+    if m.volumenes.len() > VOLUMENES { fail Falla { por: "$donde lleva hasta $VOLUMENES volúmenes" } }
+    for i in 0..m.volumenes.len() {
+        let _ = m.volumenes[i].hacer("$donde.volumenes[$i]", m.aspectos)?
+        for j in 0..i { if m.volumenes[j].nombre == m.volumenes[i].nombre { fail Falla { por: "$donde.volumenes «${m.volumenes[i].nombre}»: ese nombre se repite" } } }
+    }
+}
+
+fn Plato.echar_humo(mut s: Plato, m: Imagen) fails { Falla } {
+    for v in m.volumenes {
+        if !v.activo || v.densidad == 0.0 { continue }
+        let medio = v.hacer("volumen «${v.nombre}»", m.aspectos)?
+        if medio.tope > 0.0 { s.efectos.medios.push(medio) }
+    }
+}
+
+/// Un azar propio de este tramo: sale de dónde empieza y hacia dónde va, así que no gasta los números de los demás.
+@inline
+priv fn de_rayo(p: motor.V3, d: motor.V3, sal: u64) -> u64 {
+    revolver(revolver(revolver(p.x.to_bits() ^ sal) ^ p.y.to_bits() ^ d.x.to_bits()) ^ p.z.to_bits() ^ d.y.to_bits())
+}
+
+/// Un choque en el aire: a qué distancia y en cuál volumen.
+@derive(Copy)
+struct EnAire { t: f64, cual: u64 }
+
+/// Lo primero que toca el rayo en el aire antes de `lejos`. Donde dos volúmenes se enciman, gana el choque más cercano: es lo mismo que sumarlos.
+fn Plato.choca_en_aire(s: Plato, o: motor.V3, d: motor.V3, lejos: f64) -> Option<EnAire> {
+    let out: Option<EnAire> = .None
+    let hasta = lejos
+    for i in 0..s.efectos.medios.len() {
+        if s.efectos.cruza_medio(i, o, d, hasta, de_rayo(o, d, i)) is .Some(t) {
+            hasta = t
+            out = .Some(EnAire { t, cual: i })
+        }
+    }
+    out
+}
+
+/// Si la luz llega a `p` sin chocar en el aire. Falla tan seguido como el humo la tapa, y en promedio da la sombra exacta.
+fn Efectos.despeja(e: Efectos, p: motor.V3, hacia: motor.V3, largo: f64) -> bool {
+    for i in 0..e.medios.len() {
+        if e.cruza_medio(i, p, hacia, largo, de_rayo(p, hacia, 7919 + i)).is_some() { return false }
+    }
+    true
+}
+
+/// Lo que guía al limpiador cuando hay humo: la superficie de atrás mezclada con el humo según cuánta luz pasa. Va sin azar; si
+/// dependiera de si este rayo chocó en el aire, el limpiador tomaría el grano por detalle y lo dejaría.
+fn Plato.guiar(s: Plato, golpe: Option<(u64, f32)>, o: motor.V3, d: motor.V3, r0: Reparto, mut out: Camino) {
+    let hasta: f64 = 1.0e30
+    if golpe is .Some((tri, t)) {
+        hasta = t.to_f64()
+        let c = s.chocar(tri, o, d, hasta, true, true, r0)
+        out.pieza = s.pieza_de(tri).to_u64() + 1
+        out.color = if brillo(c.luz) > 0.0 { parejo(1.0) } else { c.t.color.mul(1.0 - c.t.metal).add(parejo(0.04 * (1.0 - c.t.metal))).add(c.t.color.mul(c.t.metal)) }
+        out.mira = c.n
+        out.lejos = hasta
+    }
+    let suma: f64 = 0.0
+    for k in 0..s.efectos.medios.len() {
+        let .Some((a, b)) = s.efectos.tramo(k, o, d, hasta) else { continue }
+        let paso = (b - a) / PASOS_DE_GUIA.to_f64()
+        for i in 0..PASOS_DE_GUIA { suma += s.efectos.densidad_en(k, o.add(d.mul(a + (i.to_f64() + 0.5) * paso))) * paso }
+    }
+    let pasa = std.f64.exp(0.0 - suma)
+    out.color = out.color.mul(pasa).add(parejo(0.8 * (1.0 - pasa)))
+    // De largo 1: el limpiador toma una dirección más corta por una orilla.
+    out.mira = out.mira.mul(pasa).sub(d.mul(1.0 - pasa)).unit()
+}
+
+/// La luz que recibe un punto del aire y hacia dónde sigue el camino. Devuelve por cuánto se multiplica lo que falta.
+fn Plato.dispersa(s: Plato, a: EnAire, p: motor.V3, d: motor.V3, b: u64, r0: Reparto, paso: motor.V3, mut mesa: Mesa, mut out: Camino, mut partes: Vec<motor.V3>, ancho: f64 = 0.0) -> (motor.V3, motor.V3) {
+    let m = s.efectos.medios[a.cual]
+    let (tono, emision) = s.efectos.luz_en(a.cual, p)
+    if brillo(emision) > 0.0 { out.aportar(por_canal(paso, emision), b, EMISION, mut partes) }
+    let toca = REBOTE + b * POR_REBOTE
+    let (x, y) = r0.par(toca + OTRAS)
+    let (elige, _) = r0.par(toca + CUAL)
+    let suma: f64 = 0.0
+    for i in 0..s.luces.len() {
+        let (mira, hasta, luz) = s.luces[i].desde(p, x, y)
+        // La fase reparte por ángulo sólido y las lámparas van por π, como en las superficies.
+        let llega = por_canal(paso, por_canal(tono, luz)).mul(m.fase(d.dot(mira)) * PI)
+        let peso = brillo(llega)
+        mesa.lamparas[i] = Prueba { peso, mira, hasta, tono: llega }
+        suma += peso
+    }
+    if suma > 0.0000001 {
+        let cae = elige * suma
+        let k = s.luces.len()
+        for i in 0..s.luces.len() { let peso = mesa.lamparas[i].peso; if peso > 0.0 { k = i; cae -= peso; if cae <= 0.0 { break } } }
+        if k < s.luces.len() {
+            let z = mesa.lamparas[k]
+            let deja = s.llega(p, z.mira, z.hasta, k, mut mesa.paso, ancho)
+            if brillo(deja) > 0.0 { out.aportar(por_canal(z.tono.mul(suma / z.peso), deja), b, NIEBLA, mut partes) }
+        }
+    }
+    let (u, v) = r0.par(toca + RUMBO)
+    (tono, m.dispersar(d, u, v))
+}
+
+/// Lo que conviene cuidar de los volúmenes de una toma.
+fn Imagen.volumenes_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> fails { Falla } {
+    let out: Vec<Aviso> = []
+    for v in m.volumenes {
+        if !v.activo { continue }
+        let medio = v.hacer("volumen «${v.nombre}»", m.aspectos)?
+        let quien = "El volumen «${v.nombre}»"
+        if medio.tope == 0.0 {
+            out.push(Aviso { regla: "volumen", que: "$quien no tiene densidad", arreglo: "sube densidad" })
+            continue
+        }
+        let sin_corte = medio
+        let probar = false
+        if medio.rampa is .Some(r) {
+            let plana = r
+            probar = r.corte > 0.0
+            plana.corte = 0.0
+            sin_corte.rampa = .Some(plana)
+        }
+        let baja = false
+        let tocan: u64 = 0
+        let espeso: f64 = 0.0
+        let intentos: f64 = 0.0
+        for k in 0..3u64 {
+            let segundo = t.segundos * k.to_f64() / 2.0
+            let c = t.en(segundo).camara
+            for i in 0..16u64 { for j in 0..9u64 {
+                let px = ((i.to_f64() + 0.5) / 8.0 - 1.0) * c.pendiente() * 16.0 / 9.0
+                let py = (1.0 - (j.to_f64() + 0.5) / 4.5) * c.pendiente()
+                let d = c.frente().add(c.derecha.mul(px)).add(c.arriba().mul(py)).unit()
+                let .Some((a, b)) = medio.intervalo(c.desde, d, 1.0e9) else { continue }
+                tocan += 1
+                intentos = std.f64.max(intentos, (b - a) * medio.tope)
+                espeso = std.f64.max(espeso, 1.0 - medio.pasa(c.desde, d, 1.0e9, segundo))
+                // Solo recomendar el corte si al bajarlo se vería.
+                if probar && !baja && espeso < 0.004 { baja = 1.0 - sin_corte.pasa(c.desde, d, 1.0e9, segundo) >= 0.004 }
+            } }
+        }
+        if tocan == 0 { out.push(Aviso { regla: "volumen", que: "$quien queda fuera del cuadro toda la toma", arreglo: "mueve su centro o la cámara" }); continue }
+        if espeso < 0.004 {
+            let arreglo = if baja { "baja corte" } else { "sube densidad" }
+            out.push(Aviso { regla: "volumen", que: "$quien tapa menos del 0.4 % de lo que hay detrás y casi no se ve", arreglo })
+        }
+        if intentos > 60.0 { out.push(Aviso { regla: "volumen", que: "$quien es tan denso y grande que el cuadro tarda de más", arreglo: "con densidad ${proyecto.cifra(std.f64.round(v.densidad * 60000.0 / intentos) / 1000.0)} ya se ve sólido" }) }
+    }
+    out
+}

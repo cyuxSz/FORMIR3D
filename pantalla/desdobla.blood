@@ -1,0 +1,271 @@
+/// Aplana una malla en trozos que no se enciman y los acomoda en un cuadro: así cada punto de la pieza tiene su lugar en una imagen.
+namespace pantalla
+
+/// Puntos libres alrededor de cada trozo. De lejos la imagen se achica, y sin ellos se vería el color del trozo vecino.
+const MARGEN: u64 = 4
+/// Lo mínimo que un triángulo puede mirar hacia donde se aplana su trozo: menos lo dejaría como una raya.
+const DE_FRENTE: f64 = 0.5
+/// Dos vecinos más parejos que esto son la misma cara plana y van juntos aunque queden a medio camino entre dos lados.
+const MISMO_PLANO: f64 = 0.999999999
+const LADO_MINIMO: u64 = 32
+
+/// Un trozo aplanado. `derecha` y `abajo` van en los ejes de la pieza; `x` y `y` son su orilla en milímetros y `px` y `py`, su sitio en la imagen.
+@derive(Copy)
+struct Trozo { derecha: motor.V3, abajo: motor.V3, x: f64 = 0.0, y: f64 = 0.0, ancho: f64 = 0.0, alto: f64 = 0.0, px: u64 = 0, py: u64 = 0 }
+
+struct Desdoble {
+    lado: u64 = 0
+    /// Cuántos puntos de la imagen caben en un milímetro.
+    por_mm: f64 = 0.0
+    trozos: Vec<Trozo> = []
+    /// El trozo de cada triángulo.
+    de: Vec<u32> = []
+}
+
+/// Pasa los índices de un trozo a 0, 1, 2… para que `lados` no reserve según el índice global.
+priv fn locales_de(suyas: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let locales: Vec<u32> = []
+    let de: Vec<u32> = []
+    for e in suyas {
+        let k = de.len()
+        for i in 0..de.len() { if de[i] == e { k = i; break } }
+        if k == de.len() { de.push(e) }
+        locales.push(k.to_u32())
+    }
+    (locales, de)
+}
+
+/// Dónde cae en la imagen un punto de un triángulo del trozo `k`, contado en puntos desde arriba a la izquierda.
+fn Desdoble.sitio(d: Desdoble, k: u64, p: motor.V3) -> (f64, f64) {
+    let t = d.trozos[k]
+    ((t.px + MARGEN).to_f64() + (p.dot(t.derecha) - t.x) * d.por_mm, (t.py + MARGEN).to_f64() + (p.dot(t.abajo) - t.y) * d.por_mm)
+}
+
+/// Cuánto pesa cada esquina de un triángulo plano en el punto (x, y). Nada si no tiene área.
+@inline
+fn pesos_en(a: (f64, f64), b: (f64, f64), c: (f64, f64), x: f64, y: f64) -> Option<(f64, f64, f64)> {
+    let (ax, ay) = a
+    let (bx, by) = b
+    let (cx, cy) = c
+    let doble = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+    if std.f64.abs(doble) < 1.0e-12 { return .None }
+    let wb = ((x - ax) * (cy - ay) - (cx - ax) * (y - ay)) / doble
+    let wc = ((bx - ax) * (y - ay) - (x - ax) * (by - ay)) / doble
+    .Some((1.0 - wb - wc, wb, wc))
+}
+
+/// Las filas o columnas cuyo centro puede quedar entre `a` y `b`, dentro de `tope`.
+fn centros_entre(a: f64, b: f64, tope: u64) -> (u64, u64) {
+    let hasta = std.f64.clamp(std.f64.ceil(b + 0.5), 0.0, tope.to_f64()).to_u64()
+    (std.f64.clamp(std.f64.floor(a - 0.5), 0.0, hasta.to_f64()).to_u64(), hasta)
+}
+
+/// Lo que se sabe de cada triángulo antes de aplanarlo.
+priv struct Carilla { mira: motor.V3, area: f64 }
+
+/// A cuál de los seis lados mira más.
+priv fn lado_de(n: motor.V3) -> u32 {
+    let a = std.f64.abs(n.x)
+    let b = std.f64.abs(n.y)
+    let c = std.f64.abs(n.z)
+    if c >= a && c >= b { if n.z < 0.0 { 5u32 } else { 4u32 } } else if a >= b { if n.x < 0.0 { 1u32 } else { 0u32 } } else if n.y < 0.0 { 3u32 } else { 2u32 }
+}
+const HACIA: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+
+/// Los ejes de un grupo: se aplana hacia donde mira en promedio y se endereza con su orilla más larga.
+priv fn trozo_de(puntos: Vec<motor.V3>, esquinas: Vec<u32>, carillas: Vec<Carilla>, grupo: Vec<u32>, lado: u32) -> Trozo {
+    let suma = motor.v3(0.0, 0.0, 0.0)
+    for t in grupo { let c = carillas[t.to_u64()]; suma = suma.add(c.mira.mul(c.area)) }
+    let eje = motor.v3(HACIA[lado.to_u64()][0], HACIA[lado.to_u64()][1], HACIA[lado.to_u64()][2])
+    let n = if suma.len() > 0.0 { suma.unit() } else { eje }
+    for t in grupo { let c = carillas[t.to_u64()]; if c.area > 0.0 && c.mira.dot(n) < DE_FRENTE { n = eje; break } }
+    let suyas: Vec<u32> = []
+    for t in grupo { for k in 0..3u64 { suyas.push(esquinas[t.to_u64() * 3 + k]) } }
+    let (locales, de) = locales_de(suyas)
+    let l = lados(locales)
+    let larga = motor.v3(0.0, 0.0, 0.0)
+    let i: u64 = 0
+    while i < l.len() {
+        let j = i + 1
+        while j < l.len() && l[j].clave == l[i].clave { j += 1 }
+        if j == i + 1 {
+            let q = l[i].puntas()
+            let v = puntos[de[q[1].to_u64()].to_u64()].sub(puntos[de[q[0].to_u64()].to_u64()])
+            v = v.sub(n.mul(v.dot(n)))
+            if v.len() > larga.len() * 1.000001 { larga = v }
+        }
+        i = j
+    }
+    if larga.len() < 1.0e-9 { larga = (if std.f64.abs(n.x) > 0.7 { motor.v3(0.0, 1.0, 0.0) } else { motor.v3(1.0, 0.0, 0.0) }).cross(n) }
+    let derecha = larga.unit()
+    // Vista desde fuera, la imagen queda al derecho: derecha × arriba = afuera.
+    let t = Trozo { derecha, abajo: derecha.cross(n) }
+    medir_trozo(mut t, puntos, suyas)
+    // Los altos se acomodan mejor en renglones.
+    if t.ancho > t.alto {
+        t = Trozo { derecha: t.abajo, abajo: t.derecha.mul(-1.0) }
+        medir_trozo(mut t, puntos, suyas)
+    }
+    t
+}
+priv fn medir_trozo(mut t: Trozo, puntos: Vec<motor.V3>, suyas: Vec<u32>) {
+    let x0 = 1.0e300
+    let y0 = 1.0e300
+    let x1 = -1.0e300
+    let y1 = -1.0e300
+    for e in suyas {
+        let p = puntos[e.to_u64()]
+        let x = p.dot(t.derecha)
+        let y = p.dot(t.abajo)
+        x0 = std.f64.min(x0, x)
+        x1 = std.f64.max(x1, x)
+        y0 = std.f64.min(y0, y)
+        y1 = std.f64.max(y1, y)
+    }
+    t.x = x0
+    t.y = y0
+    t.ancho = x1 - x0
+    t.alto = y1 - y0
+}
+
+/// Qué triángulos del grupo caen encima de otro ya puesto. Se mira con el detalle de la imagen: lo que no llega a un punto no se nota.
+priv fn encimados(t: Trozo, puntos: Vec<motor.V3>, esquinas: Vec<u32>, grupo: Vec<u32>, por_mm: f64, tope: u64) -> Vec<u32> {
+    let s = std.f64.min(por_mm, tope.to_f64() / std.f64.max(std.f64.max(t.ancho, t.alto), 1.0e-9))
+    let w = std.f64.ceil(t.ancho * s).to_u64() + 1
+    let h = std.f64.ceil(t.alto * s).to_u64() + 1
+    let puestos = std.Vec.filled<bool>(w * h, false)
+    let fuera: Vec<u32> = []
+    for f in grupo {
+        let q: [(f64, f64); 3] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        for k in 0..3u64 { let p = puntos[esquinas[f.to_u64() * 3 + k].to_u64()]; q[k] = ((p.dot(t.derecha) - t.x) * s, (p.dot(t.abajo) - t.y) * s) }
+        let suyos: Vec<u64> = []
+        let choca = false
+        let (y0, y1) = centros_entre(std.f64.min(q[0].1, std.f64.min(q[1].1, q[2].1)), std.f64.max(q[0].1, std.f64.max(q[1].1, q[2].1)), h)
+        let (x0, x1) = centros_entre(std.f64.min(q[0].0, std.f64.min(q[1].0, q[2].0)), std.f64.max(q[0].0, std.f64.max(q[1].0, q[2].0)), w)
+        for y in y0..y1 {
+            if choca { break }
+            for x in x0..x1 {
+                let .Some(peso) = pesos_en(q[0], q[1], q[2], x.to_f64() + 0.5, y.to_f64() + 0.5) else { break }
+                // Los centros que caen justo en la arista son de los dos.
+                if peso.0 <= 1.0e-7 || peso.1 <= 1.0e-7 || peso.2 <= 1.0e-7 { continue }
+                if puestos[y * w + x] { choca = true; break }
+                suyos.push(y * w + x)
+            }
+        }
+        if choca { fuera.push(f) } else { for k in suyos { puestos[k] = true } }
+    }
+    fuera
+}
+
+/// Los triángulos de `cuales` que se tocan por una arista y miran al mismo lado, cada grupo en su lista.
+priv fn agrupar(esquinas: Vec<u32>, lado: Vec<u32>, cuales: Vec<u32>) -> Vec<Vec<u32>> {
+    let suyas = std.Vec.with_capacity<u32>(cuales.len() * 3)
+    for t in cuales { for k in 0..3u64 { suyas.push(esquinas[t.to_u64() * 3 + k]) } }
+    let de = std.Vec.with_capacity<u32>(cuales.len())
+    for i in 0..cuales.len() { de.push(i.to_u32()) }
+    let (locales, _) = locales_de(suyas)
+    let l = lados(locales)
+    for i in 1..l.len() {
+        if l[i].clave == l[i - 1].clave && lado[cuales[l[i].t.to_u64()].to_u64()] == lado[cuales[l[i - 1].t.to_u64()].to_u64()] { motor.juntar_grupos(mut de, l[i].t, l[i - 1].t) }
+    }
+    let sitio = std.Vec.filled<u32>(cuales.len(), NADIE)
+    let out: Vec<Vec<u32>> = []
+    for i in 0..cuales.len() {
+        let m = motor.cabeza_de(mut de, i.to_u32()).to_u64()
+        if sitio[m] == NADIE { sitio[m] = out.len().to_u32(); out.push([]) }
+        out[sitio[m].to_u64()].push(cuales[i])
+    }
+    out
+}
+
+/// Acomoda los trozos en renglones, del más alto al más bajo. Nada si no caben.
+priv fn acomodar_trozos(trozos: Vec<Trozo>, orden: Vec<u32>, por_mm: f64, lado: u64) -> Option<Vec<Trozo>> {
+    let out = trozos.clone()
+    let x: u64 = 0
+    let y: u64 = 0
+    let renglon_alto: u64 = 0
+    for i in orden {
+        let t = trozos[i.to_u64()]
+        if t.alto * por_mm > lado.to_f64() || t.ancho * por_mm > lado.to_f64() { return .None }
+        let w = std.f64.ceil(t.ancho * por_mm).to_u64() + 1 + 2 * MARGEN
+        let h = std.f64.ceil(t.alto * por_mm).to_u64() + 1 + 2 * MARGEN
+        if x + w > lado { x = 0; y += renglon_alto; renglon_alto = 0 }
+        if x + w > lado || y + h > lado { return .None }
+        out[i.to_u64()].px = x
+        out[i.to_u64()].py = y
+        x += w
+        if h > renglon_alto { renglon_alto = h }
+    }
+    .Some(out)
+}
+
+/// Reparte los triángulos en el cuadro más chico donde caben con ese detalle. Si ni en `tope` caben, baja el detalle; nada si son demasiados trozos.
+fn desdoblar(puntos: Vec<motor.V3>, esquinas: Vec<u32>, por_mm: f64, tope: u64) -> Option<Desdoble> {
+    let n = esquinas.len() / 3
+    if n == 0 || !(por_mm > 0.0) { return .None }
+    let carillas = std.Vec.with_capacity<Carilla>(n)
+    let todos = std.Vec.with_capacity<u32>(n)
+    let plano = std.Vec.with_capacity<u32>(n)
+    for t in 0..n {
+        let a = puntos[esquinas[t * 3].to_u64()]
+        let g = puntos[esquinas[t * 3 + 1].to_u64()].sub(a).cross(puntos[esquinas[t * 3 + 2].to_u64()].sub(a))
+        let doble = g.len()
+        carillas.push(if doble > 1.0e-12 { Carilla { mira: g.mul(1.0 / doble), area: doble * 0.5 } } else { Carilla { mira: motor.v3(0.0, 0.0, 0.0), area: 0.0 } })
+        todos.push(t.to_u32())
+        plano.push(t.to_u32())
+    }
+    // Una cara plana elige su lado una sola vez.
+    let l = lados(esquinas)
+    for i in 1..l.len() {
+        if l[i].clave == l[i - 1].clave && carillas[l[i].t.to_u64()].mira.dot(carillas[l[i - 1].t.to_u64()].mira) > MISMO_PLANO { motor.juntar_grupos(mut plano, l[i].t, l[i - 1].t) }
+    }
+    let lado_t = std.Vec.with_capacity<u32>(n)
+    for t in 0..n { lado_t.push(lado_de(carillas[motor.cabeza_de(mut plano, t.to_u32()).to_u64()].mira)) }
+    let d = partir_trozos(puntos, esquinas, carillas, lado_t, todos, por_mm, tope)
+    let orden = orden_trozos(d)
+    let lado = std.num.min<u64>(LADO_MINIMO, tope)
+    while true {
+        if acomodar_trozos(d.trozos, orden, por_mm, lado) is .Some(ya) { return .Some(Desdoble { lado, por_mm, trozos: ya, de: d.de.clone() }) }
+        if lado >= tope { break }
+        lado = std.num.min<u64>(lado * 2, tope)
+    }
+    let poco = 0.0
+    let mucho = por_mm
+    let mejor: Option<Desdoble> = .None
+    for _ in 0..20u64 {
+        let medio = (poco + mucho) * 0.5
+        // Al bajar el detalle cambia la rejilla: hay que volver a partir los trozos que se pisan.
+        let otro = partir_trozos(puntos, esquinas, carillas, lado_t, todos, medio, tope)
+        if acomodar_trozos(otro.trozos, orden_trozos(otro), medio, tope) is .Some(ya) { poco = medio; mejor = .Some(Desdoble { lado: tope, por_mm: medio, trozos: ya, de: otro.de.clone() }) } else { mucho = medio }
+    }
+    mejor
+}
+
+priv fn partir_trozos(puntos: Vec<motor.V3>, esquinas: Vec<u32>, carillas: Vec<Carilla>, lado_t: Vec<u32>, todos: Vec<u32>, por_mm: f64, tope: u64) -> Desdoble {
+    let d = Desdoble { de: std.Vec.filled<u32>(todos.len(), 0u32) }
+    let faltan = agrupar(esquinas, lado_t, todos)
+    let i: u64 = 0
+    while i < faltan.len() {
+        let grupo = faltan[i].clone()
+        i += 1
+        let t = trozo_de(puntos, esquinas, carillas, grupo, lado_t[grupo[0].to_u64()])
+        let fuera = encimados(t, puntos, esquinas, grupo, por_mm, tope)
+        let k = d.trozos.len().to_u32()
+        for f in grupo { d.de[f.to_u64()] = k }
+        d.trozos.push(t)
+        if fuera.len() > 0 { for g in agrupar(esquinas, lado_t, fuera) { faltan.push(g.clone()) } }
+    }
+    d
+}
+
+priv fn orden_trozos(d: Desdoble) -> Vec<u32> {
+    let orden: Vec<u32> = []
+    for k in 0..d.trozos.len() { orden.push(k.to_u32()) }
+    let trozos = d.trozos.view_of()
+    orden.sort_by(|a: u32, b: u32| -> Ordering {
+        let x = trozos[a.to_u64()]
+        let y = trozos[b.to_u64()]
+        if x.alto > y.alto { .Less } else if x.alto < y.alto { .Greater } else if x.ancho > y.ancho { .Less } else if x.ancho < y.ancho { .Greater } else { a.cmp(b) }
+    })
+    orden
+}

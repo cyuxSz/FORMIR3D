@@ -1,0 +1,262 @@
+namespace pantalla
+
+/// Una bola de 20 mm con ondas conocidas: `alto` es lo que suben y bajan.
+priv const RIZO: f64 = 12.0
+priv fn ondas(d: motor.V3, alto: f64) -> f64 { 20.0 + alto * std.f64.sin(RIZO * d.x) * std.f64.sin(RIZO * d.z) }
+
+/// Hacia dónde mira de verdad esa superficie, por su fórmula.
+priv fn mira_ondas(d: motor.V3, alto: f64) -> motor.V3 {
+    let g = motor.v3(std.f64.cos(RIZO * d.x) * std.f64.sin(RIZO * d.z), 0.0, std.f64.sin(RIZO * d.x) * std.f64.cos(RIZO * d.z)).mul(alto * RIZO)
+    d.sub(g.sub(d.mul(g.dot(d))).mul(1.0 / ondas(d, alto))).unit()
+}
+
+priv fn meter_cara(mut m: motor.Mesh, a: u32, b: u32, c: u32) { for x in [a, b, c] { m.idx.push(x) }; m.ends.push(m.idx.len().to_u32()); m.tags.push(motor.Tag {}) }
+
+priv fn bola_ondas(alto: f64) -> Escena {
+    let (nv, nh) = (80u64, 160u64)
+    let m = motor.Mesh.new()
+    m.pts.push(motor.v3(0.0, 0.0, ondas(motor.v3(0.0, 0.0, 1.0), alto)))
+    for j in 1..nv { for i in 0..nh {
+        let (a, b) = (std.f64.PI * j.to_f64() / nv.to_f64(), 2.0 * std.f64.PI * i.to_f64() / nh.to_f64())
+        let d = motor.v3(std.f64.sin(a) * std.f64.cos(b), std.f64.sin(a) * std.f64.sin(b), std.f64.cos(a))
+        m.pts.push(d.mul(ondas(d, alto)))
+    } }
+    m.pts.push(motor.v3(0.0, 0.0, 0.0 - ondas(motor.v3(0.0, 0.0, -1.0), alto)))
+    let fin = (m.pts.len() - 1).to_u32()
+    for i in 0..nh {
+        let s = (i + 1) % nh
+        meter_cara(mut m, 0u32, (1 + i).to_u32(), (1 + s).to_u32())
+        for j in 0..nv - 2 {
+            let (a, b) = (1 + j * nh, 1 + (j + 1) * nh)
+            meter_cara(mut m, (a + i).to_u32(), (b + i).to_u32(), (b + s).to_u32())
+            meter_cara(mut m, (a + i).to_u32(), (b + s).to_u32(), (a + s).to_u32())
+        }
+        let u = 1 + (nv - 2) * nh
+        meter_cara(mut m, (u + i).to_u32(), fin, (u + s).to_u32())
+    }
+    let tintas = std.Vec.filled<u32>(m.faces(), 0u32)
+    Escena { cosas: [Cosa { nombre: "Bola", malla: m, lugar: motor.v3(5.0, 0.0, 0.0), tintas }], tintas: [Tinta { color: 0x2b6fd6u32 }] }
+}
+
+/// Cada arista la usan dos triángulos, uno en cada sentido.
+priv fn sin_huecos(m: Ligera) -> bool {
+    let l = lados(m.esquinas)
+    let i: u64 = 0
+    while i < l.len() {
+        if i + 1 >= l.len() { return false }
+        if l[i].clave != l[i + 1].clave { return false }
+        if i + 2 < l.len() { if l[i + 2].clave == l[i].clave { return false } }
+        let suma = 0i64
+        for k in i..i + 2 {
+            let t = l[k].t.to_u64()
+            let e = l[k].puntas()
+            for h in 0..3u64 { if m.esquinas[t * 3 + h] == e[0] && m.esquinas[t * 3 + (h + 1) % 3] == e[1] { suma += 1i64 } }
+        }
+        if suma != 1i64 { return false }
+        i += 2
+    }
+    l.len() > 0
+}
+
+priv fn grados_entre(a: motor.V3, b: motor.V3) -> f64 { std.f64.acos(std.f64.clamp(a.dot(b), -1.0, 1.0)) * 180.0 / std.f64.PI }
+
+priv fn abrir_mapa(b: Vec<u8>) -> image.Image fails { image.Error } { image.png_decode(b, image.Caps { max_pixels: 1 << 24 }, .Libpng)? }
+
+test "una bola con ondas pasa a 1000 triángulos: queda cerrada, dice su error y el mapa devuelve sus ondas" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let alto = 0.4
+        let e = bola_ondas(alto)
+        let (m, h, antes) = e.pasar_ligera(1000, 512)?
+        assert antes == 25280 && m.triangulos() <= 1000 && m.triangulos() > 900
+        assert sin_huecos(m) && h.ligera && h.hechas.len() == 1
+        // El error dicho, contra todos los triángulos y sin la rejilla.
+        let peor = 0.0
+        let densa = e.cosas[0].malla
+        for i in 0..densa.pts.len() / 7 {
+            let p = densa.pts[i * 7]
+            let suyo: f64 = 1.0e300
+            for t in 0..m.triangulos() { suyo = std.f64.min(suyo, cerca_tri(p, m.puntos[m.esquinas[t * 3].to_u64()], m.puntos[m.esquinas[t * 3 + 1].to_u64()], m.puntos[m.esquinas[t * 3 + 2].to_u64()]).sub(p).len()) }
+            peor = std.f64.max(peor, suyo)
+        }
+        if !(peor <= h.error + 0.000001 && peor > h.error * 0.5 && h.error < 0.6) { std.sys.Stdio.eprintln("CASO error dicho ${h.error} medido $peor") }
+        assert peor <= h.error + 0.000001 && peor > h.error * 0.5 && h.error < 0.6
+        let b = h.hechas[0]
+        let foto = abrir_mapa(b.relieve)?
+        assert foto.w.to_u64() == b.hueco.lado && b.hueco.lado == 512
+        let (con, sin, n) = (0.0f64, 0.0f64, 0.0f64)
+        for t in 0..m.triangulos() {
+            let k = b.hueco.de[h.local[t].to_u64()].to_u64()
+            let tr = b.hueco.trozos[k]
+            let p: [motor.V3; 3] = [m.puntos[m.esquinas[t * 3].to_u64()], m.puntos[m.esquinas[t * 3 + 1].to_u64()], m.puntos[m.esquinas[t * 3 + 2].to_u64()]]
+            let q: [(f64, f64); 3] = [b.hueco.sitio(k, p[0]), b.hueco.sitio(k, p[1]), b.hueco.sitio(k, p[2])]
+            let x = std.f64.floor((q[0].0 + q[1].0 + q[2].0) / 3.0)
+            let y = std.f64.floor((q[0].1 + q[1].1 + q[2].1) / 3.0)
+            let .Some(w) = pesos_en(q[0], q[1], q[2], x + 0.5, y + 0.5) else { continue }
+            if w.0 < 0.0 || w.1 < 0.0 || w.2 < 0.0 { continue }
+            let luz = m.normales[m.luces[t * 3].to_u64()].mul(w.0).add(m.normales[m.luces[t * 3 + 1].to_u64()].mul(w.1)).add(m.normales[m.luces[t * 3 + 2].to_u64()].mul(w.2)).unit()
+            let tx = tangente_de(luz, tr.derecha)
+            let i = (y.to_u64() * 512 + x.to_u64()) * 4
+            let v = [foto.pixels[i].to_f64() / 127.5 - 1.0, foto.pixels[i + 1].to_f64() / 127.5 - 1.0, foto.pixels[i + 2].to_f64() / 127.5 - 1.0]
+            let leida = tx.mul(v[0]).add(luz.cross(tx).mul(v[1])).add(luz.mul(v[2])).unit()
+            let debe = mira_ondas(p[0].mul(w.0).add(p[1].mul(w.1)).add(p[2].mul(w.2)).unit(), alto)
+            con += grados_entre(leida, debe)
+            sin += grados_entre(luz, debe)
+            n += 1.0
+        }
+        if !(n > 500.0 && con / n <= 3.0 && con * 2.0 < sin) { std.sys.Stdio.eprintln("CASO relieve con ${con / n} sin ${sin / n} de $n") }
+        assert n > 500.0 && con / n <= 3.0 && con * 2.0 < sin
+        assert std.text.join(h.avisos, "\n").contains("se aprovecha") && std.text.join(h.avisos, "\n").contains("Error máximo")
+    }
+}
+
+test "los trozos no se enciman, guardan su margen y el margen va lleno" {
+    provide { std.tasks.PoolTasks } {
+        let (m, h, _) = bola_ondas(0.4).pasar_ligera(600, 256)?
+        let b = h.hechas[0]
+        let lado = b.hueco.lado
+        let de = std.Vec.filled<u32>(lado * lado, NADIE)
+        for t in 0..m.triangulos() {
+            let k = b.hueco.de[h.local[t].to_u64()].to_u64()
+            let q: [(f64, f64); 3] = [b.hueco.sitio(k, m.puntos[m.esquinas[t * 3].to_u64()]), b.hueco.sitio(k, m.puntos[m.esquinas[t * 3 + 1].to_u64()]), b.hueco.sitio(k, m.puntos[m.esquinas[t * 3 + 2].to_u64()])]
+            for y in 0..lado { for x in 0..lado {
+                let .Some(w) = pesos_en(q[0], q[1], q[2], x.to_f64() + 0.5, y.to_f64() + 0.5) else { break }
+                if w.0 <= 0.000001 || w.1 <= 0.000001 || w.2 <= 0.000001 { continue }
+                assert de[y * lado + x] == NADIE
+                de[y * lado + x] = k.to_u32()
+            } }
+        }
+        let color = abrir_mapa(b.color)?
+        let llenos: u64 = 0
+        for y in 4..lado - 4 { for x in 4..lado - 4 {
+            let suyo = de[y * lado + x]
+            if suyo == NADIE { continue }
+            llenos += 1
+            for j in 0..9u64 { for i in 0..9u64 {
+                let otro = (y + j - 4) * lado + x + i - 4
+                assert de[otro] == NADIE || de[otro] == suyo
+            } }
+            for d in 1..5u64 { for otro in [y * lado + x + d, y * lado + x - d, (y + d) * lado + x, (y - d) * lado + x] {
+                assert color.pixels[otro * 4] == 0x2bu8 && color.pixels[otro * 4 + 1] == 0x6fu8 && color.pixels[otro * 4 + 2] == 0xd6u8
+            } }
+        } }
+        assert llenos * 100 > lado * lado * 35
+    }
+}
+
+test "los mapas y la malla son los mismos con uno o con varios hilos" {
+    provide { std.tasks.PoolTasks } {
+        let e = bola_ondas(0.4)
+        let (m, a, _) = e.pasar_ligera(400, 256, 1)?
+        let (n, b, _) = e.pasar_ligera(400, 256, 4)?
+        assert e.glb(m, false, "", a)? == e.glb(n, false, "", b)?
+        assert (try { let _ = e.pasar_ligera(400, 300)?; "" } catch { f => f.por.clone() }).contains("256")
+    }
+}
+
+/// Un cubo de 10 mm con cada cara en 8 × 8 cuadros y la tapa de otro color.
+priv fn cubo_fino() -> Ligera {
+    let m = motor.Mesh.new()
+    let tintas: Vec<u32> = []
+    let ids = std.Map.new<u64, u32>()
+    for cara in 0..6u64 { for j in 0..8u64 { for i in 0..8u64 {
+        let q: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        for (k, a, b) in [(0u64, i, j), (1u64, i + 1, j), (2u64, i + 1, j + 1), (3u64, i, j + 1)] {
+            // La cara de enfrente cambia de orden para mirar hacia fuera.
+            let (u, v) = if cara % 2 == 0 { (a, b) } else { (b, a) }
+            let w = if cara % 2 == 0 { 8u64 } else { 0u64 }
+            let (x, y, z) = if cara / 2 == 0 { (w, u, v) } else if cara / 2 == 1 { (v, w, u) } else { (u, v, w) }
+            let clave = x * 100 + y * 10 + z
+            if ids.lookup(clave) is .Some(ya) { q[k] = ya } else {
+                q[k] = m.pts.len().to_u32()
+                ids.insert(clave, q[k])
+                m.pts.push(motor.v3(x.to_f64() * 1.25, y.to_f64() * 1.25, z.to_f64() * 1.25))
+            }
+        }
+        meter_cara(mut m, q[0], q[1], q[2])
+        meter_cara(mut m, q[0], q[2], q[3])
+        for _ in 0..2u64 { tintas.push(if cara == 4 { 1u32 } else { 0u32 }) }
+    } } }
+    Ligera.de(m, tintas, 0u32)
+}
+
+test "un cubo fino queda en doce triángulos con sus filos, sus medidas y el límite de su color" {
+    provide { std.tasks.PoolTasks } {
+        let (m, error) = cubo_fino().contraer(12)
+        assert m.triangulos() == 12 && m.puntos.len() == 8 && error < 0.000001 && sin_huecos(m)
+        let tapa = 0.0
+        for t in 0..12u64 {
+            let a = m.puntos[m.esquinas[t * 3].to_u64()]
+            let g = m.puntos[m.esquinas[t * 3 + 1].to_u64()].sub(a).cross(m.puntos[m.esquinas[t * 3 + 2].to_u64()].sub(a))
+            if m.tintas[t] == 1u32 { tapa += g.len() * 0.5; assert g.unit().z > 0.999999 }
+            for k in 0..3u64 { assert m.normales[m.luces[t * 3 + k].to_u64()].dot(g.unit()) > 0.999999 }
+        }
+        assert std.f64.abs(tapa - 100.0) < 0.000001
+        // Con menos no se puede sin romper la forma.
+        assert cubo_fino().contraer(4).0.triangulos() >= 12
+    }
+}
+
+test "la jaula no salta a una parte cercana y la rendija queda en sombra" {
+    // Tres pisos: el de abajo mira arriba, y encima una placa delgada con su cara de abajo y su cara de arriba.
+    let p: Vec<motor.V3> = []
+    let t: Vec<u32> = []
+    for (z, arriba) in [(0.0f64, true), (0.3, false), (0.5, true)] {
+        let k = p.len().to_u32()
+        for (x, y) in [(-9.0f64, -9.0f64), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0)] { p.push(motor.v3(x, y, z)) }
+        for x in if arriba { [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] } else { [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] } { t.push(k + x) }
+    }
+    let r = Triangulos.de(p, t)
+    let n = motor.v3(0.0, 0.0, 1.0)
+    let .Some((q, _)) = toque_denso(r, [], [], motor.v3(1.0, 2.0, 0.28), n, 1.0) else { assert false; return }
+    assert std.f64.abs(q.z) < 0.000001
+    let .Some((s, _)) = toque_denso(r, [], [], motor.v3(1.0, 2.0, 0.45), n, 1.0) else { assert false; return }
+    assert std.f64.abs(s.z - 0.5) < 0.000001 || std.f64.abs(s.z) < 0.000001
+    assert toque_denso(r, [], [], motor.v3(1.0, 2.0, 5.0), n, 1.0).is_none()
+    assert sombra_de(r, motor.v3(1.0, 2.0, 0.0), n, 5.0) < 0.01 && sombra_de(r, motor.v3(1.0, 2.0, 0.5), n, 5.0) > 0.99
+}
+
+test "la rejilla da el mismo punto cercano y los mismos cortes que mirar todos los triángulos" {
+    provide { std.tasks.PoolTasks } {
+        let m = bola_ondas(0.4).alta()?.contraer(700).0
+        let r = Triangulos.de(m.puntos, m.esquinas)
+        for i in 0..60u64 {
+            let a = i.to_f64()
+            let p = motor.v3(std.f64.sin(a * 1.7) * 26.0, std.f64.cos(a * 2.3) * 26.0, std.f64.sin(a * 0.9) * 26.0)
+            let d = motor.v3(std.f64.cos(a), std.f64.sin(a * 3.1), std.f64.cos(a * 1.3)).sub(p.mul(0.05)).unit()
+            let mejor: f64 = 1.0e300
+            let cortes: u64 = 0
+            for t in 0..m.triangulos() {
+                let (x, y, z) = (m.puntos[m.esquinas[t * 3].to_u64()], m.puntos[m.esquinas[t * 3 + 1].to_u64()], m.puntos[m.esquinas[t * 3 + 2].to_u64()])
+                mejor = std.f64.min(mejor, cerca_tri(p, x, y, z).sub(p).len())
+                if corte_tri(p, d, x, y, z).is_some() { cortes += 1 }
+            }
+            assert std.f64.abs(r.cerca(p).0 - mejor) < 0.000000001
+            assert r.cortes(p, d, 1000.0).len() == cortes && r.tapa(p, d, 1000.0) == (cortes > 0)
+        }
+    }
+}
+
+test "la rejilla plana consultada fuera del plano da la distancia exacta" {
+    let pts: Vec<motor.V3> = []
+    let idx: Vec<u32> = []
+    let n: u64 = 12
+    for y in 0..n + 1 { for x in 0..n + 1 { pts.push(motor.v3(x.to_f64() * 2.0, y.to_f64() * 2.0, 0.0)) } }
+    for y in 0..n { for x in 0..n {
+        let a = (y * (n + 1) + x).to_u32()
+        let b = a + 1u32
+        let c = a + (n + 1).to_u32()
+        let d = c + 1u32
+        idx.push(a); idx.push(b); idx.push(d)
+        idx.push(a); idx.push(d); idx.push(c)
+    } }
+    let r = Triangulos.de(pts, idx)
+    assert r.nz == 1 && r.nx > 1 && r.ny > 1
+    for p in [motor.v3(12.0, 12.0, 50.0), motor.v3(-5.0, 10.0, 20.0), motor.v3(30.0, 30.0, -10.0)] {
+        let mejor: f64 = 1.0e300
+        for t in 0..r.t.len() / 3 {
+            let (x, y, z) = (r.p[r.t[t * 3].to_u64()], r.p[r.t[t * 3 + 1].to_u64()], r.p[r.t[t * 3 + 2].to_u64()])
+            mejor = std.f64.min(mejor, cerca_tri(p, x, y, z).sub(p).len())
+        }
+        assert std.f64.abs(r.cerca(p).0 - mejor) < 0.000000001
+    }
+}

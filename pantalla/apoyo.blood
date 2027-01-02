@@ -1,0 +1,167 @@
+/// Coordenadas de imagen en los ejes de la pieza, antes de levantar o partir la cara.
+namespace pantalla
+
+@derive(Copy)
+struct Apoyo { gu: motor.V3, cu: f64, gv: motor.V3, cv: f64 }
+
+fn Apoyo.de(p: [motor.V3; 3], uv: Coordenadas) -> Option<Apoyo> {
+    let b = p[1].sub(p[0])
+    let c = p[2].sub(p[0])
+    let g = b.cross(c)
+    let gg = g.dot(g)
+    if !(gg > 1.0e-28 * b.dot(b) * c.dot(c)) { return .None }
+    // Base dual en el plano: los productos con b y c dan (1,0) y (0,1).
+    let x = c.cross(g).mul(1.0 / gg)
+    let y = g.cross(b).mul(1.0 / gg)
+    let gu = x.mul(uv.u.y - uv.u.x).add(y.mul(uv.u.z - uv.u.x))
+    let gv = x.mul(uv.v.y - uv.v.x).add(y.mul(uv.v.z - uv.v.x))
+    .Some(Apoyo { gu, cu: uv.u.x - gu.dot(p[0]), gv, cv: uv.v.x - gv.dot(p[0]) })
+}
+
+fn Apoyo.en(a: Apoyo, q: motor.V3) -> (f64, f64) { (a.gu.dot(q) + a.cu, a.gv.dot(q) + a.cv) }
+
+priv fn Apoyo.igual(a: Apoyo, b: Apoyo) -> bool {
+    a.gu.sub(b.gu).len() + a.gv.sub(b.gv).len() + std.f64.abs(a.cu - b.cu) + std.f64.abs(a.cv - b.cv) < 1.0e-10
+}
+
+@derive(Copy)
+struct Pliegue { tri: u64, indice: u32, uv: Coordenadas }
+
+/// Una cara de la malla original puede dar varios triángulos y cada uno muchos hijos.
+/// Los de una tela llevan registro independiente porque pueden dejar de ser coplanarios.
+fn Plato.apoyar(mut s: Plato, e: Escena, c: Cosa, l: Ligera, flexible: bool, nueva: bool = false) -> Vec<u32> {
+    // Un asteroide cambia toda la forma: sus triángulos no salen de ninguna cara de la pieza.
+    let suya = Cosa { nombre: "", malla: motor.Mesh.new(), lugar: motor.v3(0.0, 0.0, 0.0), tintas: [] }
+    if nueva {
+        suya.malla.pts = l.puntos.clone()
+        suya.malla.idx = l.esquinas.clone()
+        for t in 0..l.tintas.len() { suya.malla.ends.push((t * 3 + 3).to_u32()); suya.malla.tags.push(motor.Tag { kind: .Round }) }
+    }
+    let ids = std.Vec.filled<u32>(l.tintas.len(), 0u32)
+    let cara = NADIE
+    let inicio = s.apoyos.len()
+    for t in 0..l.tintas.len() {
+        let .Some(k) = e.tintas[l.tintas[t].to_u64()].textura else { continue }
+        let f = if t < l.caras.len() { l.caras[t].to_u64() } else { t }
+        if !nueva && f >= c.malla.faces() { continue }
+        if f.to_u32() != cara { cara = f.to_u32(); inicio = s.apoyos.len() }
+        let p = [l.puntos[l.esquinas[t * 3].to_u64()], l.puntos[l.esquinas[t * 3 + 1].to_u64()], l.puntos[l.esquinas[t * 3 + 2].to_u64()]]
+        let uv = if nueva { e.uv(suya, t, p, k) } else { e.uv(c, f, p, k) }
+        let .Some(a) = Apoyo.de([p[0].add(c.lugar), p[1].add(c.lugar), p[2].add(c.lugar)], uv) else {
+            // Si empieza plegada, se reserva el sitio pero no se usa hasta que recupere área.
+            if flexible && c.reposo.len() > 0 {
+                s.apoyos.push(Apoyo { gu: parejo(0.0), cu: 0.0, gv: parejo(0.0), cv: 0.0 })
+                s.pliegues.push(Pliegue { tri: s.tinta.len() + t, indice: s.apoyos.len().to_u32(), uv })
+            }
+            continue
+        }
+        if !flexible {
+            for j in inicio..s.apoyos.len() { if a.igual(s.apoyos[j]) { ids[t] = (j + 1).to_u32(); break } }
+            if ids[t] > 0u32 { continue }
+        }
+        s.apoyos.push(a)
+        ids[t] = s.apoyos.len().to_u32()
+        if flexible { s.pliegues.push(Pliegue { tri: s.tinta.len() + t, indice: ids[t], uv }) }
+    }
+    ids
+}
+
+fn Plato.replegar(mut s: Plato) {
+    for x in s.pliegues {
+        let i = x.tri * 3
+        let a = amplio(s.puntos[s.solido.corners[i].p.to_u64()])
+        let b = amplio(s.puntos[s.solido.corners[i + 1].p.to_u64()])
+        let c = amplio(s.puntos[s.solido.corners[i + 2].p.to_u64()])
+        if Apoyo.de([a, b, c], x.uv) is .Some(r) {
+            s.apoyos[x.indice.to_u64() - 1] = r
+            s.apoyo[x.tri] = x.indice
+        } else { s.apoyo[x.tri] = 0u32 }
+    }
+}
+
+/// Rotación mínima del eje n a base. En la base local, t = base + Z,
+/// u = (-detalle.x, -detalle.y, detalle.z). RNM = t (t·u / t.z) - u.
+/// Si la base mira al polo opuesto, media vuelta alrededor de X evita el divisor nulo.
+fn reorientar(n: motor.V3, base: motor.V3, x: motor.V3, y: motor.V3, detalle: motor.V3) -> motor.V3 {
+    let t = base.add(n)
+    let z = t.dot(n)
+    if z < 1.0e-8 { return x.mul(detalle.x).sub(y.mul(detalle.y)).sub(n.mul(detalle.z)).unit() }
+    let u = n.mul(detalle.z).sub(x.mul(detalle.x)).sub(y.mul(detalle.y))
+    t.mul(t.dot(u) / z).sub(u).unit()
+}
+
+@derive(Copy)
+struct LecturaImagen {
+    color: motor.V3 = motor.V3 { x: 1.0, y: 1.0, z: 1.0 }
+    normal: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    nivel: f64 = 0.0, largo: f64 = 1.0
+    /// Menos de 0: la imagen no lo dice y queda el del material.
+    aspereza: f64 = -1.0, metal: f64 = -1.0
+}
+
+@derive(Copy)
+struct Canales { color: Option<u64> = .None, relieve: Option<u64> = .None, altura: Option<u64> = .None, aspereza: Option<u64> = .None, metal: Option<u64> = .None }
+
+fn Plato.lectura(s: Plato, tri: u64, p: motor.V3, ancho: f64, relieve: bool, cual: Option<u64> = .None) -> LecturaImagen {
+    s.lectura_en(tri, s.marcos[s.pieza_de(tri).to_u64()], p, ancho, relieve, cual)
+}
+
+/// El índice pertenece a la geometría original. El marco lo aporta cada copia.
+fn Plato.lectura_en(s: Plato, tri: u64, marco: Marco, p: motor.V3, ancho: f64, relieve: bool, cual: Option<u64> = .None) -> LecturaImagen {
+    let tinta = cual ?? s.color_cara(tri).to_u64()
+    let a = s.apoyo_de(tri, tinta)
+    let (u, v) = a.en(marco.vuelve(p.sub(marco.o)))
+    let canales = s.canales[tinta]
+    let roto = false
+    let ts: [Retazo; 3] = [Retazo {}, Retazo {}, Retazo {}]
+    if tinta < s.detalles.len() { if s.detalles[tinta].romper > 0.0 { roto = true; ts = retazos(u, v, s.detalles[tinta]) } }
+    let r = LecturaImagen {}
+    if canales.color is .Some(k) {
+        let m = s.mapas[k]
+        r.nivel = m.nivel(a, ancho)
+        r.color = if roto { m.leer_roto(ts, r.nivel) } else { m.leer(u, v, r.nivel) }
+    }
+    if canales.aspereza is .Some(k) {
+        let m = s.mapas[k]
+        r.aspereza = (if roto { m.leer_roto(ts, m.nivel(a, ancho)) } else { m.leer(u, v, m.nivel(a, ancho)) }).y
+    }
+    if canales.metal is .Some(k) {
+        let m = s.mapas[k]
+        r.metal = (if roto { m.leer_roto(ts, m.nivel(a, ancho)) } else { m.leer(u, v, m.nivel(a, ancho)) }).z
+    }
+    if relieve {
+        if canales.relieve is .Some(k) {
+            let m = s.mapas[k]
+            let nivel = m.nivel(a, ancho)
+            if canales.color.is_none() { r.nivel = nivel }
+            r.normal = if roto { m.leer_roto(ts, nivel) } else { m.leer(u, v, nivel) }
+            r.largo = if roto { m.longitud_rota(ts, nivel) } else { m.longitud(u, v, nivel) }
+        }
+    }
+    r
+}
+
+fn Plato.inclinar_imagen(s: Plato, tri: u64, n: motor.V3, base: motor.V3, detalle: motor.V3) -> motor.V3 {
+    let marco = s.marcos[s.pieza_de(tri).to_u64()]
+    let a = s.apoyos[s.apoyo[tri].to_u64() - 1]
+    let normal = a.gu.cross(a.gv).unit()
+    // V crece hacia abajo en el archivo. El verde del relieve apunta hacia arriba.
+    let signo: f64 = if normal.dot(marco.vuelve(n)) < 0.0 { 1.0 } else { -1.0 }
+    let derecha = marco.gira(a.gv.cross(normal))
+    let arriba = n.cross(derecha).unit()
+    if arriba.dot(arriba) == 0.0 || detalle.dot(detalle) < 1.0e-8 { return base }
+    reorientar(n, base, arriba.cross(n), arriba.mul(signo), detalle)
+}
+
+@derive(Copy)
+struct Cono { ancho: f64 = 0.0, abre: f64 }
+
+fn Cono.en(c: Cono, tramo: f64) -> f64 { c.ancho + tramo * c.abre }
+
+fn Cono.rebotar(mut c: Cono, tramo: f64, aspereza: f64) {
+    c.ancho = c.en(tramo)
+    // La pendiente característica GGX es alfa = r². El reflejo gira el doble
+    // que la normal. Sumamos en cuadratura las aperturas independientes,
+    // limitando la dispersión añadida a una pendiente de 1 (también en mate).
+    c.abre = std.f64.hypot(c.abre, std.f64.min(1.0, 2.0 * aspereza * aspereza))
+}

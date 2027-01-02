@@ -1,0 +1,295 @@
+/// Cada capa ocupa tres números más por punto, solo si se pide.
+namespace pantalla
+
+const CAPAS: [str; 17] = ["directa", "rebotes", "niebla", "emision", "fondo", "sombras", "resplandor", "color", "profundidad", "normales", "objeto", "calculo", "aspereza", "relieve_lejos", "brillos", "textura", "nivel"]
+const LAMPARAS: u64 = 0
+const REBOTES: u64 = 1
+const NIEBLA: u64 = 2
+const EMISION: u64 = 3
+const FONDO: u64 = 4
+const SOMBRAS: u64 = 5
+const RESPLANDOR: u64 = 6
+const COLOR: u64 = 7
+const PROFUNDIDAD: u64 = 8
+const NORMALES: u64 = 9
+const OBJETO: u64 = 10
+/// Dónde se calculó más: blanco es el tope de muestras.
+const CALCULO: u64 = 11
+/// Qué tan mate queda lo primero que se ve, y cuánto de eso viene del relieve que ya no se distingue.
+const ASPEREZA: u64 = 12
+const RELIEVE_PASADO: u64 = 13
+/// La luz de las piezas con un brillo propio, y negro lo demás.
+const BRILLO_PROPIO: u64 = 14
+const TEXTURA: u64 = 15
+const NIVEL: u64 = 16
+
+/// Las que se fijan con la primera muestra. Las demás se promedian.
+fn es_mascara(capa: u64) -> bool { capa >= PROFUNDIDAD && capa <= CALCULO }
+
+fn pedir_capas(v: str) -> Vec<u64> fails { Falla } {
+    let out: Vec<u64> = []
+    if v == "todas" {
+        for i in 0..CAPAS.len { out.push(i) }
+        return out
+    }
+    if v.len() == 0 || v.len() > 160 || v.starts_with(",") || v.ends_with(",") || v.contains(",,") {
+        fail Falla { por: "--capas lleva todas o nombres separados por comas." }
+    }
+    for x in std.text.split(v, ",") {
+        let i: u64 = 0
+        while i < CAPAS.len && CAPAS[i] != x { i += 1 }
+        if i == CAPAS.len { fail Falla { por: "No hay capa «$x». Usa todas o ${std.text.join(CAPAS.to_vec(), ", ")}." } }
+        if out.contains(i) { fail Falla { por: "La capa «$x» está repetida." } }
+        out.push(i)
+    }
+    out
+}
+
+/// La luz del cuadro se suma en el orden del camino. La copia se reparte por origen.
+@inline
+fn Camino.aportar(mut r: Camino, luz: motor.V3, b: u64, origen: u64, mut partes: Vec<motor.V3>, mitad: bool = false) {
+    let f = if b == 0 { luz } else { topar(luz, r.tope) }
+    // Cada prueba conserva su propio tope antes de promediar.
+    if mitad { f = f.mul(0.5) }
+    r.luz = r.luz.add(f)
+    if partes.len() > 0 {
+        let capa = if b == 0 { origen } else { REBOTES }
+        partes[capa] = partes[capa].add(f)
+    }
+}
+
+/// Un paso impar recorre todos los colores de 24 bits antes de repetirse.
+priv fn marca_pieza(i: u64) -> motor.V3 {
+    let c = (i + 1).wrapping_mul(0x9e3779u64)
+    motor.v3(((c >> 16u64) & 255u64).to_f64(), ((c >> 8u64) & 255u64).to_f64(), (c & 255u64).to_f64()).mul(1.0 / 255.0)
+}
+
+fn Camino.superficie(r: Camino, color: motor.V3, pieza: u32, mut partes: Vec<motor.V3>) {
+    partes[COLOR] = color
+    partes[PROFUNDIDAD] = parejo(r.lejos)
+    partes[NORMALES] = parejo(0.5).add(r.mira.mul(0.5))
+    partes[OBJETO] = marca_pieza(pieza.to_u64())
+}
+
+/// La primera muestra fija las máscaras para que dos piezas no den un tercer color.
+fn sumar_capas(pedidas: Vec<u64>, partes: Vec<motor.V3>, primera: bool, en: u64, mut out: [f32]) {
+    for j in 0..pedidas.len() {
+        let i = pedidas[j]
+        if i == RESPLANDOR || (es_mascara(i) && !primera) { continue }
+        let k = en + CAMPOS + j * 3
+        let v = partes[i]
+        out[k] += v.x.to_f32()
+        out[k + 1] += v.y.to_f32()
+        out[k + 2] += v.z.to_f32()
+    }
+}
+
+struct Capas {
+    pedidas: Vec<u64> = []
+    datos: Vec<f32> = []
+    muestras: f64 = 1.0
+}
+
+fn Capas.paso(c: Capas) -> u64 { CAMPOS + c.pedidas.len() * 3 }
+
+/// El halo nace de la imagen limpia. Se guarda antes de que se sume a la imagen.
+fn Capas.halo(mut c: Capas, luz: Vec<f32>, m: Resplandor, ancho: u64, alto: u64) needs { std.tasks.Tasks } {
+    if m.fuerza == 0.0 { return }
+    let paso = c.paso()
+    for j in 0..c.pedidas.len() {
+        if c.pedidas[j] != RESPLANDOR { continue }
+        let halo = derramar(luz, ancho, alto, m.umbral)
+        for y in 0..alto { for x in 0..ancho {
+            let en = (y * ancho + x) * paso + CAMPOS + j * 3
+            let u = (x.to_f64() + 0.5) / ancho.to_f64()
+            let v = (y.to_f64() + 0.5) / alto.to_f64()
+            for k in 0..3u64 { c.datos[en + k] = (halo.en(u, v, k) * m.fuerza).to_f32() }
+        } }
+    }
+}
+
+fn Capas.revelar_capa(c: Capas, j: u64, g: Giro, tono: Tono, semilla: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let capa = c.pedidas[j]
+    let inicio = CAMPOS + j * 3
+    let paso = c.paso()
+    let total = g.ancho * g.alto
+    if capa <= RESPLANDOR || capa == BRILLO_PROPIO {
+        let luz = std.Vec.with_capacity<f32>(total * 3)
+        let n = if capa == RESPLANDOR { 1.0f64 } else { c.muestras }
+        for i in 0..total {
+            for k in 0..3u64 { luz.push((c.datos[i * paso + inicio + k].to_f64() / n).to_f32()) }
+        }
+        return revelar(mut luz, Imagen { tono: tono.clone() }, g.ancho, g.alto, semilla)
+    }
+    let cerca: f64 = 1.0e30
+    let lejos: f64 = 0.0
+    if capa == PROFUNDIDAD {
+        for i in 0..total {
+            let z = c.datos[i * paso + inicio].to_f64()
+            if z > 0.0 { cerca = std.f64.min(cerca, z); lejos = std.f64.max(lejos, z) }
+        }
+    }
+    let out = std.Vec.filled<u8>(total * 4, 255u8)
+    for i in 0..total {
+        for k in 0..3u64 {
+            let v = c.datos[i * paso + inicio + k].to_f64()
+            if capa == COLOR || capa == TEXTURA {
+                out[i * 4 + k] = a_byte(std.f64.clamp(v / c.muestras, 0.0, 1.0))
+            } else {
+                if !es_mascara(capa) { v = v / c.muestras }
+                if capa == PROFUNDIDAD && v > 0.0 { v = if lejos > cerca { (lejos - v) / (lejos - cerca) } else { 1.0 } }
+                out[i * 4 + k] = (std.f64.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn clave_postura(s: Plato, lugares: Vec<escena.Lugar>) -> str {
+    let b = std.Vec.with_capacity<u8>(24576)
+    if s.modo_materia.cantos { b.push_u32_le(1u32) }
+    for i in 0..lugares.len() {
+        let l = lugares[i]
+        for x in [s.hasta_punto[i], s.hasta_normal[i], l.gira.to_bits(), l.mueve.x.to_bits(), l.mueve.y.to_bits(), l.mueve.z.to_bits(), l.eje.x.to_bits(), l.eje.y.to_bits(), l.eje.z.to_bits(), l.centro.x.to_bits(), l.centro.y.to_bits(), l.centro.z.to_bits()] {
+            b.push_u32_le((x >> 32u64).to_u32())
+            b.push_u32_le((x & 4294967295).to_u32())
+        }
+        if b.len() >= 24480 {
+            let h = std.enc.hex_32(std.hash.blake3(b.view_of()))
+            b.truncate(0)
+            b.push_bytes(std.bytes.of_str(h).view_of())
+        }
+    }
+    std.enc.hex_32(std.hash.blake3(b.view_of()))
+}
+
+priv fn Plato.arrancar(mut s: Plato, dir: str, lugares: Vec<escena.Lugar>, mut notas: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let inicio = marca(s.medir)
+    let clave = trazo.arbol.clave_malla(s.solido, clave_postura(s, lugares))
+    let hasta = s.limites_caras()
+    let guardado: Option<trazo.arbol.Bosque> = try { trazo.arbol.buscar_malla(dir, clave, mut s.solido, hasta)? } catch { _ => .None }
+    match move guardado {
+        .Some(b) => {
+            let ligadas = s.arbol.quitar_ligadas()
+            s.arbol = move b
+            for i in 0..lugares.len() {
+                s.marcos[i] = Marco.de(lugares[i])
+                if s.es_ligada(i) { ligadas.mover((s.ligada_de[i] - 1u32).to_u64(), vuelta_de(lugares[i])) }
+            }
+            s.arbol.ligar(move ligadas)
+            s.puestas = lugares.clone()
+            if s.medir { notas.push("arranque us recuperar_malla_y_arbol=${(marca(true) - inicio) / 1000}") }
+            return
+        }
+        .None => {}
+    }
+    if s.medir { notas.push("arranque us buscar=${(marca(true) - inicio) / 1000}") }
+    let _ = s.poner(lugares)
+    let listo = marca(s.medir)
+    let _ = try s.arbol.guardar_malla(dir, clave, s.solido)
+    if s.medir { notas.push("arranque us guardar_cache=${(marca(true) - listo) / 1000}") }
+}
+
+/// Recupera el árbol guardado antes del primer cuadro. No sirve si las piezas van por separado a la tarjeta.
+fn Rodaje.sembrar(mut r: Rodaje, carpeta: str, k: u64, g: Giro, capas: u64) needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    if r.plato.len() > 0 && r.plato[0].puestas.len() == 0 && !r.plato[0].junto && r.plato[0].solido.triangles() > 0 && !r.ira_sin_arbol(capas) {
+        let segundo = k.to_f64() / g.por_segundo.to_f64()
+        let lugares = r.plato[0].lugares(r.toma.en(segundo).piezas, segundo)
+        if r.suelta.ruta.len() > 0 { let _ = r.plato[0].poner(lugares); return }
+        r.plato[0].arrancar("$carpeta/.mallas", lugares, mut r.notas)
+    }
+}
+
+/// Escribe el cuadro y, si se pidió, su luz sin limpiar en `cuadro-0000.luz`.
+fn Rodaje.guardar_cuadro(mut r: Rodaje, carpeta: str, k: u64, g: Giro, pedidas: Vec<u64>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    if r.revelar_cuadro(carpeta, k, g, pedidas) is .Some(por) { return .Some(por.clone()) }
+    if r.plato.len() == 0 { return .None }
+    if r.plato[0].cruda.len() == 0 { return .None }
+    if r.suelta.ruta.len() > 0 { r.plato[0].cruda = []; return .None }
+    let nombre = nombre_de(k)
+    let ruta = "$carpeta/${nombre[0..nombre.len() - 4]}.luz"
+    try { std.sys.Fs.write_atomic(ruta, r.plato[0].cruda.view_of())? } catch { f => return .Some("$ruta: ${proyecto.reason(f.kind)}") }
+    .None
+}
+
+/// Se termina y escribe una capa a la vez.
+priv fn Rodaje.revelar_cuadro(mut r: Rodaje, carpeta: str, k: u64, g: Giro, pedidas: Vec<u64>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    let t_cuadro = marca(r.costo_activo)
+    if r.costo_activo && r.plato.len() > 0 { r.plato[0].costo.reiniciar_cuadro() }
+    let segundo = k.to_f64() / g.por_segundo.to_f64()
+    r.sembrar(carpeta, k, g, pedidas.len())
+    r.preparar_exr()
+    let capas = Capas { pedidas: pedidas.clone() }
+    let t_traza = marca(r.costo_activo)
+    let pixels = r.elegir_video(k, g.por_segundo, g.ancho, g.alto, mut capas)
+    if r.pistas_mal() is .Some(por) { return .Some(por.clone()) }
+    if r.piel_mal() is .Some(por) { return .Some(por.clone()) }
+    let t_guarda = marca(r.costo_activo)
+    if pixels.len() == 0 { return .Some(motivo_parada()) }
+    if r.exr && (r.plato.len() == 0 || r.plato[0].luz_exr.len() != g.ancho * g.alto * 3) {
+        return .Some("--exr necesita la luz lineal antes del revelado; esta ruta de la tarjeta no la tiene.")
+    }
+    if r.suelta.ruta.len() > 0 {
+        if r.suelta.guardar(g, move pixels) is .Some(por) { return .Some(por.clone()) }
+        r.publicados += 1
+        return .None
+    }
+    if !r.costo_activo && pedidas.len() == 0 && (r.en_tarjeta || r.rapidez.png) && !r.exr { return r.entregar(carpeta, k, g, move pixels) }
+    // El principal va al final: anuncia que ya se publicaron todas las capas.
+    let revelar_capas_us: u64 = 0
+    for j in 0..pedidas.len() {
+        let t_capa = marca(r.costo_activo)
+        let capa_px = capas.revelar_capa(j, g, r.plato[0].imagen.tono, segundo.to_bits())
+        if r.costo_activo { revelar_capas_us += (marca(true) - t_capa) / 1000 }
+        if guardar(carpeta, k, g, move capa_px, CAPAS[pedidas[j]]) is .Some(por) { return .Some(por.clone()) }
+    }
+    if r.guardar_exr(carpeta, k, g, capas) is .Some(por) { return .Some(por.clone()) }
+    let antes_png = marca(r.rapidez.etapas)
+    if guardar(carpeta, k, g, std.mem.take<Vec<u8>>(mut pixels)) is .Some(por) { return .Some(por.clone()) }
+    if r.rapidez.etapas { r.notas.push("etapas us png=${(marca(true) - antes_png) / 1000}") }
+    r.publicados += 1
+    if r.costo_activo {
+        r.cerrar_costo(k, g, capas, (t_traza - t_cuadro) / 1000, (t_guarda - t_traza) / 1000, t_cuadro, t_guarda, revelar_capas_us, true)
+    }
+    .None
+}
+
+/// Deja en `ultimo_costo` lo que tardó el cuadro. Los tiempos van en microsegundos; `t_cuadro` y `t_guarda` son marcas del reloj.
+priv fn Rodaje.cerrar_costo(mut r: Rodaje, k: u64, g: Giro, capas: Capas, preparar_us: u64, exponer_us: u64, t_cuadro: u64, t_guarda: u64, capas_us: u64, en_disco: bool) {
+    let t_fin = marca(true)
+    let guardado = (t_fin - t_guarda) / 1000
+    let total = (t_fin - t_cuadro) / 1000
+    if r.plato.len() == 0 {
+        let a = AcumuladoCosto { activo: true, sin_imagen: true, preparar_us, exponer_pared_us: exponer_us, guardado_us: guardado, guardado_en_disco: en_disco, total_us: total }
+        r.ultimo_costo = .Some(construir_informe_costo(r.toma.nombre, k, 1, g.ancho, g.alto, 1, a))
+        return
+    }
+    r.plato[0].contexto_costo(capas)
+    r.plato[0].costo.guardado_us = restar_us(guardado, capas_us)
+    r.plato[0].costo.revelado_us += std.num.min(capas_us, guardado)
+    r.plato[0].costo.guardado_en_disco = en_disco
+    r.plato[0].costo.total_us = total
+    r.ultimo_costo = .Some(construir_informe_costo(r.toma.nombre, k, 1, g.ancho, g.alto, r.plato[0].imagen.muestras, r.plato[0].costo))
+}
+
+/// Mide un solo cuadro en memoria sin escribir archivos en disco (codifica PNG para medir `guardado`).
+fn Rodaje.medir_cuadro_en_memoria(mut r: Rodaje, k: u64, g: Giro, pedidas: Vec<u64>) -> Option<str> needs { std.tasks.Tasks, tarjeta.Luz } {
+    let t_cuadro = marca(true)
+    if r.plato.len() > 0 { r.plato[0].costo.reiniciar_cuadro() }
+    let capas = Capas { pedidas: pedidas.clone() }
+    let t_traza = marca(true)
+    let pixels = r.elegir_video(k, g.por_segundo, g.ancho, g.alto, mut capas)
+    if r.pistas_mal() is .Some(por) { return .Some(por.clone()) }
+    if pixels.len() == 0 { return .Some(motivo_parada()) }
+    let t_guarda = marca(true)
+    let _ = try { image.png_encode(image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move pixels })? } catch { _ => return .Some("no se pudo codificar la imagen PNG") }
+    let revelar_capas_us: u64 = 0
+    for j in 0..pedidas.len() {
+        let inicio = marca(true)
+        let pixels = capas.revelar_capa(j, g, r.plato[0].imagen.tono, (k.to_f64() / g.por_segundo.to_f64()).to_bits())
+        revelar_capas_us += (marca(true) - inicio) / 1000
+        let _ = try { image.png_encode(image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move pixels })? } catch { _ => return .Some("no se pudo codificar la capa PNG") }
+    }
+    r.cerrar_costo(k, g, capas, (t_traza - t_cuadro) / 1000, (t_guarda - t_traza) / 1000, t_cuadro, t_guarda, revelar_capas_us, false)
+    .None
+}
