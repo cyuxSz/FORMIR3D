@@ -101,9 +101,9 @@ pub fn correr(args: Vec<str>, letras: str, ahora: i64 = 0, modo: ModoMateria = M
             }
         } else if a == "--sin" {
             for x in std.text.split(v, ",") {
-                let hay = false
+                let hay = x == "reglas" || x == "pistas"
                 for y in EFECTOS { if x == y { hay = true } }
-                if !hay { return duda("--sin lleva efectos separados por comas: ${std.text.join(EFECTOS.to_vec(), ", ")}.") }
+                if !hay { return duda("--sin lleva efectos separados por comas: ${std.text.join(EFECTOS.to_vec(), ", ")}, pistas, reglas.") }
                 sin.push(x.clone())
             }
         } else if a == "--solo" {
@@ -173,9 +173,9 @@ pub fn correr(args: Vec<str>, letras: str, ahora: i64 = 0, modo: ModoMateria = M
     let inicio = marca(medir)
     let p = try { proyecto.abrir_pedido(entrada)? } catch { f => return mal(f.por) }
     let proyecto_ns = marca(etapas)
-    let letra = p.letra(letras)
+    let letra = p.letra(letras, entrada)
     let leido = marca(medir)
-    let e = try { Escena.de(p, letra, chocar)? } catch { f => return mal("$entrada: ${f.por}") }
+    let e = try { Escena.de(p, letra, chocar, toma.len() > 0 && !listar && !en_tarjeta)? } catch { f => return mal("$entrada: ${f.por}") }
     e.muestreo = muestreo
     if destino != .Glb {
         let partes = e.perfiles()
@@ -186,7 +186,9 @@ pub fn correr(args: Vec<str>, letras: str, ahora: i64 = 0, modo: ModoMateria = M
     }
     if carpeta.len() > 0 && (chocar || lejos > 0) { return duda("--choque y --lejos son para un .glb, no para un video.") }
     // Las imágenes se buscan junto al proyecto, no donde se escribió la orden.
+    if e.fotos.len() > 0 { e.libre = tarjeta.medida(94u32) }
     if !listar { try { e.cargar(proyecto.carpeta_de(entrada), toma, toma.len() > 0 && (sin.contains("texturas") || solo.len() > 0 || recorrido.len() > 0), !sin.contains("relieve"))? } catch { f => return mal(f.por) } }
+    e.leer_fuego(entrada, toma)
     if toma.len() > 0 { try { e.partir(p, toma)? } catch { f => return mal("$entrada: ${f.por}") } }
     if listar || toma.len() > 0 {
         let tomas = try { escena.leer(p, e.cajas(), g.ancho.to_f64() / g.alto.to_f64())? } catch { f => return mal("$entrada: ${f.por}") }
@@ -301,7 +303,7 @@ pub fn exportar(entrada: str, orden: Vec<str>, letras: str) -> Salida needs { st
         s.revisar()?
         if std.sys.Fs.stat(entrada)?.len > TOPE { return mal("$entrada: es demasiado grande para ser un proyecto") }
         let p = proyecto.historia.abrir(entrada)?
-        let e = Escena.de(p, p.letra(letras), chocar)?
+        let e = Escena.de(p, p.letra(letras, entrada), chocar)?
         e.cargar(s.base, "")?
         let (bytes, dicho) = if meta is .Some(n) { e.glb_ligero(p, salida, n, if mapas > 0 { mapas } else { MAPAS }, chocar)? } else {
             let m = e.ligera()?
@@ -341,6 +343,7 @@ priv fn filmar(mut e: Escena, move toma: escena.Toma, g: Giro, carpeta: str, uno
     let inicio = std.perf.now_ns()
     let r = try { Rodaje.final(e, move toma, sin, muestras, solo, rapidez.arranque, modo)? } catch { f => return mal(f.por) }
     e.soltar_trazado()
+    r.guardar_fuego(e)
     if capas.len() > 0 && r.plato.len() == 0 { return duda("--capas necesita que «${r.toma.nombre}» esté en imagen del módulo pantalla.") }
     if exr && r.plato.len() == 0 { return duda("--exr necesita que «${r.toma.nombre}» esté en imagen del módulo pantalla.") }
     r.exr = exr
@@ -408,15 +411,17 @@ priv fn juntar_instantes(mut e: Escena, move toma: escena.Toma, g: Giro, ruta: s
     let filas = (instantes.len() + columnas - 1) / columnas
     let r = try { Rodaje.final(e, move toma, sin, muestras, "", false, modo)? } catch { f => return mal(f.por) }
     e.soltar_trazado()
-    let hoja = std.Vec.filled<u8>(ancho * columnas * alto * filas * 4, 255u8)
+    r.guardar_fuego(e)
+    let hoja = std.Vec.filled<u8>(g.ancho * g.alto * 4, 255u8)
     for i in 0..instantes.len() {
         let foto = r.cuadro(instantes[i], ancho, alto)
+        if r.pistas_mal() is .Some(por) { return mal(por) }
         for y in 0..alto {
-            let k = ((i / columnas * alto + y) * ancho * columnas + i % columnas * ancho) * 4
+            let k = ((i / columnas * alto + y) * g.ancho + i % columnas * ancho) * 4
             for q in 0..ancho * 4 { hoja[k + q] = foto[y * ancho * 4 + q] }
         }
     }
-    let png = try { image.png_encode(image.Image { w: (ancho * columnas).to_u32(), h: (alto * filas).to_u32(), pixels: move hoja })? } catch { _ => return mal("$ruta: no se pudo crear la imagen") }
+    let png = try { image.png_encode(image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: move hoja })? } catch { _ => return mal("$ruta: no se pudo crear la imagen") }
     try { std.sys.Fs.write_atomic(ruta, png.view_of())? } catch { f => return mal("$ruta: ${proyecto.reason(f.kind)}") }
     Salida { codigo: 0, texto: "Guardado $ruta con ${instantes.len()} momentos\n${std.text.join(r.notas, "\n")}" }
 }
@@ -458,13 +463,16 @@ priv fn muestreo_desde_entorno() -> OpcionesMuestreo needs { std.sys.Env } {
 }
 
 /// Lo que hace el programa, sin elegir de dónde salen los servicios: eso lo decide `pantalla.programa`.
-pub fn programa() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, tarjeta.Luz } {
+pub fn programa() -> u8 needs { motor.Maquina, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, tarjeta.Luz } {
     let etapas = (std.sys.Env.var("FORMIR_ETAPAS") ?? "") == "1"
     let inicio = marca(etapas)
     if etapas { tarjeta.etapas(true) }
     let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
     let letras = try { std.path.join_in(kind, std.path.parent_in(kind, std.os.self_path()?)?, "letras") } catch { _ => "letras" }
     let args = std.os.args()
+    if args.len() > 0 && std.text.ascii_lower_str(args[0]).ends_with(".formir") {
+        try { escena.cabe_archivo(args[0], motor.memoria_libre())? } catch { f => { let _ = try std.os.eprint("${args[0]}: ${f.por}\n"); return 1u8 } }
+    }
     poner_ajeno(kind)
     let modo = modo_materia_desde_entorno()
     modo.cantos = (std.sys.Env.var("FORMIR_CANTOS") ?? "") == "1"

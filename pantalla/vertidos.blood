@@ -95,14 +95,14 @@ priv fn incluir_marco(clave: str, m: agua.Marco) -> str {
     proyecto.liquidos.firma(s)
 }
 
-fn CalculoAgua.iniciar(e: Escena, t: escena.Toma, v: escena.Vertido) -> CalculoAgua fails { Falla } {
+fn CalculoAgua.iniciar(e: Escena, t: escena.Toma, v: escena.Vertido, solo_clave: bool = false) -> CalculoAgua fails { Falla } {
     let h = v.detalle * 0.001
     let a = agua.Ajustes { lado: h, densidad: v.densidad, viscosidad: v.viscosidad, tension: v.tension, semilla: v.semilla, espuma: v.espuma }
     let fisica = v.clone()
     fisica.indice = 1.0; fisica.distancia = 1.0
     // Los tiempos de una boca solo cuentan cuando se alcanzan.
     if v.hasta > 0.0 { fisica.desde = 0.0; fisica.hasta = 1.0 }
-    let q = CalculoAgua { l: agua.Liquido.nuevo(a), clave: "APIC-7/$FPS_AGUA/${std.json.encode(fisica)}", serie: SecuenciaAgua { toma: t.nombre.clone(), datos: v.clone(), tinta: 0u32 } }
+    let q = CalculoAgua { l: agua.Liquido.nuevo(a), clave: "APIC-8/$FPS_AGUA/${std.json.encode(fisica)}", serie: SecuenciaAgua { toma: t.nombre.clone(), datos: v.clone(), tinta: 0u32 } }
     let inicial = t.en(0.0)
     let nombres = v.choca.clone()
     for n in v.responde {
@@ -137,6 +137,7 @@ fn CalculoAgua.iniciar(e: Escena, t: escena.Toma, v: escena.Vertido) -> CalculoA
         q.clave = incluir_marco("${q.clave}/${puntos.len()}/${std.enc.hex_32(std.hash.blake3(b.view_of()))}", marco)
         if fuente {
             q.serie.tinta = c.tintas[0]
+            if solo_clave && v.hasta == 0.0 { continue }
             try {
                 if v.hasta == 0.0 { q.l.llenar(p, q.muros, v.velocidad)? }
                 else { q.l.abrir(p, v.velocidad, v.desde, v.hasta)? }
@@ -199,7 +200,7 @@ fn Escena.simular_liquidos(mut e: Escena, entrada: str, t: escena.Toma) needs { 
                 let ruta = "$dir/$id-$k.liq"
                 let datos = proyecto.liquidos.leer(ruta, q.clave)
                 let ruta_piel = "$dir/$id-$k.piel"
-                let clave_piel = proyecto.liquidos.firma("${q.clave}/piel-4/$FINO_PIEL")
+                let clave_piel = proyecto.liquidos.firma("${q.clave}/piel-7/$FINO_PIEL")
                 let (leido, hecha) = q.paso(k, datos, proyecto.liquidos.leer(ruta_piel, clave_piel))?
                 if !leido {
                     let guardado = try { proyecto.liquidos.guardar(dir, ruta, q.clave, q.l.estado())? } catch { f => fail Falla { por: "$ruta: ${proyecto.reason(f.kind)}" } }
@@ -232,16 +233,59 @@ fn instante_agua(s: SecuenciaAgua, segundo: f64) -> (u64, f64) {
     (k, segundo - k.to_f64() / FPS_AGUA)
 }
 
+// Distribución de radios de burbujas en rompientes (Deane y Stokes, 2002).
+// Invertir la integral por tramos, de 0.1 a 5 veces el radio de transición.
+// También se usa como aproximación para el rocío, que comparte estos puntos.
+priv fn diametro_espuma(numero: u64, detalle: f64) -> f64 {
+    let u = (motor.revuelve(numero) >> 11u64).to_f64() / 9007199254740992.0
+    let chicas = 2.0 * (std.f64.sqrt(10.0) - 1.0)
+    let grandes = (3.0 / 7.0) * (1.0 - std.f64.pow(5.0, -7.0 / 3.0))
+    let t = u * (chicas + grandes)
+    let radio = if t < chicas {
+        let a = std.f64.sqrt(10.0) - 0.5 * t
+        1.0 / (a * a)
+    } else { std.f64.pow(1.0 - (7.0 / 3.0) * (t - chicas), -3.0 / 7.0) }
+    // Transición a 1 mm. Las partículas secundarias caben bajo la escala de la malla.
+    2.0 * motor.least(1.0, detalle * 0.1) * radio
+}
+
 fn espuma_agua(s: SecuenciaAgua, segundo: f64) -> Vec<particulas.Particula> {
     let (k, dt) = instante_agua(s, segundo)
     let out: Vec<particulas.Particula> = []
     for b in s.cuadros[k].espuma {
-        // Muchas chicas y pocas grandes, y cada una mengua al secarse.
-        let u = (motor.revuelve(b.numero) >> 11u64).to_f64() / 9007199254740992.0
-        let tamano = s.datos.detalle * (0.07 + 0.38 * u * u * u) * (1.0 - 0.7 * std.f64.clamp(b.edad / b.vida, 0.0, 1.0))
+        let tamano = diametro_espuma(b.numero, s.datos.detalle) * (1.0 - 0.7 * std.f64.clamp(b.edad / b.vida, 0.0, 1.0))
         out.push(particulas.Particula { numero: b.numero, lugar: b.p.add(b.v.mul(dt)).mul(1000.0), velocidad: b.v.mul(1000.0), giro: 0.0, tamano, color: 0xffffffu32, brillo: 0.0, edad: 0.0 })
     }
     out
+}
+
+// Lee una piel por vez sin simular ni crear partículas durante --revisar.
+fn Escena.cupo_agua(e: Escena, entrada: str, t: escena.Toma, v: escena.Vertido) -> str needs { std.sys.Fs, tarjeta.Luz } fails { Falla } {
+    let q = CalculoAgua.iniciar(e, t, v, true)?
+    let id = proyecto.liquidos.firma(std.json.encode<Vec<str>>([t.nombre.clone(), v.nombre.clone()]))
+    let caras = 0u64
+    let espuma = 0u64
+    let libre = tarjeta.medida(92u32)
+    for k in 0..std.f64.ceil(t.segundos * FPS_AGUA).to_u64() + 1 {
+        q.situar(e, t, k)
+        let clave = proyecto.liquidos.firma("${q.clave}/piel-1/$FINO_PIEL")
+        let b = proyecto.liquidos.leer("$entrada.liquidos/$id-$k.piel", clave)
+        if b.len() < 8 { return "Aviso. Falta la piel de ${v.nombre} del cuadro $k. El límite de la tarjeta es de 1000000 caras por piel.\n" }
+        let n = u32_en(b, 4).to_u64() / 3
+        if n > CARAS_DE_GRUPO / 2 { return "Aviso. ${v.nombre} no cabe en la tarjeta. El cuadro $k tiene $n caras y admite 1000000. Sube detalle en mm.\n" }
+        caras = std.num.max(caras, n)
+        if v.espuma > 0.0 {
+            let datos = proyecto.liquidos.leer("$entrada.liquidos/$id-$k.liq", q.clave)
+            try { q.l.retomar(datos, k)? } catch { _ => return "Aviso. Falta el estado de ${v.nombre} del cuadro $k para medir la espuma.\n" }
+            espuma = std.num.max(espuma, q.l.espumas.len())
+            if espuma > CARAS_DE_GRUPO / 8 { return "Aviso. ${v.nombre} supera las 250000 partículas de espuma en el cuadro $k. Baja espuma.\n" }
+        }
+        if libre > 0 && caras * 192 + espuma * 768 + 500000000 > libre {
+            return "Aviso. ${v.nombre} no cabe en los $libre bytes disponibles con 0.5 GB de margen. Sube detalle en mm o baja espuma.\n"
+        }
+    }
+    // Dos orientaciones con 48 bytes de triángulo y 48 de normales cada una.
+    "Tarjeta. ${v.nombre} requiere ${caras * 192 + espuma * 768} bytes para triángulos y normales de piel y espuma, más el árbol. Al trazar se reservan 0.5 GB de margen.\n"
 }
 
 fn Escena.revisar_agua(e: Escena, m: Imagen) -> str {

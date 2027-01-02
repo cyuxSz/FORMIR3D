@@ -32,6 +32,7 @@ fn Rodaje.serie(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, des
     if r.costo_activo && r.en_tarjeta { tarjeta.marcas(true) }
     defer terminar_costo(r.costo_activo && r.en_tarjeta)
     let causa = if r.costo_activo { "se mide cada cuadro" } else { r.sin_solape(desde, g, capas.len()) }
+    let arranque = desde
     if causa.len() > 0 {
         if tarjeta.medida(54u32) == 1 { r.notas.push("solape: los cuadros no se enciman porque $causa") }
     } else if fin > desde {
@@ -44,23 +45,28 @@ fn Rodaje.serie(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str, des
             defer tarjeta.fin_serie()
             r.sembrar(carpeta, desde, g, 0)
             if r.revelar_tarjeta { nota_revelado(mut r.notas, causa_revelado(true, false, r.plato[0].imagen, 0, r.plato[0].muestreo, false, true)) }
-            return r.rodar(mut va, carpeta, desde, fin, parable, inicio, g)
+            let fallo = r.rodar(mut va, carpeta, desde, fin, parable, inicio, g)
+            if fallo is .None { return .None }
+            // Un fallo corriente de la tarjeta sigue en el procesador desde el primer cuadro sin publicar.
+            if tarjeta.parada() != 0 || tarjeta.medida(43u32) != 0 || std.tasks.scope_cancelled() || (parable && proyecto.avance.debe_parar(carpeta)) { return fallo }
+            arranque = desde + r.publicados
+            if arranque >= fin { return .None }
         }
     }
     // El solape ya tiene su escritor. Solo se llega aquí cuando no lo tomó.
-    if !r.costo_activo && r.puede_guardar_en_hilo(r.guardar_hilo, g, capas.len(), fin - desde) {
-        let (fallo, cuenta) = r.escribir_serie(carpeta, desde, fin, g, capas, 0, mut va, parable, inicio)
+    if !r.costo_activo && r.puede_guardar_en_hilo(r.guardar_hilo, g, capas.len(), fin - arranque) {
+        let (fallo, cuenta) = r.escribir_serie(carpeta, arranque, fin, g, capas, 0, mut va, parable, inicio)
         r.notas.push("guardado: escritos=${cuenta.escritos} solapados=${cuenta.solapados} reutilizados=${cuenta.reutilizados}")
         return fallo
     }
-    for k in desde..fin {
+    for k in arranque..fin {
         if r.revelar_tarjeta && (std.tasks.scope_cancelled() || tarjeta.hay_corte()) {
             if r.vaciar(g) is .Some(por) { return .Some(por.clone()) }
             r.contar(mut va, carpeta, desde, inicio)
             return .Some("Filmación interrumpida tras guardar ${r.publicados} cuadros.")
         }
         if parable { if r.detener(mut va, carpeta, desde, k, inicio, g) is .Some(por) { return .Some(por.clone()) } }
-        if r.avanzar(mut va, carpeta, desde, k, k + 1 == fin, inicio, g, capas) is .Some(por) { return .Some(por.clone()) }
+        if r.avanzar(mut va, carpeta, arranque, k, k + 1 == fin, inicio, g, capas) is .Some(por) { return .Some(por.clone()) }
     }
     if r.en_tarjeta { r.notas.push("guardado: escritos=${r.publicados} solapados=0 reutilizados=0") }
     .None
@@ -94,14 +100,14 @@ priv fn escribir_png(ruta: str, foto: image.Image, suelta: Suelta) -> Option<str
     .None
 }
 
-priv fn terminar_cuadro(carpeta: str, k: u64, g: Giro, m: Imagen, x: Exposicion, suma: Vec<f32>, cruda: bool, tabla: Vec<u8>, mut b: Laboratorio, suelta: Suelta) -> FinCuadro needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+priv fn terminar_cuadro(carpeta: str, k: u64, g: Giro, m: Imagen, x: Exposicion, suma: Vec<f32>, cruda: bool, tabla: Vec<u8>, mut b: Laboratorio, suelta: Suelta, gradar: Gradacion) -> FinCuadro needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
     let inicio = std.perf.now_ns()
     if interrumpido() { return FinCuadro { error: .None, procesador: 0, png: 0 } }
     tarjeta.marca()
     defer tarjeta.marca()
     if !cruda { limpiar_sobre(suma, g.ancho, g.alto, x.muestras, m.limpiar, x.borroso, mut b.luz) }
     if interrumpido() { return FinCuadro { error: .None, procesador: 0, png: 0 } }
-    revelar_en(mut b.luz, m, g.ancho, g.alto, x.semilla, tabla, mut b.bytes)
+    revelar_en(mut b.luz, m, g.ancho, g.alto, x.semilla, tabla, mut b.bytes, gradar)
     let listo = std.perf.now_ns()
     let foto = image.Image { w: g.ancho.to_u32(), h: g.alto.to_u32(), pixels: std.mem.take<Vec<u8>>(mut b.bytes) }
     let ruta = if suelta.ruta.len() > 0 { suelta.ruta.clone() } else { "$carpeta/${nombre_de(k)}" }
@@ -121,7 +127,7 @@ priv fn Rodaje.negativo(mut r: Rodaje, k: u64, fin: u64, g: Giro, doble: bool, m
     let segundo = k.to_f64() / g.por_segundo.to_f64()
     let proximo: Option<f64> = if doble && k + 1 < fin { .Some((k + 1).to_f64() / g.por_segundo.to_f64()) } else { .None }
     let x = r.plato[0].exponer_en_tarjeta(r.toma, segundo, g.ancho, g.alto, Capas {}, mut r.notas, mut preparada, doble, proximo)
-    if x is .None { let _ = tarjeta.parada(5u32) }
+    if x is .None && (tarjeta.medida(43u32) != 0 || tarjeta.parada() != 0) { let _ = tarjeta.parada(5u32) }
     x
 }
 
@@ -135,6 +141,7 @@ priv fn Rodaje.rodar(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str
     let m = r.plato[0].imagen.clone()
     let suelta = r.suelta.clone()
     let tabla = tabla_bytes()
+    let gradar = r.plato[0].gradar.clone()
     let puntos = g.ancho * g.alto
     let paralela = fin - desde > 1 && std.tasks.Tasks.width() > 1
     let adelantar = paralela && tarjeta.vuelo(puntos, 0u32) == 2u32
@@ -162,7 +169,7 @@ priv fn Rodaje.rodar(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str
             let bajar = std.perf.now_ns()
             let bien = if cruda { caja.with(|mut b: Laboratorio| -> bool { bajar_cruda(g.ancho, g.alto, x.muestras, x.borroso, mut b.luz) }) } else { tarjeta.bajar(mut anterior) }
             if !bien {
-                let _ = tarjeta.parada(5u32)
+                if tarjeta.medida(43u32) != 0 || tarjeta.parada() != 0 { let _ = tarjeta.parada(5u32) }
                 return .Some(motivo_parada())
             }
             // Ciclo entre dos descargas. La tarjeta espera antes del arranque
@@ -207,7 +214,7 @@ priv fn Rodaje.rodar(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str
             let hecho = scope {
                 let tarea = fork {
                     caja.with(|mut b: Laboratorio| -> FinCuadro {
-                        let resultado = terminar_cuadro(carpeta, k, g, m, x, anterior, cruda, tabla, mut b, suelta)
+                        let resultado = terminar_cuadro(carpeta, k, g, m, x, anterior, cruda, tabla, mut b, suelta, gradar)
                         if !conservar { b = Laboratorio {} }
                         resultado
                     })
@@ -220,6 +227,7 @@ priv fn Rodaje.rodar(mut r: Rodaje, mut va: proyecto.avance.Avance, carpeta: str
             }
             if tarjeta.parada() != 4u32 && interrumpido() && !suelta_queda(suelta, hecho.escrito) { return .Some(motivo_parada()) }
             if hecho.error is .Some(por) { return .Some(por.clone()) }
+            if r.pistas_mal() is .Some(por) { return .Some(por.clone()) }
             r.publicados += 1
             let avance = marca(r.rapidez.etapas)
             r.contar(mut va, carpeta, desde, inicio)

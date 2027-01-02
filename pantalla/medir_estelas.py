@@ -24,6 +24,9 @@ def main():
     p.add_argument("--antes", type=Path, help="binario previo a estelas (611898c) para la comparación apagada")
     p.add_argument("--tarjeta", action="store_true")
     args = p.parse_args()
+    args.render = args.render.resolve()
+    if args.antes is not None:
+        args.antes = args.antes.resolve()
     proyecto = Path(__file__).resolve().parents[1] / "ejemplos" / "estelas.formir"
     salida = Path("salida")
     salida.mkdir(exist_ok=True)

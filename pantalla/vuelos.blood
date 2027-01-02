@@ -32,15 +32,51 @@ struct Bandada {
     /// Piel de un líquido: `cupo` puntos y `caras` triángulos de sobra. `cuadro` es el que tiene puesto, más uno.
     piel: bool = false, cuadro: u64 = 0
     plantada: bool = false
+    /// Polvo o chispas de la física: no salen de un emisor.
+    de_fisica: bool = false
+    chispas: bool = false
+    /// Pieza del polvo; vacío en las chispas.
+    de_pieza: str = ""
+    /// Su emisor completo en `Efectos.emisores`, si sale de una pieza o de un suceso. `e` va sin lo que pesa.
+    emisor: Option<u64> = .None
+    /// Las piezas de las que salen: cada partícula sigue a la suya.
+    siguen: Vec<u64> = []
+}
+
+/// Un banco de niebla: volumen suave detrás de una pieza o en un lugar.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BancoNiebla {
+    pub nombre: str, pub activo: bool = true
+    pub pieza: str = ""
+    pub lugar: Vec<f64> = [0.0, 0.0, 0.0]
+    pub tamano: Vec<f64> = [80.0, 80.0, 40.0]
+    pub densidad: f64 = 0.04, pub color: str = "#d8dde4"
+    pub borde: f64 = 0.7, pub semilla: u64 = 0
 }
 
 /// Los efectos de una toma que se mueven con el tiempo.
 struct Efectos {
     agua_viva: Vec<SecuenciaAgua> = []
     vuelos: Vec<Bandada> = []
+    /// Con sus caras, orillas y sucesos. Aparte, para no copiarlos en cada cuadro.
+    emisores: Vec<particulas.Emision> = []
+    /// Formas del emisor en unos segundos de la toma, si una medida cambia. Vacío usa solo `emisores`.
+    formas: Vec<Vec<particulas.Emision>> = []
+    /// Escala de reposo de cada pieza, para las pistas de escala.
+    escalas: Vec<f64> = []
     medios: Vec<Medio> = []
     viento: Option<motor.Viento> = .None
+    empujes: Vec<fisica.Empuje> = []
     segundo: f64 = 0.0
+    /// Uno o ninguno.
+    lumbre: Vec<Lumbre> = []
+    toma: Option<escena.Toma> = .None
+    bancos: Vec<BancoNiebla> = []
+    bases: Vec<motor.V3> = []
+    nombres: Vec<str> = []
+    fijos_medios: u64 = 0
+    bancos_puestos: bool = false
 }
 
 fn Imagen.revisar_vuelos(m: Imagen, donde: str) fails { Falla } {
@@ -55,9 +91,17 @@ fn Imagen.revisar_vuelos(m: Imagen, donde: str) fails { Falla } {
         dentro_de(v.aspereza, 0.0, 1.0, "$aqui.aspereza")?
         let _ = v.emision(aqui)?
     }
+    if m.nieblas.len() > 16 { fail Falla { por: "$donde lleva hasta 16 bancos de niebla" } }
+    for i in 0..m.nieblas.len() {
+        let b = m.nieblas[i]
+        let aqui = "$donde.nieblas «${b.nombre}»"
+        if b.nombre.len() == 0 || b.nombre.len() > 128 { fail Falla { por: "$donde.nieblas[$i].nombre necesita de 1 a 128 bytes" } }
+        for j in 0..i { if m.nieblas[j].nombre == b.nombre { fail Falla { por: "$aqui: ese nombre se repite" } } }
+        let _ = banco_a_volumen(b).hacer(aqui, m.aspectos)?
+    }
 }
 
-priv fn Vuelo.emision(v: Vuelo, donde: str) -> particulas.Emision fails { Falla } {
+fn Vuelo.emision(v: Vuelo, donde: str) -> particulas.Emision fails { Falla } {
     try { v.datos.hacer()? } catch { f => fail Falla { por: "$donde: ${f.por}" } }
 }
 
@@ -96,11 +140,29 @@ priv fn orden_en(p: motor.V3, lo: motor.V3, lado: f64) -> u64 {
 priv fn enfria(edad: f64) -> f64 { let q = 1.0 - edad; q * std.f64.sqrt(q) }
 
 /// Reserva el lugar de cada grupo. Va después de las piezas y del polvo.
-fn Plato.soltar(mut s: Plato, e: Escena, m: Imagen) fails { Falla } {
+fn Plato.soltar(mut s: Plato, e: Escena, m: Imagen, toma: escena.Toma) fails { Falla } {
     s.efectos.viento = m.viento.hacer("viento")?
+    s.efectos.toma = .None
+    s.efectos.emisores = []
+    // Son de toda la toma: al rehacer la malla de un cuadro se quedan las que ya había.
+    let ya_formas = std.mem.take<Vec<Vec<particulas.Emision>>>(mut s.efectos.formas)
+    s.efectos.escalas = []
+    s.efectos.bancos = m.nieblas.clone()
+    s.efectos.bancos_puestos = false
+    s.efectos.fijos_medios = 0
+    s.efectos.bases = []
+    s.efectos.nombres = []
+    let pide_toma = false
+    for b in m.nieblas {
+        if !b.activo { continue }
+        pide_toma = true
+        if b.pieza.len() > 0 && e.cual(b.pieza) == e.cosas.len() { fail Falla { por: "niebla «${b.nombre}»: no hay una pieza «${b.pieza}»" } }
+    }
+    if pide_toma { for c in e.cosas { s.efectos.bases.push(c.lugar); s.efectos.nombres.push(c.nombre.clone()) } }
     for v in m.particulas {
         if !v.activo { continue }
-        let em = v.emision(v.nombre)?
+        let (em, siguen) = armar_emision(e, toma, v)?
+        if siguen.len() > 0 { pide_toma = true }
         let cupo = em.cupo()
         let (forma, lados) = grano()
         let normales: Vec<motor.V3> = []
@@ -126,14 +188,29 @@ fn Plato.soltar(mut s: Plato, e: Escena, m: Imagen) fails { Falla } {
         // El brillo va en la luz y no en el color: una brasa apagada es ceniza.
         for k in 0..EDADES {
             let u = (k.to_f64() + 0.5) / EDADES.to_f64()
-            let a = rgb(em.color_inicial)
-            let tono = a.add(rgb(em.color_final).sub(a).mul(u))
-            let arde = em.brillo > 0.0
-            s.pintadas.push(Pintada { base: Toque { color: if arde { parejo(0.03) } else { tono }, metal: v.metal, aspereza: v.aspereza }, luz: tono.mul(em.brillo * enfria(u)), materia: lisa() })
+            let (_, col, bri, tra) = em.aspecto_en(u)
+            // Sin curva, el color se mezcla en luz, como siempre.
+            let tono = if em.con_curva_color() { rgb(col) } else { let a = rgb(em.color_inicial); a.add(rgb(em.color_final).sub(a).mul(u)) }
+            let arde = bri > 0.0
+            let luz_f = if em.con_curva_brillo() { bri } else { bri * enfria(u) }
+            s.pintadas.push(Pintada { base: Toque { color: if arde { parejo(0.03) } else { tono }, metal: v.metal, aspereza: v.aspereza }, luz: tono.mul(luz_f), materia: lisa(), vidrio: tra })
+            if tra > 0.0 { s.con_vidrio = true }
         }
-        let b = Bandada { e: em.clone(), pieza: s.marcos.len(), cara0: s.tinta.len(), punto0: s.puntos.len(), normal0: s.normales.len(), cupo, tinta0, caras: esquinas.len() / 3, puntos: forma.clone(), normales: normales.clone(), grano: v.pieza.len() == 0, alumbra: v.alumbra }
+        let aparte = em.de_pieza() || em.suceso_de().len() > 0
+        let b = Bandada { e: em.ligera(), pieza: s.marcos.len(), cara0: s.tinta.len(), punto0: s.puntos.len(), normal0: s.normales.len(), cupo, tinta0, caras: esquinas.len() / 3, puntos: forma.clone(), normales: normales.clone(), grano: v.pieza.len() == 0, alumbra: v.alumbra, emisor: if aparte { .Some(s.efectos.emisores.len()) } else { .None }, siguen: move siguen }
+        if aparte {
+            let cual = s.efectos.emisores.len()
+            s.efectos.formas.push(if cual < ya_formas.len() { ya_formas[cual].clone() } else if b.siguen.len() > 0 { formas_nace(e, toma, v)? } else { [] })
+            s.efectos.emisores.push(move em)
+        }
         s.reservar_grupo(b, forma, normales, esquinas, cupo, tinta0)
         s.efectos.vuelos.push(move b)
+    }
+    if pide_toma {
+        s.efectos.toma = .Some(toma.clone())
+        if s.efectos.bases.len() == 0 { for c in e.cosas { s.efectos.bases.push(c.lugar); s.efectos.nombres.push(c.nombre.clone()) } }
+        s.efectos.escalas = e.escalas.clone()
+        while s.efectos.escalas.len() < e.cosas.len() { s.efectos.escalas.push(1.0) }
     }
 }
 
@@ -153,8 +230,51 @@ fn Plato.animar_pose(mut s: Plato, toma: escena.Toma, t: f64, dura: f64) {
 /// Pone los efectos en un instante. `dura` es lo que la cámara queda abierta hasta el siguiente: una partícula recorre ese tramo.
 fn Plato.animar(mut s: Plato, segundo: f64, dura: f64) {
     s.efectos.segundo = segundo
+    s.poner_bancos(segundo)
     s.efectos.soplar()
+    if s.efectos.lumbre.len() > 0 { s.efectos.lumbre[0].poner(segundo) }
     if s.efectos.vuelos.len() > 0 { s.volar(segundo, dura) }
+}
+
+/// Pone cada banco detrás de su pieza, o donde se dijo. Usa el volumen que ya hay.
+priv fn Plato.poner_bancos(mut s: Plato, segundo: f64) {
+    if s.efectos.bancos.len() == 0 { return }
+    if !s.efectos.bancos_puestos { s.efectos.fijos_medios = s.efectos.medios.len(); s.efectos.bancos_puestos = true }
+    s.efectos.medios.truncate(s.efectos.fijos_medios)
+    let estado: Option<escena.Instante> = if s.efectos.toma is .Some(t) { .Some(t.en(t.de_reloj(segundo))) } else { .None }
+    for b in s.efectos.bancos {
+        if !b.activo || !(b.densidad > 0.0) { continue }
+        let v = banco_volumen(s, b, estado)
+        try { let medio = v.hacer("niebla «${b.nombre}»", s.imagen.aspectos)?; if medio.tope > 0.0 { s.efectos.medios.push(medio) } } catch { _ => {} }
+    }
+}
+
+priv fn banco_volumen(s: Plato, b: BancoNiebla, en: Option<escena.Instante>) -> Volumen {
+    let centro = b.lugar.clone()
+    if b.pieza.len() > 0 {
+        let cual = s.efectos.nombres.len()
+        for i in 0..s.efectos.nombres.len() { if s.efectos.nombres[i] == b.pieza { cual = i } }
+        if cual < s.efectos.nombres.len() {
+            let base = if cual < s.centros.len() { s.centros[cual] } else { s.efectos.bases[cual] }
+            let radio = if cual < s.radios.len() { s.radios[cual] } else { 0.0 }
+            let p = base
+            if en is .Some(estado) {
+                if cual < estado.piezas.len() { p = estado.piezas[cual].punto(base) }
+                let hacia = p.sub(estado.camara.desde)
+                let atras = if hacia.len() > 1.0e-6 { hacia.unit() } else { estado.camara.frente() }
+                let fondo = if b.tamano.len() >= 2 { b.tamano[1] * 0.5 } else { 0.0 }
+                p = p.add(atras.mul(radio + fondo))
+            }
+            let off = if b.lugar.len() == 3 { motor.v3(b.lugar[0], b.lugar[1], b.lugar[2]) } else { motor.v3(0.0, 0.0, 0.0) }
+            p = p.add(off)
+            centro = [p.x, p.y, p.z]
+        }
+    }
+    Volumen { nombre: b.nombre.clone(), activo: b.activo, forma: "bola", centro, tamano: b.tamano.clone(), tipo: "nube", densidad: b.densidad, color: b.color.clone(), dispersion: 0.92, hacia: 0.2, escala: 18.0, borde: b.borde, semilla: b.semilla }
+}
+
+pub fn banco_a_volumen(b: BancoNiebla) -> Volumen {
+    Volumen { nombre: b.nombre.clone(), activo: b.activo, forma: "bola", centro: b.lugar.clone(), tamano: b.tamano.clone(), tipo: "nube", densidad: b.densidad, color: b.color.clone(), dispersion: 0.92, hacia: 0.2, escala: 18.0, borde: b.borde, semilla: b.semilla }
 }
 
 priv fn Plato.volar(mut s: Plato, segundo: f64, dura: f64) {
@@ -182,6 +302,9 @@ priv fn Plato.volar(mut s: Plato, segundo: f64, dura: f64) {
                     if nuevo { s.solido.normals[b.normal0 + i] = s.efectos.agua_viva[j].cuadros[cuadro].piel.normales[i] }
                 }
                 if !nuevo { continue }
+                // Al retejer cambian los rangos de triángulos aunque el árbol conserve su altura.
+                // La actualización parcial sólo sirve dentro de una misma piel.
+                s.vuelta = 0
                 // La forma cambia de un cuadro a otro: se vuelven a tejer las caras, cada una por sus dos lados.
                 let caras = s.efectos.agua_viva[j].cuadros[cuadro].piel.caras.len() / 3
                 let (p0, n0) = (b.punto0.to_u32(), b.normal0.to_u32())
@@ -204,17 +327,22 @@ priv fn Plato.volar(mut s: Plato, segundo: f64, dura: f64) {
                 continue
             }
         }
-        let vivas = if b.serie is .Some(j) { espuma_agua(s.efectos.agua_viva[j], segundo) }
-            else { llevar(s.efectos.viento, b.e, try { b.e.en(segundo)? } catch { _ => [] }, segundo) }
+        let vivas = if b.de_fisica { s.granos_restos(b, segundo, dura) } else if b.serie is .Some(j) { espuma_agua(s.efectos.agua_viva[j], segundo) }
+            else { llevar_con(s.efectos.viento, s.efectos.empujes, b.e, vivas_de(s.efectos, b, segundo), segundo) }
         let hay = s.escribir(b, vivas, dura)
-        if hay is .Some(l) { if s.luces.len() < escena.TOPE_LUCES { s.luces.push(l) } }
+        // Las chispas de la física juntan su luz en una lámpara y no pasan de ocho con las de la toma.
+        if hay is .Some(l) { if s.luces.len() < (if b.de_fisica { 8u64 } else { escena.TOPE_LUCES }) { s.luces.push(l) } }
     }
     if plantar && s.junto {
         let hasta = std.Vec.filled<u64>(s.marcos.len(), 0)
         for i in s.pieza { hasta[i.to_u64()] += 1 }
         for i in 1..hasta.len() { hasta[i] += hasta[i - 1] }
+        let ligadas = s.arbol.quitar_ligadas()
         s.arbol = trazo.arbol.Bosque.nuevo(s.solido, hasta)
+        s.arbol.ligar(move ligadas)
         s.vuelta = 0
+        if s.marcadas.len() != s.marcos.len() { s.marcadas = std.Vec.filled<bool>(s.marcos.len(), false) }
+        for i in grupos { if !s.marcadas[i] { s.marcadas[i] = true; s.movidas.push(i) } }
         return
     }
     if plantar {
@@ -292,7 +420,7 @@ priv fn Plato.escribir(mut s: Plato, b: Bandada, vivas: Vec<particulas.Particula
         let edad = std.num.min((x.edad * EDADES.to_f64()).to_u64(), EDADES - 1)
         let tinta = b.tinta0 + edad.to_u32()
         for k in 0..b.caras { s.tinta[b.cara0 + i * b.caras + k] = tinta }
-        if b.alumbra > 0.0 && b.e.brillo > 0.0 {
+        if b.alumbra > 0.0 && b.e.tiene_brillo() {
             let da = s.pintadas[tinta.to_u64()].luz.mul(r * r)
             let w = brillo(da)
             luz = luz.add(da)
@@ -316,14 +444,16 @@ fn Imagen.vuelos_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> fails { Falla } {
     let mueve = false
     for v in m.particulas { if v.activo { mueve = true } }
     for v in m.volumenes { if v.activo { mueve = true } }
-    if viento.is_some() && !mueve {
+    for v in m.nieblas { if v.activo { mueve = true } }
+    if m.fuego.encendido == 1 { mueve = true }
+    if (viento.is_some() || fisica.hay_empuje(t.empujes)) && !mueve {
         out.push(Aviso { regla: "viento", que: "El viento no mueve nada en esta toma", arreglo: "agrega partículas o humo, o quita el viento" })
     }
     for v in m.particulas {
         if !v.activo { continue }
         let em = v.emision(v.nombre)?
         let quien = "Las partículas «${v.nombre}»"
-        if em.brillo > 0.0 && v.alumbra > 0.0 { lamparas += 1 }
+        if em.tiene_brillo() && v.alumbra > 0.0 { lamparas += 1 }
         let total: u64 = 0
         let ve: u64 = 0
         let grandes: u64 = 0
@@ -331,7 +461,7 @@ fn Imagen.vuelos_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> fails { Falla } {
         let sobran = false
         for k in 0..13u64 {
             let segundo = t.segundos * k.to_f64() / 12.0
-            let vivas = llevar(viento, em, try { em.en(segundo)? } catch { _ => { sobran = true; [] } }, segundo)
+            let vivas = llevar_con(viento, t.empujes, em, try { em.en(segundo)? } catch { _ => { sobran = true; [] } }, segundo)
             let c = t.en(segundo).camara
             mas = std.num.max(mas, vivas.len())
             for x in vivas {
@@ -341,6 +471,7 @@ fn Imagen.vuelos_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> fails { Falla } {
             }
         }
         if sobran { out.push(Aviso { regla: "partículas", que: "$quien pasan de ${particulas.MAX_VIVAS} a la vez y no salen", arreglo: "baja por_segundo o vida" }); continue }
+        if em.suceso_de().len() > 0 || em.de_pieza() { continue }
         if total == 0 { out.push(Aviso { regla: "partículas", que: "$quien no aparecen durante la toma", arreglo: "revisa desde y hasta: la toma dura ${proyecto.cifra(t.segundos)} s" }); continue }
         if ve == 0 { out.push(Aviso { regla: "partículas", que: "$quien quedan fuera del cuadro toda la toma", arreglo: "mueve el emisor o la cámara" }) }
         else if grandes * 10 < ve { out.push(Aviso { regla: "partículas", que: "$quien miden menos de un tercio de punto y casi no se ven", arreglo: "sube tamano_inicial o acerca la cámara" }) }
@@ -384,6 +515,10 @@ fn Plato.verter(mut s: Plato, move serie: SecuenciaAgua) fails { Falla } {
     let j = s.efectos.agua_viva.len()
     if serie.caras > 0 {
         if serie.caras * 2 > CARAS_DE_GRUPO { fail Falla { por: "la piel de «${serie.datos.nombre}» pasa de ${CARAS_DE_GRUPO / 2} caras; sube detalle en mm" } }
+        // El emisor puede compartir pintura con otras piezas o con otro líquido.
+        let pintura = s.pintadas[serie.tinta.to_u64()]
+        serie.tinta = s.pintadas.len().to_u32()
+        s.pintadas.push(pintura)
         let b = Bandada { e: particulas.Emision {}, pieza: s.marcos.len(), cara0: s.tinta.len(), punto0: s.puntos.len(), normal0: s.normales.len(), cupo: serie.vertices, tinta0: serie.tinta, caras: serie.caras * 2, puntos: [], normales: [], grano: false, alumbra: 0.0, serie: .Some(j), piel: true }
         let (p0, n0) = (b.punto0.to_u32(), b.normal0.to_u32())
         for _ in 0..b.cupo { s.puntos.push(trazo.dibujo.f3(0.0, 0.0, 0.0)); s.normales.push(trazo.dibujo.f3(0.0, 0.0, 1.0)) }
@@ -409,4 +544,121 @@ fn Plato.verter(mut s: Plato, move serie: SecuenciaAgua) fails { Falla } {
         s.efectos.vuelos.push(move b)
     }
     s.efectos.agua_viva.push(move serie)
+}
+
+const GRANOS_NUBE: u64 = 28
+const TOPE_POLVO: u64 = 2048
+const TOPE_CHISPAS: u64 = 4000
+
+priv fn color_de_pieza(e: Escena, pieza: str) -> u32 {
+    for (n, c) in e.colores_pieza { if n == pieza { return c } }
+    for c in e.cosas {
+        if c.nombre == pieza || std.text.starts_with(c.nombre, "$pieza#") {
+            if c.tintas.len() > 0 { return e.tintas[c.tintas[0].to_u64()].color }
+        }
+    }
+    0xb79f87u32
+}
+
+priv fn hay_chispas(g: fisica.Grabado) -> bool {
+    for c in g.contactos {
+        let metal = (c.materia_a == "acero" || c.materia_a == "metal" || c.materia_a == "hierro" || c.materia_a == "aluminio" || c.materia_a == "titanio") && (c.materia_b == "acero" || c.materia_b == "metal" || c.materia_b == "hierro" || c.materia_b == "aluminio" || c.materia_b == "titanio" || c.materia_b == "roca" || c.materia_b == "piedra" || c.materia_b == "concreto" || c.materia_b == "tierra") || (c.materia_b == "acero" || c.materia_b == "metal" || c.materia_b == "hierro" || c.materia_b == "aluminio" || c.materia_b == "titanio") && (c.materia_a == "roca" || c.materia_a == "piedra" || c.materia_a == "concreto" || c.materia_a == "tierra")
+        let roca = (c.materia_a == "roca" || c.materia_a == "piedra" || c.materia_a == "concreto" || c.materia_a == "tierra") && (c.materia_b == "roca" || c.materia_b == "piedra" || c.materia_b == "concreto" || c.materia_b == "tierra")
+        if metal || roca { return true }
+    }
+    false
+}
+
+/// Reserva el polvo de cada pieza y un solo grupo de chispas. Apagado no reserva nada.
+fn Plato.soltar_restos(mut s: Plato, e: Escena, m: Imagen, toma: escena.Toma) fails { Falla } {
+    s.restos_fisica = e.restos.clone()
+    s.restos_toma = if e.toma_restos.len() > 0 { e.toma_restos.clone() } else { toma.nombre.clone() }
+    s.colores_pieza = e.colores_pieza.clone()
+    if m.restos == 0 { return }
+    let .Some(i) = s.restos_fisica.de_toma(s.restos_toma) else { return }
+    let sim = s.restos_fisica.simulaciones[i]
+    if sim.apagada { return }
+    let .Some(g) = sim.grabado else { return }
+    let (forma, lados) = grano()
+    let normales: Vec<motor.V3> = []
+    let esquinas: Vec<trazo.dibujo.Corner> = []
+    for q in forma { normales.push(q.unit()) }
+    for k in lados { esquinas.push(trazo.dibujo.Corner { p: k, n: k }) }
+    if sim.restos.polvo > 0.0 {
+        let vistas: Vec<str> = []
+        for q in g.quiebres {
+            if q.nube.len() != 5 || vistas.contains(q.pieza) { continue }
+            vistas.push(q.pieza.clone())
+            let cupo = std.num.min(TOPE_POLVO, std.num.max(GRANOS_NUBE, g.quiebres.len() * GRANOS_NUBE))
+            let tinta0 = s.pintadas.len().to_u32()
+            let tono = rgb(color_de_pieza(e, q.pieza))
+            for _ in 0..EDADES { s.pintadas.push(Pintada { base: Toque { color: tono, metal: 0.0, aspereza: 0.9 }, luz: parejo(0.0), materia: lisa() }) }
+            let em = particulas.Emision { brillo: 0.0, suelo: .Some(particulas.Suelo { z: sim.restos.suelo, rebote: 0.0 }) }
+            let b = Bandada { e: em, pieza: s.marcos.len(), cara0: s.tinta.len(), punto0: s.puntos.len(), normal0: s.normales.len(), cupo, tinta0, caras: 8, puntos: forma.clone(), normales: normales.clone(), grano: true, alumbra: 0.0, de_fisica: true, de_pieza: q.pieza.clone() }
+            s.reservar_grupo(b, forma.clone(), normales.clone(), esquinas.clone(), cupo, tinta0)
+            s.efectos.vuelos.push(move b)
+        }
+    }
+    if sim.restos.chispas > 0.0 && hay_chispas(g) {
+        let cupo = std.num.min(TOPE_CHISPAS, std.num.max(64u64, g.contactos.len() * 80))
+        let tinta0 = s.pintadas.len().to_u32()
+        for k in 0..EDADES {
+            let calor = 1.0 - (k.to_f64() + 0.5) / EDADES.to_f64()
+            let tono = luz_de_calor(800.0 + calor * 1400.0)
+            s.pintadas.push(Pintada { base: Toque { color: parejo(0.03), metal: 0.2, aspereza: 0.4 }, luz: tono.mul(18.0 * calor), materia: lisa() })
+        }
+        let em = particulas.Emision { brillo: 18.0 }
+        let b = Bandada { e: em, pieza: s.marcos.len(), cara0: s.tinta.len(), punto0: s.puntos.len(), normal0: s.normales.len(), cupo, tinta0, caras: 8, puntos: forma.clone(), normales: normales.clone(), grano: true, alumbra: 1.0, de_fisica: true, chispas: true }
+        s.reservar_grupo(b, forma, normales, esquinas, cupo, tinta0)
+        s.efectos.vuelos.push(move b)
+    }
+}
+
+fn Plato.granos_restos(s: Plato, b: Bandada, segundo: f64, dura: f64) -> Vec<particulas.Particula> {
+    if b.chispas { return granos_chispas(s, segundo, dura, b.cupo) }
+    granos_polvo(s, b.de_pieza, segundo, b.cupo)
+}
+
+priv fn granos_polvo(s: Plato, pieza: str, segundo: f64, cupo: u64) -> Vec<particulas.Particula> {
+    let out: Vec<particulas.Particula> = []
+    let nubes = s.restos_fisica.polvo(s.restos_toma, segundo)
+    let color = color_guardado(s, pieza)
+    let grano = 0.1
+    let .Some(i) = s.restos_fisica.de_toma(s.restos_toma) else { return out }
+    grano = s.restos_fisica.simulaciones[i].restos.grano
+    for n in nubes {
+        if n.pieza != pieza { continue }
+        if out.len() >= cupo { break }
+        let cuantos = std.num.min(GRANOS_NUBE, cupo - out.len())
+        let tam = std.f64.max(grano * 8.0, std.f64.max(n.radio * 0.18, 1.2))
+        for k in 0..cuantos {
+            let a = motor.Suerte { h: motor.revuelve(n.semilla * 10007 + k) }
+            let r = n.radio * std.f64.cbrt(a.va())
+            let lugar = n.centro.add(a.rumbo().mul(r))
+            out.push(particulas.Particula { numero: n.semilla * 1000 + k, lugar, velocidad: motor.v3(0.0, 0.0, 0.0), giro: 360.0 * a.va(), tamano: tam, color, brillo: 0.0, edad: 0.0 })
+        }
+    }
+    out
+}
+
+priv fn color_guardado(s: Plato, pieza: str) -> u32 {
+    for (n, c) in s.colores_pieza { if n == pieza { return c } }
+    0xb79f87u32
+}
+
+priv fn granos_chispas(s: Plato, segundo: f64, dura: f64, cupo: u64) -> Vec<particulas.Particula> {
+    let out: Vec<particulas.Particula> = []
+    let chispas = s.restos_fisica.chispas(s.restos_toma, segundo, std.f64.max(dura, 0.001))
+    // Si no caben, se quedan las más calientes.
+    let orden: Vec<u64> = []
+    for i in 0..chispas.len() { orden.push(((1.0 - chispas[i].calor) * 1000000.0).to_u64() << 32u64 | i) }
+    orden.sort()
+    let n = std.num.min(cupo, chispas.len())
+    let dt = std.f64.max(dura, 0.001)
+    for k in 0..n {
+        let c = chispas[orden[k] & 0xffffffffu64]
+        let v = c.a.sub(c.de).mul(1.0 / dt)
+        out.push(particulas.Particula { numero: k, lugar: c.a, velocidad: v, giro: 0.0, tamano: std.f64.max(c.radio * 18.0, 1.2), color: 0xfff6beu32, brillo: 18.0 * c.calor, edad: 1.0 - std.f64.clamp(c.calor, 0.0, 1.0) })
+    }
+    out
 }
