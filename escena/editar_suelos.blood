@@ -1,0 +1,124 @@
+namespace escena
+
+priv fn escribir_suelos(mut p: proyecto.Proyecto, lista: Vec<TerrenoEscrito>) fails { Falla } {
+    let datos = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+    let valor = proyecto.nodo.leer(std.json.encode<Vec<TerrenoEscrito>>(lista))
+    let copia = p.clone()
+    try { copia.poner("pantalla", proyecto.nodo.texto(proyecto.nodo.con(datos, ["terrenos"], .Some(valor))))? } catch { f => fail Falla { por: f.texto() } }
+    let n = copia.a_texto().len
+    if n > 16777216 { fail Falla { por: "el proyecto ocupa $n bytes y caben 16777216. Reduce la zona o aumenta celda" } }
+    p = move copia
+}
+
+priv fn indice_suelo(lista: Vec<TerrenoEscrito>, nombre: str) -> u64 fails { Falla } {
+    let k = lista.len()
+    for i in 0..lista.len() {
+        if lista[i].nombre != nombre { continue }
+        if k < lista.len() { fail Falla { por: "se repite el terreno «$nombre»" } }
+        k = i
+    }
+    if k == lista.len() { fail Falla { por: "no hay terreno «$nombre»" } }
+    k
+}
+
+/// Si una pieza, figura, talla o terreno, aunque esté apagado, ya se llama así.
+pub fn nombre_ocupado(p: proyecto.Proyecto, nombre: str) -> bool fails { Falla } {
+    for a in terrenos_de(p)? { if a.nombre == nombre { return true } }
+    for a in p.piezas { if a.nombre == nombre { return true } }
+    let datos = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+    for grupo in ["figuras", "tallas"] {
+        if proyecto.nodo.en(datos, [grupo.clone()]) is .Some(v) {
+            for a in proyecto.nodo.lista(v) {
+                if proyecto.nodo.en(a, ["nombre"]) is .Some(n) { if proyecto.nodo.letras(n) == nombre { return true } }
+            }
+        }
+    }
+    false
+}
+
+pub fn crear_terreno(mut p: proyecto.Proyecto, t: TerrenoEscrito) fails { Falla } {
+    let lista = terrenos_de(p)?
+    if t.nombre.len == 0 { fail Falla { por: "falta el nombre del terreno" } }
+    if nombre_ocupado(p, t.nombre)? { fail Falla { por: "ya existe «${t.nombre}»" } }
+    let _ = t.abrir()?
+    lista.push(t.clone())
+    escribir_suelos(mut p, lista)?
+}
+
+pub fn quitar_terreno(mut p: proyecto.Proyecto, nombre: str) fails { Falla } {
+    let lista = terrenos_de(p)?
+    let i = indice_suelo(lista, nombre)?
+    let _ = lista.try_remove(i)
+    escribir_suelos(mut p, lista)?
+}
+
+pub fn ver_terreno(p: proyecto.Proyecto, nombre: str) -> str fails { Falla } {
+    let lista = terrenos_de(p)?
+    let i = indice_suelo(lista, nombre)?
+    let t = lista[i]
+    let (suelo, z) = t.abrir()?
+    let caras = 2 * z.ancho * z.alto + terreno.malla_agua(suelo, z, t.mar ?? terreno.SIN_MAR).indices.len() / 3
+    "terreno $nombre · ${z.ancho} × ${z.alto} cuadros · $caras triángulos con su agua · celda ${proyecto.cifra(t.celda)} mm · ${terreno.bloques(suelo)} bloques · ${t.pasadas.len()} pasadas sobre la base\n${t.lista_pasos()}${texto_rios(t, suelo)}"
+}
+
+/// Cambia las medidas de un terreno o una de sus pasadas. Nada se guarda si algo no sirve.
+pub fn cambiar_terreno(mut p: proyecto.Proyecto, nombre: str, nuevo: TerrenoEscrito, revisados: Vec<u64> = []) fails { Falla } {
+    let lista = terrenos_de(p)?
+    let i = indice_suelo(lista, nombre)?
+    let _ = nuevo.preparar()?
+    for k in 0..nuevo.pasadas.len() { nuevo.revisar_paso(nuevo.pasadas[k], "terreno «$nombre», pasada ${k + 1}")? }
+    let antes = lista[i].pasadas.clone()
+    lista[i] = nuevo.clone()
+    // Solo lo que se tocó: sacar un paso no da por revisados a los demás.
+    if nuevo.pasadas.len() == antes.len() { for k in 0..antes.len() { if nuevo.pasadas[k].de_mundo() && revisados.contains(k) { lista[i].pasadas[k].cuenta = .Some(CUENTA) } } }
+    escribir_suelos(mut p, lista)?
+}
+
+pub fn terreno_de(p: proyecto.Proyecto, nombre: str) -> TerrenoEscrito fails { Falla } {
+    let lista = terrenos_de(p)?
+    lista[indice_suelo(lista, nombre)?].clone()
+}
+
+/// Dice si cambió algo. Lo que no cambia nada no se guarda.
+pub fn pasar_terreno(mut p: proyecto.Proyecto, nombre: str, pasada: Pasada, previa: Vec<terreno.Previa> = []) -> bool fails { Falla } {
+    let lista = terrenos_de(p)?
+    let i = indice_suelo(lista, nombre)?
+    if pasada.de_mundo() {
+        // Solo se revisa: el cálculo se hace al verlo, no en cada orden del lote.
+        lista[i].revisar_paso(pasada, "terreno «$nombre»")?
+        if lista[i].pasadas.len() >= PASADAS { fail Falla { por: "terreno «$nombre»: lleva hasta $PASADAS pasadas" } }
+        let nueva = pasada.clone()
+        nueva.cuenta = .Some(CUENTA)
+        lista[i].pasadas.push(nueva)
+        escribir_suelos(mut p, lista)?
+        return true
+    }
+    let suelo = if previa.len() == 1 { previa[0].original.clone() } else {
+        let (base, _) = lista[i].abrir()?
+        base
+    }
+    if !pasada.aplicar(mut suelo, "terreno «$nombre»")? { return false }
+    // Un punto de control conserva los bits de cada celda y el orden de las capas.
+    let llena = lista[i].pasadas.len() >= PASADAS
+    // Un río o una lluvia siguen siendo pasos que se pueden cambiar: esos no se funden en bloques.
+    let mundo = false
+    for x in lista[i].pasadas { if x.de_mundo() { mundo = true } }
+    if llena && mundo { fail Falla { por: "terreno «$nombre»: lleva hasta $PASADAS pasadas; quita alguna con terreno sacar" } }
+    if !llena { lista[i].pasadas.push(pasada.clone()) }
+    let n = lista[i].pasadas.len()
+    if !mundo && (llena || (n >= 32 && n % 16 == 0)) {
+        let anterior = lista[i].bloques.len + std.json.encode<Vec<Pasada>>(lista[i].pasadas).len
+        // Cada bloque necesita al menos 4096 dígitos y sus separadores.
+        if llena || anterior > terreno.bloques(suelo) * 8192 {
+            let datos = terreno.guardar(suelo)
+            if llena || datos.len < anterior {
+                lista[i].bloques = move datos
+                lista[i].pasadas = []
+            }
+        }
+    }
+    escribir_suelos(mut p, lista)?
+    // En la ventana lo que va encima sigue al pincel; en un lote de órdenes se hace una vez, al final.
+    if previa.len() == 1 { asentar_copias(mut p, motor.Letter {}, false)? }
+    true
+}
