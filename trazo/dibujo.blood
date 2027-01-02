@@ -6,6 +6,9 @@ pub struct F3 { pub x: f32, pub y: f32, pub z: f32 }
 
 pub fn f3(x: f32, y: f32, z: f32) -> F3 { F3 { x, y, z } }
 pub fn narrow(p: motor.V3) -> F3 { f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+priv fn limpio(x: f64) -> f32 { if std.f64.abs(x) < 1.0e-12 { 0.0f32 } else { x.to_f32() } }
+/// Una dirección en 32 bits. Lo que solo es redondeo queda en cero: su signo no debe cambiar hacia dónde se buscan los reflejos.
+pub fn rumbo(p: motor.V3) -> F3 { f3(limpio(p.x), limpio(p.y), limpio(p.z)) }
 pub fn F3.dot(a: F3, b: F3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
 
 /// Una esquina: su punto y su dirección de luz.
@@ -147,19 +150,28 @@ pub fn Solid.llevar(mut s: Solid, x: motor.V3, y: motor.V3, z: motor.V3, o: moto
 }
 priv fn Suelto.lleva(s: Suelto, p: F3) -> F3 { f3(s.x.dot(p) + s.o.x, s.y.dot(p) + s.o.y, s.z.dot(p) + s.o.z) }
 
+priv fn normal_cruz(a: F3, b: F3) -> F3 {
+    f3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
 /// Mueve de verdad lo separado, para dibujarlo sin tarjeta. Devuelve los puntos y las luces de antes.
 priv fn Solid.asentar(mut s: Solid) -> (Vec<F3>, Vec<F3>, Shade) {
     let pts = s.pts.clone()
     let normals = s.normals.clone()
     let shade = Shade { x: s.shade.x, y: s.shade.y, cell: s.shade.cell, cover: s.shade.cover.clone() }
     for i in 0..s.pts.len() { if s.suelto.punto(i.to_u32()) { s.pts[i] = s.suelto.lleva(s.pts[i]) } }
+    // Cofactores de los ejes. Si colapsa un eje, queda la normal del plano restante.
+    let x = normal_cruz(s.suelto.y, s.suelto.z)
+    let y = normal_cruz(s.suelto.z, s.suelto.x)
+    let z = normal_cruz(s.suelto.x, s.suelto.y)
+    let signo: f32 = if x.dot(s.suelto.x) < 0.0 { -1.0 } else { 1.0 }
     for i in 0..s.normals.len() {
         let suya = if i < s.flat_from { s.suelto.punto(i.to_u32()) } else { s.suelto.cara((i - s.flat_from).to_u32()) }
         if !suya { continue }
         let n = s.normals[i]
-        let v = f3(s.suelto.x.dot(n), s.suelto.y.dot(n), s.suelto.z.dot(n))
-        let l = std.f32.sqrt(v.dot(v))
-        if l > 0.0 { s.normals[i] = f3(v.x / l, v.y / l, v.z / l) }
+        let v = f3(x.dot(n), y.dot(n), z.dot(n))
+        let l = signo * std.f32.sqrt(v.dot(v))
+        if l != 0.0 { s.normals[i] = f3(v.x / l, v.y / l, v.z / l) }
     }
     s.shade = cast(s, .Todo)
     (move pts, move normals, move shade)
@@ -476,7 +488,8 @@ priv fn Orbit.axes(c: Orbit) -> Axes {
 /// Encuadra la pieza completa sin cambiar el ángulo.
 pub fn Orbit.fit(c: Orbit, s: Solid, w: f32, h: f32) -> Orbit {
     let narrow_side: f32 = if w < h { w / h } else { 1.0 }
-    Orbit { dist: s.radius * 3.6 / narrow_side, to: s.center, ..c }
+    let foco = 2.0 * c.lens / narrow_side
+    Orbit { dist: s.radius * std.f32.max(3.6 / narrow_side, std.f32.sqrt(1.0 + foco * foco)), to: s.center, ..c }
 }
 
 const QUARTER: f32 = 1.5707964
@@ -592,9 +605,9 @@ priv struct Eye { a: Axes, to: F3, dist: f32, near: f32, lens: f32, w: f32, h: f
 priv fn Eye.of(s: Solid, cam: Orbit, w: f32, h: f32) -> Eye {
     let a = cam.axes()
     // El plano cercano se queda a medio camino de la pieza: así la profundidad conserva detalle.
-    let far = f3(cam.to.x + a.out.x * cam.dist - s.center.x, cam.to.y + a.out.y * cam.dist - s.center.y, cam.to.z + a.out.z * cam.dist - s.center.z)
-    let free = (std.f32.sqrt(far.dot(far)) - s.radius - s.suelto.vuelo) * 0.5
-    let near = if free > s.radius * 0.02 { free } else { s.radius * 0.02 }
+    let centro = f3(s.center.x - cam.to.x, s.center.y - cam.to.y, s.center.z - cam.to.z)
+    let libre = cam.dist - centro.dot(a.out) - s.radius - s.suelto.vuelo
+    let near = std.f32.max(libre * 0.5, s.radius * 0.002)
     Eye { a, to: cam.to, dist: cam.dist, near, lens: h * cam.lens, w, h }
 }
 
@@ -904,8 +917,8 @@ pub fn Picture.draw(mut o: Picture, s: Solid, cam: Orbit, w: u64, h: u64, look: 
             if (seat.turn(s.normals[s.flat_from + e.f.to_u64()]).dot(ray) > 0.0) == (seat.turn(s.normals[s.flat_from + e.g.to_u64()]).dot(ray) > 0.0) { continue }
             let a = o.spots[base + e.p.to_u64()]
             let b = o.spots[base + e.q.to_u64()]
-            if !(a.ok && b.ok) { continue }
-            if slice.on { if eye.span(s.cut, p, seat.point(s.pts[e.q.to_u64()])) is .Some((u, v)) { a = u; b = v } else { continue } }
+            if !a.ok && !b.ok { continue }
+            if slice.on || !a.ok || !b.ok { if eye.span(s.cut, p, seat.point(s.pts[e.q.to_u64()])) is .Some((u, v)) { a = u; b = v } else { continue } }
             o.ends.push(a)
             o.ends.push(b)
             o.fades.push(seat.alpha)
@@ -1315,7 +1328,7 @@ pub fn Solid.sheet(s: Solid, cam: Orbit, w: u64, h: u64, look: trazo.tema.Look, 
     let (gap, wide) = hatch(scale)
     let at: u64 = 0
     // Fuera de la esfera que rodea la pieza, el plano cercano no la toca.
-    let inside: f32 = if e.near > s.radius * 0.02 { 0.0 } else { 1.0 }
+    let inside: f32 = if e.near > s.radius * 0.002 { 0.0 } else { 1.0 }
     let has: f32 = if s.shade.cover.len() == 0 { 0.0 } else { 1.0 }
     for row in [
         [e.a.right.x, e.a.right.y, e.a.right.z, e.lens], [e.a.up.x, e.a.up.y, e.a.up.z, e.near], [e.a.out.x, e.a.out.y, e.a.out.z, e.dist],
@@ -1390,8 +1403,6 @@ pub fn Visibility.aim(mut v: Visibility, s: Solid, cam: Orbit, w: u64, h: u64, l
     v.look = look
     // Una toma acerca la cámara cuanto quiere y abre mucho el ángulo: lo cercano se mide hacia el frente y casi no se recorta.
     let eye = Eye.of(s, cam, w.to_f32(), h.to_f32())
-    let mid = eye.see(s.center)
-    eye.near = std.f32.max((mid.z - s.radius - s.suelto.vuelo) * 0.5, s.radius * 0.002)
     v.view = .Some(eye)
     v.eye = eye.from()
     v.ground = if look.floor { .Some(Ground.of(s, eye, v.eye, look, scale)) } else { .None }
@@ -1479,4 +1490,23 @@ pub fn Plane.at(p: Plane, x: f64, y: f64) -> Option<Hit> {
     if q == 0.0 { return .None }
     let w = l.mul(1.0 / q)
     .Some(Hit { weights: w, dx: slope(w, motor.v3(p.a.x, p.b.x, p.c.x).mul(p.k), q), dy: slope(w, motor.v3(p.a.y, p.b.y, p.c.y).mul(-p.k), q) })
+}
+
+test "el contorno curvo atraviesa el plano cercano" {
+    provide { std.tasks.PoolTasks } {
+        let s = Solid.of(motor.cylinder(5.0, 200.0, 64))
+        s.lines.clear()
+        let o = Picture {}
+        o.draw(s, Orbit { yaw: 0.0, pitch: 0.5, dist: 20.0 }, 100, 100)
+        assert o.ends.len() >= 4
+    }
+}
+
+test "la normal de una pieza estirada sigue perpendicular" {
+    let s = Solid.of(motor.box(2.0, 2.0, 2.0, motor.v3(0.0, 0.0, 0.0)))
+    s.despegar([Tramo { p1: s.pts.len().to_u32(), f1: s.triangles().to_u32() }])
+    s.suelto.x = f3(2.0, 0.0, 0.0)
+    s.normals[0] = f3(1.0, 0.0, 1.0)
+    let _ = s.asentar()
+    assert s.normals[0].dot(f3(2.0, 0.0, -1.0)) == 0.0
 }

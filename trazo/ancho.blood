@@ -40,6 +40,8 @@ pub struct Paso {
     lejos: Vec<f32> = []
     /// Por cada lámpara, el árbol y el manojo que la taparon la última vez.
     tapo: Vec<(u32, u32)> = []
+    /// La fibra de donde sale el rayo, para que no choque consigo misma: su grupo, contando desde 1, y cuál es.
+    pub salta: [u64; 2] = [0u64; 2]
     pub trabajo: Trabajo = Trabajo {}
 }
 
@@ -149,9 +151,9 @@ fn Ancho.leer(mut w: Ancho, s: trazo.dibujo.Solid) {
 
 /// Como `tramo`, en ocho cajas.
 @inline(always)
-priv fn tramos(lo: [f32; 8], hi: [f32; 8], o: f32, inv: f32) -> (simd<f32, 8>, simd<f32, 8>) {
-    let l = std.simd.f32x8.from_array(lo)
-    let h = std.simd.f32x8.from_array(hi)
+priv fn tramos(lo: [f32; 8], hi: [f32; 8], o: f32, inv: f32, mas: f32) -> (simd<f32, 8>, simd<f32, 8>) {
+    let l = std.simd.f32x8.from_array(lo) - std.simd.f32x8.splat(mas)
+    let h = std.simd.f32x8.from_array(hi) + std.simd.f32x8.splat(mas)
     let p = std.simd.f32x8.splat(o)
     if inv >= 1.0e20 || inv <= -1.0e20 {
         let en = (p >= l) & (p <= h)
@@ -165,12 +167,12 @@ priv fn tramos(lo: [f32; 8], hi: [f32; 8], o: f32, inv: f32) -> (simd<f32, 8>, s
     (std.simd.f32x8.min(a, b), std.simd.f32x8.max(a, b))
 }
 
-/// Qué cajas toca el rayo antes de `tope` y a qué distancia entra en cada una. Como `entra`.
+/// Qué cajas toca el rayo antes de `tope` y a qué distancia entra en cada una. Como `entra`. `mas` las ensancha por cada lado.
 @inline(always)
-fn Rama.entran(b: Rama, o: trazo.dibujo.F3, inv: trazo.dibujo.F3, tope: f32) -> (u32, [f32; 8]) {
-    let (x0, x1) = tramos(b.lx, b.hx, o.x, inv.x)
-    let (y0, y1) = tramos(b.ly, b.hy, o.y, inv.y)
-    let (z0, z1) = tramos(b.lz, b.hz, o.z, inv.z)
+fn Rama.entran(b: Rama, o: trazo.dibujo.F3, inv: trazo.dibujo.F3, tope: f32, mas: f32 = 0.0) -> (u32, [f32; 8]) {
+    let (x0, x1) = tramos(b.lx, b.hx, o.x, inv.x, mas)
+    let (y0, y1) = tramos(b.ly, b.hy, o.y, inv.y, mas)
+    let (z0, z1) = tramos(b.lz, b.hz, o.z, inv.z, mas)
     let cerca = std.simd.f32x8.max(std.simd.f32x8.max(x0, y0), std.simd.f32x8.max(z0, std.simd.f32x8.splat(0.0f32)))
     let lejos = std.simd.f32x8.min(std.simd.f32x8.min(x1, y1), std.simd.f32x8.min(z1, std.simd.f32x8.splat(tope)))
     let si = (cerca < std.simd.f32x8.splat(LEJOS)) & (cerca <= lejos * std.simd.f32x8.splat(1.00001f32) + std.simd.f32x8.splat(1.0e-6f32))
@@ -195,6 +197,7 @@ fn Manojo.tocan(m: Manojo, r: Rayo) -> (u32, [f32; 8]) {
     let det = ux * px + uy * py + uz * pz
     let cero = std.simd.f32x8.splat(0.0f32)
     let si = det > cero
+    if r.lid { si = si | (det < cero) }
     if si.bitmask() == 0u32 { return (0u32, [0.0f32; 8]) }
     let sx = std.simd.f32x8.splat(r.o.x) - std.simd.f32x8.from_array(m.ax)
     let sy = std.simd.f32x8.splat(r.o.y) - std.simd.f32x8.from_array(m.ay)
@@ -204,12 +207,53 @@ fn Manojo.tocan(m: Manojo, r: Rayo) -> (u32, [f32; 8]) {
     let qy = sz * ux - sx * uz
     let qz = sx * uy - sy * ux
     let y = dx * qx + dy * qy + dz * qz
-    si = si & (x >= cero) & (x <= det) & (y >= cero) & (x + y <= det)
+    let frente = (x >= cero) & (x <= det) & (y >= cero) & (x + y <= det)
+    if r.lid { frente = frente | ((x <= cero) & (x >= det) & (y <= cero) & (x + y >= det)) }
+    si = si & frente
     let hay = si.bitmask()
     if hay == 0u32 { return (0u32, [0.0f32; 8]) }
     let t = (vx * qx + vy * qy + vz * qz) / det
     let en = (t >= std.simd.f32x8.splat(r.near)) & (t <= std.simd.f32x8.splat(r.far))
     (hay & en.bitmask(), std.simd.f32x8.to_array(t))
+}
+
+/// Qué triángulos podría tocar el rayo si cada punto pudiera estar corrido `e`. Nunca deja fuera uno que sí toca: sirve para no
+/// llevar al mundo los que de todos modos no.
+@inline(always)
+fn Manojo.rozan(m: Manojo, o: trazo.dibujo.F3, d: trazo.dibujo.F3, e: f32) -> u32 {
+    let dx = std.simd.f32x8.splat(d.x)
+    let dy = std.simd.f32x8.splat(d.y)
+    let dz = std.simd.f32x8.splat(d.z)
+    let ux = std.simd.f32x8.from_array(m.ux)
+    let uy = std.simd.f32x8.from_array(m.uy)
+    let uz = std.simd.f32x8.from_array(m.uz)
+    let vx = std.simd.f32x8.from_array(m.vx)
+    let vy = std.simd.f32x8.from_array(m.vy)
+    let vz = std.simd.f32x8.from_array(m.vz)
+    let cero = std.simd.f32x8.splat(0.0f32)
+    let ul = std.simd.f32x8.max(ux, cero - ux) + std.simd.f32x8.max(uy, cero - uy) + std.simd.f32x8.max(uz, cero - uz)
+    let vl = std.simd.f32x8.max(vx, cero - vx) + std.simd.f32x8.max(vy, cero - vy) + std.simd.f32x8.max(vz, cero - vz)
+    let sx = std.simd.f32x8.splat(o.x) - std.simd.f32x8.from_array(m.ax)
+    let sy = std.simd.f32x8.splat(o.y) - std.simd.f32x8.from_array(m.ay)
+    let sz = std.simd.f32x8.splat(o.z) - std.simd.f32x8.from_array(m.az)
+    let sl = std.simd.f32x8.max(sx, cero - sx) + std.simd.f32x8.max(sy, cero - sy) + std.simd.f32x8.max(sz, cero - sz)
+    let al = std.simd.f32x8.splat(std.f32.abs(d.x) + std.f32.abs(d.y) + std.f32.abs(d.z))
+    let corre = std.simd.f32x8.splat(8.0f32 * e)
+    let poco = std.simd.f32x8.splat(2.0e-6f32)
+    let lados = al * (ul + vl)
+    let hx = lados * (corre + sl * poco)
+    let hd = lados * corre + al * ul * vl * poco
+    let px = dy * vz - dz * vy
+    let py = dz * vx - dx * vz
+    let pz = dx * vy - dy * vx
+    let det = ux * px + uy * py + uz * pz
+    let x = sx * px + sy * py + sz * pz
+    let qx = sy * uz - sz * uy
+    let qy = sz * ux - sx * uz
+    let qz = sx * uy - sy * ux
+    let y = dx * qx + dy * qy + dz * qz
+    let si = (det >= cero - hd) & (x >= cero - hx) & (y >= cero - hx) & (x + y <= det + hx + hx + hd)
+    si.bitmask() & ((1u32 << m.cuantos) - 1u32)
 }
 
 /// Deja en la pila las ramas de `si`, la más cercana encima.
@@ -242,7 +286,7 @@ fn Ancho.bajar(w: Ancho, r: Rayo, inv: trazo.dibujo.F3, base: u64, mut p: Paso, 
         if k >= ES_HOJA {
             let en = (k ^ ES_HOJA).to_u64()
             p.trabajo.triangulos += 1
-            let (hay, t) = w.manojos[en].tocan(r)
+            let (hay, t) = w.manojos[en].tocan(Rayo { lid: false, ..r })
             while hay != 0u32 {
                 let i = hay.trailing_zeros().to_u64()
                 hay = hay & (hay - 1u32)

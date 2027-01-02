@@ -155,6 +155,7 @@ priv fn along(points: Vec<V3>, ring: Vec<P2>, r: f64, bend: f64, segs: u64, roun
     let first: Vec<V3> = []
     for q in ring { first.push(way.at[0].add(u.mul(q.x)).add(v.mul(q.y))) }
     rings.push(move first)
+    let radios: Vec<f64> = [r]
     for i in 0..n {
         if !round && i > 0 {
             // Solo dobla alrededor de su ancho o de su alto. De otra forma la sección va rodando y deja de mirar hacia arriba.
@@ -172,6 +173,9 @@ priv fn along(points: Vec<V3>, ring: Vec<P2>, r: f64, bend: f64, segs: u64, roun
             if far <= tol { fail PathError.NoSpace }
             next.push(p.add(dirs[i].mul(far)))
         }
+        let radio = r
+        for q in next { radio = most(radio, q.sub(way.at[i + 1]).len()) }
+        radios.push(radio)
         rings.push(move next)
     }
     // Una recta, su curva y lo que sigue a cada lado nunca se tocan si la curva es mayor que la media barra; lo demás se revisa.
@@ -179,7 +183,8 @@ priv fn along(points: Vec<V3>, ring: Vec<P2>, r: f64, bend: f64, segs: u64, roun
         for j in i + 1..n {
             if way.piece[j] - way.piece[i] < 3 { continue }
             let near = gap3(way.at[i], way.at[i + 1], way.at[j], way.at[j + 1])
-            if near.dot(near) > 6.0 * r * r { continue }
+            let alcance = most(radios[i], radios[i + 1]) + most(radios[j], radios[j + 1]) + tol
+            if near.dot(near) > alcance * alcance { continue }
             let apart = false
             let axes: Vec<V3> = [near.unit(), cuts[i], cuts[i + 1], cuts[j], cuts[j + 1]]
             if !round { for m in [i, j] { for k in 0..2u64 { axes.push(rings[m][k + 1].sub(rings[m][k]).cross(dirs[m]).unit()) } } }
@@ -255,7 +260,7 @@ pub struct Barrido {
 pub fn Barrido.pega(b: Barrido) -> str {
     let guia = b.guia.len() > 0
     let n = if guia { b.guia.len() } else { b.secciones.len() }
-    if guia && b.secciones.len() != 1 { return "con guia usa una sola seccion" }
+    if guia && b.secciones.len() != 1 && b.secciones.len() != n { return "usa una seccion o una por punto" }
     if n < 2 || n > MOST_POINTS { return "usa de 2 a $MOST_POINTS puntos o secciones" }
     if b.cierra && n < 3 { return "para cerrar usa al menos tres puntos o secciones" }
     if b.camino != "suave" && b.camino != "recto" { return "usa camino=suave o recto" }
@@ -552,8 +557,25 @@ priv fn marcos(b: Barrido, ps: Vec<V3>, aros: Vec<Aro>, pasos: Vec<u64>) -> Vec<
     lista
 }
 
-priv fn piel_guia(b: Barrido, a: Aro, m: Marco, escala: f64, giro: f64) -> Aro fails { ErrorBarrido } {
-    let u = m.u.mul(std.f64.cos(giro)).add(m.w.cross(m.u).mul(std.f64.sin(giro)))
+/// El radio común solo sirve cuando los dos ejes tienen la misma escala.
+priv fn radio_circular(s: Seccion) -> f64 {
+    if s.figura != "circulo" || s.u.len() != s.v.len() { return 0.0 }
+    s.medidas[0] * s.u.len()
+}
+
+priv fn eje_girado(m: Marco, giro: f64) -> V3 {
+    m.u.mul(std.f64.cos(giro)).add(m.w.cross(m.u).mul(std.f64.sin(giro)))
+}
+
+/// Desplazamiento longitudinal del inglete por unidad de cada eje de la sección.
+priv fn avance_inglete(b: Barrido, m: Marco, d: V3, i: u64, giro: f64) -> P2 fails { ErrorBarrido } {
+    let u = transportar(eje_girado(m, giro + giro_aro(b,i)), m.w, d)?
+    let k = escalar_aro(b,i) / m.w.dot(d)
+    P2 { x: u.dot(m.w) * k, y: d.cross(u).dot(m.w) * k }
+}
+
+priv fn piel_guia(b: Barrido, aros: Vec<Aro>, peso: f64, m: Marco, escala: f64, giro: f64) -> Aro fails { ErrorBarrido } {
+    let u = eje_girado(m, giro)
     let v = m.w.cross(u)
     let fila = Aro { centro: m.centro, normal: m.w }
     let eje = b.secciones[0].u.unit()
@@ -569,11 +591,15 @@ priv fn piel_guia(b: Barrido, a: Aro, m: Marco, escala: f64, giro: f64) -> Aro f
         v = d.cross(u)
     }
     let punto = if m.t < 0.5 { m.i } else { m.j }
-    if m.radio > 0.0 && b.secciones[0].figura == "circulo" && b.secciones[0].medidas[0] * escala >= m.radio {
-        fail curva_cerrada(punto, m.radio)
+    if m.radio > 0.0 && b.secciones.len() == 1 && b.secciones[0].figura == "circulo" {
+        let s = b.secciones[0]
+        let r = s.medidas[0] * std.f64.hypot(s.u.len() * u.dot(m.dentro), s.v.len() * v.dot(m.dentro))
+        if r * escala >= m.radio { fail curva_cerrada(punto, m.radio) }
     }
-    for p in a.puntos {
-        let q = p.sub(a.centro)
+    let a = if aros.len() == 1 { 0u64 } else { m.i }
+    for k in 0..aros[a].puntos.len() {
+        let q = vector_aro(aros[a], k)
+        if aros.len() > 1 { q = q.mul(1.0 - peso).add(vector_aro(aros[m.j], k).mul(peso)) }
         let r = u.mul(q.dot(eje)).add(v.mul(q.dot(alto))).mul(escala)
         if m.radio > 0.0 && r.dot(m.dentro) >= m.radio { fail curva_cerrada(punto, m.radio) }
         if recto { r = r.sub(d.mul(r.dot(fila.normal) / d.dot(fila.normal))) }
@@ -627,9 +653,9 @@ priv fn filas_barrido(b: Barrido, aros: Vec<Aro>) -> Vec<Aro> fails { ErrorBarri
         if total * por_fila > TOPE_BARRIDO { fail exceso_barrido() }
         let ms = marcos(b, ps, aros, pasos)?
         let fin = ms[ms.len() - 1]
-        if guia && b.secciones[0].figura == "circulo" && b.camino == "suave" && b.escala.len() < 2 {
+        if guia && b.secciones.len() == 1 && b.secciones[0].figura == "circulo" && b.camino == "suave" && b.escala.len() < 2 {
             // El círculo alcanza el radio incluso entre dos vértices.
-            let r = b.secciones[0].medidas[0]
+            let r = radio_circular(b.secciones[0])
             let limite = std.f64.MAX
             let punto = 0u64
             for m in ms {
@@ -658,10 +684,17 @@ priv fn filas_barrido(b: Barrido, aros: Vec<Aro>) -> Vec<Aro> fails { ErrorBarri
                 let v = ms[fin_tramo].w
                 let a = u.cross(d).len() / u.dot(d)
                 let c = v.cross(d).len() / v.dot(d)
-                if b.secciones[0].figura == "circulo" {
-                    let r = b.secciones[0].medidas[0]
+                if b.secciones.len() == 1 && b.secciones[0].figura == "circulo" {
+                    let s = b.secciones[0]
+                    let r = radio_circular(s)
                     let invade = u.mul(escalar_aro(b, i) / u.dot(d)).sub(v.mul(escalar_aro(b, j) / v.dot(d)))
                     let ancho_usado = invade.sub(d.mul(invade.dot(d))).len()
+                    if r == 0.0 {
+                        let x = avance_inglete(b, ms[inicio], d, i, giro_total * ms[inicio].largo / fin.largo)?
+                        let y = avance_inglete(b, ms[fin_tramo], d, j, giro_total * ms[fin_tramo].largo / fin.largo)?
+                        ancho_usado = std.f64.hypot(s.u.len() * (x.x-y.x), s.v.len() * (x.y-y.y))
+                        r = s.medidas[0]
+                    }
                     if r * ancho_usado >= longitud { fail curva_cerrada(if a > c { i } else { j }, longitud / ancho_usado) }
                 }
             }
@@ -674,7 +707,7 @@ priv fn filas_barrido(b: Barrido, aros: Vec<Aro>) -> Vec<Aro> fails { ErrorBarri
                 let giro = giro_total * m.largo / fin.largo + giro_aro(b, i) * (1.0 - f) + giro_aro(b, j) * f
                 let peso = if b.camino == "recto" || ps.len() == 2 { f } else { f * f * (3.0 - 2.0 * f) }
                 let escala = escalar_aro(b, i) * (1.0 - peso) + escalar_aro(b, j) * peso
-                let fila = if guia { piel_guia(b, aros[0], m, escala, giro)? } else { piel_secciones(b, aros, m, escala, giro) }
+                let fila = if guia { piel_guia(b, aros, peso, m, escala, giro)? } else { piel_secciones(b, aros, m, escala, giro) }
                 if (h - inicio) % 2 == 1 { medio = move fila; continue }
                 if h > inicio {
                     let tolerancia = if b.detalle > 0.0 { b.detalle } else { radio * escala * 0.00121 }
