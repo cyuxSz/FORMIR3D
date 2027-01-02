@@ -1,0 +1,158 @@
+namespace terreno
+
+// Origen en índices enteros de la cuadrícula de salida. Ancho y alto en intervalos.
+pub struct Zona { pub x: f64, pub y: f64, pub ancho: u64, pub alto: u64, pub paso: f64 }
+pub struct Malla {
+    pub puntos: Vec<Vector> = []
+    pub normales: Vec<Vector> = []
+    pub materiales: Vec<[f64; 4]> = []
+    pub indices: Vec<u64> = []
+}
+pub struct Mapa { pub minimo: f64, pub maximo: f64, pub bytes: Vec<u8> = [] }
+
+priv fn coordenada(origen: f64, i: u64, paso: f64) -> f64 { (origen + i.to_f64()) * paso }
+
+priv fn validar_zona(z: Zona) fails { ErrorTerreno } {
+    if z.ancho == 0 || z.alto == 0 { fail ErrorTerreno { por: "La zona necesita ancho y alto positivos." } }
+    if !(z.paso > 0.0 && std.f64.is_finite(z.paso)) { fail ErrorTerreno { por: "El paso debe ser positivo y finito." } }
+    if z.ancho >= 4194304 || z.alto >= 4194304 || (z.ancho + 1) * (z.alto + 1) > 4194304 {
+        fail ErrorTerreno { por: "La zona supera los 4194304 puntos, incluidos los bordes." }
+    }
+    if !std.f64.is_finite(z.x * z.paso) || !std.f64.is_finite(z.y * z.paso) || !std.f64.is_finite(coordenada(z.x, z.ancho, z.paso)) || !std.f64.is_finite(coordenada(z.y, z.alto, z.paso)) {
+        fail ErrorTerreno { por: "Las coordenadas de la zona deben ser finitas." }
+    }
+}
+
+fn consulta_zona(t: Terreno, zona: Zona) -> Consulta {
+    let ancho = zona.ancho.to_f64() * zona.paso / t.celda / 64.0
+    consulta(std.f64.min(65536.0, ancho + 3.0).to_u64())
+}
+
+pub fn malla(t: Terreno, zona: Zona) -> Malla fails { ErrorTerreno } {
+    validar_zona(zona)?
+    let c = consulta_zona(t, zona)
+    malla_con(t, zona, mut c)
+}
+
+fn malla_con(t: Terreno, zona: Zona, mut c: Consulta) -> Malla {
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..zona.ancho + 1 { xs.push(coordenada(zona.x, i, zona.paso)) }
+    for j in 0..zona.alto + 1 { ys.push(coordenada(zona.y, j, zona.paso)) }
+    malla_entre(t, xs, ys, mut c)
+}
+
+/// Los mismos cuadros, pero más juntos alrededor de un punto: ahí miden `fino`. No deja grietas porque sigue siendo una cuadrícula.
+pub fn malla_cerca(t: Terreno, zona: Zona, x: f64, y: f64, fino: f64) -> Malla fails { ErrorTerreno } {
+    validar_zona(zona)?
+    let c = consulta_zona(t, zona)
+    malla_entre(t, juntar(zona.x * zona.paso, zona.ancho, zona.paso, x, fino), juntar(zona.y * zona.paso, zona.alto, zona.paso, y, fino), mut c)
+}
+
+/// Cuánto mide un cuadro a esa distancia del punto fino.
+pub fn cuadro_a(zona: Zona, x: f64, y: f64, fino: f64, d: f64) -> f64 {
+    let a = abrirse(zona.x * zona.paso, zona.ancho, zona.paso, x, fino)
+    let b = abrirse(zona.y * zona.paso, zona.alto, zona.paso, y, fino)
+    std.f64.hypot(fino, std.f64.max(a / zona.ancho.to_f64(), b / zona.alto.to_f64()) * d)
+}
+
+priv fn asenoh(v: f64) -> f64 { if v < 0.0 { -std.f64.ln(-v + std.f64.sqrt(v * v + 1.0)) } else { std.f64.ln(v + std.f64.sqrt(v * v + 1.0)) } }
+
+/// Qué tan rápido crecen los cuadros al alejarse; 0 si ya son así de finos.
+priv fn abrirse(desde: f64, n: u64, paso: f64, foco: f64, fino: f64) -> f64 {
+    if fino >= paso { return 0.0 }
+    let base = fino * n.to_f64()
+    let izquierda = foco - desde
+    let derecha = n.to_f64() * paso - izquierda
+    let bajo: f64 = 0.000001
+    let alto: f64 = 64.0
+    for _ in 0..80u64 {
+        let k = 0.5 * (bajo + alto)
+        if asenoh(izquierda * k / base) + asenoh(derecha * k / base) > k { bajo = k } else { alto = k }
+    }
+    bajo
+}
+
+priv fn juntar(desde: f64, n: u64, paso: f64, foco: f64, fino: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let k = abrirse(desde, n, paso, foco, fino)
+    let a = if k > 0.0 { fino * n.to_f64() / k } else { 0.0 }
+    let inicio: f64 = if k > 0.0 { asenoh((foco - desde) / a) } else { 0.0 }
+    for i in 0..n + 1 {
+        if i == 0 || i == n || k == 0.0 { out.push(desde + i.to_f64() * paso); continue }
+        let u = k * i.to_f64() / n.to_f64() - inicio
+        out.push(foco + a * 0.5 * (std.f64.exp(u) - std.f64.exp(-u)))
+    }
+    out
+}
+
+priv fn malla_entre(t: Terreno, xs: Vec<f64>, ys: Vec<f64>, mut c: Consulta) -> Malla {
+    let m = Malla {}
+    let columnas = xs.len()
+    let tintes = pintado(t)
+    for j in 0..ys.len() {
+        let y = ys[j]
+        for i in 0..columnas {
+            let x = xs[i]
+            let s = superficie(t, mut c, x, y)
+            m.puntos.push(Vector { x, y, z: s.z })
+            if tintes { m.materiales.push(pesos(t, x, y)) }
+            m.normales.push(perpendicular(s, t.celda))
+            if i + 1 < columnas && j + 1 < ys.len() {
+                let a = j * columnas + i
+                let b = a + columnas
+                for k in [a, a + 1, b, b, a + 1, b + 1] { m.indices.push(k) }
+            }
+        }
+    }
+    m
+}
+
+pub fn alturas(t: Terreno, zona: Zona) -> Vec<f64> fails { ErrorTerreno } {
+    validar_zona(zona)?
+    let c = consulta_zona(t, zona)
+    alturas_con(t, zona, mut c)
+}
+
+fn alturas_con(t: Terreno, zona: Zona, mut c: Consulta) -> Vec<f64> {
+    let lista: Vec<f64> = []
+    let columnas = zona.ancho + 1
+    let filas = zona.alto + 1
+    for j in 0..filas {
+        let y = coordenada(zona.y, j, zona.paso)
+        for i in 0..columnas {
+            let s = superficie(t, mut c, coordenada(zona.x, i, zona.paso), y)
+            lista.push(s.z)
+        }
+    }
+    lista
+}
+
+pub fn mapa16(t: Terreno, zona: Zona) -> Mapa fails { ErrorTerreno } {
+    let lista = alturas(t, zona)?
+    let m = Mapa { minimo: lista[0], maximo: lista[0] }
+    for h in lista {
+        m.minimo = std.f64.min(m.minimo, h)
+        m.maximo = std.f64.max(m.maximo, h)
+    }
+    for h in lista {
+        let v: u64 = 0
+        if m.maximo > m.minimo {
+            v = ((h - m.minimo) / (m.maximo - m.minimo) * 65535.0 + 0.5).to_u64()
+        }
+        m.bytes.push((v % 256).to_u8())
+        m.bytes.push((v / 256).to_u8())
+    }
+    m
+}
+
+pub struct Lectura { c: Consulta }
+
+pub fn lectura() -> Lectura { Lectura { c: consulta(4) } }
+
+pub fn Lectura.vertice(mut l: Lectura, t: Terreno, z: Zona, i: u64, j: u64) -> (Vector, Vector) {
+    let x = coordenada(z.x, i, z.paso)
+    let y = coordenada(z.y, j, z.paso)
+    let s = superficie(t, mut l.c, x, y)
+    (Vector { x, y, z: s.z }, perpendicular(s, t.celda))
+}

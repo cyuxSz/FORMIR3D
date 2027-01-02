@@ -1,0 +1,298 @@
+/// Limpia las grabaciones de un instrumento sin tocar las originales: quita lo que suena debajo de cada nota (retumbo de la sala), baja el
+/// soplido parejo que queda entre sus armónicos, termina la nota antes de un ruido ajeno y empareja su fuerza con las de su capa.
+/// Sirve para lo que tiene nota: cuerdas, teclas y láminas. Un platillo o un tambor son ruido a propósito y no pierden nada.
+namespace sonido
+
+const CORTE: u64 = 4096
+const PASO: u64 = 1024
+/// Medio segundo, en pasos.
+const CERCA: u64 = 28
+
+/// Lo que se midió de una grabación, en decibeles contra la nota. `tono` va de 0 (ruido) a 1 (pura nota).
+@derive(Copy)
+pub struct Suciedad { pub soplido: f64 = -200.0, pub tono: f64 = 0.0 }
+
+/// Las franjas en que se mide el soplido: más anchas hacia lo agudo.
+priv fn franjas() -> Vec<u64> {
+    let v: Vec<u64> = []
+    v.push(4)
+    while v[v.len() - 1] < CORTE / 2 { let a = v[v.len() - 1]; v.push(std.num.max(a + 24, a * 13 / 10)) }
+    v[v.len() - 1] = CORTE / 2 + 1
+    v
+}
+
+/// Una ventana de los dos lados a la vez; `t` 0 empieza una ventana antes del sonido.
+priv fn Pista.ventana(p: Pista, t: u64, w: Vec<f32>, mut re: Vec<f32>, mut im: Vec<f32>) {
+    for i in 0..CORTE {
+        let d = t * PASO + i
+        let hay = d >= CORTE && d - CORTE < p.largo()
+        re[i] = if hay { p.izq[d - CORTE].to_f32() * w[i] } else { 0.0f32 }
+        im[i] = if hay { p.der[d - CORTE].to_f32() * w[i] } else { 0.0f32 }
+    }
+    audio.fft_radix2_inplace(mut re, mut im, CORTE)
+}
+
+/// Baja el soplido hasta `quita` decibeles y dice cuánto había. Entre armónico y armónico solo queda soplido: se mide ahí, medio segundo
+/// antes y después, para que un ataque no cuente. Lo que lo pasa entra entero. Con `quita` 0 solo mide.
+pub fn Pista.sin_soplido(mut p: Pista, quita: f64) -> Suciedad {
+    let n = p.largo()
+    let t_ = (n + CORTE) / PASO + 1
+    if n < CORTE * 2 { return Suciedad {} }
+    let medio = CORTE / 2 + 1
+    let w = audio.hann_window(CORTE)
+    let (re, im): (Vec<f32>, Vec<f32>) = (Vec.filled(CORTE, 0.0f32), Vec.filled(CORTE, 0.0f32))
+    let ida: Vec<f64> = Vec.filled(t_ * medio, 0.0)
+    for t in 0..t_ {
+        p.ventana(t, w, mut re, mut im)
+        for k in 0..medio { let o = (CORTE - k) % CORTE; ida[t * medio + k] = 0.25 * (re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() + re[o].to_f64() * re[o].to_f64() + im[o].to_f64() * im[o].to_f64()) }
+    }
+    // Se suaviza hacia delante y hacia atrás: el ataque entra entero y la cola no parpadea.
+    let q = ida.clone()
+    for t in 1..t_ { for k in 0..medio { ida[t * medio + k] = 0.25 * ida[t * medio + k] + 0.75 * ida[(t - 1) * medio + k] } }
+    for j in 1..t_ { let t = t_ - 1 - j; for k in 0..medio { q[t * medio + k] = 0.25 * q[t * medio + k] + 0.75 * q[(t + 1) * medio + k] } }
+    for i in 0..q.len() { q[i] = 0.5 * (q[i] + ida[i]) }
+    let v = franjas()
+    let f = v.len() - 1
+    let bajo: Vec<f64> = Vec.filled(t_ * f, 0.0)
+    let (nota, todo) = (0.0f64, 0.0f64)
+    for t in 0..t_ {
+        for b in 0..f {
+            let x = q.view_of()[t * medio + v[b]..t * medio + v[b + 1]].to_vec()
+            x.sort_by(|a: f64, c: f64| -> Ordering { if a < c { .Less } else if a > c { .Greater } else { .Equal } })
+            let m = 1.25 * x[x.len() / 4]
+            bajo[t * f + b] = m
+            for y in x { todo += y; if y > 8.0 * m { nota += y } }
+        }
+    }
+    let s = Suciedad { tono: if todo > 0.0 { nota / todo } else { 0.0 } }
+    let ruido: Vec<f64> = Vec.filled(t_ * f, 0.0)
+    for t in 0..t_ {
+        let a = std.num.min(std.num.max(4u64, if t > CERCA { t - CERCA } else { 0u64 }), t_ - 7)
+        let z = std.num.max(a + 1, std.num.min(t_ - 6, t + CERCA))
+        for b in 0..f { let m = bajo[a * f + b]; for u in a..z { m = std.num.min(m, bajo[u * f + b]) }; ruido[t * f + b] = m }
+    }
+    // Contra lo más fuerte de la nota.
+    let (alto, suena) = (0.0f64, 0.0f64)
+    for t in 0..t_ { let e = 0.0; for k in 4..medio { e += q[t * medio + k] }; alto = std.num.max(alto, e) }
+    for b in 0..f { suena += ruido[t_ / 3 * f + b] * (v[b + 1] - v[b]).to_f64() }
+    if alto > 0.0 && suena > 0.0 { s.soplido = 10.0 * std.f64.log10(suena / alto) }
+    if !(quita > 0.0) || s.tono < 0.6 { return s }
+    let piso = std.f64.pow(10.0, -quita / 20.0)
+    let o = Pista { izq: Vec.filled(n, 0.0), der: Vec.filled(n, 0.0) }
+    for t in 0..t_ {
+        p.ventana(t, w, mut re, mut im)
+        let b: u64 = 0
+        for k in 0..medio {
+            while b + 1 < f && k >= v[b + 1] { b += 1 }
+            let g = 1.0
+            if k >= v[0] { let e = q[t * medio + k]; g = if e > 0.0 { std.num.max(piso, std.f64.sqrt(std.num.max(0.0, 1.0 - 3.0 * ruido[t * f + b] / e))) } else { piso } }
+            let c = g.to_f32()
+            re[k] = re[k] * c
+            im[k] = im[k] * c
+            if k > 0 && k < CORTE / 2 { re[CORTE - k] = re[CORTE - k] * c; im[CORTE - k] = im[CORTE - k] * c }
+        }
+        audio.ifft_radix2_inplace(mut re, mut im, CORTE)
+        for i in 0..CORTE {
+            let d = t * PASO + i
+            if d < CORTE || d - CORTE >= n { continue }
+            // Las ventanas al cuadrado suman 1.5.
+            o.izq[d - CORTE] += re[i].to_f64() * w[i].to_f64() / 1.5
+            o.der[d - CORTE] += im[i].to_f64() * w[i].to_f64() / 1.5
+        }
+    }
+    p.izq = o.izq
+    p.der = o.der
+    s
+}
+
+/// Quita lo que suena debajo de `hz`: 48 dB por octava, sin comerse la nota.
+fn Pista.sin_retumbo(mut p: Pista, hz: f64) {
+    let c = std.f64.tan(std.f64.PI * std.num.clamp(hz, 5.0, 15000.0) / HZ)
+    for etapa in 0..4u64 {
+        let r = 2.0 * std.f64.sin(std.f64.PI * (2 * etapa + 1).to_f64() / 16.0)
+        let g = 1.0 / (1.0 + c * (c + r))
+        for lado in 0..2u64 {
+            let (a, b) = (0.0f64, 0.0f64)
+            for i in 0..p.largo() {
+                let x = if lado == 0 { p.izq[i] } else { p.der[i] }
+                let alto = (x - (r + c) * a - b) * g
+                let banda = c * alto + a
+                a = c * alto + banda
+                let grave = c * banda + b
+                b = c * banda + grave
+                if lado == 0 { p.izq[i] = alto } else { p.der[i] = alto }
+            }
+        }
+    }
+}
+
+const TROZO: u64 = 4800
+
+/// La fuerza de cada décima de segundo, en decibeles.
+priv fn Pista.fuerzas(p: Pista) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for j in 0..p.largo() / TROZO {
+        let e = 0.0
+        for i in j * TROZO..(j + 1) * TROZO { e += 0.5 * (p.izq[i] * p.izq[i] + p.der[i] * p.der[i]) }
+        out.push(10.0 * std.f64.log10(e / TROZO.to_f64() + 0.000000000000001))
+    }
+    out
+}
+
+/// Termina la nota cuando ya no se oye o cuando algo ajeno la hace subir de golpe. Devuelve la fuerza de su medio segundo más fuerte.
+fn Pista.terminar(mut p: Pista) -> f64 {
+    let e = p.fuerzas()
+    if e.len() < 6 { return -200.0 }
+    let pico: u64 = 0
+    for j in 0..std.num.min(e.len(), 20u64) { if e[j] > e[pico] { pico = j } }
+    let fin = e.len()
+    for j in pico + 2..e.len() {
+        let antes = e[j]
+        for i in 1..4u64 { if j >= pico + i { antes = std.num.min(antes, e[j - i]) } }
+        let sube = j + 1 < e.len() && e[j + 1] > antes + 8.0 && e[j + 1] > e[pico] - 55.0 && antes < e[pico] - 15.0
+        if e[j] < e[pico] - 62.0 || sube { fin = j; break }
+    }
+    let n = std.num.min(p.largo(), fin * TROZO)
+    p.izq = p.izq.view_of()[0..n].to_vec()
+    p.der = p.der.view_of()[0..n].to_vec()
+    let sale = std.num.min((0.6 * HZ).to_u64(), n / 3)
+    for i in 0..sale { let g = 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / sale.to_f64()); p.izq[n - 1 - i] = p.izq[n - 1 - i] * g; p.der[n - 1 - i] = p.der[n - 1 - i] * g }
+    let mejor = -200.0
+    for j in 0..std.num.max(fin, 5u64) - 4 { if j + 5 > e.len() { break }; let s = 0.0; for i in j..j + 5 { s += std.f64.pow(10.0, e[i] / 10.0) }; mejor = std.num.max(mejor, 10.0 * std.f64.log10(s / 5.0)) }
+    mejor
+}
+
+/// El salto más seco del primer cuarto de segundo, contra el tope de la grabación, y cuántas veces pasa a lo que lo rodea. Un toque de
+/// uña o de púa también es seco, pero vibra a su alrededor; un corte mal hecho es un salto solo.
+fn Pista.brinco(p: Pista) -> (f64, f64) {
+    let n = std.num.min(p.largo(), 12000u64)
+    if n < 400 { return (0.0, 0.0) }
+    let pico = 0.000000001
+    for i in 0..p.largo() { pico = std.num.max(pico, std.num.max(p.izq[i].abs(), p.der[i].abs())) }
+    let y: Vec<f64> = [0.0, 0.0]
+    let j: u64 = 2
+    for i in 2..n {
+        y.push(std.num.max((p.izq[i] - 2.0 * p.izq[i - 1] + p.izq[i - 2]).abs(), (p.der[i] - 2.0 * p.der[i - 1] + p.der[i - 2]).abs()) / pico)
+        if y[i] > y[j] { j = i }
+    }
+    let cerca = 0.0001
+    for i in (if j > 48 { j - 48 } else { 0 })..n {
+        if i + 3 < j || i >= j + 48 { cerca = std.num.max(cerca, y[i]) }
+        if i > j + 144 { break }
+    }
+    (y[j], y[j] / cerca)
+}
+
+/// Un trozo de una grabación, para revisarla sin copiarla entera.
+priv fn trozo_de(b: audio.Buffer, desde: u64, cuanto: u64) -> Pista {
+    let n = std.num.min(if b.frames() > desde { b.frames() - desde } else { 0 }, cuanto)
+    let p = Pista { izq: Vec.filled(n, 0.0), der: Vec.filled(n, 0.0) }
+    for i in 0..n { p.izq[i] = b.samples[(desde + i) * 2].to_f64(); p.der[i] = b.samples[(desde + i) * 2 + 1].to_f64() }
+    p
+}
+
+/// Con lo que empieza un instrumento que ya pasó por `limpiar`.
+const YA_LIMPIO: str = "// Copias limpias de "
+
+/// Si una grabación trae un chasquido al empezar.
+fn brinca(b: audio.Buffer, desde: u64) -> bool {
+    let (alto, solo) = trozo_de(b, desde, b.sample_rate.to_u64()).brinco()
+    alto > 0.2 && solo > 6.0
+}
+
+/// Si una grabación de cuerda o lámina trae soplido que se oirá al apagarse la nota.
+fn sopla(b: audio.Buffer, desde: u64) -> bool {
+    let p = trozo_de(b, desde, 4 * b.sample_rate.to_u64())
+    let s = p.sin_soplido(0.0)
+    s.tono >= 0.6 && s.soplido > -55.0
+}
+
+/// Una grabación ya limpia y dónde se usa.
+priv struct Limpia { archivo: str, tecla: u8, capa: (u8, u8), fuerza: f64, dura: f64, seco: f64, bien: bool = true }
+
+priv fn mitad(v: Vec<f64>) -> f64 {
+    let x = v.clone()
+    x.sort_by(|a: f64, b: f64| -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    if x.len() == 0 { 0.0 } else { x[x.len() / 2] }
+}
+
+/// Lee un instrumento SFZ y escribe otro con copias limpias en una carpeta a su lado. Las originales no se tocan. La fuerza se empareja en
+/// el texto, con `volume=`, así que se puede corregir a mano. Una grabación casi muda, cortada muy pronto o con un
+/// chasquido al empezar se cambia por su vecina.
+pub fn limpiar_instrumento(base: str, ruta: str, sale: str, quita: f64) -> str needs { std.sys.Fs } fails { Falla, audio.Error, std.sys.IoError } {
+    let def = audio.parse_sfz(texto_de("$base$ruta", 4194304)?)
+    if def.regions.len() == 0 { fail Falla { por: "$ruta: no tiene notas" } }
+    let nombre = sale[carpeta_de(sale).len()..sale.len() - 4].clone()
+    let destino = "${sale[0..sale.len() - 4]}"
+    if std.sys.Fs.exists(sale)? || std.sys.Fs.exists(destino)? { fail Falla { por: "$sale ya existe y no lo toco" } }
+    for r in def.regions {
+        if !(r.loop_mode is .NoLoop) { fail Falla { por: "$ruta: sus notas dan vueltas (loop) y al limpiarlas se notaría la unión" } }
+        if r.xfin_hivel != 0u8 || r.xfout_lovel != 127u8 || r.xfin_hicc1 != 0u8 || r.xfout_locc1 != 127u8 || r.locc1 != 0u8 || r.hicc1 != 127u8 { fail Falla { por: "$ruta: mezcla capas entre sí y todavía no se sabe limpiar" } }
+    }
+    std.sys.Fs.make_dir_all(destino)?
+    let v: Vec<Limpia> = []
+    let (peor, sin_nota): (f64, u64) = (-200.0, 0)
+    for i in 0..def.regions.len() {
+        let r = def.regions[i]
+        let archivo_ = "${carpeta_de(ruta)}${def.sample_paths[r.sample_id]}"
+        // `offset` y `end` cuentan en las muestras del archivo, que puede no venir a 48 kHz.
+        let veces = HZ / leer_wav(base, archivo_)?.sample_rate.to_f64()
+        let p = de_archivo(base, archivo_)?
+        let desde = std.num.min((r.offset.to_f64() * veces).to_u64(), p.largo())
+        let hasta = if r.end is .Some(x) { std.num.clamp(((x + 1).to_f64() * veces).to_u64(), desde, p.largo()) } else { p.largo() }
+        p.izq = p.izq.view_of()[desde..hasta].to_vec()
+        p.der = p.der.view_of()[desde..hasta].to_vec()
+        p.sin_retumbo(0.72 * 440.0 * std.f64.exp2((r.pitch_keycenter.to_f64() - 69.0) / 12.0))
+        let s = p.sin_soplido(quita)
+        if s.tono < 0.6 { sin_nota += 1 } else { peor = std.num.max(peor, s.soplido) }
+        let (seco, _) = p.brinco()
+        let fuerza = p.terminar()
+        // Entra en un milisegundo: si se recortó a media vibración, no truena.
+        for i in 0..std.num.min(48u64, p.largo()) { let g = 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / 48.0); p.izq[i] = p.izq[i] * g; p.der[i] = p.der[i] * g }
+        let archivo = "$nombre/${r.pitch_keycenter}-${r.lovel}-$i.wav"
+        let b = p.a_buffer(1.0)
+        std.sys.Fs.write("${carpeta_de(sale)}$archivo", audio.encode_wav_f32(b)?)?
+        v.push(Limpia { archivo, tecla: r.pitch_keycenter, capa: (r.lovel, r.hivel), fuerza, dura: p.largo().to_f64() / HZ, seco })
+    }
+    // Se compara con las de su capa a cuatro semitonos o menos: una nota aguda siempre dura menos.
+    let cambiadas: u64 = 0
+    for i in 0..v.len() {
+        let (duran, suenan): (Vec<f64>, Vec<f64>) = ([], [])
+        let secos: Vec<f64> = []
+        for x in v { if x.capa == v[i].capa && lejos(x.tecla, v[i].tecla) <= 4u8 { duran.push(x.dura); suenan.push(x.fuerza); secos.push(x.seco) } }
+        // Un ataque mucho más seco que el de sus vecinas se oye como un chasquido en medio de la frase.
+        let truena = v[i].seco > 0.1 && v[i].seco > 4.0 * mitad(secos)
+        v[i].bien = v[i].dura >= 0.7 * mitad(duran) && v[i].fuerza > mitad(suenan) - 25.0 && !truena
+    }
+    let out = "$YA_LIMPIO${ruta}. Las originales siguen iguales.\n"
+    for i in 0..v.len() {
+        let r = def.regions[i]
+        let cual = i
+        if !v[i].bien {
+            for j in 0..v.len() { if v[j].bien && v[j].capa == v[i].capa && lejos(v[j].tecla, v[i].tecla) <= 4u8 && (cual == i || lejos(v[j].tecla, v[i].tecla) < lejos(v[cual].tecla, v[i].tecla)) { cual = j } }
+            if cual != i { cambiadas += 1 }
+        }
+        let x = v[cual]
+        let suenan: Vec<f64> = []
+        for y in v { if y.capa == x.capa && y.bien { suenan.push(y.fuerza) } }
+        let sube = if x.fuerza > -150.0 { std.num.clamp(mitad(suenan) - x.fuerza, -40.0, 40.0) } else { 0.0 }
+        let afina = def.regions[cual].tune
+        out.push("\n<region>\nsample=${x.archivo}\npitch_keycenter=${x.tecla}\nlokey=${r.lokey}\nhikey=${r.hikey}\nlovel=${r.lovel}\nhivel=${r.hivel}\nvolume=${std.text.fmt_f64_fixed(r.volume.to_f64() + sube, 1)}\npan=${std.text.fmt_f64_fixed(r.pan.to_f64(), 1)}\ntune=${std.text.fmt_f64_fixed(afina.to_f64(), 1)}\ntranspose=${r.transpose}\npitch_keytrack=${std.text.fmt_f64_fixed(r.pitch_keytrack.to_f64(), 1)}\namp_veltrack=${std.text.fmt_f64_fixed(r.amp_veltrack.to_f64(), 1)}\nlorand=${std.text.fmt_f64_fixed(r.lorand.to_f64(), 4)}\nhirand=${std.text.fmt_f64_fixed(r.hirand.to_f64(), 4)}\nseq_length=${r.seq_length}\nseq_position=${r.seq_position}\nampeg_delay=${std.text.fmt_f64_fixed(r.ampeg_delay.to_f64(), 4)}\nampeg_attack=${std.text.fmt_f64_fixed(r.ampeg_attack.to_f64(), 4)}\nampeg_hold=${std.text.fmt_f64_fixed(r.ampeg_hold.to_f64(), 4)}\nampeg_decay=${std.text.fmt_f64_fixed(r.ampeg_decay.to_f64(), 4)}\nampeg_sustain=${std.text.fmt_f64_fixed(r.ampeg_sustain.to_f64(), 1)}\nampeg_release=${std.text.fmt_f64_fixed(r.ampeg_release.to_f64(), 4)}\n")
+    }
+    std.sys.Fs.write(sale, std.bytes.of_str(out))?
+    let dice = "${v.len()} grabaciones limpias en $sale."
+    if peor > -200.0 { dice.push(" El soplido más fuerte estaba a ${std.text.fmt_f64_fixed(-peor, 0)} dB de su nota.") }
+    if cambiadas > 0 { dice.push(" $cambiadas casi mudas, cortadas o con chasquido usan la nota de al lado.") }
+    if sin_nota > 0 { dice.push(" A $sin_nota sin nota clara no se les quitó soplido.") }
+    dice.push("\nÚsalo con de=${sale}\n")
+    dice
+}
+
+/// El archivo SFZ de un instrumento del banco.
+fn Fuentes.donde(mut f: Fuentes, de: str) -> str needs { std.sys.Fs } fails { Falla } {
+    let _ = f.nombres()
+    for (n, r) in f.lista { if n == de && std.text.ascii_lower_str(r).ends_with(".sfz") { return r.clone() } }
+    fail Falla { por: "el banco no tiene el instrumento «$de»" }
+}
+
+priv fn lejos(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }

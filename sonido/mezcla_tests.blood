@@ -1,0 +1,327 @@
+namespace sonido_tests
+
+/// Un tono parejo en los dos lados.
+priv fn tono(hz: f64, fuerza: f64, dura: f64) -> audio.Buffer {
+    let b = audio.Buffer.silent(audio.SR, (dura * 48000.0).to_u64())
+    for i in 0..b.frames() { let x = (fuerza * std.f64.sin(6.283185307179586 * hz * i.to_f64() / 48000.0)).to_f32(); b.samples[i * 2] = x; b.samples[i * 2 + 1] = x }
+    b
+}
+
+/// Doce segundos con archivos puestos a mano: nombre, segundo, pista.
+priv fn con(sonidos: Vec<(str, u64, str)>, dura: u64 = 12) -> corto.Corto {
+    let c = corto.Corto {}
+    let _ = try { c.agregar(corto.Plano { nombre: "uno", sale: dura * 24 })? } catch { _ => 0u64 }
+    for (a, en, pista) in sonidos { let _ = try { c.sonar(corto.Sonido { archivo: a.clone(), desde: en * 24, pista: pista.clone() })? } catch { _ => 0u64 } }
+    c
+}
+
+priv fn dice(m: sonido.Mezcla, que: str) -> bool {
+    for x in m.revision { if x.starts_with("$que:") { return true } }
+    false
+}
+
+test "cada perfil llega a su volumen sin pasar del pico, y sin perfil nada cambia" {
+    provide { std.sys.MemFs } {
+        sonido.escribir_wav("a.wav", tono(440.0, 0.1, 12.0))?
+        let c = con([("a.wav", 0, "")])
+        let antes = sonido.mezclar(c, "", true)?
+        for (p, meta, pico) in [("redes", -14.0f32, -1.5f32), ("juego", -18.0f32, -1.5f32), ("cine", -23.0f32, -2.0f32)] {
+            let m = sonido.mezclar(c, "", true, "", p)?
+            let q = audio.measure_lufs(m.todo.samples.view_of(), audio.SR)
+            assert (q.integrated_lufs - meta).abs() < 0.3 && q.true_peak_dbtp <= pico + 0.05
+            // Las pistas separadas siguen sumando lo mismo que la mezcla.
+            for i in 0..m.todo.samples.len() { assert (m.todo.samples[i] - m.pistas[0].1.samples[i]).abs() < 0.0001 }
+        }
+        c.perfil = "cine"
+        assert sonido.mezclar(c, "", false)?.todo.samples != antes.todo.samples
+        c.perfil = ""
+        assert sonido.mezclar(c, "", false)?.todo.samples == antes.todo.samples
+        c.perfil = "radio"
+        assert try { let _ = corto.leer(std.bytes.of_str(c.a_texto()))?; false } catch { _ => true }
+    }
+}
+
+test "avisa de lo tapado, lo amontonado, los huecos y lo que se cancela, y calla si todo va bien" {
+    provide { std.sys.MemFs } {
+        sonido.escribir_wav("fuerte.wav", tono(440.0, 0.4, 3.0))?
+        sonido.escribir_wav("quedo.wav", tono(500.0, 0.02, 1.0))?
+        sonido.escribir_wav("agudo.wav", tono(6000.0, 0.02, 1.0))?
+        sonido.escribir_wav("fondo.wav", tono(200.0, 0.02, 12.0))?
+        let bien = sonido.mezclar(con([("fondo.wav", 0, "ambiente"), ("fuerte.wav", 2, "")]), "", false)?
+        assert bien.revision.len() == 0
+        assert dice(sonido.mezclar(con([("fondo.wav", 0, "ambiente"), ("fuerte.wav", 2, ""), ("quedo.wav", 3, "")]), "", false)?, "tapado")
+        // Un agudo se oye encima de un grave aunque sea más débil.
+        assert !dice(sonido.mezclar(con([("fondo.wav", 0, "ambiente"), ("fuerte.wav", 2, ""), ("agudo.wav", 3, "")]), "", false)?, "tapado")
+        assert dice(sonido.mezclar(con([("fuerte.wav", 1, ""), ("fuerte.wav", 8, "")]), "", false)?, "hueco")
+        let seis: Vec<(str, u64, str)> = Vec.filled(6, ("fuerte.wav", 2, ""))
+        assert dice(sonido.mezclar(con(seis), "", false)?, "junto")
+        assert dice(sonido.mezclar(con([("fuerte.wav", 2, ""), ("quedo.wav", 3, "voz")]), "", false)?, "voz")
+        assert dice(sonido.mezclar(con([("fuerte.wav", 40, "")]), "", false)?, "tarde")
+        let reves = tono(440.0, 0.3, 3.0)
+        for i in 0..reves.frames() { reves.samples[i * 2 + 1] = -reves.samples[i * 2 + 1] }
+        sonido.escribir_wav("reves.wav", reves)?
+        assert dice(sonido.mezclar(con([("reves.wav", 1, "")]), "", false)?, "corrido")
+        // Veinticuatro segundos parejos no descansan; con una pausa, sí.
+        sonido.escribir_wav("largo.wav", tono(440.0, 0.3, 24.0))?
+        assert dice(sonido.mezclar(con([("largo.wav", 0, "")], 24), "", false)?, "descanso")
+        assert !dice(sonido.mezclar(con([("fondo.wav", 0, "ambiente"), ("fuerte.wav", 2, "")], 24), "", false)?, "descanso")
+    }
+}
+
+test "el silencio del vacío no es un hueco" {
+    provide { std.sys.MemFs } {
+        sonido.escribir_wav("fuerte.wav", tono(440.0, 0.4, 3.0))?
+        let c = corto.Corto {}
+        let _ = c.agregar(corto.Plano { nombre: "nave", sale: 96 })?
+        let _ = c.agregar(corto.Plano { nombre: "fuera", sale: 96, espacio: "real" })?
+        let _ = c.agregar(corto.Plano { nombre: "dentro", sale: 96 })?
+        for en in [0u64, 192u64] { let _ = c.sonar(corto.Sonido { archivo: "fuerte.wav", desde: en })? }
+        let m = sonido.mezclar(c, "", false)?
+        // Entre los tres segundos y los ocho calla; solo el primero de esos segundos tenía aire.
+        for x in m.revision { assert !x.starts_with("hueco: de 3.0 a 8.0") }
+    }
+}
+
+test "revisar cuenta en un renglón, avisa con código 1 y calla lo que se le pide" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("v")?
+        sonido.escribir_wav("v/fuerte.wav", tono(440.0, 0.3, 3.0))?
+        std.sys.Fs.write("v/a.corto", std.bytes.of_str(con([("fuerte.wav", 1, ""), ("fuerte.wav", 8, "")]).a_texto()))?
+        let s = sonido.correr(["revisar", "v/a.corto"])
+        assert s.codigo == 1u8 && s.texto.starts_with("12.0 s, 2 sonidos, ") && s.texto.contains("- hueco:")
+        let t = sonido.correr(["revisar", "v/a.corto", "--sin", "hueco,junto", "--perfil", "redes"])
+        assert t.codigo == 0u8 && t.texto.contains("-14.0 LUFS") && t.texto.contains("sin avisos")
+        assert sonido.correr(["revisar", "v/a.corto", "--perfil", "radio"]).codigo == 2u8
+    }
+}
+
+/// Un instrumento de una sola nota, la4, en dos fuerzas.
+priv const SFZ: str = "<control>\ndefault_path=notas\\\n<group> ampeg_release=0.05\n<region> sample=la quedo.wav pitch_keycenter=69 lokey=57 hikey=81 lovel=0 hivel=63\n<region> sample=la fuerte.wav pitch_keycenter=69 lokey=57 hikey=81 lovel=64 hivel=127\n"
+
+priv fn orquesta() needs { std.sys.Fs } fails { audio.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("banco/i/notas")?
+    sonido.escribir_wav("banco/i/notas/la quedo.wav", tono(440.0, 0.05, 2.0))?
+    sonido.escribir_wav("banco/i/notas/la fuerte.wav", tono(440.0, 0.5, 2.0))?
+    std.sys.Fs.write("banco/i/tono.sfz", std.bytes.of_str(SFZ))?
+    std.sys.Fs.write("banco/banco.lista", std.bytes.of_str("tono|i/tono.sfz|CC0\n"))?
+}
+
+/// Cuántas veces cruza por cero en un segundo, entre dos.
+priv fn tono_de(b: audio.Buffer, desde: u64, hasta: u64) -> f64 {
+    let n: u64 = 0
+    for i in desde..hasta { if (b.samples[i * 2] < 0.0) != (b.samples[i * 2 + 2] < 0.0) { n += 1 } }
+    n.to_f64() * 24000.0 / (hasta - desde).to_f64()
+}
+
+test "la música toca cada nota en su tono y en su tiempo, siempre igual" {
+    provide { std.sys.MemFs } {
+        orquesta()?
+        std.sys.Fs.write("m.musica", std.bytes.of_str("musica tempo=60 dura=4 rebote=0\nvoz una de=tono\ntoca una notas=la4:1,-:1,la5:1 fuerza=100\n"))?
+        let f = sonido.Fuentes.de("", "banco/")
+        let av: Vec<str> = []
+        let h = f.sonar("musica m.musica", 0.0, mut av)?
+        assert av.len() == 0 && h.meta == -20.0
+        let b = h.pista.a_buffer(1.0)
+        assert (tono_de(b, 9600, 38400) - 440.0).abs() < 6.0 && (tono_de(b, 105600, 134400) - 880.0).abs() < 10.0
+        for i in 60000..90000 { assert b.samples[i * 2].abs() < 0.001 }
+        assert f.sonar("musica m.musica", 0.0, mut av)?.pista.izq == h.pista.izq
+        // Una nota más larga que su grabación, y una que el instrumento no tiene.
+        std.sys.Fs.write("n.musica", std.bytes.of_str("musica tempo=60 dura=4\nvoz una de=tono\ntoca una notas=la4:3.5\ntoca una notas=do1:1\n"))?
+        let _ = f.sonar("musica n.musica", 0.0, mut av)?
+        assert av.len() == 2
+    }
+}
+
+priv fn suena_en(b: audio.Buffer, seg: f64) -> f64 {
+    let q: f64 = 0.0
+    for i in (seg * 48000.0).to_u64()..((seg + 0.1) * 48000.0).to_u64() { q = std.num.max(q, b.samples[i * 2].abs().to_f64()) }
+    q
+}
+
+test "con resuena una cuerda sigue sonando hasta que se vuelve a tocar, y sin él se avisa del corte" {
+    provide { std.sys.MemFs } {
+        orquesta()?
+        std.sys.Fs.write("banco/banco.lista", std.bytes.of_str("mi-guitarra|i/tono.sfz|CC0\n"))?
+        let f = sonido.Fuentes.de("", "banco/")
+        let av: Vec<str> = []
+        for (pide, sigue) in [("", false), ("resuena=no", false), ("resuena=si", true)] {
+            std.sys.Fs.write("g.musica", std.bytes.of_str("musica tempo=60 dura=4 rebote=0\nvoz una de=mi-guitarra $pide\ntoca una notas=la4:0.5 fuerza=100\n"))?
+            let b = f.sonar("musica g.musica", 0.0, mut av)?.pista.a_buffer(1.0)
+            assert (suena_en(b, 1.2) > 0.05) == sigue
+            let c = corto.Corto {}
+            let id = c.agregar(corto.Plano { nombre: "uno", sale: 96 }, .None)?
+            let _ = c.sonar(corto.Sonido { hecho: "musica g.musica", plano: id })?
+            let avisa = false
+            for x in sonido.mezclar(c, "", false, "banco/")?.revision { if x.starts_with("cortada: ") { avisa = true } }
+            assert avisa == !sigue
+        }
+        // La nota de al lado, en la misma cuerda, apaga a la anterior: ya no quedan las dos.
+        std.sys.Fs.write("g.musica", std.bytes.of_str("musica tempo=60 dura=4 rebote=0\nvoz una de=mi-guitarra resuena=si\ntoca una notas=la4:0.5,si4:0.5 fuerza=100\n"))?
+        let dos = f.sonar("musica g.musica", 0.0, mut av)?.pista.a_buffer(1.0)
+        assert (tono_de(dos, 57600, 76800) - 493.9).abs() < 8.0
+        assert try { let _ = sonido.leer_musica("musica tempo=60 dura=4\nvoz a de=x resuena=9\ntoca a notas=la4:1")?; false } catch { _ => true }
+    }
+}
+
+test "una música mal escrita dice qué renglón, y sin orquesta el corto se mezcla igual" {
+    for t in ["", "musica tempo=60 dura=4", "voz a de=x\n", "musica tempo=60 dura=4\ntoca a notas=do4:1", "musica tempo=60 dura=4\nvoz a de=x\ntoca a notas=do:1", "musica tempo=60 dura=4\nvoz a de=x\ntoca a notas=ha4:1", "musica tempo=60 dura=4\nvoz a de=x\ntoca a notas=do4", "musica tempo=60 dura=4\nvoz a de=x nota=3", "musica tempo=60"] {
+        assert try { let _ = sonido.leer_musica(t)?; false } catch { _ => true }
+    }
+    provide { std.sys.MemFs } {
+        sonido.escribir_wav("a.wav", tono(440.0, 0.1, 3.0))?
+        std.sys.Fs.write("m.musica", std.bytes.of_str("musica tempo=60 dura=4\nvoz una de=tono\ntoca una notas=la4:1\n"))?
+        let c = con([("a.wav", 0, "")])
+        let _ = c.sonar(corto.Sonido { hecho: "musica m.musica", pista: "musica" })?
+        let m = sonido.mezclar(c, "", false)?
+        assert m.hechos == 1 && m.avisos.len() == 1 && m.avisos[0].contains("tono")
+        // Un instrumento ajeno no puede leer fuera de su carpeta.
+        std.sys.Fs.write("malo.sfz", std.bytes.of_str("<region> sample=../../a.wav\n"))?
+        std.sys.Fs.write("m.musica", std.bytes.of_str("musica tempo=60 dura=4\nvoz una de=malo.sfz\ntoca una notas=la4:1\n"))?
+        assert sonido.mezclar(c, "", false)?.avisos.len() == 1
+    }
+}
+
+test "se cambia un renglón sin tocar los demás, y lo que quedaría mal no se guarda" {
+    provide { std.sys.MemFs } {
+        let t = "# mía\nmusica tempo=60 dura=4\nvoz una de=tono nivel=1\ntoca una notas=la4:1\n"
+        std.sys.Fs.write("m.musica", std.bytes.of_str(t))?
+        assert sonido.correr(["cambiar", "m.musica", "3", "nivel=0.5", "lado=-0.3"]).codigo == 0u8
+        assert std.sys.Fs.read("m.musica")? == std.bytes.of_str(std.text.replace(t, "nivel=1", "nivel=0.5 lado=-0.3"))
+        assert sonido.correr(["cambiar", "m.musica", "3", "lado="]).codigo == 0u8 && sonido.correr(["cambiar", "m.musica", "3", "nivel=1"]).codigo == 0u8
+        assert std.sys.Fs.read("m.musica")? == std.bytes.of_str(t)
+        for malo in ["cambiar|m.musica|3|de=", "cambiar|m.musica|9|nivel=1", "quitar|m.musica|3", "agregar|m.musica|4|toca otra notas=la4:1"] {
+            let v: Vec<str> = []
+            for x in std.text.split(malo, "|") { v.push(x.clone()) }
+            assert sonido.correr(v).codigo == 1u8
+        }
+        assert std.sys.Fs.read("m.musica")? == std.bytes.of_str(t)
+        assert sonido.correr(["agregar", "m.musica", "4", "toca una notas=si4:1 en=1"]).texto.contains("5  toca una notas=si4:1 en=1")
+    }
+}
+
+test "una IA usa las mismas órdenes y no sale de su carpeta" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("p")?
+        let (bien, texto) = sonido.cumplir(["hacer \"golpe acero 45x8x6 madera 1200x600x30 choca=2\" g.wav", "ayuda"], "p/", "", 0)
+        assert bien && texto.contains("g.wav") && std.sys.Fs.exists("p/g.wav")?
+        for malo in ["hacer paso ../g.wav", "hacer paso C:/g.wav", "hacer \"paso", "mezclar ../a.corto x", "ver ../m.musica", "nada"] {
+            let (b, _) = sonido.cumplir([malo.clone()], "p/", "", 0)
+            assert !b
+        }
+        assert !std.sys.Fs.exists("g.wav")?
+    }
+}
+
+/// Una cuerda de 220 Hz que se apaga, con retumbo de sala y soplido debajo.
+priv fn cuerda_sucia(hz: f64, fuerza: f64, sucia: bool) -> audio.Buffer {
+    let b = audio.Buffer.silent(audio.SR, 192000)
+    let azar = sonido.Azar.de(7)
+    for i in 0..b.frames() {
+        let t = i.to_f64() / 48000.0
+        let x = 0.0
+        for k in 1..6u64 { x += fuerza / k.to_f64() * std.f64.exp(-t * (1.2 + 0.4 * k.to_f64())) * std.f64.sin(6.283185307179586 * hz * k.to_f64() * t) }
+        let r = if sucia { 0.05 * std.f64.sin(6.283185307179586 * 25.0 * t) } else { 0.0 }
+        b.samples[i * 2] = (x + r + if sucia { 0.002 * azar.lado() } else { 0.0 }).to_f32()
+        b.samples[i * 2 + 1] = (x + r + if sucia { 0.002 * azar.lado() } else { 0.0 }).to_f32()
+    }
+    b
+}
+
+priv fn fuerza_en(b: audio.Buffer, seg: f64) -> f64 {
+    let e = 0.0
+    for i in (seg * 48000.0).to_u64()..((seg + 0.2) * 48000.0).to_u64() { if i * 2 < b.samples.len() { e += b.samples[i * 2].to_f64() * b.samples[i * 2].to_f64() } }
+    10.0 * std.f64.log10(e / 9600.0 + 0.000000000001)
+}
+
+test "limpiar quita retumbo y soplido, conserva la nota, empareja y no toca las originales" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("i")?
+        std.sys.Fs.make_dir_all("p")?
+        sonido.escribir_wav("i/a.wav", cuerda_sucia(220.0, 0.2, true))?
+        sonido.escribir_wav("i/b.wav", cuerda_sucia(246.94, 0.05, true))?
+        let sfz = "<region>\nsample=a.wav\npitch_keycenter=57\nlokey=50\nhikey=58\n<region>\nsample=b.wav\npitch_keycenter=59\nlokey=59\nhikey=70\n"
+        std.sys.Fs.write("i/guitarra.sfz", std.bytes.of_str(sfz))?
+        std.sys.Fs.write("i/banco.lista", std.bytes.of_str("mi-guitarra|guitarra.sfz|CC0\n"))?
+        let antes = std.sys.Fs.read("i/a.wav")?
+        let s = sonido.correr(["limpiar", "mi-guitarra", "limpia-guitarra.sfz"], 0, "i/", "p/")
+        assert s.codigo == 0
+        assert std.sys.Fs.read("i/a.wav")? == antes
+        let q = audio.decode_wav(std.sys.Fs.read("p/limpia-guitarra/57-0-0.wav")?.view_of())?
+        let pura = cuerda_sucia(220.0, 0.2, false)
+        // La nota queda igual y al final ya no manda lo de abajo.
+        assert (fuerza_en(q, 0.2) - fuerza_en(pura, 0.2)).abs() < 0.5
+        assert (fuerza_en(q, 1.0) - fuerza_en(pura, 1.0)).abs() < 1.0
+        assert fuerza_en(cuerda_sucia(220.0, 0.2, true), 2.4) > fuerza_en(pura, 2.4) + 10.0
+        assert (fuerza_en(q, 2.4) - fuerza_en(pura, 2.4)).abs() < 3.0
+        // Las dos teclas suenan parejas aunque una se grabó cuatro veces más bajo.
+        std.sys.Fs.write("p/g.musica", std.bytes.of_str("musica tempo=60 dura=6 rebote=0\nvoz una de=limpia-guitarra.sfz resuena=si\ntoca una notas=la3:3,si3:3 fuerza=100\n"))?
+        let f = sonido.Fuentes.de("p/", "i/")
+        let av: Vec<str> = []
+        let b = f.sonar("musica g.musica", 0.0, mut av)?.pista.a_buffer(1.0)
+        assert (fuerza_en(b, 0.2) - fuerza_en(b, 3.2)).abs() < 2.5
+        // Otra vez no pisa la copia, y una orden mal escrita no hace nada.
+        assert sonido.correr(["limpiar", "mi-guitarra", "limpia-guitarra.sfz"], 0, "i/", "p/").codigo == 1
+        assert sonido.correr(["limpiar", "mi-guitarra", "x.sfz", "--soplido", "90"], 0, "i/", "p/").codigo == 1
+        assert sonido.correr(["limpiar", "nadie", "x.sfz"], 0, "i/", "p/").codigo == 1
+        // Al revisar se avisa de la sucia y no de la limpia.
+        for (de, avisa) in [("i/", true), ("p/", false)] {
+            std.sys.Fs.write("banco.lista", std.bytes.of_str(if avisa { "la-guitarra|i/guitarra.sfz|CC0\n" } else { "la-guitarra|p/limpia-guitarra.sfz|CC0\n" }))?
+            std.sys.Fs.write("h.musica", std.bytes.of_str("musica tempo=60 dura=4 rebote=0\nvoz una de=la-guitarra resuena=si\ntoca una notas=la3:3 fuerza=100\n"))?
+            let g = sonido.Fuentes.de("", "./")
+            let _ = g.sonar("musica h.musica", 0.0, mut av)?
+            let c = corto.Corto {}
+            let id = c.agregar(corto.Plano { nombre: "uno", sale: 96 }, .None)?
+            let _ = c.sonar(corto.Sonido { hecho: "musica h.musica", plano: id })?
+            let hay = false
+            for x in sonido.mezclar(c, "", false, "./")?.revision { if x.starts_with("soplido: ") { hay = true } }
+            assert hay == avisa
+        }
+    }
+}
+
+test "una nota que truena al empezar se avisa y al limpiar usa la de al lado" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("i")?
+        std.sys.Fs.make_dir_all("p")?
+        let sfz = ""
+        for (n, tecla, hz) in [("a", 57u8, 220.0f64), ("b", 58u8, 233.08f64), ("c", 59u8, 246.94f64)] {
+            let b = cuerda_sucia(hz, 0.2, false)
+            // La de en medio empieza en la cresta de la onda, como un corte mal hecho.
+            if n == "b" {
+                let cresta: u64 = 600
+                for i in 600..900u64 { if b.samples[i * 2].abs() > b.samples[cresta * 2].abs() { cresta = i } }
+                for i in 0..cresta * 2 { b.samples[i] = 0.0f32 }
+            }
+            sonido.escribir_wav("i/$n.wav", b)?
+            sfz.push("<region>\nsample=$n.wav\npitch_keycenter=$tecla\nlokey=$tecla\nhikey=$tecla\n")
+        }
+        std.sys.Fs.write("i/guitarra.sfz", std.bytes.of_str(sfz))?
+        std.sys.Fs.write("i/banco.lista", std.bytes.of_str("mi-guitarra|guitarra.sfz|CC0\n"))?
+        assert sonido.correr(["limpiar", "mi-guitarra", "limpia.sfz"], 0, "i/", "p/").codigo == 0
+        let limpio = std.text.from_utf8_lossy(std.sys.Fs.read("p/limpia.sfz")?.view_of())
+        assert !limpio.contains("58-0-1.wav") && limpio.contains("57-0-0.wav") && limpio.contains("59-0-2.wav")
+        std.sys.Fs.write("banco.lista", std.bytes.of_str("la-guitarra|i/guitarra.sfz|CC0\nla-limpia|p/limpia.sfz|CC0\n"))?
+        // Una copia ya juzgada no vuelve a avisar, aunque su ataque sea seco.
+        std.sys.Fs.write("i/juzgada.sfz", std.bytes.of_str("// Copias limpias de guitarra.sfz.\n$sfz"))?
+        std.sys.Fs.write("banco.lista", std.bytes.of_str("la-guitarra|i/guitarra.sfz|CC0\nla-limpia|p/limpia.sfz|CC0\nguitarra-juzgada|i/juzgada.sfz|CC0\n"))?
+        for (de, nota, avisa) in [("la-guitarra", "sib3", true), ("la-guitarra", "la3", false), ("la-limpia", "sib3", false), ("guitarra-juzgada", "sib3", false)] {
+            std.sys.Fs.write("h.musica", std.bytes.of_str("musica tempo=60 dura=4 rebote=0\nvoz una de=$de resuena=si\ntoca una notas=$nota:3 fuerza=100\n"))?
+            let c = corto.Corto {}
+            let id = c.agregar(corto.Plano { nombre: "uno", sale: 96 }, .None)?
+            let _ = c.sonar(corto.Sonido { hecho: "musica h.musica", plano: id })?
+            let hay = false
+            for x in sonido.mezclar(c, "", false, "./")?.revision { if x.starts_with("chasquido: ") { hay = true } }
+            assert hay == avisa
+        }
+    }
+}
+
+test "un ruido a propósito no se limpia" {
+    let azar = sonido.Azar.de(3)
+    let p = sonido.Pista { izq: Vec.filled(96000, 0.0), der: Vec.filled(96000, 0.0) }
+    for i in 0..96000u64 { let g = 0.3 * std.f64.exp(-(i.to_f64()) / 48000.0); p.izq[i] = g * azar.lado(); p.der[i] = g * azar.lado() }
+    let antes = p.izq.clone()
+    let s = p.sin_soplido(30.0)
+    assert s.tono < 0.3
+    assert p.izq == antes
+}

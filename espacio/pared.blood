@@ -1,0 +1,107 @@
+namespace espacio
+
+/// Absorción de energía por banda. El grueso en mm y la pérdida por cm
+/// determinan cuánto atraviesa la pared.
+@derive(Copy)
+pub struct Material {
+    pub graves: f64 = 0.08
+    pub medios: f64 = 0.16
+    pub agudos: f64 = 0.32
+    pub grueso: f64 = 100.0
+    pub perdida: f64 = 0.12
+}
+
+@derive(Copy)
+pub struct Triangulo { pub a: motor.V3, pub b: motor.V3, pub c: motor.V3, pub material: Material = Material {} }
+
+fn normal(t: Triangulo) -> motor.V3 { t.b.sub(t.a).cross(t.c.sub(t.a)).unit() }
+
+fn revisar_material(m: Material) fails { Falla } {
+    rango(m.graves, 0.0, 1.0, "absorción grave")?
+    rango(m.medios, 0.0, 1.0, "absorción media")?
+    rango(m.agudos, 0.0, 1.0, "absorción aguda")?
+    rango(m.grueso, 0.01, 10000.0, "grueso en mm")?
+    rango(m.perdida, 0.0, 10.0, "pérdida por cm")?
+}
+
+struct Mundo { tabla: Vec<f64>, planos: Vec<Plano>, malla: trazo.dibujo.Solid, arbol: trazo.arbol.Arbol, disco: Vec<motor.V3> }
+
+priv fn chico(p: motor.V3) -> trazo.dibujo.F3 { trazo.dibujo.f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+fn preparar(e: Escena) -> Mundo fails { Falla } {
+    if e.vueltas > 3 { fail Falla { por: "Máximo tres vueltas de rebote" } }
+    if e.rayos < 4 || e.rayos > 4096 { fail Falla { por: "Usa de 4 a 4096 rayos" } }
+    rango(e.disco, 1.0, 10000.0, "radio del disco en mm")?
+    if e.caras.len() > 1000000 { fail Falla { por: "Máximo un millón de triángulos" } }
+    let malla = trazo.dibujo.Solid {}
+    for t in e.caras {
+        revisar_material(t.material)?
+        for p in [t.a, t.b, t.c] {
+            revisar_punto(p)?
+            malla.corners.push(trazo.dibujo.Corner { p: malla.pts.len().to_u32(), n: 0 })
+            malla.pts.push(chico(p))
+        }
+        if t.b.sub(t.a).cross(t.c.sub(t.a)).len() < 0.0001 { fail Falla { por: "Triángulo sin superficie" } }
+    }
+    // Espiral de ángulo áureo, un punto por anillo de igual área.
+    let disco: Vec<motor.V3> = []
+    for i in 0..e.rayos {
+        let r = e.disco * std.f64.sqrt((i.to_f64() + 0.5) / e.rayos.to_f64())
+        let a = i.to_f64() * 2.399963229728653
+        disco.push(motor.v3(r * std.f64.cos(a), r * std.f64.sin(a), 0.0))
+    }
+    Mundo { tabla: nucleos(), planos: espejos(e), arbol: trazo.arbol.Arbol.nuevo(malla), malla, disco }
+}
+
+fn Mundo.toca(m: Mundo, o: motor.V3, d: motor.V3, desde: f64, hasta: f64) -> Option<(u64, f32)> {
+    let r = trazo.arbol.Rayo { o: chico(o), d: chico(d), near: desde.to_f32(), far: hasta.to_f32(), lid: true }
+    m.arbol.elegir(r, m.malla)
+}
+
+@derive(Copy)
+struct Bandas { g: f64 = 1.0, m: f64 = 1.0, a: f64 = 1.0 }
+
+fn paso(t: Material) -> Bandas {
+    let x = t.perdida * t.grueso * 0.1
+    Bandas { g: std.f64.exp(-x), m: std.f64.exp(-1.8 * x), a: std.f64.exp(-3.5 * x) }
+}
+
+fn producto(x: Bandas, y: Bandas) -> Bandas { Bandas { g: x.g * y.g, m: x.m * y.m, a: x.a * y.a } }
+
+fn atravesar(e: Escena, mundo: Mundo, o: motor.V3, r: motor.V3) -> Bandas {
+    let fin = r.len() - 0.01
+    let desde = 0.01
+    let b = Bandas {}
+    while desde < fin {
+        let .Some((id, t)) = mundo.toca(o, r.unit(), desde, fin) else { break }
+        b = producto(b, paso(e.caras[id].material))
+        desde = t.to_f64() + std.num.max(0.01, t.to_f64() * 0.000001)
+        if b.g < 0.000001 { break }
+    }
+    b
+}
+
+fn pared(e: Escena, mundo: Mundo, o: motor.V3, delta: motor.V3) -> Bandas {
+    if e.caras.len() == 0 || delta.len() < 0.01 { return Bandas {} }
+    let d = delta.unit()
+    let eje = if d.z.abs() < 0.95 { motor.v3(0.0, 0.0, 1.0) } else { motor.v3(1.0, 0.0, 0.0) }
+    let u = d.cross(eje).unit()
+    let v = d.cross(u)
+    let suma = Bandas { g: 0.0, m: 0.0, a: 0.0 }
+    for p in mundo.disco {
+        let r = delta.add(u.mul(p.x)).add(v.mul(p.y))
+        let b = atravesar(e, mundo, o, r)
+        suma.g += b.g
+        suma.m += b.m
+        suma.a += b.a
+    }
+    let n = e.rayos.to_f64()
+    Bandas { g: suma.g / n, m: suma.m / n, a: suma.a / n }
+}
+
+/// Un paralelogramo desde una esquina y sus dos lados.
+pub fn Escena.panel(mut e: Escena, a: motor.V3, u: motor.V3, v: motor.V3, m: Material) {
+    let b = a.add(u).add(v)
+    e.caras.push(Triangulo { a, b: a.add(u), c: b, material: m })
+    e.caras.push(Triangulo { a, b, c: a.add(v), material: m })
+}

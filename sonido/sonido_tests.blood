@@ -1,0 +1,559 @@
+namespace sonido_tests
+
+/// Cuántas veces cruza el cero: más cruces es más agudo.
+priv fn cruces(p: sonido.Pista) -> u64 {
+    let n: u64 = 0
+    for i in 1..p.largo() { if (p.izq[i] > 0.0) != (p.izq[i - 1] > 0.0) { n += 1 } }
+    n
+}
+
+priv fn toque(c: sonido.Cuerpo, dura: f64) -> sonido.Pista {
+    let a = sonido.Azar.de(3)
+    let p = sonido.Pista.de(0.1)
+    p.golpear(c, sonido.Golpe { en: 0.001, fuerza: 1.0, dura }, mut a)
+    p
+}
+
+/// Lo que tarda en callarse el tono más cercano a 1000 Hz.
+priv fn calla(c: sonido.Cuerpo) -> f64 {
+    let mejor = c.modos[0]
+    for m in c.modos { if (m.hz - 1000.0).abs() < (mejor.hz - 1000.0).abs() { mejor = m } }
+    mejor.calla
+}
+
+priv fn efecto(nombre: str, semilla: u64) -> sonido.Pista { sonido.hacer(nombre, false, semilla) ?? sonido.Pista.de(0.0) }
+
+test "la misma semilla da los mismos bytes y otra semilla no" {
+    for nombre in ["pasos", "caja"] {
+        let a = audio.encode_wav_i16(efecto(nombre, 5).a_buffer(0.1))?
+        let b = audio.encode_wav_i16(efecto(nombre, 5).a_buffer(0.1))?
+        let c = audio.encode_wav_i16(efecto(nombre, 6).a_buffer(0.1))?
+        assert a == b && a != c
+    }
+}
+
+test "el acero suena más que la madera y una pieza grande es más grave" {
+    let a = sonido.Azar.de(1)
+    let acero = sonido.placa(sonido.Materia.Acero, 0.5, 0.4, 0.02, 0.0, mut a)
+    let madera = sonido.placa(sonido.Materia.Madera, 0.5, 0.4, 0.02, 0.0, mut a)
+    let grande = sonido.placa(sonido.Materia.Acero, 1.0, 0.8, 0.02, 0.0, mut a)
+    assert calla(acero) > 8.0 * calla(madera)
+    assert grande.modos[0].hz < acero.modos[0].hz * 0.5
+}
+
+test "un contacto corto suena más agudo que uno largo" {
+    let a = sonido.Azar.de(1)
+    let chapa = sonido.placa(sonido.Materia.Acero, 0.2, 0.15, 0.002, 0.004, mut a)
+    assert cruces(toque(chapa, 0.0001)) > 2 * cruces(toque(chapa, 0.004))
+}
+
+test "dos golpes seguidos no son copia" {
+    let a = sonido.Azar.de(9)
+    let c = sonido.disco(sonido.Materia.Acero, 0.05, 0.006, 0.003, mut a)
+    let uno = sonido.Pista.de(0.05)
+    let dos = sonido.Pista.de(0.05)
+    uno.golpear(c, sonido.Golpe { en: 0.001, fuerza: 1.0, dura: 0.0001 }, mut a)
+    dos.golpear(c, sonido.Golpe { en: 0.001, fuerza: 1.0, dura: 0.0001 }, mut a)
+    assert uno.izq != dos.izq
+}
+
+test "cada efecto empieza y acaba en silencio y no satura a su volumen" {
+    for e in sonido.efectos() {
+        for rico in [false, true] {
+            let .Some(p) = sonido.hacer(e.nombre, rico, 1) else { assert false; return }
+            let n = p.largo()
+            assert p.izq[0].abs() < 0.0001 && p.izq[n - 1].abs() < 0.0001
+            let b = p.a_buffer(std.f64.pow(10.0, sonido.ganancia(p, sonido.parejo_de(e.nombre)) / 20.0))
+            assert b.all_finite() && audio.measure_lufs(b.samples.view_of(), audio.SR).true_peak_dbtp < -1.0
+        }
+    }
+    assert sonido.hacer("nada", false, 1).is_none()
+}
+
+// De aquí en adelante, lo que se decidió al escuchar. Cada prueba guarda una de esas decisiones.
+
+/// La frecuencia media, más cargada a los agudos: sube cuando suena más brillante.
+priv fn brillo(p: sonido.Pista, desde: u64 = 1) -> f64 {
+    let sube = 0.0
+    let todo = 0.0
+    for i in desde..p.largo() {
+        let d = p.izq[i] - p.izq[i - 1]
+        sube += d * d
+        todo += p.izq[i] * p.izq[i]
+    }
+    48000.0 / std.f64.TAU * std.f64.sqrt(sube / todo)
+}
+
+/// El volumen de cada pedazo de `ms` milésimas, en decibeles.
+priv fn tramos(p: sonido.Pista, ms: u64) -> Vec<f64> {
+    let n = 48 * ms
+    let r: Vec<f64> = []
+    for k in 0..p.largo() / n {
+        let e = 0.0
+        for i in k * n..(k + 1) * n { e += p.izq[i] * p.izq[i] }
+        r.push(10.0 * std.f64.log10(e / n.to_f64() + 0.000000000000001))
+    }
+    r
+}
+
+priv fn mayor(v: Vec<f64>, desde: u64, hasta: u64) -> f64 {
+    let m = v[desde]
+    for i in desde..std.num.min(hasta, v.len()) { m = std.num.max(m, v[i]) }
+    m
+}
+
+/// Cuánto de lo que suena queda por debajo de unos 400 Hz.
+priv fn hueco(p: sonido.Pista) -> f64 {
+    let a = 0.0
+    let b = 0.0
+    let grave = 0.0
+    let todo = 0.0
+    for x in p.izq {
+        a += 0.05 * (x - a)
+        b += 0.05 * (a - b)
+        grave += b * b
+        todo += x * x
+    }
+    grave / todo
+}
+
+priv fn version(nombre: str, rico: bool) -> sonido.Pista { sonido.hacer(nombre, rico, 1) ?? sonido.Pista.de(0.0) }
+
+test "los engranes que chocan se quedan como se aprobaron" {
+    let a: Vec<f64> = [-17.94f64, -26.62, -39.67, -38.1]
+    let b: Vec<f64> = [-12.21f64, -21.85, -24.95, -28.92, -39.79]
+    for rico in [false, true] {
+        let v = tramos(version("engranes-chocan", rico), 50)
+        let huella = if rico { b.clone() } else { a.clone() }
+        for i in 0..huella.len() { assert (v[i + 2] - v[1] - huella[i]).abs() < 0.3 }
+    }
+}
+
+test "la caída del tornillo acaba en silencio, sin ruido de sobra" {
+    for nombre in ["tornillo-madera", "tornillo-metal"] {
+        for rico in [false, true] {
+            let v = tramos(version(nombre, rico), 10)
+            assert mayor(v, 80, v.len()) < mayor(v, 0, v.len()) - 60.0
+        }
+    }
+}
+
+test "los pasos sobre madera no son agudos" {
+    for rico in [false, true] { assert brillo(version("pasos", rico)) < 1500.0 }
+}
+
+test "el metal macizo es brillante y no suena hueco" {
+    for rico in [false, true] {
+        let p = version("tornillo-metal", rico)
+        assert brillo(p) > 4000.0 && hueco(p) < 0.004
+    }
+}
+
+test "un engrane de acero sigue sonando entre un diente y otro" {
+    for rico in [false, true] {
+        let p = version("engrane-gira", rico)
+        let v = tramos(p, 10)
+        let bajos: u64 = 0
+        let alto = mayor(v, 80, 200)
+        for i in 80..200u64 { if v[i] < alto - 18.0 { bajos += 1 } }
+        assert bajos < 12 && brillo(p) > 3500.0
+    }
+}
+
+test "la caja es seca y abierta aletea" {
+    for rico in [false, true] {
+        let v = tramos(version("caja", rico), 10)
+        let alto = mayor(v, 0, v.len())
+        assert mayor(v, 95, v.len()) < alto - 60.0
+        // Cerrada se calla pronto; las tapas de la abierta siguen moviéndose.
+        if rico { assert mayor(v, 30, 50) > alto - 25.0 } else { assert mayor(v, 25, v.len()) < alto - 30.0 }
+    }
+}
+
+test "la lámpara y el fondo del taller no llevan soplo" {
+    for rico in [false, true] {
+        let p = version("lampara", rico)
+        let v = tramos(p, 100)
+        // Se nota al prender y luego baja.
+        assert v[20] < v[3] - 5.0
+        assert brillo(p, 48000) < 300.0
+        assert brillo(version("ambiente", rico)) < 450.0
+    }
+}
+
+test "las versiones aprobadas se quedan como se oyeron" {
+    // Decibeles de cada décima de segundo contra la más fuerte. Lo que baja de -50 ya es silencio y no se compara.
+    let casos: Vec<(str, Vec<f64>)> = [
+        ("pasos", [-3.6f64, -4.0, -6.5, -2.4, -36.5, -2.5, -27.3, 0.0, -11.2, -13.6, -2.3, -32.9]),
+        ("tornillo-madera", [0.0f64, -8.1, -8.2, -24.4, -34.7, -35.5, -44.4]),
+        ("tornillo-metal", [0.0f64, -12.3, -10.5, -14.9, -38.0]),
+        ("engrane-gira", [-19.8f64, -12.7, -9.3, -5.4, -4.1, -5.8, -4.4, -4.0, 0.0, -2.7, -3.2, -1.9]),
+        ("lampara", [0.0f64, -2.5, -15.3, -15.0, -16.1, -17.0, -18.0, -18.8, -19.6, -20.3, -20.9, -21.5]),
+    ]
+    for (nombre, huella) in casos {
+        let rico = false
+        for e in sonido.efectos() { if e.nombre == nombre { rico = e.elegida == "b" } }
+        let v = tramos(version(nombre, rico), 100)
+        let alto = mayor(v, 0, v.len())
+        for i in 0..huella.len() { assert (v[i] - alto - huella[i]).abs() < 0.4 }
+    }
+}
+
+priv fn choca(velocidad: f64, destruccion: f64, espera: bool) -> sonido.Pista {
+    let a = sonido.Azar.de(4)
+    sonido.choque(sonido.Choque { velocidad, destruccion, espera }, mut a)
+}
+
+test "un choque más rápido es más brillante y uno más destructivo deja más restos" {
+    assert brillo(choca(1.0, 0.5, false)) > 1.2 * brillo(choca(0.0, 0.5, false))
+    let poco = tramos(choca(0.5, 0.0, false), 100)
+    let mucho = tramos(choca(0.5, 1.0, false), 100)
+    assert mayor(mucho, 20, 31) - mayor(mucho, 0, 10) > mayor(poco, 20, 31) - mayor(poco, 0, 10) + 6.0
+}
+
+test "el silencio antes del choque se nota" {
+    let v = tramos(choca(1.0, 1.0, true), 10)
+    let golpe = mayor(v, 95, 105)
+    assert mayor(v, 60, 84) > golpe - 30.0 && mayor(v, 90, 94) < golpe - 45.0
+}
+
+test "un choque impone: cabe a buen volumen sin saturar y lleva peso y filo" {
+    for nombre in ["asteroides", "asteroides-rapidos"] {
+        for rico in [false, true] {
+            let p = version(nombre, rico)
+            assert sonido.volumen(p) + sonido.ganancia(p, 0.0) > -17.0
+            assert hueco(p) > 0.25 && brillo(p) > 400.0
+        }
+    }
+    for rico in [false, true] { assert hueco(version("asteroides-dentro", rico)) > 0.6 }
+}
+
+// Recetas, contactos y mezcla.
+
+priv fn hecha(texto: str) -> sonido.Hecho { try { sonido.receta(texto)? } catch { x => { let _ = x; assert false; sonido.Hecho { pista: sonido.Pista.de(0.0), meta: 0.0 } } } }
+
+priv fn no_sirve(texto: str) -> bool { try { let _ = sonido.receta(texto)?; false } catch { _ => true } }
+
+test "una receta da siempre el mismo sonido y dice qué está mal" {
+    let r = "golpe acero 45x8x6 madera 1200x600x30 choca=2 semilla=3"
+    assert hecha(r).pista.izq == hecha(r).pista.izq && hecha(r).pista.izq != hecha("golpe acero 45x8x6 madera 1200x600x30 choca=2 semilla=4").pista.izq
+    assert hecha("taller tornillo-madera").pista.izq == version("tornillo-madera", true).izq
+    for mala in ["", "nada", "taller nada", "taller pasos c", "golpe acero 45x8 madera 1x1x1", "golpe acero 45x8x0 madera 1x1x1", "golpe acero 45x8x6 madera 9x9x9 gira=2", "paso fuerza=nan", "paso fuerza=1 fuerza=1", "choque velocidad=2", "choque tamano=2", "choque fondo=50", "roce acero 9x9x9 acero 9x9x9 dura=99999"] { assert no_sirve(mala) }
+}
+
+test "el material, el tamaño y la fuerza se oyen" {
+    let metal = brillo(hecha("golpe acero 60x20x6 acero 200x150x10 choca=2").pista)
+    let madera = brillo(hecha("golpe madera 60x20x6 madera 200x150x10 choca=2").pista)
+    let tela = brillo(hecha("golpe tela 60x20x6 madera 200x150x10 choca=2").pista)
+    assert metal > 1.3 * madera && madera > 1.3 * tela
+    assert brillo(hecha("golpe acero 60x40x6 acero 100x80x5").pista) > brillo(hecha("golpe acero 600x400x60 acero 1000x800x20").pista)
+    let suave_ = hecha("golpe acero 45x8x6 madera 900x600x30 choca=0.2").meta
+    assert hecha("golpe acero 45x8x6 madera 900x600x30 choca=2").meta > suave_ + 11.0
+    for r in ["roce acero 60x20x6 madera 900x600x30 resbala=0.4 dura=0.6", "rodar acero 45x8x6 madera 900x600x30 gira=20 dura=0.8", "paso", "choque velocidad=1 destruccion=1 espera=si"] {
+        let h = hecha(r)
+        assert sonido.volumen(h.pista) > -80.0 && h.pista.izq[h.pista.largo() - 1].abs() < 0.0001
+    }
+}
+
+priv fn toca(desde: f64, impulso: f64, a: str) -> sonido.Contacto {
+    sonido.Contacto { desde, tipo: "golpe", a: a.clone(), b: "Mesa", materia_a: "Acero cepillado", materia_b: "pino", impulso, choca: 1.5, masa_a: 0.017, tamano_a: 45.0, tamano_b: 1200.0 }
+}
+
+test "los contactos se vuelven sonidos en su muestra y lo tapado no estorba" {
+    let (v, fuera) = sonido.proponer([toca(1.0, 0.05, "Tornillo"), toca(1.02, 0.0004, "Rondana"), toca(1.5, 0.0004, "Rondana"), toca(2.0, 0.0000001, "Polvo")], 24)
+    assert v.len() == 2 && fuera == 2
+    assert v[0].desde == 24 && v[0].afina() == 0 && v[0].hecho.starts_with("golpe acero 45.0x")
+    assert v[1].desde == 36 && v[1].clave == "golpe/Rondana/Mesa/2"
+    for s in v { let _ = hecha(s.hecho) }
+    let (w, _) = sonido.proponer([toca(1.01, 0.05, "Tornillo")], 24)
+    assert w[0].desde == 25 && w[0].afina() == 0
+    let (z, _) = sonido.proponer([toca(1.01, 0.05, "Tornillo")], 24, false)
+    assert z[0].desde == 24 && z[0].afina() == 480
+    assert try { let _ = sonido.leer_contactos("[{\"desde\":-1,\"tipo\":\"golpe\"}]")?; false } catch { _ => true }
+    assert sonido.leer_contactos("{\"contactos\":[{\"desde\":0.5,\"tipo\":\"roce\",\"nuevo\":3}]}")?.len() == 1
+}
+
+priv fn de_dos() -> corto.Corto {
+    let c = corto.Corto {}
+    let _ = try { c.agregar(corto.Plano { nombre: "uno", entra: 12, sale: 36 })? } catch { _ => 0u64 }
+    let _ = try { c.agregar(corto.Plano { nombre: "dos", sale: 24 })? } catch { _ => 0u64 }
+    c
+}
+
+/// La muestra donde empieza a sonar.
+priv fn empieza(b: audio.Buffer) -> u64 {
+    for i in 0..b.frames() { if b.samples[i * 2].abs() + b.samples[i * 2 + 1].abs() > 0.0005 { return i } }
+    b.frames()
+}
+
+test "la mezcla pone cada sonido en su muestra, por pistas y sin saturar" {
+    provide { std.sys.MemFs } {
+        let c = de_dos()
+        let dos = c.planos[1].id
+        let _ = c.sonar(corto.Sonido { hecho: "golpe acero 60x20x6 acero 200x150x10 choca=2", plano: dos, desde: 6, ajuste: .Some(corto.Ajuste { muestras: 100 }) })?
+        let m = sonido.mezclar(c, "", true)?
+        // Un segundo del primer plano, seis cuadros y cien muestras.
+        let en = empieza(m.todo)
+        assert en >= 60100 && en < 60130 && m.todo.frames() == 96000 && m.pistas.len() == 1
+        let _ = c.sonar(corto.Sonido { hecho: "taller ambiente", pista: "ambiente", ajuste: .Some(corto.Ajuste { sube: 12, baja: 12 }) })?
+        let _ = c.sonar(corto.Sonido { hecho: "choque velocidad=1 con=codigo", volumen: 10.0 })?
+        let _ = c.sonar(corto.Sonido { hecho: "paso", ajuste: .Some(corto.Ajuste { calla: true }) })?
+        let q = sonido.mezclar(c, "", true)?
+        assert q.hechos == 3 && q.pistas.len() == 2 && q.avisos.len() == 1
+        assert audio.measure_lufs(q.todo.samples.view_of(), audio.SR).true_peak_dbtp < -1.4
+        for i in 0..q.todo.samples.len() { assert (q.todo.samples[i] - q.pistas[0].1.samples[i] - q.pistas[1].1.samples[i]).abs() < 0.00001 }
+        assert sonido.mezclar(c, "", true)?.todo.samples == q.todo.samples
+    }
+}
+
+test "un sonido que empezó antes de que entre su plano se oye desde donde iba" {
+    let c = de_dos()
+    let uno = c.planos[0].id
+    // Empezó seis cuadros antes de la entrada.
+    let s = corto.Sonido { hecho: "paso", plano: uno, desde: 6, dura: 10 }
+    let .Some(l) = sonido.lugar(c, s, 96) else { assert false; return }
+    assert l == sonido.Lugar { en: 0, salta: 12096, suena: 8000 }
+    s.dura = 6
+    assert sonido.lugar(c, s, 96).is_none()
+}
+
+test "la orden propone, respeta lo hecho a mano y mezcla un WAV" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("v")?
+        std.sys.Fs.write("v/a.corto", std.bytes.of_str(de_dos().a_texto()))?
+        std.sys.Fs.write("v/c.json", std.bytes.of_str("[{\"desde\":0.8,\"tipo\":\"golpe\",\"a\":\"T\",\"b\":\"M\",\"impulso\":0.05,\"choca\":2}]"))?
+        assert sonido.correr(["proponer", "v/a.corto", "v/c.json", "uno"]).texto.contains("1 nuevos")
+        assert sonido.correr(["proponer", "v/a.corto", "v/c.json", "uno"]).texto.contains("0 nuevos, 0 cambiados")
+        let c = corto.leer(std.sys.Fs.read("v/a.corto")?)?
+        c.quitar(c.sonidos[0].id)?
+        std.sys.Fs.write("v/a.corto", std.bytes.of_str(c.a_texto()))?
+        assert sonido.correr(["proponer", "v/a.corto", "v/c.json", "uno"]).texto.contains("1 como los dejaste")
+        assert sonido.correr(["mezclar", "v/a.corto", "sale"]).codigo == 1u8
+        let _ = c.sonar(corto.Sonido { hecho: "paso" })?
+        std.sys.Fs.write("v/a.corto", std.bytes.of_str(c.a_texto()))?
+        assert sonido.correr(["mezclar", "v/a.corto", "sale", "--pistas"]).codigo == 0u8
+        assert audio.decode_wav(std.sys.Fs.read("sale/efectos.wav")?.view_of())?.frames() == 96000
+        assert sonido.correr(["hacer", "golpe", "x.wav"]).codigo == 2u8 && sonido.correr(["mezclar", "v/nada.corto", "sale"]).codigo == 1u8
+        // Un archivo WAV también se mezcla; otra cosa se rechaza.
+        std.sys.Fs.write("v/voz.wav", std.sys.Fs.read("sale/efectos.wav")?)?
+        let d = de_dos()
+        let _ = d.sonar(corto.Sonido { archivo: "voz.wav", desde: 12 })?
+        assert empieza(sonido.mezclar(d, "v/", false)?.todo) >= 24000
+        std.sys.Fs.write("v/voz.wav", std.bytes.of_str("x"))?
+        assert try { let _ = sonido.mezclar(d, "v/", false)?; false } catch { _ => true }
+    }
+}
+
+priv fn medio(pieza: str) -> f64 {
+    let suma = 0.0
+    for n in 1..5u64 { suma += brillo(hecha("golpe $pieza choca=1 semilla=$n").pista) }
+    suma / 4.0
+}
+
+test "sobre la misma mesa el vidrio y el metal suenan más claros que la piedra pesada, y la tela más sorda" {
+    let piedra = medio("piedra 90x70x50 madera 1200x600x30")
+    assert medio("vidrio 90x70x4 madera 1200x600x30") > 1.3 * piedra
+    assert medio("acero 45x8x6 madera 1200x600x30") > 1.3 * piedra
+    assert medio("plastico 80x50x3 tela 600x600x10") < piedra
+}
+
+/// Energía de un pedazo, en decibeles, desde `en` segundos.
+priv fn oye(p: sonido.Pista, en: f64, dura: f64) -> f64 {
+    let suma = 0.0
+    let i0 = (en * sonido.HZ).to_u64()
+    let n = (dura * sonido.HZ).to_u64()
+    for i in i0..(i0 + n) { suma += p.izq[i] * p.izq[i] }
+    10.0 * std.f64.log10(suma / n.to_f64() + 0.000000000001)
+}
+
+test "un choque calla justo antes de pegar, y más grande suena más grave" {
+    for espera in [false, true] {
+        let c = sonido.Choque { velocidad: 0.6, destruccion: 0.6, espera }
+        let a = sonido.Azar.de(4)
+        let p = sonido.choque(c, mut a)
+        let en = c.antes()
+        assert oye(p, en - 0.03, 0.028) < oye(p, en, 0.05) - 35.0
+        assert oye(p, en - 0.03, 0.028) < oye(p, en - 0.14, 0.05) - 6.0
+    }
+    assert brillo(hecha("choque tamano=0").pista) > 1.3 * brillo(hecha("choque tamano=1").pista)
+}
+
+priv fn arriba(q: sonido.Pista, hz: f64) -> f64 {
+    let x = 0.0
+    let y = 0.0
+    for i in 4800u64..19200 {
+        let w = std.f64.TAU * hz * i.to_f64() / sonido.HZ
+        x += q.izq[i] * std.f64.cos(w)
+        y += q.izq[i] * std.f64.sin(w)
+    }
+    std.f64.sqrt(x * x + y * y) / 7200.0
+}
+
+test "el grave de una roca se oye también en una bocina chica" {
+    let p = sonido.Pista.de(0.5)
+    p.hundir(sonido.Hundido { en: 0.0, fuerza: 1.0, de: 50.0, a: 50.0, cae: 0.1, calla: 5.0 })
+    // Un tono solo no tiene nada arriba; con carga salen su doble y su triple.
+    assert arriba(p, 100.0) < 0.01
+    p.calentar(2.2)
+    assert arriba(p, 100.0) > 0.05 && arriba(p, 150.0) > 0.05
+}
+
+priv fn fondo_antes(receta: str) -> f64 needs { std.sys.Fs } {
+    let c = de_dos()
+    let _ = try { c.sonar(corto.Sonido { hecho: "taller ambiente", pista: "ambiente" })? } catch { _ => 0u64 }
+    let _ = try { c.sonar(corto.Sonido { hecho: receta.clone(), desde: 24, volumen: 0.2 })? } catch { _ => 0u64 }
+    let m = try { sonido.mezclar(c, "", true)? } catch { _ => return 0.0 }
+    let suma = 0.0
+    for i in 45600u64..47900 { let x = m.pistas[0].1.samples[i * 2].to_f64(); suma += x * x }
+    10.0 * std.f64.log10(suma + 0.000000000001)
+}
+
+test "el fondo baja justo antes de un choque y se puede apagar" {
+    provide { std.sys.MemFs } {
+        let sin = fondo_antes("choque fondo=0")
+        let con = fondo_antes("choque")
+        assert sin - con > 8.0 && sin - con < 10.0
+    }
+}
+
+priv fn dos_rocas(b: str) -> sonido.Contacto { sonido.Contacto { desde: 1.0, tipo: "golpe", a: "Roca", b: b.clone(), materia_a: "roca", materia_b: "roca", impulso: 70000000.0, fuerza: 3000000000.0, choca: 32.0, masa_a: 9000000.0, masa_b: 3000000.0, tamano_a: 20000.0, tamano_b: 14000.0 } }
+
+test "dos rocas enormes chocan como en el cine y se nota si se rompen" {
+    let (sola, _) = sonido.proponer([dos_rocas("Otra")], 24)
+    assert sola[0].hecho.starts_with("choque velocidad=0.50") && sola[0].hecho.contains("tamano=0.38") && sola[0].hecho.contains("destruccion=0.150")
+    let v: Vec<sonido.Contacto> = [dos_rocas("Otra")]
+    for k in 0..12u64 {
+        let c = dos_rocas("Otra#$k")
+        c.desde = 2.0 + k.to_f64()
+        v.push(move c)
+    }
+    let (rota, _) = sonido.proponer(v.clone(), 24)
+    assert rota[0].hecho.contains("destruccion=0.62")
+    assert sonido.leer_contactos("[{\"desde\":1,\"tipo\":\"golpe\",\"fuerza\":3e9,\"impulso\":7e7,\"punto\":[1,2,3],\"curva\":[[0,1,2]]}]")?.len() == 1
+    let _ = hecha(rota[0].hecho)
+    // Los trozos no tapan al choque: pocos, separados y más bajos. Otro toque entre lo que aún no se rompe no es otro choque.
+    let otra = dos_rocas("Otra")
+    otra.desde = 1.02
+    v.push(move otra)
+    for k in 0..300u64 {
+        let c = dos_rocas("Otra#$k")
+        c.desde = 1.01 + 0.01 * k.to_f64()
+        c.impulso = 700000.0
+        v.push(move c)
+    }
+    let (varios, _) = sonido.proponer(v, 24)
+    assert varios.len() == 7 && varios[0].volumen == 1.0
+    for i in 1..varios.len() { assert varios[i].volumen <= 0.51 && varios[i].hecho.contains("fondo=0") && varios[i].desde >= varios[i - 1].desde + 5 }
+    let _ = hecha(varios[1].hecho)
+    // Un roce lento entre trozos enormes no compite con la explosión; sin explosión, sí se oye.
+    let roza = dos_rocas("Otra#3")
+    roza.tipo = "roce"
+    roza.desde = 3.0
+    roza.dura = 0.12
+    roza.fuerza = 300000.0
+    let (dos, _) = sonido.proponer([dos_rocas("Otra"), roza.clone()], 24)
+    let (solo, _) = sonido.proponer([roza.clone()], 24)
+    assert dos.len() == 1 && solo.len() == 1
+    // Si el contacto dice en cuántos trozos acabó, eso manda.
+    let sabe = dos_rocas("Otra")
+    sabe.trozos_a = 60.0
+    sabe.trozos_b = 46.0
+    let (cien, _) = sonido.proponer([sabe.clone()], 24)
+    assert cien[0].hecho.contains("destruccion=0.856")
+}
+
+test "lo aprobado con 5 no cambia al mejorar lo demás" {
+    // Igual que las del taller: decibeles de cada décima de segundo contra la más fuerte.
+    let casos: Vec<(str, Vec<f64>)> = [
+        ("taller asteroides-dentro a", []),
+        ("taller asteroides-dentro b", []),
+        ("golpe acero 45x8x6 madera 1200x600x30 choca=0.8", [0.0f64, -31.6]),
+        ("golpe acero 180x25x8 madera 1200x600x30 choca=2.5", [0.0f64, -11.5, -21.2, -31.0, -40.9]),
+        ("golpe acero 45x8x6 acero 200x150x8 choca=1.5", [0.0f64, -48.1]),
+        ("golpe acero 180x25x8 acero 600x400x10 choca=2.5", [0.0f64, -10.7, -20.4, -30.3, -40.1]),
+        ("golpe vidrio 90x70x4 madera 1200x600x30 semilla=2", [0.0f64, -32.8]),
+        ("golpe vidrio 90x70x4 piedra 800x600x40", [0.0f64, -28.1, -48.5]),
+        ("golpe piedra 90x70x50 madera 1200x600x30 choca=1.5", [0.0f64, -29.5]),
+        ("golpe plastico 80x50x3 madera 1200x600x30 choca=1.5", [0.0f64, -31.5]),
+        ("golpe plastico 80x50x3 tela 600x600x10 choca=1.5", [0.0f64, -39.7]),
+        ("roce acero 60x20x6 madera 1200x600x30 resbala=0.4 dura=1.2", [-4.1f64, -0.3, -2.4, -4.0, -4.8, -0.6, 0.0, -2.3, -2.3, -1.5, -6.3, -7.8, -37.5]),
+        ("roce acero 60x20x6 acero 400x300x8 resbala=0.4 dura=1.2", [-2.1f64, -1.7, -0.8, -3.1, -1.6, -4.5, -2.7, -1.0, -3.7, -0.9, 0.0, -7.0, -23.1, -29.5, -37.1]),
+        ("rodar acero 45x8x8 madera 1200x600x30 gira=8 dura=1.5", [-13.7f64, -8.4, -5.6, -13.4, -11.3, -5.9, -9.2, -6.2, -3.1, -13.3, 0.0, -4.7, -12.2, -12.4, -14.2, -43.2]),
+    ]
+    for (r, huella) in casos {
+        let v = tramos(hecha(r).pista, 100)
+        let alto = mayor(v, 0, v.len())
+        for i in 0..huella.len() { assert (v[i] - alto - huella[i]).abs() < 0.4 }
+    }
+}
+
+test "el metal que se arrastra o rueda suena a metal y no a la mesa" {
+    for r in ["roce X 60x20x6 madera 1200x600x30 resbala=0.4 dura=0.5", "roce X 60x20x6 X 400x300x8 resbala=0.4 dura=0.5", "rodar X 45x8x8 madera 1200x600x30 gira=8 dura=0.5", "rodar X 45x8x8 madera 1200x600x30 gira=40 dura=0.5"] {
+        let metal = hecha(std.text.replace(r, "X", "acero")).pista
+        let palo = hecha(std.text.replace(r, "X", "madera")).pista
+        assert brillo(metal) > 1.5 * brillo(palo) && hueco(metal) < 0.35 * hueco(palo) + 0.02
+    }
+}
+
+test "dos piedras hacen clac: ni graves ni largas como la madera" {
+    let p = hecha("golpe piedra 90x70x50 piedra 800x600x60 choca=1.5").pista
+    assert brillo(p) > 2000.0 && hueco(p) < 0.1
+    let v = tramos(p, 10)
+    assert mayor(v, 15, v.len()) < mayor(v, 0, 3) - 30.0
+}
+
+test "una destrucción total retumba más que una grieta" {
+    let poco = tramos(grave_de(choca(1.0, 0.0, false)), 100)
+    let mucho = tramos(grave_de(choca(1.0, 1.0, false)), 100)
+    assert mayor(mucho, 9, 12) - mayor(mucho, 0, 9) > mayor(poco, 9, 12) - mayor(poco, 0, 9) + 6.0
+}
+
+/// Solo lo que queda debajo de unos 150 Hz.
+priv fn grave_de(p: sonido.Pista) -> sonido.Pista {
+    let q = sonido.Pista { izq: p.izq.clone(), der: p.der.clone() }
+    q.tapar(150.0)
+    q
+}
+
+priv fn largo_de(m: str) -> u64 { hecha("golpe $m 80x50x3 $m 900x540x36").pista.largo() }
+
+test "sin material suena neutro y no a plástico" {
+    assert sonido.materia_de("") == sonido.Materia.Neutra && sonido.materia_de("PETG") == sonido.Materia.Plastico && sonido.materia_de("Plástico ABS") == sonido.Materia.Plastico
+    let (v, _) = sonido.proponer([sonido.Contacto { desde: 1.0, tipo: "golpe", a: "Mesa", b: "Caja", materia_b: "carton", impulso: 0.2, choca: 1.0, masa_b: 0.3, tamano_a: 900.0, tamano_b: 300.0 }], 24)
+    assert v[0].hecho.starts_with("golpe neutro")
+    assert largo_de("neutro") <= largo_de("plastico") && largo_de("neutro") < largo_de("madera")
+}
+
+test "tres cubos iguales que caen suenan según su material" {
+    // Medidos por la física: acero, madera y goma de 80 mm sobre concreto.
+    let v: Vec<sonido.Contacto> = []
+    for (nombre, materia, desde, choca, impulso, masa) in [("Acero", "metal", 0.247f64, 2.425f64, 101.3f64, 4.02f64), ("Madera", "madera", 0.553, 5.424, 7.311, 0.333), ("Goma", "goma", 0.856, 8.404, 22.7, 0.563)] {
+        v.push(sonido.Contacto { desde, dura: 0.02, tipo: "golpe", a: "Piso", b: nombre.clone(), materia_a: "concreto", materia_b: materia.clone(), choca, impulso, masa_b: masa, tamano_a: 3000.0, tamano_b: 80.0 })
+    }
+    let (s, fuera) = sonido.proponer(v.clone(), 24)
+    assert fuera == 0 && s.len() == 3
+    let antes = 1.0e9
+    for i in 0..3u64 {
+        // Nunca antes de que pegue, ni más de un cuadro después.
+        let t = s[i].desde.to_f64() / 24.0 + s[i].afina().to_f64() / sonido.HZ
+        assert t >= v[i].desde - 0.0001 && t < v[i].desde + 1.0 / 24.0
+        let b = brillo(sonido.receta(s[i].hecho)?.pista)
+        assert b < 0.7 * antes
+        antes = b
+    }
+}
+
+test "goma, vidrio y gelatina suenan distinto" {
+    assert sonido.materia_de("goma") == sonido.Materia.Goma && sonido.materia_de("vidrio") == sonido.Materia.Vidrio && sonido.materia_de("gelatina") == sonido.Materia.Gelatina
+    assert sonido.Materia.Vidrio.densidad() > sonido.Materia.Goma.densidad() && sonido.Materia.Goma.densidad() > sonido.Materia.Gelatina.densidad()
+    let goma = brillo(hecha("golpe goma 80x50x30 goma 80x50x30").pista)
+    let vidrio = brillo(hecha("golpe vidrio 80x50x30 vidrio 80x50x30").pista)
+    let gel = brillo(hecha("golpe gelatina 80x50x30 gelatina 80x50x30").pista)
+    assert vidrio > goma && goma > gel
+}
+
+test "hielo y cera no se confunden con tela ni con vidrio" {
+    assert sonido.materia_de("hielo") == sonido.Materia.Hielo && sonido.materia_de("cera") == sonido.Materia.Cera
+    assert sonido.Materia.Hielo.densidad() == 917.0 && sonido.Materia.Cera.densidad() == 900.0
+    assert brillo(hecha("golpe hielo 80x50x30 hielo 80x50x30").pista) > brillo(hecha("golpe cera 80x50x30 cera 80x50x30").pista)
+}

@@ -1,0 +1,385 @@
+/// Orden sin ventana para convertir piezas y tomas de un proyecto en hojas de sprites PNG + JSON (+ relieve).
+namespace sprites
+
+const TOPE_PROYECTO: u64 = 16777216
+
+const USO: str = "Uso: formir-sprites proyecto.formir salida.png [opciones...]\n     formir-sprites proyecto.formir --hojas\n     formir-sprites proyecto.formir --guardar NOMBRE [opciones...]\n     formir-sprites proyecto.formir --revisar [opciones...]\n     formir-sprites proyecto.formir --mcp\nOpciones:\n  --hoja NOMBRE                  usa una hoja guardada en el proyecto (y permite cambiar opciones)\n  --piezas A,B|todas             piezas incluidas (todas si se omite)\n  --importantes A,B|ninguna      piezas chicas que nunca se pierden al reducir\n  --toma NOMBRE|ninguna          toma de escena para animar (sin toma saca un cuadro quieto)\n  --tramo DESDE-HASTA            tramo de la toma en segundos (ej. 0-1.5)\n  --cps N                        dibujos por segundo, de 1 a 60 (12)\n  --direcciones 1|4|8|16         direcciones alrededor de Z (1)\n  --angulo GRADOS                ángulo inicial en grados, de -360 a 360 (0)\n  --elevacion GRADOS             inclinación de cámara, de -89 a 89 (25)\n  --tamano ANCHOxALTO            tamaño de cada cuadro, de 8 a 512 por lado (64x64)\n  --margen F                     margen libre alrededor de las piezas, de 0 a 0.45 (0.1)\n  --escala MM                    milímetros por punto (0 = automática fija para toda la hoja)\n  --apoyo X,Y,Z|auto             punto de apoyo fijo en milímetros\n  --apoyo-cuadro X,Y|auto        punto entero del cuadro donde cae el apoyo\n  --separacion N                 puntos transparentes entre cuadros, de 0 a 64 (2)\n  --columnas N                   columnas de la hoja, de 0 a 256 (0 = una fila por dirección)\n  --sobre N                      sobremuestreo antes de reducir, de 1 a 8 (4)\n  --muestras N                   caminos de luz por subpunto, de 1 a 256 (8)\n  --rebotes N                    rebotes de luz, de 0 a 16 (1)\n  --paleta ninguna|auto[:N]|#hex,...  paleta compartida de la hoja\n  --tramado F                    tramado ordenado estable, de 0 a 1 (0 = apagado)\n  --contorno ninguno|fuera|dentro|ambos   contorno de 1 punto sin esquinas dobles\n  --contorno-color #hex|oscuro   color fijo o versión oscura de la pieza\n  --contorno-oscurecer F         cuánto oscurecer la pieza, de 0 a 1 (0.45)\n  --relieve | --sin-relieve      saca también <salida>-relieve.png alineado\n  --sobrescribir                 permite reemplazar el PNG, JSON y relieve de salida\n  --tarjeta                      traza la luz en la tarjeta gráfica\nCódigo 0 si termina bien, 1 si algo falla o hay avisos al revisar, 2 si la orden está mal escrita."
+
+pub struct Salida { pub codigo: u8, pub texto: str, pub revisado: bool = false }
+
+fn mal(texto: str) -> Salida { Salida { codigo: 1, texto: texto.clone() } }
+
+fn duda(texto: str) -> Salida { Salida { codigo: 2, texto: "$texto\n$USO" } }
+
+priv fn entero(texto: str, lo: u64, hi: u64) -> Option<u64> {
+    let n = try { std.num.parse_u64(texto)? } catch { _ => return .None }
+    if n >= lo && n <= hi { .Some(n) } else { .None }
+}
+
+priv fn real(texto: str, lo: f64, hi: f64) -> Option<f64> {
+    let n = try { std.num.parse_f64(texto)? } catch { _ => return .None }
+    if std.f64.is_finite(n) && n >= lo && n <= hi { .Some(n) } else { .None }
+}
+
+priv fn lista_nombres(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in std.text.split(v, ",") { if x.len() > 0 { out.push(x.clone()) } }
+    out
+}
+
+priv fn quitar_png(ruta: str) -> str {
+    let low = std.text.ascii_lower_str(ruta)
+    if low.ends_with(".png") { ruta[0..ruta.len() - 4].clone() } else { ruta.clone() }
+}
+
+priv fn aplicar_opcion(mut a: Ajustes, flag: str, v: str) -> Option<str> {
+    if flag == "--piezas" || flag == "--importantes" || flag == "--paleta" {
+        if v.starts_with(",") || v.ends_with(",") || v.contains(",,") {
+            return .Some("$flag contiene un elemento vacío.")
+        }
+    }
+    if flag == "--piezas" {
+        a.piezas = if v == "todas" { [] } else { lista_nombres(v) }
+        return .None
+    }
+    if flag == "--importantes" {
+        a.importantes = if v == "ninguna" { [] } else { lista_nombres(v) }
+        return .None
+    }
+    if flag == "--toma" {
+        a.toma = if v == "ninguna" { "" } else { v.clone() }
+        return .None
+    }
+    if flag == "--tramo" {
+        let partes = std.text.split(v, "-")
+        if partes.len() != 2 { return .Some("--tramo va como DESDE-HASTA en segundos, por ejemplo 0-1.5.") }
+        let .Some(d) = real(partes[0], 0.0, 3600.0) else { return .Some("--tramo: inicio fuera de rango (0 a 3600).") }
+        let .Some(h) = real(partes[1], 0.0, 3600.0) else { return .Some("--tramo: fin fuera de rango (0 a 3600).") }
+        if h < d { return .Some("--tramo: el final debe ser mayor o igual que el inicio.") }
+        if h == 0.0 { return .Some("--tramo: el final debe ser mayor que 0.") }
+        a.desde = d
+        a.hasta = h
+        return .None
+    }
+    if flag == "--cps" {
+        let .Some(n) = entero(v, 1, 60) else { return .Some("--cps lleva un entero de 1 a 60.") }
+        a.cps = n
+        return .None
+    }
+    if flag == "--direcciones" {
+        let .Some(n) = entero(v, 1, 16) else { return .Some("--direcciones debe ser 1, 4, 8 o 16.") }
+        if n != 1 && n != 4 && n != 8 && n != 16 { return .Some("--direcciones debe ser 1, 4, 8 o 16.") }
+        a.direcciones = n
+        return .None
+    }
+    if flag == "--angulo" {
+        let .Some(n) = real(v, -360.0, 360.0) else { return .Some("--angulo va de -360 a 360 grados.") }
+        a.angulo = n
+        return .None
+    }
+    if flag == "--elevacion" {
+        let .Some(n) = real(v, -89.0, 89.0) else { return .Some("--elevacion va de -89 a 89 grados.") }
+        a.elevacion = n
+        return .None
+    }
+    if flag == "--tamano" {
+        let partes = std.text.split(v, "x")
+        if partes.len() == 1 {
+            let .Some(n) = entero(partes[0], 8, 512) else { return .Some("--tamano lleva lados de 8 a 512 puntos (ej. 64x64).") }
+            a.ancho = n
+            a.alto = n
+            return .None
+        }
+        if partes.len() == 2 {
+            let .Some(w) = entero(partes[0], 8, 512) else { return .Some("--tamano lleva lados de 8 a 512 puntos (ej. 64x64).") }
+            let .Some(h) = entero(partes[1], 8, 512) else { return .Some("--tamano lleva lados de 8 a 512 puntos (ej. 64x64).") }
+            a.ancho = w
+            a.alto = h
+            return .None
+        }
+        return .Some("--tamano va como ANCHOxALTO (de 8 a 512 puntos).")
+    }
+    if flag == "--margen" {
+        let .Some(n) = real(v, 0.0, 0.45) else { return .Some("--margen va de 0 a 0.45.") }
+        a.margen = n
+        return .None
+    }
+    if flag == "--escala" {
+        let .Some(n) = real(v, 0.0, 10000.0) else { return .Some("--escala lleva 0 (automática) o mm por punto de 0.001 a 10000.") }
+        if n > 0.0 && n < 0.001 { return .Some("--escala mínima es 0.001 mm por punto.") }
+        a.escala = n
+        return .None
+    }
+    if flag == "--apoyo" {
+        if v == "auto" { a.apoyo = []; return .None }
+        let partes = std.text.split(v, ",")
+        if partes.len() != 3 { return .Some("--apoyo lleva X,Y,Z en milímetros o auto.") }
+        let coords: Vec<f64> = []
+        for x in partes {
+            let .Some(n) = real(x, -1000000.0, 1000000.0) else { return .Some("--apoyo: coordenada no válida «$x».") }
+            coords.push(n)
+        }
+        a.apoyo = coords
+        return .None
+    }
+    if flag == "--apoyo-cuadro" {
+        if v == "auto" { a.apoyo_cuadro = []; return .None }
+        let partes = std.text.split(v, ",")
+        if partes.len() != 2 { return .Some("--apoyo-cuadro lleva dos enteros X,Y o auto.") }
+        let .Some(ax) = entero(partes[0], 0, 511) else { return .Some("--apoyo-cuadro: X debe ser un entero dentro del cuadro.") }
+        let .Some(ay) = entero(partes[1], 0, 511) else { return .Some("--apoyo-cuadro: Y debe ser un entero dentro del cuadro.") }
+        a.apoyo_cuadro = [ax, ay]
+        return .None
+    }
+    if flag == "--separacion" {
+        let .Some(n) = entero(v, 0, 64) else { return .Some("--separacion va de 0 a 64 puntos.") }
+        a.separacion = n
+        return .None
+    }
+    if flag == "--columnas" {
+        let .Some(n) = entero(v, 0, 256) else { return .Some("--columnas va de 0 a 256 (0 = automática).") }
+        a.columnas = n
+        return .None
+    }
+    if flag == "--sobre" {
+        let .Some(n) = entero(v, 1, 8) else { return .Some("--sobre va de 1 a 8.") }
+        a.sobre = n
+        return .None
+    }
+    if flag == "--muestras" {
+        let .Some(n) = entero(v, 1, 256) else { return .Some("--muestras va de 1 a 256.") }
+        a.muestras = n
+        return .None
+    }
+    if flag == "--rebotes" {
+        let .Some(n) = entero(v, 0, 16) else { return .Some("--rebotes va de 0 a 16.") }
+        a.rebotes = n
+        return .None
+    }
+    if flag == "--paleta" {
+        if v == "ninguna" {
+            a.paleta.modo = "ninguna"
+            a.paleta.colores = []
+            return .None
+        }
+        if v == "auto" {
+            a.paleta.modo = "auto"
+            a.paleta.colores = []
+            return .None
+        }
+        if v.starts_with("auto:") {
+            let .Some(n) = entero(v[5..v.len()].clone(), 2, 256) else { return .Some("--paleta auto:N lleva un máximo de 2 a 256 colores.") }
+            a.paleta.modo = "auto"
+            a.paleta.maximo = n
+            a.paleta.colores = []
+            return .None
+        }
+        let cols = lista_nombres(v)
+        if cols.len() == 0 || cols.len() > 256 { return .Some("--paleta fija lleva entre 1 y 256 colores #rrggbb separados por comas.") }
+        for c in cols {
+            let ok = try { let _ = leer_color(c)?; true } catch { _ => false }
+            if !ok { return .Some("--paleta: «$c» no es un color #rrggbb.") }
+        }
+        a.paleta.modo = "fija"
+        a.paleta.colores = cols
+        return .None
+    }
+    if flag == "--tramado" {
+        let .Some(n) = real(v, 0.0, 1.0) else { return .Some("--tramado va de 0 a 1.") }
+        a.paleta.tramado = n
+        return .None
+    }
+    if flag == "--contorno" {
+        if v != "ninguno" && v != "fuera" && v != "dentro" && v != "ambos" {
+            return .Some("--contorno debe ser ninguno, fuera, dentro o ambos.")
+        }
+        a.contorno.modo = v.clone()
+        return .None
+    }
+    if flag == "--contorno-color" {
+        if v != "oscuro" {
+            let ok = try { let _ = leer_color(v)?; true } catch { _ => false }
+            if !ok { return .Some("--contorno-color lleva #rrggbb o oscuro.") }
+        }
+        a.contorno.color = v.clone()
+        return .None
+    }
+    if flag == "--contorno-oscurecer" {
+        let .Some(n) = real(v, 0.0, 1.0) else { return .Some("--contorno-oscurecer va de 0 a 1.") }
+        a.contorno.oscurecer = n
+        return .None
+    }
+    .Some("No conozco $flag.")
+}
+
+fn pide_valor(flag: str) -> bool {
+    let con_valor: [str; 24] = [
+        "--hoja", "--guardar", "--piezas", "--importantes", "--toma", "--tramo", "--cps", "--direcciones",
+        "--angulo", "--elevacion", "--tamano", "--margen", "--escala", "--apoyo", "--apoyo-cuadro",
+        "--separacion", "--columnas", "--sobre", "--muestras", "--rebotes", "--paleta", "--tramado",
+        "--contorno", "--contorno-color"
+    ]
+    con_valor.to_vec().contains(flag) || flag == "--contorno-oscurecer"
+}
+
+pub fn correr(args: Vec<str>, letras: str, ahora: i64 = 0) -> Salida needs { std.sys.Fs, std.tasks.Tasks, tarjeta.Luz } {
+    if args.len() == 1 && (args[0] == "--ayuda" || args[0] == "-h" || args[0] == "ayuda") {
+        return Salida { codigo: 0, texto: "$USO\n" }
+    }
+    let entrada = ""
+    let salida = ""
+    let listar = false
+    let revisar = false
+    let en_tarjeta = false
+    let sobrescribir = false
+    let hoja_pedida = ""
+    let guardar_nombre = ""
+    let pares: Vec<(str, str)> = []
+    let relieve_flag: Option<bool> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("--") {
+            if entrada.len() == 0 { entrada = arg } else if salida.len() == 0 { salida = arg } else { return duda("Sobra $arg.") }
+            continue
+        }
+        if arg == "--hojas" { listar = true; continue }
+        if arg == "--revisar" { revisar = true; continue }
+        if arg == "--sobrescribir" { sobrescribir = true; continue }
+        if arg == "--tarjeta" { en_tarjeta = true; continue }
+        if arg == "--relieve" { relieve_flag = .Some(true); continue }
+        if arg == "--sin-relieve" { relieve_flag = .Some(false); continue }
+        if !pide_valor(arg) { return duda("No conozco $arg.") }
+        if i >= args.len() { return duda("Falta el valor de $arg.") }
+        let val = args[i].clone()
+        if val.len() == 0 || val.starts_with("--") { return duda("Falta el valor de $arg.") }
+        i += 1
+        if arg == "--hoja" { hoja_pedida = val } else if arg == "--guardar" { guardar_nombre = val } else { pares.push((arg, val)) }
+    }
+
+    if entrada.len() == 0 { return Salida { codigo: 2, texto: USO.clone() } }
+    if listar && (salida.len() > 0 || revisar || guardar_nombre.len() > 0) {
+        return duda("--hojas solo lleva el proyecto.")
+    }
+    if !listar && !revisar && guardar_nombre.len() == 0 && salida.len() == 0 {
+        return duda("Falta el archivo de salida .png (o usa --revisar, --guardar NOMBRE o --hojas).")
+    }
+    if salida.len() > 0 && !std.text.ascii_lower_str(salida).ends_with(".png") {
+        return duda("$salida: la salida debe terminar en .png.")
+    }
+
+    let leido: Vec<u8> = []
+    let p = proyecto.Proyecto.nuevo()
+    try {
+        if std.sys.Fs.stat(entrada)?.len > TOPE_PROYECTO { return mal("$entrada: es demasiado grande para ser un proyecto") }
+        leido = std.sys.Fs.read(entrada)?
+        p = proyecto.historia.leer(leido.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$entrada: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
+        f => return mal("$entrada: ${f.texto()}"),
+    }
+
+    let datos = try { leer_modulo(p)? } catch { f => return mal("$entrada: ${f.por}") }
+    if listar {
+        if datos.hojas.len() == 0 { return Salida { codigo: 0, texto: "El proyecto no tiene hojas de sprites guardadas\n" } }
+        let out = ""
+        for h in datos.hojas {
+            out.push("${h.nombre}: ${h.ancho}x${h.alto}, ${h.direcciones} dir, ${h.cps} cps${if h.toma.len() > 0 { ", toma ${h.toma}" } else { "" }}\n")
+        }
+        return Salida { codigo: 0, texto: out }
+    }
+
+    let a = Ajustes {}
+    if hoja_pedida.len() > 0 {
+        let .Some(h) = buscar_hoja(datos, hoja_pedida) else { return mal("$entrada: no hay una hoja guardada «$hoja_pedida»") }
+        a = h
+    } else if guardar_nombre.len() > 0 {
+        if buscar_hoja(datos, guardar_nombre) is .Some(h) { a = h }
+        a.nombre = guardar_nombre.clone()
+    }
+    for (flag, val) in pares {
+        if aplicar_opcion(mut a, flag, val) is .Some(err) { return duda(err) }
+    }
+    if relieve_flag is .Some(r) { a.relieve = r }
+    if guardar_nombre.len() > 0 { a.nombre = guardar_nombre.clone() }
+    try { a.revisar()? } catch { f => return duda(f.por) }
+
+    let base = quitar_png(salida)
+    let ruta_json = "$base.json"
+    let ruta_relieve = "$base-relieve.png"
+    if salida.len() > 0 && !revisar {
+        let destinos: Vec<str> = [salida.clone(), ruta_json.clone()]
+        if a.relieve { destinos.push(ruta_relieve.clone()) }
+        for ruta in destinos {
+            let existe = try { std.sys.Fs.exists(ruta)? } catch { f => return mal("$ruta: ${proyecto.reason(f.kind)}") }
+            if existe && !sobrescribir { return mal("$ruta ya existe. Usa otro nombre o --sobrescribir.") }
+            // También protege la entrada si se escribió con otra ruta, por ejemplo ./datos.json.
+            if existe {
+                let mismo = try {
+                    std.sys.Fs.stat(ruta)?.len == leido.len() && std.sys.Fs.read(ruta)? == leido
+                } catch { f => return mal("$ruta: ${proyecto.reason(f.kind)}") }
+                if mismo { return mal("$ruta contiene el proyecto de entrada.") }
+            }
+        }
+    }
+
+    let letra = p.letra(letras, entrada)
+
+    if guardar_nombre.len() > 0 {
+        // Comprueba que el proyecto y los ajustes seleccionados son válidos antes de guardar.
+        let e = try { EscenaSprites.de(p, a, letra)? } catch { f => return mal("$entrada: ${f.por}") }
+        try { let _ = instantes_de(a, e.toma)?; } catch { f => return mal("$entrada: ${f.por}") }
+        poner_hoja(mut datos, a.clone())
+        try { guardar_modulo(mut p, datos)? } catch { f => return mal("$entrada: ${f.por}") }
+        try {
+            if !proyecto.historia.editar(entrada, p, .Some(leido), ahora)? {
+                return mal("$entrada: el archivo cambió mientras se guardaba; repite la orden")
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => return mal("$entrada: ${proyecto.reason(kind)}"),
+            proyecto.Falla.NoSale { por } => return mal("$entrada: $por"),
+            _ => return mal("$entrada: no se pudo guardar el proyecto con su historial"),
+        }
+        if salida.len() == 0 && !revisar {
+            return Salida { codigo: 0, texto: "Guardada la hoja «${a.nombre}» en $entrada\n" }
+        }
+    }
+
+    if revisar {
+        let info = try { revisar_hoja(p, a, letra, en_tarjeta)? } catch { f => return mal("$entrada: ${f.por}") }
+        return Salida { codigo: if info.avisos.len() > 0 { 1u8 } else { 0u8 }, texto: texto_revision(info), revisado: true }
+    }
+
+    let res = try { generar_hoja(p, a, salida, ruta_relieve, letra, en_tarjeta)? } catch { f => return mal("$entrada: ${f.por}") }
+
+    try {
+        if sobrescribir {
+            std.sys.Fs.write_atomic(salida, res.png.view_of())?
+            std.sys.Fs.write_atomic(ruta_json, std.bytes.of_str(res.json).view_of())?
+            if res.relieve_png is .Some(rp) { std.sys.Fs.write_atomic(ruta_relieve, rp.view_of())? }
+        } else {
+            proyecto.crear_nuevo(salida, res.png.view_of())?
+            proyecto.crear_nuevo(ruta_json, std.bytes.of_str(res.json).view_of())?
+            if res.relieve_png is .Some(rp) { proyecto.crear_nuevo(ruta_relieve, rp.view_of())? }
+        }
+    } catch { f => return mal("$salida: ${proyecto.reason(f.kind)}") }
+
+    let out = "Guardado $salida (${res.ancho}x${res.alto}, ${res.meta.cuadros.len()} cuadros) y $ruta_json\n"
+    if res.relieve_png.is_some() { out.push("Guardado $ruta_relieve\n") }
+    for n in res.notas { out.push("$n\n") }
+    Salida { codigo: 0, texto: out }
+}
+
+pub fn main() -> u8 {
+    provide { motor.Memoria, std.sys.SystemFs, proyecto.ConMemoria, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, std.tasks.PoolTasks, tarjeta.Luz } {
+        let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+        let letras = try { std.path.join_in(kind, std.path.parent_in(kind, std.os.self_path()?)?, "letras") } catch { _ => "letras" }
+        let args = std.os.args()
+        if args.len() == 2 && args[1] == "--mcp" { return servir(args[0], letras) }
+        let s = correr(args, letras, std.sys.Clock.wall().ns)
+        if s.codigo == 0 { let _ = try std.os.print(s.texto) } else if s.texto.len() > 0 { let _ = try std.os.eprint("${s.texto}\n") }
+        s.codigo
+    }
+}

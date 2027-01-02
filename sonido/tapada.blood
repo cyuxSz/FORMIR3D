@@ -1,0 +1,101 @@
+/// Cuánto añade cada efecto a la música antes de la sala común.
+namespace sonido
+
+fn es_voz_de_efectos(de: str) -> bool {
+    for x in ["efectos-practicos", "efectos-ambientes", "sinte-viento", "sinte-lluvia", "sinte-fuego"] { if de == x { return true } }
+    false
+}
+
+struct EntradaEfecto { voz: str, desde: u64, notas: Vec<u64>, muestras: Vec<f32> }
+
+/// Guarda solo el primer segundo de cada nota. Las que se cruzan comparten muestras.
+fn guardar_entradas(v: Voz, inicios: Vec<u64>, p: Pista, g: f64, mut entradas: Vec<EntradaEfecto>) {
+    let i: u64 = 0
+    while i < inicios.len() {
+        let desde = inicios[i]
+        let fin = desde
+        let notas: Vec<u64> = []
+        while i < inicios.len() && inicios[i] <= fin {
+            notas.push(inicios[i])
+            fin = std.num.min(inicios[i] + 48000, p.largo())
+            i += 1
+        }
+        let muestras: Vec<f32> = Vec.filled((fin - desde) * 2, 0.0f32)
+        for k in desde..fin {
+            muestras[(k - desde) * 2] = (p.izq[k] * g).to_f32()
+            muestras[(k - desde) * 2 + 1] = (p.der[k] * g).to_f32()
+        }
+        entradas.push(EntradaEfecto { voz: v.nombre.clone(), desde, notas: move notas, muestras: move muestras })
+    }
+}
+
+/// Una transformada para ambos canales. Al sumar las dos mitades se cancela el cruce entre ellos.
+priv fn bandas_efecto(mut re: Vec<f32>, mut im: Vec<f32>) -> Tramo {
+    audio.fft_radix2_inplace(mut re, mut im, 4096)
+    let t = Tramo {}
+    for k in 4..512u64 {
+        let j = 4096 - k
+        let e = (re[k] * re[k] + im[k] * im[k] + re[j] * re[j] + im[j] * im[j]).to_f64()
+        let hz = k * 48000
+        if hz < 250 * 4096 { t.bajo += e } else if hz < 1000 * 4096 { t.medio += e } else { t.alto += e }
+    }
+    t
+}
+
+priv fn aporte_efecto(con: Tramo, sin: Tramo) -> f64 {
+    let mayor = 0.0
+    for (a, b) in [(con.bajo, sin.bajo), (con.medio, sin.medio), (con.alto, sin.alto)] {
+        mayor = std.num.max(mayor, (a + 0.000001) / (b + 0.000001))
+    }
+    10.0 * std.f64.log10(mayor)
+}
+
+/// En los bordes solo entra lo que cae dentro del primer segundo.
+priv fn EntradaEfecto.medicion(e: EntradaEfecto, todo: Pista, secos: Pista, j: u64, inicio: u64, fin: u64, resta: bool, w: Vec<f32>, mut re: Vec<f32>, mut im: Vec<f32>) -> Tramo {
+    for i in 0..4096u64 {
+        let d = j * 2000 + i
+        if i >= 4000 || d < inicio + 2000 || d >= fin + 2000 { re[i] = 0.0f32; im[i] = 0.0f32; continue }
+        let k = e.desde + d - 2000
+        let a = (todo.izq[k] + secos.izq[k]).to_f32()
+        let b = (todo.der[k] + secos.der[k]).to_f32()
+        if resta { a -= e.muestras[2 * (d - 2000)]; b -= e.muestras[2 * (d - 2000) + 1] }
+        re[i] = a * w[i]
+        im[i] = b * w[i]
+    }
+    bandas_efecto(mut re, mut im)
+}
+
+/// Una ventana cada 1/24 s. Las notas que se cruzan reutilizan las ventanas completas.
+fn revisar_entradas(entradas: Vec<EntradaEfecto>, todo: Pista, secos: Pista, mut avisos: Vec<str>) {
+    if entradas.len() == 0 { return }
+    let w = audio.hann_window(4000)
+    for i in 0..w.len() { w[i] = std.f64.sqrt(w[i].to_f64()).to_f32() }
+    let re: Vec<f32> = Vec.filled(4096, 0.0f32)
+    let im = re.clone()
+    for e in entradas {
+        let n = e.muestras.len() / 2
+        let tramos: Vec<(Tramo, Tramo)> = Vec.filled((n + 1999) / 2000 + 1, (Tramo {}, Tramo {}))
+        let listos: Vec<bool> = Vec.filled(tramos.len(), false)
+        for en in e.notas {
+            let (con, sin) = (Tramo {}, Tramo {})
+            let inicio = en - e.desde
+            let fin = std.num.min(inicio + 48000, n)
+            for j in inicio / 2000..((fin + 1999) / 2000 + 1) {
+                let completa = j * 2000 >= inicio + 2000 && j * 2000 + 2000 <= fin
+                let (a, b) = tramos[j]
+                if !completa || !listos[j] {
+                    a = e.medicion(todo, secos, j, inicio, fin, false, w, mut re, mut im)
+                    b = e.medicion(todo, secos, j, inicio, fin, true, w, mut re, mut im)
+                    if completa { tramos[j] = (a, b); listos[j] = true }
+                }
+                con.bajo += a.bajo; con.medio += a.medio; con.alto += a.alto
+                sin.bajo += b.bajo; sin.medio += b.medio; sin.alto += b.alto
+            }
+            let db = aporte_efecto(con, sin)
+            if db >= 4.0 { continue }
+            let s = (en + 24000) / 48000
+            let cero = if s % 60 < 10 { "0" } else { "" }
+            avisos.push("tapada: ${e.voz} no sobresale en ${s / 60}:$cero${s % 60} (sube ${std.text.fmt_f64_fixed(db, 0)} dB); baja las otras voces ahí con mueve= o sube su nivel=")
+        }
+    }
+}
