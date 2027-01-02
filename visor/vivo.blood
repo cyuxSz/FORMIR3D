@@ -1,0 +1,223 @@
+/// Lo que se ve mientras se arrastra: la pieza se mueve en la tarjeta, sin rehacer su malla ni cambiar el proyecto hasta soltar.
+namespace visor.vista
+
+/// Cómo se enseña: la tarjeta mueve la malla que ya tiene, la pieza se rehace en cada cuadro, o solo va su silueta.
+@derive(Copy, Eq, Show)
+pub enum Modo { Tarjeta, Rehacer, Silueta }
+
+/// Lo que puede tardar en rehacerse una pieza para seguir al ratón, en microsegundos.
+pub const A_TIEMPO: u64 = 6000
+/// Rayas de una silueta. Con más tapa la pieza.
+const RAYAS: u64 = 600
+/// A cuántos puntos de pantalla se pega una cara a otra.
+const IMAN: f32 = 7.0
+
+pub struct Vivo {
+    pub modo: Modo = Modo.Silueta
+    ids: Vec<u64> = []
+    caja: Option<visor.vecinos.Caja> = .None
+    pub cerca: Option<visor.vecinos.Cerca> = .None
+    /// A qué quedó al ras.
+    pub ras: str = ""
+    /// El número que se está escribiendo.
+    pub tecleo: str = ""
+    /// Aristas de la figura, en el proyecto.
+    pub silueta: Vec<motor.V3> = []
+    /// `main` tiene que volver a subir la malla o rehacer la pieza.
+    pub subir: bool = false
+    pub rehacer: bool = false
+    /// Ya se rehizo alguna vez: al terminar hay que construir otra vez.
+    pub rehecha: bool = false
+}
+
+priv fn puesta(s: proyecto.Paso) -> proyecto.Paso { proyecto.Paso { modo: "unir", ..s.clone() } }
+
+/// Las aristas de un paso solo, donde quedaría en el proyecto.
+priv fn silueta(a: proyecto.Pieza, i: u64, letra: motor.Letter) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    let s = a.pasos[i]
+    if s.tipo == "escultura" || s.tipo == "roca" { return out }
+    try {
+        let sola = proyecto.Pieza { pasos: [puesta(s)], uniones: [], ..a.clone() }
+        let m = sola.malla(letra)?
+        m.move_by(motor.v3(a.x, a.y, a.z))
+        let d = trazo.dibujo.Solid.of(m)
+        if d.lines.len() / 2 > RAYAS { return out }
+        for k in d.lines { out.push(m.pts[k.to_u64()]) }
+        // Un cilindro no marca sus lados: se le pone una raya de cada tantas.
+        let salto = d.turns.len() / 8 + 1
+        for k in 0..d.turns.len() { if k % salto == 0 { out.push(m.pts[d.turns[k].p.to_u64()]); out.push(m.pts[d.turns[k].q.to_u64()]) } }
+    } catch { _ => {} }
+    out
+}
+
+/// La caja de la figura elegida, si tiene lados y no está girada.
+priv fn caja_de(g: visor.arrastre.Guias) -> Option<visor.vecinos.Caja> {
+    if g.caras.len() != 6 { return .None }
+    let e = g.ejes
+    if e[0].x < 0.999999 || e[1].y < 0.999999 || e[2].z < 0.999999 { return .None }
+    let lo = motor.v3(g.caras[1].en.x, g.caras[3].en.y, g.caras[5].en.z).sub(g.lugar).mul(g.escala)
+    let hi = motor.v3(g.caras[0].en.x, g.caras[2].en.y, g.caras[4].en.z).sub(g.lugar).mul(g.escala)
+    .Some(visor.vecinos.Caja { lo: g.base.add(lo), hi: g.base.add(hi) })
+}
+
+fn App.empezar_vivo(mut s: App, g: visor.arrastre.Guias) {
+    s.vivo = Vivo {}
+    let .Some(m) = s.mano else { return }
+    if s.doc.pieza >= s.doc.p.piezas.len() { return }
+    let a = s.doc.p.piezas[s.doc.pieza].clone()
+    let sola = a.pasos.len() == 1 && m.gesto == .Mover && m.punto.is_none()
+    s.vivo.ids = if g.entera { s.doc.van() } else { [a.id] }
+    s.vivo.caja = if g.entera { visor.vecinos.juntas(s.piezas, s.vivo.ids) } else { caja_de(g) }
+    if (g.entera || sola) && s.solid.places.len() == 1 {
+        let t = visor.vecinos.tramos(s.piezas, s.vivo.ids)
+        if t.len() > 0 && t.len() <= trazo.dibujo.TRAMOS {
+            s.vivo.modo = .Tarjeta
+            s.solid.despegar(t)
+            s.vivo.subir = true
+            s.dirty = true
+            return
+        }
+    }
+    // De una copia solo se ve la caja: su forma es la del original.
+    if g.entera && !s.vivo.ids.contains(a.id) { return }
+    for p in s.piezas { if p.id == a.id && p.us <= A_TIEMPO && (!g.entera || s.solid.places.len() != 1) { s.vivo.modo = .Rehacer } }
+    if s.doc.paso is .Some(k) { s.vivo.silueta = silueta(a, k, s.com.letra) }
+    else if g.entera && s.vivo.modo != .Tarjeta && s.vivo.modo != .Rehacer {
+        for k in 0..a.pasos.len() { for q in silueta(a, k, s.com.letra) { s.vivo.silueta.push(q) } }
+    }
+}
+
+priv fn corrida(c: visor.vecinos.Caja, d: motor.V3) -> visor.vecinos.Caja { visor.vecinos.Caja { lo: c.lo.add(d), hi: c.hi.add(d) } }
+
+/// La caja con un lado corrido `d` milímetros.
+priv fn estirada(c: visor.vecinos.Caja, cual: u64, d: f64) -> visor.vecinos.Caja {
+    let v = motor.v3(if cual / 2 == 0 { d } else { 0.0 }, if cual / 2 == 1 { d } else { 0.0 }, if cual / 2 == 2 { d } else { 0.0 })
+    if cual % 2 == 0 { visor.vecinos.Caja { lo: c.lo, hi: c.hi.add(v) } } else { visor.vecinos.Caja { lo: c.lo.sub(v), hi: c.hi } }
+}
+
+/// El lado de un cilindro crece igual en los dos radios.
+priv fn estirada_mano(c: visor.vecinos.Caja, m: visor.arrastre.Agarre) -> visor.vecinos.Caja {
+    let d = m.cuanto * m.escala
+    if m.radio { visor.vecinos.Caja { lo: motor.v3(c.lo.x - d, c.lo.y - d, c.lo.z), hi: motor.v3(c.hi.x + d, c.hi.y + d, c.hi.z) } } else { estirada(c, m.cual, d) }
+}
+
+priv fn mira(e: motor.V3, i: u64) -> f64 { if i == 0 { e.x } else if i == 1 { e.y } else { e.z } }
+
+/// La mano cambió: pega, mide y mueve lo que se ve.
+fn App.seguir_vivo(mut s: App, fino: bool) {
+    let .Some(m) = s.mano else { return }
+    s.vivo.ras = ""
+    if s.vivo.tecleo.len > 0 {
+        if escrito(s.vivo.tecleo) is .Some(v) { m = m.fijar(v) }
+    } else if !fino && m.gesto != .Girar && m.gesto != .Escalar {
+        if s.vivo.caja is .Some(c) {
+            let alcance = m.vista.largo(IMAN)
+            for i in 0..3u64 {
+                // Solo se pega en los ejes por donde va.
+                let hallado: Option<(f64, str)> = if m.gesto == .Tirar {
+                    if m.cual / 2 != i { continue }
+                    visor.vecinos.iman(estirada_mano(c, m), s.piezas, s.vivo.ids, i, alcance, if m.cual % 2 == 0 { 1i64 } else { -1i64 })
+                } else {
+                    let va = if m.rumbo() is .Some(e) { std.f64.abs(mira(e, i)) > 0.999999 } else { m.punto.is_none() && std.f64.abs(mira(m.corrido(), i)) > 0.0 }
+                    if !va { continue }
+                    visor.vecinos.iman(corrida(c, m.corrido()), s.piezas, s.vivo.ids, i, alcance)
+                }
+                if hallado is .Some((d, nombre)) {
+                    let e = motor.v3(if i == 0 { d } else { 0.0 }, if i == 1 { d } else { 0.0 }, if i == 2 { d } else { 0.0 })
+                    m = m.empujar(e)
+                    s.vivo.ras = nombre.clone()
+                }
+            }
+        }
+    }
+    s.mano = .Some(m)
+    s.vivo.cerca = .None
+    let uno = [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0)]
+    if m.gesto == .Mover {
+        if s.vivo.caja is .Some(c) { s.vivo.cerca = visor.vecinos.cerca(corrida(c, m.corrido()), s.piezas, s.vivo.ids) }
+        if s.vivo.modo == .Tarjeta { s.solid.llevar(uno[0], uno[1], uno[2], m.corrido()); s.dirty = true; return }
+    }
+    if m.gesto == .Tirar { if s.vivo.caja is .Some(c) { s.vivo.cerca = visor.vecinos.cerca(estirada_mano(c, m), s.piezas, s.vivo.ids) } }
+    let queda = try { s.doc.como_queda(m)? } catch { _ => return }
+    let a = s.doc.p.piezas[s.doc.pieza].clone()
+    let b = queda.piezas[s.doc.pieza].clone()
+    if s.vivo.modo == .Tarjeta {
+        if s.doc.paso.is_none() {
+            if s.doc.guia(s.doc.p) is .Some(x) { a = x }
+            if s.doc.guia(queda) is .Some(x) { b = x }
+        }
+        // De los ejes y el lugar de antes a los de después: lo mismo que quedará al soltar.
+        let e = a.ejes()
+        let f = b.ejes()
+        let k = b.escala / a.escala
+        let fila: Vec<motor.V3> = []
+        for r in 0..3u64 { fila.push(e[0].mul(mira(f[0], r)).add(e[1].mul(mira(f[1], r))).add(e[2].mul(mira(f[2], r))).mul(k)) }
+        let o = motor.v3(a.x, a.y, a.z)
+        s.solid.llevar(fila[0], fila[1], fila[2], motor.v3(b.x - fila[0].dot(o), b.y - fila[1].dot(o), b.z - fila[2].dot(o)))
+        s.dirty = true
+        return
+    }
+    if m.gesto != .Mover || m.punto.is_some() {
+        if s.doc.paso is .Some(k) { s.vivo.silueta = silueta(b, k, s.com.letra) }
+        else if s.vivo.silueta.len() > 0 && s.doc.pieza < queda.piezas.len() {
+            s.vivo.silueta = []
+            for k in 0..b.pasos.len() { for q in silueta(b, k, s.com.letra) { s.vivo.silueta.push(q) } }
+        }
+    }
+    if s.vivo.modo == .Rehacer { s.vivo.rehacer = true; s.dirty = true }
+}
+
+/// Las rayas de la silueta donde van ahora.
+pub fn App.rayas(s: App) -> Vec<motor.V3> {
+    let .Some(m) = s.mano else { return [] }
+    if s.vivo.modo == .Tarjeta { return [] }
+    let d = if m.gesto == .Mover && m.punto.is_none() { m.corrido() } else { motor.v3(0.0, 0.0, 0.0) }
+    let out: Vec<motor.V3> = []
+    for p in s.vivo.silueta { out.push(p.add(d)) }
+    out
+}
+
+/// Deja la vista como estaba antes de arrastrar.
+fn App.cerrar_vivo(mut s: App) {
+    let hubo = s.solid.suelto.hay()
+    if hubo { s.solid.pegar(); s.dirty = true }
+    if s.vivo.rehecha { s.build = true }
+    s.vivo = Vivo { subir: hubo }
+}
+
+priv fn escrito(t: str) -> Option<f64> { try { .Some(std.json.decode<f64>(std.text.replace(t, ",", "."))?) } catch { _ => .None } }
+
+/// Una tecla mientras se arrastra: cifras, signo y punto escriben la medida.
+fn App.teclear(mut s: App, ch: u32) {
+    if s.mano.is_none() { return }
+    let signo = ch == 45u32
+    if ch == 8u32 { if s.vivo.tecleo.len > 0 { s.vivo.tecleo = s.vivo.tecleo[0..s.vivo.tecleo.len - 1].clone() } }
+    else if signo { s.vivo.tecleo = if s.vivo.tecleo.starts_with("-") { s.vivo.tecleo[1..s.vivo.tecleo.len].clone() } else { "-${s.vivo.tecleo}" } }
+    else if s.vivo.tecleo.len < 12 { s.vivo.tecleo.push(if ch == 46u32 || ch == 44u32 { "." } else { "${ch - 48u32}" }) }
+    s.seguir_vivo(true)
+}
+
+priv fn medida(v: f64) -> str { proyecto.cifra(std.f64.floor(std.f64.abs(v) * 100.0 + 0.5) / 100.0 * (if v < 0.0 { -1.0 } else { 1.0 })) }
+
+/// Lo que se dice al arrastrar: cuánto va por eje, a cuánto queda lo más cercano y a qué quedó al ras.
+pub fn App.dice_mano(s: App) -> str {
+    let .Some(m) = s.mano else { return "" }
+    let out = ""
+    if m.gesto == .Girar { out = "Giro ${["X", "Y", "Z"][m.cual]} ${medida(m.cuanto)}°" }
+    else if m.gesto == .Escalar { out = "Tamaño × ${medida(m.cuanto)}" }
+    else if m.gesto == .Tirar { let ahora = m.mide + if m.radio { m.cuanto * 2.0 } else { m.cuanto }; out = "${medida(m.mide)} → ${medida(ahora)} mm (${if ahora >= m.mide { "+" } else { "" }}${medida(ahora - m.mide)})" }
+    else {
+        let d = m.corrido()
+        for (n, v) in [("X", d.x), ("Y", d.y), ("Z", d.z)] {
+            if std.f64.abs(v) < 0.005 { continue }
+            if out.len > 0 { out.push("  ") }
+            out.push("$n ${if v > 0.0 { "+" } else { "" }}${medida(v)}")
+        }
+        out.push(if out.len == 0 { "0 mm" } else { " mm" })
+    }
+    if s.vivo.tecleo.len > 0 { out.push(" · escribes ${s.vivo.tecleo}") }
+    if s.vivo.cerca is .Some(c) { out.push(if c.a > 0.0 { " · a ${medida(c.a)} mm de ${c.nombre}" } else { " · toca ${c.nombre}" }) }
+    if s.vivo.ras.len > 0 { out.push(" · al ras de ${s.vivo.ras}") }
+    out
+}

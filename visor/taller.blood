@@ -1,0 +1,301 @@
+/// Lo que la ventana pide al disco y al módulo que filma. El render corre aparte: la ventana solo lee su avance.
+namespace visor
+
+/// Dónde quedan los módulos y sus paquetes, junto al programa.
+pub struct Casa { pub modulos: str, pub paquetes: str, pub tema: str = "tema.txt", pub biblioteca: str = "" }
+
+fn lugares() -> Casa needs { std.os.Libc } {
+    let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let casa = try { std.path.parent_in(kind, std.os.self_path()?)? } catch { _ => "." }
+    Casa { modulos: std.path.join_in(kind, casa, "modulos"), paquetes: std.path.join_in(kind, casa, "paquetes"), tema: std.path.join_in(kind, casa, "tema.txt"), biblioteca: std.path.join_in(kind, casa, "biblioteca") }
+}
+
+/// Si la última vez la ventana quedó oscura y si llevaba los colores para daltonismo. Sin archivo, ninguna de las dos.
+fn recordado(casa: Casa) -> (bool, bool) needs { std.sys.Fs } {
+    try {
+        let dicho = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(casa.tema, 64)?.view_of())
+        (std.text.starts_with(dicho, "oscuro"), std.text.contains(dicho, "daltonismo"))
+    } catch { _ => (false, false) }
+}
+
+/// Si no se puede escribir, el modo vale solo mientras la ventana siga abierta.
+fn recordar(casa: Casa, oscuro: bool, daltonismo: bool) needs { std.sys.Fs } { try { std.sys.Fs.write(casa.tema, std.bytes.of_str("${if oscuro { "oscuro" } else { "claro" }}${if daltonismo { " daltonismo" } else { "" }}"))? } catch { _ => {} } }
+
+fn pesa(n: u64) -> str { if n >= 104858 { "${std.text.fmt_f64_fixed(n.to_f64() / 1048576.0, 1)} MB" } else { "${(n + 1023) / 1024} KB" } }
+
+/// Lo instalado y lo que se puede instalar de la carpeta de paquetes.
+pub fn fichas(casa: Casa) -> Vec<visor.vista.Ficha> needs { std.sys.Fs } fails { modulos.Falla } {
+    let out: Vec<visor.vista.Ficha> = []
+    let (bien, rotos) = modulos.puestos(casa.modulos)?
+    for m in bien { out.push(visor.vista.Ficha { nombre: m.nombre.clone(), detalle: "${m.version} · ${pesa(m.bytes)}", encendido: m.encendido }) }
+    for m in rotos { out.push(visor.vista.Ficha { nombre: m.nombre.clone(), detalle: "Dañado: quítalo e instálalo otra vez", roto: true }) }
+    // Sin carpeta de paquetes no hay nada que ofrecer.
+    let lista = try { modulos.leer_lista(casa.paquetes)? } catch { _ => return out }
+    for m in lista {
+        let ya = false
+        for x in out { if x.nombre == m.nombre { ya = true } }
+        if ya { continue }
+        if m.paquete(modulos.sistema()) is .Some(q) { out.push(visor.vista.Ficha { nombre: m.nombre.clone(), detalle: "${m.version} · ${if modulos.se_baja(casa.paquetes, m, modulos.sistema()) { "descarga de " } else { "" }}${pesa(q.bytes)} · sin instalar", instalado: false, baja: modulos.se_baja(casa.paquetes, m, modulos.sistema()) }) }
+    }
+    out
+}
+
+/// Las opciones para filmar `toma`: completa, o un cuadro, con todo o con un solo efecto.
+pub fn pedido(ruta: str, toma: str, carpeta: str, cuadro: Option<u64>, solo: str) -> Vec<str> {
+    let v: Vec<str> = [ruta.clone(), "--toma", toma.clone(), carpeta.clone()]
+    if cuadro is .Some(k) { v.push("--cuadro"); v.push("$k"); v.push("--tamano"); v.push("960x540") }
+    if solo.len > 0 { v.push("--sin"); v.push(std.text.join(escena.efectos.los_demas(solo), ",")) }
+    v
+}
+
+/// Suelta el programa: si la ventana se cierra, termina lo que hacía.
+priv fn lanzar(programa: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(programa)
+    c.args = args.clone()
+    let hijo = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+    match move hijo.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; let _ = try std.sys.IoChild.close_exit(move child); fail error }
+    }
+}
+
+/// Crea una copia exclusiva junto al proyecto para no pisar otra ventana ni sufrir TOCTOU.
+pub fn crear_copia(ruta_base: str, texto: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(texto)
+    let n: u64 = 0
+    loop {
+        let ruta = if n == 0 { "$ruta_base.vista.formir" } else { "$ruta_base.vista.$n.formir" }
+        let fd = match (try std.sys.Fs.open(ruta, .CreateNew)) {
+            .Ok(f) => move f
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => { n += 1; continue }
+            .Err(f) => fail f
+        }
+        let error: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes.view_of())?; .None } catch { e => .Some(e) }
+        std.sys.Fs.close_quiet(move fd)
+        if error is .Some(e) { let _ = try std.sys.Fs.remove(ruta); fail e }
+        return ruta
+    }
+}
+
+fn filmar(mut app: visor.vista.App, casa: Casa, cuadro: Option<u64>, solo: str) needs { std.sys.Fs, std.sys.Process } {
+    let toma = app.toma()
+    let puesto = try { modulos.hallar(casa.modulos, "pantalla")? } catch { f => { app.note = "No se filma: ${f.por}"; return } }
+    let .Some(m) = puesto else { app.note = "No se filma: falta el módulo pantalla; instálalo en Módulos"; return }
+    if !m.encendido { app.note = "No se filma: el módulo pantalla está apagado"; return }
+    let ruta = app.doc.ruta.clone()
+    app.com.copia = ""
+    // Se filma lo que se ve, también sin guardar: una copia al lado conserva las rutas de sus texturas.
+    if app.doc.cambiado {
+        ruta = try { crear_copia(app.doc.ruta, app.doc.p.a_texto())? } catch { f => { app.note = "No se filma: ${proyecto.reason(f.kind)}"; return } }
+        app.com.copia = ruta.clone()
+    }
+    let carpeta = "${proyecto.avance.carpeta(app.doc.ruta, toma)}${if cuadro.is_some() { "-vista" } else { "" }}"
+    try {
+        std.sys.Fs.make_dir_all(carpeta)?
+        app.com.avance = .Some(proyecto.avance.empezar(carpeta, 1))
+        lanzar(m.ruta_programa(casa.modulos), pedido(ruta, toma, carpeta, cuadro, solo))?
+    } catch { f => { suelta_copia(mut app); app.com.avance = .None; app.note = "No se filma: ${proyecto.reason(f.kind)}"; return } }
+    app.com.carpeta = carpeta
+    app.com.filma = true
+    app.com.titulo = if solo.len > 0 { "Solo $solo" } else if cuadro.is_some() { "Un cuadro" } else { "Toma $toma" }
+    app.note = ""
+}
+
+priv fn suelta_copia(mut app: visor.vista.App) needs { std.sys.Fs } {
+    if app.com.copia.len == 0 { return }
+    try { std.sys.Fs.remove(app.com.copia)? } catch { _ => {} }
+    app.com.copia = ""
+}
+
+/// Un render sin noticias en este tiempo ya no sigue.
+const CALLADO: i64 = 600000000000
+
+priv fn callado(app: visor.vista.App, ahora: i64) -> bool needs { std.sys.Fs } {
+    let hace = try { ahora - std.sys.Fs.stat("${app.com.carpeta}/${proyecto.avance.ARCHIVO}")?.modified.ns } catch { _ => CALLADO }
+    hace >= CALLADO
+}
+
+/// Lo que dice el disco sobre el render en marcha.
+pub fn seguir(mut app: visor.vista.App, ahora: i64) needs { std.sys.Fs } {
+    let .Some(a) = proyecto.avance.leer(app.com.carpeta) else {
+        if app.com.filma && callado(app, ahora) { app.com.filma = false; suelta_copia(mut app); app.note = "El render se detuvo" }
+        return
+    }
+    let nuevo = if app.com.avance is .Some(b) { b.ultimo != a.ultimo || b.hechos != a.hechos } else { true }
+    if nuevo && a.ultimo.len > 0 {
+        try { app.com.png = std.sys.Fs.read("${app.com.carpeta}/${a.ultimo}")? } catch { _ => { if (a.estado == "va" || a.estado == "listo") && !callado(app, ahora) { return } } }
+    }
+    if a.estado != "va" || (a.estado == "va" && callado(app, ahora)) {
+        app.com.filma = false
+        suelta_copia(mut app)
+        if a.estado == "va" { app.note = "El render se detuvo" }
+    }
+    app.com.avance = .Some(a)
+}
+
+/// El proyecto que hay en el disco si otro lo cambió; nada si es el mismo o no se puede leer.
+fn ajeno(app: visor.vista.App) -> Option<proyecto.Proyecto> needs { std.sys.Fs } {
+    try { let p = proyecto.historia.abrir(app.doc.ruta)?; if app.doc.ajeno(p) { .Some(p) } else { .None } } catch { _ => .None }
+}
+
+/// Trae a la ventana lo que una orden cambió en el archivo. Con cambios sin guardar no pisa nada: solo avisa.
+pub fn vigilar(mut app: visor.vista.App) needs { std.sys.Fs } {
+    if !app.doc.hay() || !(app.drag is .None) || !(app.mano is .None) { return }
+    let ahora = try { let s = std.sys.Fs.stat(app.doc.ruta)?; "${app.doc.ruta} ${s.len} ${s.modified.ns}" } catch { _ => return }
+    if ahora == app.com.visto { return }
+    app.com.visto = ahora
+    let .Some(p) = ajeno(app) else { return }
+    app.stale = true
+    if app.doc.cambiado { app.note = "Una orden cambió el archivo; al guardar decides cuál queda"; return }
+    app.doc.recibir(p)
+    app.build = true
+    app.note = "Una orden cambió el proyecto; Ctrl+Z lo deshace"
+}
+
+/// Al abrir un proyecto, vuelve a seguir el render que quedó en marcha.
+pub fn retomar(mut app: visor.vista.App, ahora: i64) needs { std.sys.Fs } {
+    if app.com.filma { return }
+    for toma in app.tomas() {
+        let carpeta = proyecto.avance.carpeta(app.doc.ruta, toma)
+        let .Some(a) = proyecto.avance.leer(carpeta) else { continue }
+        let hace = try { ahora - std.sys.Fs.stat("$carpeta/${proyecto.avance.ARCHIVO}")?.modified.ns } catch { _ => CALLADO }
+        if a.estado != "va" || hace >= CALLADO { continue }
+        app.com.carpeta = carpeta
+        app.com.titulo = "Toma $toma"
+        app.com.filma = true
+        seguir(mut app, ahora)
+        return
+    }
+}
+
+/// Hace lo que se pidió en los paneles de la imagen y de los módulos.
+pub fn cumplir(mut app: visor.vista.App, casa: Casa, ahora: i64) needs { std.sys.Fs, std.sys.Process } {
+    let que = app.com.pide.clone()
+    app.com.pide = .Nada
+    app.stale = true
+    let cambia = false
+    try {
+        match que {
+            .Nada => {}
+            .Mirar => { cambia = true }
+            .Leer => seguir(mut app, ahora)
+            .Cuadro { solo } => filmar(mut app, casa, .Some(0), solo)
+            .Filmar => filmar(mut app, casa, .None, "")
+            .Parar => { if proyecto.avance.pedir_parar(app.com.carpeta) { app.note = "Se detiene al terminar el cuadro que lleva" } }
+            .Encender { nombre, si } => { cambia = true; modulos.encender(casa.modulos, nombre, si)? }
+            .Quitar { nombre } => { cambia = true; modulos.quitar(casa.modulos, nombre)?; app.note = "Quitado $nombre" }
+            .Instalar { nombre } => {
+                cambia = true
+                for m in modulos.leer_lista(casa.paquetes)? {
+                    if m.nombre != nombre { continue }
+                    if modulos.se_baja(casa.paquetes, m, modulos.sistema()) {
+                        if app.com.baja.len > 0 { app.note = "Espera a que termine ${app.com.baja}"; continue }
+                        modulos.empezar(casa.paquetes, m, modulos.sistema())?
+                        app.com.baja = nombre.clone()
+                        app.com.van = 0
+                        app.com.callada = 0
+                        app.note = "Descargando $nombre"
+                    } else { let _ = modulos.instalar(casa.modulos, casa.paquetes, m, modulos.sistema())?; app.note = "Instalado $nombre" }
+                }
+            }
+        }
+        if cambia { app.com.modulos = fichas(casa)? }
+    } catch { f => { app.note = "No se pudo: ${f.por}" } }
+}
+
+/// Cuánto se espera a una descarga que no avanza: curl se rinde solo antes.
+const SIN_AVANCE: i64 = 40000000000
+
+/// Mira cómo va la descarga. Al llegar completa se revisa su huella, se instala y el paquete se borra: ya solo ocuparía disco.
+pub fn bajando(mut app: visor.vista.App, casa: Casa, ahora: i64) needs { std.sys.Fs } {
+    let nombre = app.com.baja.clone()
+    if nombre.len == 0 { return }
+    try {
+        for m in modulos.leer_lista(casa.paquetes)? {
+            if m.nombre != nombre { continue }
+            let (van, son) = modulos.avance_descarga(casa.paquetes, m, modulos.sistema())?
+            if van != app.com.van || app.com.callada == 0 {
+                app.com.van = van
+                app.com.callada = ahora
+                app.note = "Descargando $nombre: ${van * 100 / std.num.max(son, 1u64)} %"
+                app.stale = true
+                return
+            }
+            // Un pulso más con todo adentro, para que curl suelte el archivo.
+            if van < son {
+                if ahora - app.com.callada > SIN_AVANCE { app.com.baja = ""; app.note = "No se pudo descargar $nombre. Revisa tu conexión y vuelve a intentar"; app.stale = true }
+                return
+            }
+            app.com.baja = ""
+            app.stale = true
+            modulos.recibir(casa.paquetes, m, modulos.sistema())?
+            let _ = modulos.instalar(casa.modulos, casa.paquetes, m, modulos.sistema())?
+            if m.paquete(modulos.sistema()) is .Some(q) { let _ = try std.sys.Fs.remove("${casa.paquetes}/${q.archivo}") }
+            app.note = "Instalado $nombre"
+            app.com.modulos = fichas(casa)?
+            return
+        }
+        app.com.baja = ""
+    } catch { f => { app.com.baja = ""; app.note = "No se pudo: ${f.por}"; app.stale = true } }
+}
+
+pub fn elegir_juego(mut app: visor.vista.App, ruta: str) {
+    let dir = visor.edicion.base(ruta)
+    if ruta[dir.len..ruta.len] != "project.godot" { app.note = "Elige el archivo project.godot"; return }
+    app.com.juego = dir
+    app.com.lineas_juego = []
+    app.com.pagina_juego = 0
+    app.stale = true
+}
+
+fn aviso_ventana(mut app: visor.vista.App, texto: str) {
+    let lineas: Vec<str> = []
+    for linea in std.text.split(texto, "\n") {
+        let actual = ""
+        for palabra in std.text.split(linea, " ") {
+            if actual.len > 0 && actual.len + palabra.len > 32 { lineas.push(actual.clone()); actual = "" }
+            if actual.len > 0 { actual.push(" ") }
+            actual.push(palabra)
+        }
+        if actual.len > 0 { lineas.push(actual) }
+    }
+    app.com.lineas_juego = lineas
+    app.com.pagina_juego = 0
+    app.stale = true
+}
+
+/// Por qué no se puede llevar lo abierto; vacío si se puede.
+fn sin_llevar(app: visor.vista.App) -> str {
+    if app.doc.video { return "Un corto no se lleva. Abre el proyecto de sus piezas." }
+    if !app.doc.hay() || app.doc.cambiado { return "Guarda el proyecto antes de llevarlo." }
+    ""
+}
+
+/// El módulo espera la importación en otro proceso y deja su respuesta en la carpeta temporal: la del proyecto puede ser de solo lectura.
+pub fn juego(mut app: visor.vista.App, casa: Casa, ahora: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if app.com.respuesta.len > 0 {
+        let ruta = app.com.respuesta.clone()
+        let texto = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(ruta, 1048576)?.view_of()) } catch {
+            _ => { if ahora < app.com.hasta { return }; "El puente no respondió. Revisa el editor." }
+        }
+        let _ = try std.sys.Fs.remove(ruta)
+        app.com.respuesta = ""
+        aviso_ventana(mut app, texto)
+        return
+    }
+    let .Some(con) = app.com.llevar else { return }
+    app.com.llevar = .None
+    let falta = sin_llevar(app)
+    if falta.len() > 0 { aviso_ventana(mut app, falta); return }
+    let puesto = try { modulos.hallar(casa.modulos, "puente-godot")? } catch { _ => .None }
+    let .Some(m) = puesto else { aviso_ventana(mut app, "Instala el puente."); return }
+    if !m.encendido { aviso_ventana(mut app, "Enciende el puente."); return }
+    let respuesta = "${std.sys.Env.var("TEMP") ?? "/tmp"}/formir-juego-$ahora.txt"
+    let toma = if con { app.toma() } else { "" }
+    try { lanzar(m.ruta_programa(casa.modulos), [app.com.juego.clone(), "--ventana", app.doc.ruta.clone(), toma, respuesta.clone()])? } catch {
+        f => { aviso_ventana(mut app, proyecto.reason(f.kind)); return }
+    }
+    app.com.respuesta = respuesta
+    app.com.hasta = ahora + 210000000000
+    aviso_ventana(mut app, "Llevando el proyecto…")
+}

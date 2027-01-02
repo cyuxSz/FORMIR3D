@@ -1,0 +1,152 @@
+namespace visor.vista
+
+priv fn estrecho_suelo(p: terreno.Vector) -> trazo.dibujo.F3 {
+    trazo.dibujo.f3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32())
+}
+
+fn parcela(t: terreno.Terreno, z: terreno.Zona) -> trazo.dibujo.Solid fails { escena.Falla } {
+    let m = try { terreno.malla(t, z)? } catch { f => fail escena.Falla { por: f.por.clone() } }
+    let pts: Vec<trazo.dibujo.F3> = []
+    let normales: Vec<trazo.dibujo.F3> = []
+    let colores: Vec<u32> = []
+    for i in 0..m.puntos.len() {
+        pts.push(estrecho_suelo(m.puntos[i]))
+        normales.push(estrecho_suelo(m.normales[i]))
+        colores.push(escena.tono_suelo(if m.materiales.len() > 0 { m.materiales[i] } else { [1.0, 0.0, 0.0, 0.0] }))
+    }
+    // El encuadre queda fijo mientras se esculpe.
+    trazo.dibujo.Solid.hoja(move pts, move normales, move colores, m.indices, z.paso * 8.0)
+}
+
+// Las franjas que se solapan se recorren una sola vez.
+priv struct TramoSuelo { desde: u64, hasta: u64 }
+
+fn retocar(mut s: trazo.dibujo.Solid, t: terreno.Terreno, z: terreno.Zona, puntos: Vec<terreno.Punto>, margen: f64, pintura: bool) {
+    let filas: Vec<TramoSuelo> = []
+    let ancho = z.ancho + 1
+    let r = margen / z.paso
+    let lectura = terreno.lectura()
+    for q in puntos {
+        let x = q.x / z.paso - z.x
+        let y = q.y / z.paso - z.y
+        let a = std.f64.clamp(std.f64.ceil(x - r), 0.0, z.ancho.to_f64()).to_u64()
+        let b = std.f64.clamp(std.f64.ceil(y - r), 0.0, z.alto.to_f64()).to_u64()
+        let c = std.f64.clamp(std.f64.floor(x + r), 0.0, z.ancho.to_f64()).to_u64()
+        let d = std.f64.clamp(std.f64.floor(y + r), 0.0, z.alto.to_f64()).to_u64()
+        if a > c || b > d { continue }
+        for j in b..d + 1 { filas.push(TramoSuelo { desde: j * ancho + a, hasta: j * ancho + c + 1 }) }
+    }
+    filas.sort_unstable_by({ a, b => a.desde.cmp(b.desde) })
+    let fin: u64 = 0
+    for fila in filas {
+        if fila.hasta <= fin { continue }
+        let inicio = if fila.desde > fin { fila.desde } else { fin }
+        for k in inicio..fila.hasta {
+            let i = k % ancho
+            let j = k / ancho
+            if pintura {
+                s.colores[k] = escena.tono_suelo(terreno.pesos(t, (z.x + i.to_f64()) * z.paso, (z.y + j.to_f64()) * z.paso))
+            } else {
+                let (p, n) = lectura.vertice(t, z, i, j)
+                s.pts[k] = estrecho_suelo(p)
+                s.normals[k] = estrecho_suelo(n)
+            }
+        }
+        fin = fila.hasta
+    }
+}
+
+priv fn salida_celda(x: f64, dx: f64, i: u64) -> f64 {
+    // Más lejos que cualquier rayo: uno vertical termina en su celda.
+    if dx == 0.0 { return 1.0e300 }
+    (i.to_f64() + (if dx > 0.0 { 1.0 } else { 0.0 }) - x) / dx
+}
+
+priv fn amplio_suelo(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+// Una diezmilésima de más por orilla: sin ella, un rayo justo entre dos triángulos no toca ninguno.
+priv fn toca_suelo(r: trazo.arbol.Rayo, a: trazo.dibujo.F3, b: trazo.dibujo.F3, c: trazo.dibujo.F3) -> Option<f32> {
+    let o = amplio_suelo(a)
+    let d = amplio_suelo(r.d)
+    let u = amplio_suelo(b).sub(o)
+    let v = amplio_suelo(c).sub(o)
+    let p = d.cross(v)
+    let det = u.dot(p)
+    if !(det > 0.0) { return .None }
+    let s = amplio_suelo(r.o).sub(o)
+    let aire = det * 0.0001
+    let x = s.dot(p)
+    let q = s.cross(u)
+    let y = d.dot(q)
+    if x < 0.0 - aire || y < 0.0 - aire || x + y > det + aire { return .None }
+    let t = (v.dot(q) / det).to_f32()
+    if t < r.near || t > r.far { .None } else { .Some(t) }
+}
+
+// Recorre la cuadrícula en orden de profundidad, sin reconstruir el árbol de selección.
+fn bajo_raton(s: trazo.dibujo.Solid, z: terreno.Zona, r: trazo.arbol.Rayo) -> Option<terreno.Punto> {
+    let x = r.o.x.to_f64() / z.paso - z.x
+    let y = r.o.y.to_f64() / z.paso - z.y
+    let dx = r.d.x.to_f64() / z.paso
+    let dy = r.d.y.to_f64() / z.paso
+    let inicio = r.near.to_f64()
+    let fin = r.far.to_f64()
+    for (a, b, n) in [(x, dx, z.ancho), (y, dy, z.alto)] {
+        if b == 0.0 {
+            if a < 0.0 || a > n.to_f64() { return .None }
+        } else {
+            let u = -a / b
+            let v = (n.to_f64() - a) / b
+            inicio = std.f64.max(inicio, std.f64.min(u, v))
+            fin = std.f64.min(fin, std.f64.max(u, v))
+        }
+    }
+    if inicio > fin { return .None }
+    let i = std.f64.clamp(x + dx * inicio, 0.0, (z.ancho - 1).to_f64()).to_u64()
+    let j = std.f64.clamp(y + dy * inicio, 0.0, (z.alto - 1).to_f64()).to_u64()
+    while i < z.ancho && j < z.alto {
+        let cerca = r.far
+        for k in 0..2u64 {
+            let (a, b, c) = s.triangle((j * z.ancho + i) * 2 + k)
+            if toca_suelo(r, a, b, c) is .Some(d) { cerca = std.f32.min(cerca, d) }
+        }
+        if cerca < r.far {
+            return .Some(terreno.Punto { x: r.o.x.to_f64() + r.d.x.to_f64() * cerca.to_f64(), y: r.o.y.to_f64() + r.d.y.to_f64() * cerca.to_f64() })
+        }
+        let u = salida_celda(x, dx, i)
+        let v = salida_celda(y, dy, j)
+        if std.f64.min(u, v) > fin { break }
+        if u <= v { if dx > 0.0 { i += 1 } else if i > 0 { i -= 1 } else { break } }
+        if v <= u { if dy > 0.0 { j += 1 } else if j > 0 { j -= 1 } else { break } }
+    }
+    .None
+}
+
+// Sobre los mismos triángulos que se ven, también cuando paso y celda difieren.
+fn aro(s: trazo.dibujo.Solid, cam: trazo.dibujo.Orbit, z: terreno.Zona, q: terreno.Punto, radio: f64, w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
+    let lineas: Vec<(f32, f32, f32, f32)> = []
+    let previo: Option<(f32, f32)> = .None
+    for k in 0..97u64 {
+        let angulo = k.to_f64() * 6.283185307179586 / 96.0
+        let x = q.x + radio * std.f64.cos(angulo)
+        let y = q.y + radio * std.f64.sin(angulo)
+        let u = x / z.paso - z.x
+        let v = y / z.paso - z.y
+        if u < 0.0 || v < 0.0 || u > z.ancho.to_f64() || v > z.alto.to_f64() { previo = .None; continue }
+        let i = std.num.min(u.to_u64(), z.ancho - 1)
+        let j = std.num.min(v.to_u64(), z.alto - 1)
+        let a = j * (z.ancho + 1) + i
+        let b = a + z.ancho + 1
+        u -= i.to_f64()
+        v -= j.to_f64()
+        let altura = if u + v <= 1.0 {
+            s.pts[a].z.to_f64() * (1.0 - u - v) + s.pts[a + 1].z.to_f64() * u + s.pts[b].z.to_f64() * v
+        } else {
+            s.pts[b + 1].z.to_f64() * (u + v - 1.0) + s.pts[a + 1].z.to_f64() * (1.0 - v) + s.pts[b].z.to_f64() * (1.0 - u)
+        }
+        let ahora = cam.spot(s, motor.v3(x, y, altura), w, h)
+        if previo is .Some((px, py)) { if ahora is .Some((ax, ay)) { lineas.push((px, py, ax, ay)) } }
+        previo = ahora
+    }
+    lineas
+}

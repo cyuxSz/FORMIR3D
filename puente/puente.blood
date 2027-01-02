@@ -1,0 +1,167 @@
+/// Habla con el complemento del motor. Solo con 127.0.0.1, y con la clave que el complemento crea cada vez que abre.
+namespace puente
+
+/// `puente.json`, junto al programa: lo que cambia de un motor a otro.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Motor {
+    /// Como se llama en `formir`.
+    pub nombre: str
+    pub motor: str
+    /// Archivo que tiene todo proyecto de este motor.
+    pub proyecto: str
+    /// Dentro del proyecto: dónde va el complemento y dónde deja su puerto y su clave.
+    pub complemento: str
+    pub sesion: str
+    pub encender: str
+}
+
+@derive(std.Json)
+priv struct Sesion { puente: u64, puerto: u16, clave: str }
+
+@derive(std.Json)
+priv struct Pedido { puente: u64, clave: str, ordenes: Vec<Orden> }
+
+@derive(std.Json)
+pub struct Respuesta { pub bien: bool, pub texto: str }
+
+const TEXTO_MAX: u64 = 1048576
+/// Importar una pieza grande tarda; el complemento contesta antes de esto.
+const ESPERA_NS: u64 = 180000000000
+
+/// Cada `pieza` o `llevar` puede tardar lo que Godot espera al importar; el plazo cubre el lote entero.
+pub fn espera(ordenes: Vec<Orden>) -> u64 {
+    let n: u64 = 0
+    for o in ordenes { if o.que == "pieza" || o.que == "llevar" { n += 1 } }
+    ESPERA_NS * (if n > 1 { n } else { 1 })
+}
+
+fn leer_archivo(ruta: str) -> str needs { std.sys.Fs } fails { Falla } {
+    let datos = try {
+        if std.sys.Fs.stat(ruta)?.len > TEXTO_MAX { fail Falla { por: "$ruta es demasiado grande" } }
+        std.sys.Fs.read(ruta)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Falla { por: "no existe $ruta" },
+        std.sys.IoError { .. } => fail Falla { por: "no se pudo leer $ruta" },
+        f => fail f,
+    }
+    std.text.from_utf8_lossy(datos.view_of())
+}
+
+pub fn leer_motor(casa: str) -> Motor needs { std.sys.Fs } fails { Falla } {
+    let texto = leer_archivo("$casa/puente.json")?
+    try { std.json.decode<Motor>(texto)? } catch { _ => fail Falla { por: "$casa/puente.json no se entiende; instala el módulo otra vez" } }
+}
+
+priv fn hay(ruta: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(ruta)? } catch { _ => false } }
+
+fn revisar_proyecto(m: Motor, proyecto: str) needs { std.sys.Fs } fails { Falla } {
+    if !hay("$proyecto/${m.proyecto}") { fail Falla { por: "$proyecto no es un proyecto de ${m.motor}: le falta ${m.proyecto}", codigo: 2 } }
+}
+
+/// Copia el complemento al proyecto. Solo escribe en su carpeta.
+pub fn conectar(m: Motor, casa: str, proyecto: str) -> str needs { std.sys.Fs } fails { Falla } {
+    revisar_proyecto(m, proyecto)?
+    let a = "$proyecto/${m.complemento}"
+    let n: u64 = 0
+    try {
+        std.sys.Fs.make_dir_all(a)?
+        for e in std.sys.Fs.list("$casa/complemento")? {
+            std.sys.Fs.write_atomic("$a/${e.name}", std.sys.Fs.read("$casa/complemento/${e.name}")?.view_of())?
+            n += 1
+        }
+    } catch { std.sys.IoError { path, .. } => fail Falla { por: "no se pudo copiar el complemento: $path. Revisa permisos y archivos en uso" } }
+    if n == 0 { fail Falla { por: "falta el complemento en $casa; instala el módulo otra vez" } }
+    let permiso = if std.os.target() is .Windows { "La clave hereda los permisos de $proyecto/${m.sesion}. Si otros usuarios pueden leerla, pueden cambiar el proyecto. Limita el acceso a tu cuenta.\n" } else { "" }
+    "Complemento copiado a $a\n${m.encender}\n$permiso"
+}
+
+/// Los archivos se dicen desde la carpeta de quien llama, y el motor está en otra.
+fn completar(ordenes: Vec<Orden>) -> Vec<Orden> needs { std.sys.Fs } fails { Falla } {
+    let out: Vec<Orden> = []
+    for o in ordenes {
+        let x = o.clone()
+        if x.que == "pieza" {
+            if !std.text.ends_with(std.text.ascii_lower_str(x.dato.clone()), ".glb") { fail Falla { por: "${x.dato} debe ser .glb; hazlo con: formir pieza.formir pieza.glb", codigo: 2 } }
+            if !hay(x.dato) { fail Falla { por: "no existe ${x.dato}" } }
+            x.dato = entera(x.dato)?
+        }
+        if x.que == "captura" {
+            if !std.text.ends_with(std.text.ascii_lower_str(x.nombre.clone()), ".png") { fail Falla { por: "la captura debe ser .png", codigo: 2 } }
+            x.nombre = entera(x.nombre)?
+        }
+        out.push(x)
+    }
+    out
+}
+
+priv fn entera(ruta: str) -> str needs { std.sys.Fs } fails { Falla } {
+    let absoluta = try { std.sys.Fs.resolve(ruta)? } catch { _ => fail Falla { por: "no se encontró la carpeta de $ruta" } }
+    if std.os.target() is .Windows { std.text.replace(absoluta, "\\", "/") } else { absoluta }
+}
+
+/// Manda las órdenes y espera una respuesta.
+pub fn mandar(m: Motor, proyecto: str, ordenes: Vec<Orden>, letras: str = "letras") -> Respuesta needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Falla } {
+    let listas = completar(ordenes)?
+    let indice = listas.len()
+    for i in 0..listas.len() {
+        if listas[i].que != "llevar" && listas[i].que != "avisar" { continue }
+        if indice != listas.len() { fail mal_escrita("lleva un proyecto por llamada") }
+        indice = i
+    }
+    if indice == listas.len() { return enviar(m, proyecto, listas)? }
+    let o = listas[indice].clone()
+    let solo = o.que == "avisar"
+    if solo && listas.len() != 1 { fail mal_escrita("avisar va solo") }
+    let toma = ""
+    for v in o.valores { if v.nombre == "toma" { toma = v.valor.clone() } }
+    let entrada = entera(o.nombre)?
+    let r = try { pantalla.preparar_juego(entrada, toma, letras, solo)? } catch { f => fail Falla { por: f.por.clone() } }
+    if solo { return Respuesta { bien: true, texto: r.aviso.clone() } }
+    revisar_proyecto(m, proyecto)?
+    let sesion = "$proyecto/${m.sesion}"
+    if !hay(sesion) { fail Falla { por: "${m.motor} no está abierto con el complemento" } }
+    let huella = std.enc.hex_32(std.crypto.sha256(r.glb.view_of()))
+    let archivo = "$sesion-$huella.glb"
+    try { std.sys.Fs.write_atomic(archivo, r.glb.view_of())? } catch { _ => fail Falla { por: "$archivo: revisa permisos y archivos en uso" } }
+    defer { let _ = try std.sys.Fs.remove(archivo) }
+    listas[indice].dato = entera(archivo)?
+    listas[indice].nombre = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(entrada).view_of()))
+    let respuesta = enviar(m, proyecto, listas)?
+    if respuesta.bien { respuesta.texto.push("\n${r.aviso}") }
+    respuesta
+}
+
+priv fn enviar(m: Motor, proyecto: str, listas: Vec<Orden>) -> Respuesta needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Falla } {
+    revisar_proyecto(m, proyecto)?
+    let ruta = "$proyecto/${m.sesion}"
+    let cerrado = "${m.motor} no está abierto con este proyecto, o su complemento está apagado. Ábrelo; si falta el complemento: formir ${m.nombre} conectar $proyecto"
+    if !hay(ruta) { fail Falla { por: cerrado } }
+    let s = try { std.json.decode<Sesion>(leer_archivo(ruta)?)? } catch { _ => fail Falla { por: "$ruta no se entiende; apaga y enciende el complemento" } }
+    if s.puente != VERSION { fail Falla { por: "el complemento es de otra versión; cámbialo con: formir ${m.nombre} conectar $proyecto" } }
+    let texto = "${std.json.encode(Pedido { puente: VERSION, clave: s.clave.clone(), ordenes: listas.clone() })}\n"
+    if texto.len > PEDIDO_MAX { fail Falla { por: "son demasiadas órdenes para una llamada", codigo: 2 } }
+    let dicho = try { pedir(s.puerto, texto, espera(listas))? } catch {
+        std.sys.IoError { .. } => fail Falla { por: cerrado },
+        f => fail f,
+    }
+    if dicho.len == 0 { fail Falla { por: "${m.motor} cerró la conexión sin contestar" } }
+    try { std.json.decode<Respuesta>(dicho)? } catch { _ => fail Falla { por: "no se entiende lo que contestó ${m.motor}" } }
+}
+
+priv fn pedir(puerto: u16, texto: str, espera_ns: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Falla } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(puerto), .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(texto).view_of())?
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let recibido = std.bytes.Bytes.new()
+    let eventos: Vec<std.sys.PollEvent> = []
+    while recibido.len() < TEXTO_MAX {
+        if std.sys.Poll.wait(mut p, mut eventos, .Some(espera_ns))? == 0 { fail Falla { por: "no contestó a tiempo; mira si hay una ventana esperando respuesta" } }
+        if std.sys.Net.recv(fd, mut recibido)? == 0 { break }
+        if recibido.view_of()[recibido.len() - 1] == 10u8 { break }
+    }
+    std.text.from_utf8_lossy(recibido.view_of())
+}

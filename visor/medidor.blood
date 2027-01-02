@@ -1,0 +1,132 @@
+/// En qué se va el tiempo de cada cuadro. Apagado no guarda ni consulta nada.
+namespace visor.sesenta
+
+pub const PARTES: [str; 7] = ["órdenes y ratón", "armar la ventana", "construir las piezas", "subir a la tarjeta", "descartar lo que no se ve", "dibujar en la tarjeta", "pintar y esperar la pantalla"]
+pub const ORDENES: u64 = 0
+pub const ARMAR: u64 = 1
+pub const CONSTRUIR: u64 = 2
+pub const SUBIR: u64 = 3
+pub const DESCARTAR: u64 = 4
+pub const DIBUJAR: u64 = 5
+pub const PINTAR: u64 = 6
+/// Más que esto entre dos cuadros es la ventana en reposo, no un cuadro lento.
+const PAUSA: u64 = 1000000000
+/// Los cuadros que se recuerdan; los siguientes ocupan el lugar de los más viejos.
+const CABEN: u64 = 36000
+
+/// Lo que tomó un cuadro en total y por parte, en nanosegundos.
+@derive(Copy)
+priv struct Cuadro { total: u64 = 0, partes: [u64; 7] = [0u64; 7] }
+
+pub struct Medidor {
+    pub activo: bool = false
+    priv ahora: [u64; 7] = [0u64; 7]
+    priv antes: u64 = 0
+    priv cuadros: Vec<Cuadro> = []
+    pub vistos: u64 = 0
+    /// Bytes que se subieron a la tarjeta en todo ese tiempo.
+    pub subidos: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Parte { pub nombre: str, pub media_ms: f64, pub en_los_peores_ms: f64 }
+
+@derive(std.Json)
+pub struct Cuenta {
+    pub cuadros: u64 = 0
+    pub cuadros_por_segundo: f64 = 0.0
+    pub medio_ms: f64 = 0.0
+    /// El promedio del uno por ciento más lento.
+    pub peor_1_ms: f64 = 0.0
+    pub lo_que_mas_tarda: str = ""
+    pub partes: Vec<Parte> = []
+}
+
+pub fn Medidor.abrir() -> Medidor { Medidor { activo: true, cuadros: std.Vec.with_capacity<Cuadro>(CABEN) } }
+
+pub fn Medidor.apagado() -> Medidor { Medidor {} }
+
+pub fn Medidor.suma(mut m: Medidor, parte: u64, ns: u64) { if m.activo { m.ahora[parte] += ns } }
+
+/// Lo que costó un dibujo que tomó `ns` en total: subir, descartar y lo demás.
+pub fn Medidor.dibujo(mut m: Medidor, ns: u64, c: visor.gpu.Cuenta) {
+    if !m.activo { return }
+    let otras = (c.subir_us + c.descartar_us) * 1000
+    m.ahora[SUBIR] += c.subir_us * 1000
+    m.ahora[DESCARTAR] += c.descartar_us * 1000
+    m.ahora[DIBUJAR] += if ns > otras { ns - otras } else { 0 }
+    m.subidos += c.subidos
+}
+
+/// Se mostró un cuadro en `marca`, en nanosegundos. Con 1 no se sabe cuándo, y ese no cuenta.
+pub fn Medidor.cuadro(mut m: Medidor, marca: u64) {
+    if !m.activo || marca == 0 { return }
+    let antes = m.antes
+    m.antes = if marca == 1 { 0 } else { marca }
+    let c = Cuadro { total: if marca > antes { marca - antes } else { 0 }, partes: m.ahora }
+    m.ahora = [0u64; 7]
+    if marca == 1 || antes == 0 || c.total == 0 || c.total > PAUSA { return }
+    let suma: u64 = 0
+    for k in 0..PINTAR { suma += c.partes[k] }
+    c.partes[PINTAR] = if c.total > suma { c.total - suma } else { 0 }
+    if m.cuadros.len() < CABEN { m.cuadros.push(c) } else { m.cuadros[m.vistos % CABEN] = c }
+    m.vistos += 1
+}
+
+pub fn Medidor.cuenta(m: Medidor) -> Cuenta {
+    let n = m.cuadros.len()
+    if n == 0 { return Cuenta {} }
+    let orden: Vec<u64> = []
+    let suma: u64 = 0
+    for i in 0..n { orden.push(m.cuadros[i].total); suma += m.cuadros[i].total }
+    orden.sort_u64()
+    let peores = (n + 99) / 100
+    let corte = orden[n - peores]
+    let lentos: u64 = 0
+    for i in n - peores..n { lentos += orden[i] }
+    let todas: [u64; 7] = [0u64; 7]
+    let malas: [u64; 7] = [0u64; 7]
+    let cuantos: u64 = 0
+    for c in m.cuadros {
+        for k in 0..PARTES.len { todas[k] += c.partes[k] }
+        if c.total > corte { cuantos += 1; for k in 0..PARTES.len { malas[k] += c.partes[k] } }
+    }
+    for c in m.cuadros {
+        if cuantos >= peores { break }
+        if c.total == corte { cuantos += 1; for k in 0..PARTES.len { malas[k] += c.partes[k] } }
+    }
+    let medio = ms(suma) / n.to_f64()
+    let out = Cuenta { cuadros: n, cuadros_por_segundo: 1000.0 / medio, medio_ms: medio, peor_1_ms: ms(lentos) / peores.to_f64() }
+    let mas: u64 = 0
+    for k in 0..PARTES.len {
+        out.partes.push(Parte { nombre: PARTES[k].clone(), media_ms: ms(todas[k]) / n.to_f64(), en_los_peores_ms: ms(malas[k]) / cuantos.to_f64() })
+        // Esperar a la pantalla no es trabajo: se dice aparte y aquí solo gana si nada más tarda.
+        if k != PINTAR && todas[k] > todas[mas] { mas = k }
+    }
+    out.lo_que_mas_tarda = PARTES[mas].clone()
+    out
+}
+
+/// Lo que se escribe al cerrar una ventana abierta con `--cuadros archivo`.
+@derive(std.Json)
+priv struct Informe60 {
+    fluida: bool
+    limite_ms: f64
+    piezas: u64
+    triangulos: u64
+    triangulos_a_la_vista: u64
+    bytes_subidos: u64
+    ram_al_empezar_bytes: u64
+    ram_al_terminar_bytes: u64
+    video_bytes: u64
+    cuenta: Cuenta
+}
+
+pub fn Medidor.guardar(m: Medidor, ruta: str, s: visor.vista.App, c: visor.gpu.Cuenta, ram: u64, video: u64) -> bool needs { Reloj, std.sys.Fs } {
+    let cuenta = m.cuenta()
+    let a = Informe60 {
+        fluida: cuenta.cuadros > 0 && cuenta.peor_1_ms <= ms(LIMITE), limite_ms: ms(LIMITE), piezas: s.doc.p.piezas.len(), triangulos: s.solid.triangles() * s.solid.places.len(), triangulos_a_la_vista: c.triangulos
+        bytes_subidos: m.subidos, ram_al_empezar_bytes: ram, ram_al_terminar_bytes: Reloj.ram_ahora(), video_bytes: video, cuenta: move cuenta
+    }
+    try { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(std.json.encode<Informe60>(a)).view_of())?; true } catch { _ => false }
+}

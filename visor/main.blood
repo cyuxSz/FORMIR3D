@@ -1,0 +1,724 @@
+/// Abre la ventana, construye la pieza elegida y dibuja solo cuando algo cambia.
+namespace visor
+
+pub const NODES: u64 = 1024
+
+priv fn build(n: u64) -> motor.Mesh fails { motor.CutError } {
+    if n > motor.PIECES { motor.sample(n - motor.PIECES)? } else { motor.piece(n)? }
+}
+
+/// Dónde van `n` copias de una pieza de tamaño `size`: en filas, con un hueco entre ellas.
+pub fn grid(n: u64, size: motor.V3) -> Vec<trazo.dibujo.Place> {
+    let wide = std.f64.ceil(std.f64.sqrt(n.to_f64())).to_u64()
+    let out: Vec<trazo.dibujo.Place> = []
+    for i in 0..n { out.push(trazo.dibujo.Place { o: motor.v3((i % wide).to_f64() * size.x * 1.25, (i / wide).to_f64() * size.y * 1.25, 0.0) }) }
+    out
+}
+
+/// Rehace solo la pieza que se está cambiando, para verla mientras se arrastra. Si no llega a tiempo, lo que sigue va en silueta.
+fn rehacer(mut app: visor.vista.App, parts: Vec<motor.Part>, mesh: motor.Mesh, letra: motor.Letter) -> bool needs { std.tasks.Tasks } {
+    let .Some(m) = app.mano else { return false }
+    if parts.len() < app.doc.p.piezas.len() { return false }
+    let t0 = std.perf.now_ns()
+    try {
+        let a = app.doc.como_queda(m)?.piezas[app.doc.pieza].clone()
+        let all = motor.Mesh.new()
+        for i in 0..parts.len() { if i == app.doc.pieza { all.append(visor.obra.hacer(a, letra)?) } else { all.append(parts[i].m) } }
+        for i in parts.len()..app.piezas.len() { all.append(visor.obra.sacar(mesh, app.piezas[i].tramo)) }
+        let antes = app.solid.places.clone()
+        // El suelo y la rejilla no brincan mientras se arrastra.
+        let (centro, media, radio) = (app.solid.center, app.solid.half, app.solid.radius)
+        let nueva = trazo.dibujo.Solid.of(all)
+        nueva.center = centro
+        nueva.half = media
+        nueva.radius = radio
+        app.solid = move nueva
+        app.solid.places = antes
+        app.picker = visor.elegir.Picker.rapido(all, mut app.solid)
+        app.over = .None
+        app.first = .None
+        app.second = .None
+        app.repintar()
+        app.vivo.rehecha = true
+    } catch { _ => return false }
+    app.dirty = true
+    if (std.perf.now_ns() - t0) / 1000 > 2 * visor.vista.A_TIEMPO { app.vivo.modo = .Silueta }
+    true
+}
+
+/// Dónde guardar; vacío si se canceló.
+priv fn pick(name: str) -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let got = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Guardar pieza"), default_name: .Some("$name.3mf"), allowed_extensions: ["3mf", "stl", "glb"] })?
+    if got is .Some(path) { path.clone() } else { "" }
+}
+
+/// El proyecto que se quiere abrir; vacío si se canceló.
+priv fn pick_project() -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Abrir proyecto o corto"), allowed_extensions: ["formir", "corto"] })?
+    if got is .Some(paths) { if paths.len() > 0 { return paths[0].clone() } }
+    ""
+}
+
+/// Dónde crear un proyecto; vacío si se canceló.
+priv fn pick_new() -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let got = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Proyecto nuevo"), default_name: .Some("Proyecto.formir"), allowed_extensions: ["formir"] })?
+    if got is .Some(path) { path.clone() } else { "" }
+}
+
+/// Un proyecto razonable no pesa más que esto.
+const HEAVY: u64 = 16777216
+
+/// Abre un proyecto en la ventana. Si no se puede, dice por qué y deja lo que estaba.
+/// `memoria` es la libre, en bytes.
+pub fn open(mut app: visor.vista.App, path: str, memoria: u64 = 0) needs { std.sys.Fs } {
+    if std.text.ends_with(std.text.ascii_lower_str(path), ".corto") {
+        try {
+            let d = visor.edicion.abrir_corto(path)?
+            let revision = app.linea.revision + 1
+            app.linea = visor.linea.Panel { revision }
+            app.doc = move d
+            app.suelo = visor.vista.Suelo {}
+            app.talla = visor.vista.Talla {}
+            app.linea.elegir(app.doc.montaje, 0)
+            app.forget()
+            app.com.quien = .None
+            app.com.ajustes = []
+            app.com.campo = ""
+            app.com.escrito = ""
+            app.wanted = 0
+            app.save = false
+            app.build = false
+            app.dirty = false
+            app.stale = true
+            app.note = ""
+        } catch {
+            std.sys.IoError { kind, .. } => { app.note = "No se abrió: ${proyecto.reason(kind)}" },
+            corto.Falla { por } => { app.note = "No se abrió: $por" },
+            escena.Falla { por } => { app.note = "No se abrió: $por" },
+            f => { app.note = "No se abrió: ${f.texto()}" },
+        }
+        return
+    }
+    try {
+        if std.sys.Fs.stat(path)?.len > HEAVY { app.note = "No se abrió: es demasiado grande para ser un proyecto"; return }
+        let p = proyecto.historia.abrir(path)?
+        try { escena.cabe_terrenos(p, memoria)? } catch { f => { app.note = "No se abrió: ${f.por}"; return } }
+        app.doc = visor.edicion.Abierto.de(path, p)
+        app.suelo = visor.vista.Suelo {}
+        app.talla = visor.vista.Talla {}
+        app.com.quien = .None
+        app.com.ajustes = []
+        app.com.campo = ""
+        app.com.escrito = ""
+        app.com.avisado = false
+        app.linea.corre = false
+        app.build = true
+        app.fit = true
+        app.note = ""
+    } catch {
+        std.sys.IoError { kind, .. } => { app.note = "No se abrió: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
+        f => { app.note = "No se abrió: ${f.texto()}" },
+    }
+}
+
+/// Guarda el proyecto y una versión suya. Devuelve si quedó guardado.
+pub fn keep(mut app: visor.vista.App, now: i64) -> bool needs { std.sys.Fs } {
+    // Lo que cambió una orden mientras tanto no se pisa sin decirlo.
+    if !app.doc.video && !app.com.avisado && ajeno(app).is_some() {
+        app.com.avisado = true
+        app.note = "No se guardó: una orden cambió el archivo. Guarda otra vez para dejar lo tuyo; lo otro queda en el historial"
+        return false
+    }
+    app.com.avisado = false
+    let sube = ""
+    try {
+        if app.doc.video {
+            let sube = app.doc.guardar_corto(now)?
+            app.note = if sube.len > 0 { "Corto guardado. $sube" } else { "Corto guardado" }
+            return true
+        }
+        app.doc.firmar()
+        let p = app.doc.copia()
+        if std.sys.Fs.exists(app.doc.ruta)? { sube = proyecto.historia.aviso(std.sys.Fs.read(app.doc.ruta)?, p) }
+        let _ = proyecto.historia.guardar(app.doc.ruta, p, "", now)?
+    } catch {
+        corto.Falla { por } => { app.note = "No se guardó: $por"; return false },
+        std.sys.IoError { kind, .. } => { app.note = "No se guardó: ${proyecto.reason(kind)}"; return false },
+        versiones.Falla.Lleno => { app.note = "No se guardó: las versiones con nombre ya ocupan todo el espacio"; return false },
+        versiones.Falla.Ocupado => { app.note = "No se guardó: otra ventana está guardando este proyecto"; return false },
+        versiones.Falla.Danada => { app.note = "No se guardó: la carpeta de versiones está dañada"; return false },
+        versiones.Falla.NoEsta => { app.note = "No se guardó: falta una versión anterior"; return false },
+        f => { app.note = "No se guardó: ${f.texto()}"; return false },
+    }
+    app.doc.quedo()
+    app.note = if sube.len > 0 { "Proyecto guardado. $sube" } else { "Proyecto guardado" }
+    true
+}
+
+/// Crea un proyecto en ese archivo y lo abre. Nunca escribe sobre uno que ya existe. Devuelve si quedó creado.
+pub fn create(mut app: visor.vista.App, path: str, now: i64) -> bool needs { std.sys.Fs } {
+    let ruta = if std.text.ends_with(std.text.ascii_lower_str(path), ".formir") { path.clone() } else { "$path.formir" }
+    // Crear el archivo vacío aparta el nombre: si alguien lo creó antes, aunque sea hace un instante, falla.
+    try { let fd = std.sys.Fs.open(ruta, .CreateNew)?; std.sys.Fs.close(move fd)? } catch {
+        std.sys.IoError { kind, .. } => { app.note = if kind is .Exists { "No se creó: ya hay un proyecto con ese nombre" } else { "No se creó: ${proyecto.reason(kind)}" }; return false }
+    }
+    let before = app.doc.clone()
+    app.doc = visor.edicion.Abierto.de(ruta, visor.edicion.primero())
+    if !keep(mut app, now) {
+        app.doc = before
+        // Solo se quita si sigue vacío: si ya tiene algo, lo puso otro programa.
+        try { if std.sys.Fs.read(ruta)?.len() == 0 { std.sys.Fs.remove(ruta)? } } catch { _ => {} }
+        return false
+    }
+    app.build = true
+    app.fit = true
+    app.note = ""
+    app.suelo = visor.vista.Suelo {}
+    app.talla = visor.vista.Talla {}
+    app.com.quien = .None
+    app.com.ajustes = []
+    app.com.campo = ""
+    app.com.escrito = ""
+    true
+}
+
+/// El archivo que corresponde al nombre: STL, GLB o, con cualquier otro, 3MF.
+pub fn encoded(m: motor.Mesh, path: str, called: str = "") -> Vec<u8> fails { motor.CutError } {
+    try { motor.encode(m, path, called)? } catch { e => if e == .NoFormat { m.to_3mf()? } else { fail e } }
+}
+
+/// Guarda y devuelve lo que se le dice a la persona.
+pub fn save(m: motor.Mesh, path: str, called: str = "") -> str needs { std.sys.Fs } {
+    guardar_partes([motor.Part { name: "", m: m.clone_flat() }], path, called)
+}
+
+priv fn guardar_partes(parts: Vec<motor.Part>, path: str, nombre: str) -> str needs { std.sys.Fs } {
+    let d = try { motor.destino(path)? } catch { _ => motor.Destino.TresMF }
+    try {
+        let bytes = motor.exportar(parts, d, nombre)?
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        "Guardado"
+    } catch {
+        std.sys.IoError { kind, .. } => "No se guardó: ${proyecto.reason(kind)}",
+        e => "No se guardó: ${e.por}",
+    }
+}
+
+/// La carpeta `letras` que va junto al ejecutable; vacía si no se sabe dónde está.
+priv fn letters_home() -> str needs { std.os.Libc } {
+    let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    try { std.path.join_in(kind, std.path.parent_in(kind, std.os.self_path()?)?, "letras") } catch { _ => "" }
+}
+
+/// Registra las letras de la carpeta `letras`, que va junto al ejecutable. Si falta una, usa la del sistema.
+pub fn letters(mut r: ui.app.Runner<ui.app.Main, visor.vista.Msg>) needs { ui.WindowHost, std.os.Libc } {
+    let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let home = letters_home()
+    for f in visor.tinta.faces() {
+        let path = std.path.join_in(kind, home, f.file)
+        let there = false
+        if home.len > 0 { try { there = std.os.exists(path)? } catch { _ => {} } }
+        r.font(f.slot, if there { path } else { "Segoe UI" }, f.weight)
+    }
+}
+
+/// Con `--medir`, cada imagen se dibuja estas veces y se escribe el tiempo de en medio.
+const TIMES: u64 = 9
+
+priv fn middle(mut took: Vec<u64>) -> u64 { took.sort_u64(); took[took.len() / 2] }
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.NativeWindowHost, visor.gpu.Puente, visor.sesenta.Reloj, std.sys.SystemProcess, motor.Memoria, motor.Maquina, std.sys.SystemFs, proyecto.ConMemoria, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Threads.Live, std.os.Libc, std.tasks.PoolTasks, tarjeta.Luz } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--medir-60" {
+            if args.len() != 2 && !(args.len() == 3 && args[2] == "--prueba") { return 2u8 }
+            return visor.sesenta.correr(args[1], args.len() == 3)
+        }
+        // La vista previa se dibuja en otro hilo: así la ventana sigue respondiendo.
+        let pedidos = std.sync.Channel.new<visor.proyeccion.Pedido>(2)
+        let enviar = pedidos.sink()
+        let fotos = std.sync.Channel.new<visor.proyeccion.Foto>(1)
+        let trabajo = visor.proyeccion.Trabajo { pedidos: move pedidos, fotos: fotos.sink() }
+        let hilo: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move trabajo, std.sys.Thread.Options {}, visor.proyeccion.atender) {
+            .Ok(h) => .Some(move h),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                visor.proyeccion.liberar(move arg)
+                .None
+            }
+        }
+        let disponible = hilo.is_some()
+        // Lo que se ve en vivo también se traza aparte. Por ahora solo está el trazador de prueba.
+        let modo = std.sys.Env.var("FORMIR_VIVO") ?? ""
+        let pedidos_vivos = std.sync.Channel.new<visor.vista.PedidoVivo>(1)
+        let enviar_vivo = pedidos_vivos.sink()
+        let fotos_vivas = std.sync.Channel.new<visor.trazador.FotoVivo>(2)
+        let trabajo_vivo = visor.trazador.Trabajo { pedidos: move pedidos_vivos, fotos: fotos_vivas.sink() }
+        let hilo_vivo = visor.trazador.lanzar(modo == "prueba", move trabajo_vivo)
+        // Las piezas también se construyen aparte. La primera vez de cada proyecto, y si es cosa de nada, la ventana espera.
+        let encargos = std.sync.Channel.new<visor.obra.Encargo>(1)
+        let encargar = encargos.sink()
+        let obras = std.sync.Channel.new<visor.obra.Obra>(1)
+        let hilo_obra: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(visor.obra.Trabajo { encargos: move encargos, obras: obras.sink() }, std.sys.Thread.Options {}, visor.obra.atender) {
+            .Ok(h) => .Some(move h),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                visor.obra.liberar(move arg)
+                .None
+            }
+        }
+        let mesh = motor.Mesh.new()
+        let asked = visor.vista.start(args)
+        let app = visor.vista.App { solid: trazo.dibujo.Solid.of(mesh), piece: asked.piece, wanted: asked.piece, still: asked.still }
+        app.viva.ofrece = modo == "prueba" || modo == "1"
+        app.viva.prueba = modo == "prueba"
+        if hilo_vivo.is_none() { app.viva.falta = if modo == "1" { "el trazador todavía no viene en esta versión" } else { "no se pudo iniciar el trazador" } }
+        if asked.side is .Some(side) { app.cam = app.cam.face(side) }
+        // `forget` lo aplica al llegar la pieza.
+        if asked.cut is .Some(axis) { visor.vista.update(mut app, .Cut { axis }) }
+        // Las piezas del proyecto ya construidas; vacía si lo que se ve no corresponde al proyecto.
+        let parts: Vec<motor.Part> = []
+        let letter = motor.Letter {}
+        let lettered = false
+        // Las piezas de las que salió `parts`, en el mismo orden.
+        let hechas: Vec<proyecto.Pieza> = []
+        // De qué archivo salieron, y lo que tomó la última construcción, en microsegundos.
+        let hechas_de = ""
+        let tomo: u64 = 0
+        let intento = false
+        // Un proyecto conserva la opacidad que ya hay, así que la pedida se pone antes de construirlo.
+        if asked.alpha < 100 { visor.vista.update(mut app, .Fade { alpha: asked.alpha.to_f32() / 100.0 }) }
+        if asked.open.len > 0 { open(mut app, asked.open, motor.memoria_libre()); if app.doc.hay() { app.wanted = 0; if asked.step > 0 { app.doc.elegir(0, .Some(asked.step - 1)) } } else { std.sys.Stdio.eprintln("${asked.open}: ${app.note}") } }
+        // Se enciende con la pieza ya construida: antes, lo que dice de la construcción taparía por qué no se pudo.
+        let enciende = asked.vivo && app.doc.hay()
+        // Lo pedido para la captura es solo de este proyecto: si no abre o no se construye, no pasa al siguiente.
+        let captura = app.doc.hay() && !app.doc.video
+        let pendiente = false
+        let enviada: u64 = 0
+        let textura = ui.ImageId.none()
+        let carpeta = letters_home()
+        let mirado = std.perf.now_ns()
+        app.com.panel = asked.panel
+        app.com.abierto = asked.efecto.clone()
+        let casa = lugares()
+        app.menu = asked.menu
+        let (oscuro, daltonismo) = if asked.tema.len > 0 { (asked.tema == "oscuro", false) } else { recordado(casa) }
+        app.oscuro = oscuro
+        app.daltonismo = daltonismo || asked.daltonismo
+        if app.doc.hay() && !app.doc.video { retomar(mut app, std.sys.Clock.wall().ns) }
+        if asked.panel == 2 { app.com.pide = .Mirar }
+        let picture = trazo.dibujo.Picture {}
+        visor.gpu.plain_letters()
+        let r = ui.app.Runner.open<ui.app.Main, visor.vista.Msg>()
+        defer r.close()
+        // Se cierra antes que la ventana, que conserva su propia referencia a la textura.
+        let gpu = visor.gpu.Lienzo.new()
+        defer gpu.close()
+        // Pulsos seguidos sin tarjeta gráfica. Si se perdió, la ventana suele tener otra enseguida.
+        let lost: u64 = 0
+        // La última vez que cambió lo que se ve.
+        let movida: u64 = 0
+        // El último cuadro tenía demasiadas capas transparentes para la tarjeta y lo dibujó el procesador.
+        let crowded = false
+        let use_gpu = !asked.cpu && std.os.target() is .Windows
+        letters(mut r)
+        let med = if asked.cuadros.len > 0 { visor.sesenta.Medidor.abrir() } else { visor.sesenta.Medidor.apagado() }
+        if med.activo { visor.sesenta.Reloj.activar(1u32) }
+        let ram_antes: u64 = 0
+        let empezo: u64 = 0
+        let armar: u64 = 0
+        let ordenes: u64 = 0
+        // La ventana en puntos, como se pintó la última vez.
+        let points = ui.Size { w: 0.0, h: 0.0 }
+        while r.next(mut app,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, "FORMIR3D", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: visor.vista.MIN_W, h: visor.vista.MIN_H }) }
+                    theme: if s.oscuro { .Dark } else { .Light }
+                    capacity: NODES
+                })
+                // Con cambios sin guardar, cerrar pregunta antes.
+                sh.on_close(.Quit)
+                // Solo mientras falta mostrar algo; quieta, la ventana no gasta.
+                if (s.dirty && !s.se_ve_vivo()) || s.stale || s.wanted != 0 || s.build || s.ocupada || s.afinar || asked.segundos > 0 || s.falta_vivo() || (s.doc.video && (s.linea.corre || s.linea.falta)) { sh.every("reloj", std.time.millis(16), .Tick) }
+                // Durante la pasada se ignoran ambos avisos y cada pulso volvería a dibujar el aro.
+                if !s.suelo.arrastra && !s.talla.arrastra {
+                    // Una mirada al archivo cada tres segundos, para ver lo que cambie una orden.
+                    if s.doc.hay() && !s.doc.video { sh.every("archivo", std.time.millis(3000), .Comodo { que: .Latir }) }
+                    // El avance se lee del disco: con dos veces por segundo basta.
+                    if s.com.baja.len > 0 { sh.every("descarga", std.time.millis(500), .Comodo { que: .Latir }) }
+                    if s.com.respuesta.len() > 0 { sh.every("puente", std.time.millis(500), .Comodo { que: .Latir }) }
+                    if s.com.filma { sh.every("render", std.time.millis(500), .Comodo { que: .Leer }) }
+                }
+            },
+            { _, s, mut v => points = ui.Size { w: v.width(), h: v.height() }; let t = std.perf.now_ns(); visor.vista.draw(s, mut v); armar += std.perf.now_ns() - t },
+            { mut s, move msg, mut cmds => let t = std.perf.now_ns(); visor.vista.on(mut s, move msg, mut cmds); ordenes += std.perf.now_ns() - t }) {
+            if med.activo {
+                med.suma(visor.sesenta.ARMAR, armar)
+                med.suma(visor.sesenta.ORDENES, ordenes)
+                armar = 0
+                ordenes = 0
+                med.cuadro(visor.sesenta.Reloj.marca())
+                // La memoria se compara ya caliente: letras y texturas llegan en los primeros cuadros.
+                if ram_antes == 0 && med.vistos >= 60 { ram_antes = visor.sesenta.Reloj.ram_ahora() }
+            }
+            if asked.segundos > 0 && !app.ocupada && !app.build && app.solid.corners.len() > 0 {
+                if empezo == 0 { empezo = std.perf.now_ns() }
+                if std.perf.now_ns() - empezo > asked.segundos * 1000000000 { break }
+                app.cam = app.cam.spin(0.01, 0.0)
+                app.dirty = true
+            }
+            if app.recuerda { app.recuerda = false; recordar(casa, app.oscuro, app.daltonismo) }
+            if app.keep {
+                app.keep = false
+                // Si no se pudo guardar, no se cierra ni se abre otro.
+                if !keep(mut app, std.sys.Clock.wall().ns) { app.next = .None }
+                app.stale = true
+            }
+            if app.doc.hay() && !app.doc.video && std.perf.now_ns() - mirado >= 900000000 { mirado = std.perf.now_ns(); vigilar(mut app) }
+            if app.com.elegir_juego {
+                app.com.elegir_juego = false
+                try {
+                    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Elige project.godot en la carpeta del juego"), allowed_extensions: ["godot"] })?
+                    if got is .Some(paths) { if paths.len() > 0 { elegir_juego(mut app, paths[0]) } }
+                } catch { _ => { app.note = "No se pudo elegir el juego" } }
+            }
+            if app.com.llevar.is_some() || app.com.respuesta.len() > 0 { juego(mut app, casa, std.sys.Clock.wall().ns) }
+            if app.com.baja.len > 0 { bajando(mut app, casa, std.sys.Clock.wall().ns) }
+            if !(app.com.pide is .Nada) { cumplir(mut app, casa, std.sys.Clock.wall().ns) }
+            if app.toca_estante() { surtir_estante(mut app, casa.biblioteca, carpeta) }
+            if app.com.png.len() > 0 {
+                let datos = app.com.png.clone()
+                app.com.png = []
+                try {
+                    let m = image.png_decode(datos, image.Caps { max_pixels: 33554432 }, .Libpng)?
+                    let vieja = app.com.foto
+                    let _ = r.with_window(ui.app.MAIN) { mut win => app.com.foto = win.replace_image(vieja, m.pixels.view_of(), m.w.to_u64(), m.h.to_u64()) }
+                    app.com.foto_w = m.w.to_f32()
+                    app.com.foto_h = m.h.to_f32()
+                } catch { _ => {} }
+                app.stale = true
+            }
+            if app.next is .Quit { break }
+            if app.next is .Open {
+                app.next = .None
+                try { let path = pick_project()?; if path.len > 0 { open(mut app, path, motor.memoria_libre()); if !app.doc.video { retomar(mut app, std.sys.Clock.wall().ns) } } } catch { _ => { app.note = "No se pudo abrir la ventana para elegir el archivo" } }
+                app.stale = true
+            }
+            if app.next is .New {
+                app.next = .None
+                try { let path = pick_new()?; if path.len > 0 { let _ = create(mut app, path, std.sys.Clock.wall().ns) } } catch { _ => { app.note = "No se pudo abrir la ventana para elegir el archivo" } }
+                app.stale = true
+            }
+            if pendiente {
+                if fotos.try_recv() is .Ok(foto) {
+                    pendiente = false
+                    if app.doc.video && enviada == app.linea.revision && (foto.error.len > 0 || app.linea.corre || foto.k == app.linea.k) {
+                        if foto.plano == .Some(app.linea.plano) && app.linea.faltan_pistas {
+                            app.linea.pistas = foto.pistas.clone()
+                            app.linea.faltan_pistas = false
+                        }
+                        if foto.error.len > 0 {
+                            app.note = "No se vio el cuadro: ${foto.error}"
+                            app.linea.corre = false
+                            if app.linea.faltan_pistas { app.linea.elegir(app.doc.montaje, app.linea.plano) }
+                            app.linea.falta = false
+                            app.linea.imagen = ui.ImageId.none()
+                            app.linea.muestra = .None
+                            enviada = 0
+                        } else {
+                            let c = app.doc.montaje.c
+                            let _ = r.with_window(ui.app.MAIN) { mut win => textura = win.replace_image(textura, foto.rgba.view_of(), c.ancho, c.alto) }
+                            app.linea.imagen = textura
+                            app.linea.muestra = .Some(foto.k)
+                            if textura.is_none() { app.note = "No se pudo mostrar el cuadro" }
+                        }
+                        app.stale = true
+                    }
+                }
+            }
+            while fotos_vivas.try_recv() is .Ok(foto) {
+                if !app.recibe_vivo(foto) { continue }
+                let vieja = app.viva.imagen
+                let _ = r.with_window(ui.app.MAIN) { mut win => app.viva.imagen = win.replace_image(vieja, foto.rgba.view_of(), foto.w, foto.h) }
+                if app.viva.imagen.is_none() { app.apagar_vivo(); app.note = "No se ve en vivo: no se pudo mostrar el cuadro" }
+            }
+            // Con la vista apagada, o un corto abierto, lo único que puede tocar es soltar la escena.
+            if !app.viva.activa || app.doc.video || !app.doc.hay() {
+                let toca = app.turno_vivo(0, 0, 0)
+                visor.trazador.mandar(mut app, enviar_vivo, toca)
+                if !app.viva.imagen.is_none() && !app.viva.activa {
+                    let vieja = app.viva.imagen
+                    let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(vieja) }
+                    app.viva.imagen = ui.ImageId.none()
+                }
+            }
+            let listas = obras.try_recv()
+            if listas is .Ok(_) { app.ocupada = false }
+            let recibida: Option<visor.obra.Obra> = match move listas { .Ok(o) => .Some(move o), .Err(_) => .None }
+            if app.doc.video {
+                if !lettered && !intento && app.doc.montaje.fuentes.len() > 0 {
+                    intento = true
+                    try { letter = motor.Letter.read(std.sys.Fs.read("$carpeta/Barlow-SemiBold.ttf")?)?; lettered = true } catch { _ => {} }
+                }
+                if app.linea.revision != enviada && !pendiente { app.linea.letra = letter.clone() }
+                if app.linea.corre { app.linea.pulso(app.doc.montaje, std.perf.now_ns()) }
+                let fila = app.linea.arriba
+                let desde = app.linea.escala.desde
+                app.linea.encuadrar(points.w, points.h)
+                if fila != app.linea.arriba || desde != app.linea.escala.desde { app.stale = true }
+                if !pendiente && app.linea.falta {
+                    app.linea.falta = false
+                    if app.doc.montaje.c.cuadros() == 0 {
+                        app.linea.imagen = ui.ImageId.none()
+                        app.linea.muestra = .None
+                        app.stale = true
+                    } else if disponible {
+                        let pedido = visor.proyeccion.Pedido { k: app.linea.k }
+                        if app.linea.faltan_pistas { pedido.pistas = .Some(app.linea.plano) }
+                        if enviada != app.linea.revision {
+                            pedido.material = .Some(visor.proyeccion.Material { montaje: app.doc.montaje.clone(), dir: visor.edicion.base(app.doc.ruta), letras: carpeta.clone() })
+                        }
+                        match enviar.try_send(move pedido) {
+                            .Ok(_) => { pendiente = true; enviada = app.linea.revision }
+                            .Err(e) => {
+                                if e is .Full { app.linea.falta = true } else {
+                                    app.linea.corre = false
+                                    app.note = "Se interrumpió la vista previa"
+                                    app.stale = true
+                                }
+                            }
+                        }
+                    } else {
+                        app.note = "No se pudo iniciar la vista previa"
+                        if app.linea.faltan_pistas { app.linea.elegir(app.doc.montaje, app.linea.plano) }
+                        app.linea.corre = false
+                        app.stale = true
+                    }
+                }
+                if pendiente || app.linea.corre { app.stale = true }
+                continue
+            }
+            if pendiente { app.stale = true }
+            if !pendiente && enviada != 0 {
+                let _ = enviar.try_send(visor.proyeccion.Pedido { k: 0, soltar: true })
+                enviada = 0
+            }
+            if !textura.is_none() {
+                let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(textura) }
+                textura = ui.ImageId.none()
+            }
+            app.talla.disco = true
+            if app.talla.pide { app.com.letra.memoria = proyecto.memoria_libre() }
+            app.entrar_con_punto(proyecto.guardadas.SELLO)
+            if app.build && !app.ocupada {
+                let t0 = std.perf.now_ns()
+                app.suelo = visor.vista.Suelo {}
+                app.talla = visor.vista.Talla {}
+                app.build = false
+                app.stale = true
+                try {
+                    if app.doc.p.lleva_texto() && !lettered { letter = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)?; lettered = true; app.com.letra = motor.Letter.read(std.sys.Fs.read("${letters_home()}/Barlow-SemiBold.ttf")?)? }
+                } catch { _ => {} }
+                letter.memoria = proyecto.memoria_libre()
+                let tardaron: Vec<u64> = []
+                for q in app.piezas { tardaron.push(q.us) }
+                // Si algo falló antes, las piezas ya no corresponden.
+                if tardaron.len() < parts.len() { parts = []; hechas = [] }
+                let e = visor.obra.Encargo { piezas: app.doc.p.piezas.clone(), hechas: move hechas, partes: move parts, tardaron: move tardaron, letra: letter.clone(), copias: asked.copies, conjuntos: app.doc.p.conjuntos.clone(), ligadas: app.doc.p.copias.clone(), ruta: app.doc.ruta.clone() }
+                hechas = []
+                parts = []
+                let aparte = hilo_obra.is_some() && hechas_de == app.doc.ruta && tomo > visor.obra.CORTA
+                hechas_de = app.doc.ruta.clone()
+                if !aparte { recibida = .Some(visor.obra.construir_en(move e, proyecto.guardadas.SELLO)) } else {
+                    match encargar.try_send(move e) {
+                        .Ok(_) => {
+                            // Lo elegido es de la malla de antes. La cámara sigue en la mano.
+                            let mano = app.drag
+                            app.forget()
+                            app.drag = mano
+                            app.ocupada = true
+                            app.note = "Construyendo…"
+                        }
+                        // La cola solo se llena o se cierra si el hilo murió: se vuelve a hacer aquí.
+                        .Err(_) => { tomo = 0; app.build = true }
+                    }
+                }
+                med.suma(visor.sesenta.CONSTRUIR, std.perf.now_ns() - t0)
+            }
+            if recibida.is_some() {
+                let .Some(o) = move recibida else { continue }
+                let t0 = std.perf.now_ns()
+                app.stale = true
+                if o.error.len > 0 {
+                    tomo = 0
+                    app.note = "No se puede construir: ${o.error}"
+                    captura = false
+                    enciende = false
+                } else {
+                    let visor.obra.Obra { hechas: nuevas, partes, sitios, malla, solida, picker, volumen, ms, us, .. } = move o
+                    app.piezas = move sitios
+                    hechas = move nuevas
+                    parts = move partes
+                    mesh = move malla
+                    tomo = us
+                    let antes = app.solid.places.clone()
+                    app.solid = move solida
+                    app.picker = move picker
+                    let mano = app.drag
+                    let giraba = app.mano.is_none()
+                    app.forget()
+                    if giraba { app.drag = mano }
+                    app.opacidades(antes)
+                    app.volume = volumen
+                    gpu.renew()
+                    app.dirty = true
+                    app.note = if parts.len() == 0 { "El proyecto no tiene piezas" } else { "Construida en $ms ms" }
+                    if enciende {
+                        enciende = false
+                        let dice = app.note.clone()
+                        visor.vista.update(mut app, .Vivo)
+                        if app.viva.activa { app.note = dice }
+                    }
+                    if captura { app.captura(asked); captura = false }
+                }
+                med.suma(visor.sesenta.CONSTRUIR, std.perf.now_ns() - t0)
+            }
+            if app.vivo.rehacer {
+                app.vivo.rehacer = false
+                if rehacer(mut app, parts, mesh, letter) { gpu.renew() }
+            }
+            if app.vivo.subir { app.vivo.subir = false; gpu.renew() }
+            if app.wanted != 0 {
+                let n = app.wanted
+                app.wanted = 0
+                let t0 = std.perf.now_ns()
+                try {
+                    mesh = build(n)?
+                    let ms = (std.perf.now_ns() - t0) / 1000000
+                    app.solid = trazo.dibujo.Solid.of(mesh)
+                    if asked.copies > 1 { let (lo, hi) = mesh.bounds(); app.solid.repeat(grid(asked.copies, hi.sub(lo))) }
+                    let t1 = std.perf.now_ns()
+                    app.picker = visor.elegir.Picker.rapido(mesh, mut app.solid)
+                    if asked.timed { std.sys.Stdio.eprintln("elegir: listo en ${(std.perf.now_ns() - t1) / 1000} us") }
+                    app.forget()
+                    if asked.alpha < 100 { visor.vista.update(mut app, .Fade { alpha: asked.alpha.to_f32() / 100.0 }) }
+                    app.volume = mesh.volume() * asked.copies.to_f64()
+                    app.piece = n
+                    gpu.renew()
+                    app.fit = true
+                    app.dirty = true
+                    // Lo que dijo abrir un proyecto importa más.
+                    if !std.text.starts_with(app.note, "No se abrió") { app.note = "Construida en $ms ms" }
+                } catch { _ => { app.note = "No se pudo construir esa pieza" } }
+                app.stale = true
+            }
+            if app.save && !app.ocupada {
+                app.save = false
+                if mesh.faces() == 0 { app.note = "No hay pieza que guardar" } else if app.doc.hay() && parts.len() == 0 { app.note = "No se guardó: antes corrige lo que no se puede construir" } else {
+                    try {
+                        let path = pick(if app.doc.hay() { app.doc.nombre() } else { visor.vista.NAMES[app.piece - 1].clone() })?
+                        if path.len > 0 { app.note = if app.doc.hay() { { let todas = visor.obra.todas(parts, mesh, app.piezas); guardar_partes(todas, path, proyecto.called(todas, app.doc.ruta)) } } else { save(mesh, path, visor.vista.NAMES[app.piece - 1]) } }
+                    } catch { _ => { app.note = "No se pudo abrir la ventana para guardar" } }
+                }
+                app.stale = true
+            }
+            app.tallar()
+            if app.talla.subir { app.talla.subir = false; gpu.renew() }
+            if !app.ocupada { if app.al_dia() { gpu.renew() } }
+            let size = ui.PixelSize { w: 0u32, h: 0u32 }
+            let _ = r.with_window(ui.app.MAIN) { mut win => size = win.pixel_size() }
+            if size.w == 0u32 || size.h == 0u32 || !(points.w > 0.0) { continue }
+            let scale = size.w.to_f32() / points.w
+            // Otra pantalla, otra escala: los paneles se vuelven a alinear a sus píxeles.
+            if scale != app.scale { app.scale = scale; app.stale = true; app.dirty = true }
+            let zones = visor.vista.Zones.of(points.w, points.h, scale, app.left, app.right)
+            let (w, h) = zones.pixels(scale)
+            if w == 0 || h == 0 { continue }
+            if app.fit && !app.ocupada { app.cam = app.cam.fit(app.solid, w.to_f32(), h.to_f32()); app.fit = false; app.salto += 1; app.stale = true; app.dirty = true }
+            if app.viva.activa {
+                let toca = app.turno_vivo(w, h, std.perf.now_ns())
+                visor.trazador.mandar(mut app, enviar_vivo, toca)
+                // La vista de siempre está tapada: se dibuja cuando vuelva a verse.
+                if app.se_ve_vivo() { continue }
+            }
+            // Tras un cuadro así no se prueba la tarjeta mientras se arrastra: sería dibujar dos veces cada uno.
+            if use_gpu && !app.suelo.activo && !(crowded && (!app.dirty || !(app.drag is .None))) {
+                let state = visor.gpu.Shown.Same
+                // Un pulso entero sin moverse: toca el cuadro completo. Al medir se va por el mismo camino.
+                if app.afinar && !app.dirty && std.perf.now_ns() - movida > 100000000 { app.dirty = true }
+                if app.dirty { movida = std.perf.now_ns() }
+                let t0 = std.perf.now_ns()
+                let _ = r.with_window(ui.app.MAIN) { mut win => state = gpu.show(mut win, app.solid, app.cam, w, h, app.dirty, app.mirada(), scale, true) }
+                if state is .Lost && lost < 60 { lost += 1; app.dirty = true; app.stale = true; continue }
+                if state is .New { med.dibujo(std.perf.now_ns() - t0, gpu.cuenta); app.afinar = gpu.cuenta.lejos > 0 }
+                if state is .New || state is .Same {
+                    lost = 0
+                    if crowded { crowded = false; app.note = ""; app.stale = true }
+                    if state is .New && asked.timed {
+                        let took: Vec<u64> = [gpu.micros]
+                        for _ in 1..TIMES {
+                            let _ = r.with_window(ui.app.MAIN) { mut win => let _ = gpu.show(mut win, app.solid, app.cam, w, h, true, app.mirada(), scale) }
+                            took.push(gpu.micros)
+                        }
+                        std.sys.Stdio.eprintln("tarjeta gráfica: ${w}x$h, ${app.solid.triangles()} triángulos × ${app.solid.places.len()}, ${middle(mut took)} us, ${gpu.bytes()} bytes de video")
+                    }
+                    app.dirty = false
+                    continue
+                }
+                std.sys.Stdio.eprintln("${gpu.why}; la vista se dibuja con el procesador")
+                app.stale = true
+                if state is .Full { crowded = true; app.note = "Demasiadas capas transparentes: dibuja el procesador" } else {
+                    gpu.close()
+                    use_gpu = false
+                    app.note = "La tarjeta gráfica no responde: dibuja el procesador"
+                }
+                app.dirty = true
+            }
+            if w != picture.w || h != picture.h { app.dirty = true }
+            if !app.dirty { continue }
+            let took: Vec<u64> = []
+            app.afinar = false
+            for _ in 0..(if asked.timed { TIMES } else { 1 }) {
+                let t0 = std.perf.now_ns()
+                picture.con_suelto(mut app.solid, app.cam, w, h, app.mirada(), scale)
+                took.push((std.perf.now_ns() - t0) / 1000)
+                med.suma(visor.sesenta.DIBUJAR, std.perf.now_ns() - t0)
+            }
+            if asked.timed { std.sys.Stdio.eprintln("procesador: ${w}x$h, ${app.solid.triangles()} triángulos × ${app.solid.places.len()}, ${middle(mut took)} us") }
+            let sent = false
+            let _ = r.with_window(ui.app.MAIN) { mut win => sent = win.upload_external(ui.ExternalSlot { raw: 1u32 }, picture.bytes.view_of(), w, h, .Bgra8) }
+            if !sent {
+                // Linux no recibe texturas externas: la imagen se sube como una normal y reutiliza su número.
+                picture.to_rgba()
+                let old = app.image
+                let _ = r.with_window(ui.app.MAIN) { mut win => app.image = win.replace_image(old, picture.bytes.view_of(), w, h) }
+                sent = !app.image.is_none()
+                app.stale = true
+            }
+            app.dirty = !sent
+            // Mientras se arrastra se conserva para no pedirla en cada cuadro.
+            if sent && app.drag is .None { picture.rest() }
+        }
+        if med.activo {
+            visor.sesenta.Reloj.activar(0u32)
+            if !med.guardar(asked.cuadros, app, gpu.cuenta, ram_antes, gpu.bytes()) { std.sys.Stdio.eprintln("No se pudo escribir ${asked.cuadros}") }
+        }
+        encargar.close()
+        obras.close()
+        match move hilo_obra { .Some(h) => { std.sys.Thread.join(move h) }, .None => {} }
+        std.sync.Sink.release(move encargar)
+        std.sync.Channel.release(move obras)
+        // Se cierran las dos colas antes de esperar: ni un pedido nuevo ni un cuadro sin recoger lo detienen.
+        enviar_vivo.close()
+        fotos_vivas.close()
+        match move hilo_vivo { .Some(h) => { std.sys.Thread.join(move h) }, .None => {} }
+        std.sync.Sink.release(move enviar_vivo)
+        std.sync.Channel.release(move fotos_vivas)
+        enviar.close()
+        match move hilo { .Some(h) => { std.sys.Thread.join(move h) }, .None => {} }
+        std.sync.Sink.release(move enviar)
+        std.sync.Channel.release(move fotos)
+        0u8
+    }
+}

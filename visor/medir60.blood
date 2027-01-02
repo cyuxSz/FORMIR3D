@@ -1,0 +1,196 @@
+/// Un solo visor y su cola normal. Cada muestra termina al volver de Present.
+namespace visor.sesenta
+
+pub extern service Reloj {
+    fn activar(si: u32) = "fg_medir";
+    fn marca() -> u64 = "fg_marca";
+    priv fn ram() -> u64 = "fg_ram";
+    fn ram_ahora() -> u64 = "fg_ram_ahora";
+    priv fn hilo() -> u64 = "fg_hilo";
+    priv fn equipo(cola: u64, ventana: u64, mut datos: [u32], mut nombre: [u8]) -> u64 = "fg_equipo";
+}
+
+@derive(std.Json)
+priv struct Tramo {
+    nombre: str
+    presentacion: Tiempos
+    trabajo_sin_presentar: Tiempos
+    dibujo_hasta_fin_gpu: Tiempos
+    cpu_hilo_total_ms: f64
+    /// En qué se fue cada cuadro. Aquí «construir» es mover la pieza o elegirla.
+    cuenta: Cuenta
+    triangulos_a_la_vista: u64
+    bytes_subidos: u64
+}
+
+@derive(std.Json)
+priv struct Informe {
+    resultado: str = "no vale"
+    motivo: str = ""
+    prueba: bool
+    semilla: u64 = SEMILLA
+    piezas: u64
+    triangulos: u64
+    repeticiones: u64
+    calentamiento: u64
+    limite_ms: f64
+    ancho: u32 = 0u32
+    alto: u32 = 0u32
+    tarjeta: str = ""
+    software: bool = false
+    hz: u32 = 0u32
+    sincronizacion_vertical: bool = false
+    memoria_pico_bytes: u64 = 0
+    video_bytes: u64 = 0
+    /// Al terminar el primer tramo y al final: si crece, algo se está quedando.
+    ram_al_empezar_bytes: u64 = 0
+    ram_al_terminar_bytes: u64 = 0
+    tramos: Vec<Tramo> = []
+}
+
+priv fn guardar(mut a: Informe, ruta: str, motivo: str) -> u8 needs { Reloj, std.sys.Fs } {
+    a.motivo = motivo.clone()
+    a.memoria_pico_bytes = Reloj.ram()
+    try { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(std.json.encode<Informe>(a)).view_of())?; 0u8 } catch { _ => 1u8 }
+}
+
+priv fn atender(mut s: visor.vista.App, move msg: visor.vista.Msg, mut _cmds: ui.Cmds<visor.vista.Msg>) {
+    if msg is .Quit { s.next = .Quit }
+}
+
+priv fn turno(mut r: ui.app.Runner<ui.app.Main, visor.vista.Msg>, mut app: visor.vista.App, mut puntos: ui.Size, mut med: Medidor) -> bool needs { ui.WindowHost } {
+    let sigue = r.next(mut app,
+        { _, mut sh =>
+            sh.window_with(ui.app.MAIN, "FORMIR3D · Medir 60", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.Size { w: visor.vista.MIN_W, h: visor.vista.MIN_H }) }
+                theme: .Light
+                capacity: visor.NODES
+            })
+            sh.on_close(.Quit)
+            sh.every("medir", std.time.millis(1), .Tick)
+        },
+        { _, s, mut v => puntos = ui.Size { w: v.width(), h: v.height() }; let t = std.perf.now_ns(); visor.vista.draw(s, mut v); med.suma(ARMAR, std.perf.now_ns() - t) },
+        atender)
+    sigue && !(app.next is .Quit)
+}
+
+/// Un pulso sin imagen no corta el intervalo. El puente devuelve 1 si hubo error o dos imágenes.
+priv fn presentar(mut r: ui.app.Runner<ui.app.Main, visor.vista.Msg>, mut app: visor.vista.App, mut puntos: ui.Size, mut med: Medidor) -> u64 needs { ui.WindowHost, Reloj } {
+    let desde = std.perf.now_ns()
+    while std.perf.now_ns() - desde < 1000000000 {
+        if !turno(mut r, mut app, mut puntos, mut med) { return 0 }
+        let t = Reloj.marca()
+        if t != 0 { return t }
+    }
+    0
+}
+
+pub fn correr(ruta: str, prueba: bool) -> u8 needs { Reloj, ui.WindowHost, ui.NativeWindowHost, visor.gpu.Puente, std.sys.Fs, std.os.Libc } {
+    let desde = std.perf.now_ns()
+    let n: u64 = if prueba { 12 } else { PIEZAS }
+    let cuadros: u64 = if prueba { 8 } else { 60 }
+    let a = Informe { prueba, piezas: n, triangulos: 0, repeticiones: if prueba { 1 } else { 3 }, calentamiento: if prueba { 3 } else { 8 }, limite_ms: LIMITE.to_f64() / 1000000.0 }
+    if !(std.os.target() is .Windows) { return guardar(mut a, ruta, "Hace falta Windows") }
+    let base = molde()
+    let lista = sitios(n)
+    let .Some(s) = armar(base, lista) else { return guardar(mut a, ruta, "Malla incompleta") }
+    a.triangulos = s.triangles()
+    if a.triangulos != n * POR_PIEZA { return guardar(mut a, ruta, "Cuenta de triángulos incorrecta") }
+    let arbol = trazo.arbol.Arbol.nuevo(s)
+    let app = visor.vista.App { solid: move s, fit: false }
+    visor.gpu.plain_letters()
+    let r = ui.app.Runner.open<ui.app.Main, visor.vista.Msg>()
+    defer r.close()
+    visor.letters(mut r)
+    let gpu = visor.gpu.Lienzo.new()
+    defer gpu.close()
+    let puntos = ui.Size { w: 0.0, h: 0.0 }
+    Reloj.activar(1u32)
+    defer Reloj.activar(0u32)
+    let nada = Medidor {}
+    if presentar(mut r, mut app, mut puntos, mut nada) <= 1 { return guardar(mut a, ruta, "Falta la primera presentación") }
+    let cola: u64 = 0
+    let ventana: u64 = 0
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        let px = win.pixel_size()
+        a.ancho = px.w
+        a.alto = px.h
+        cola = win.gpu_queue()
+        ventana = win.native_window()
+    }
+    let datos: [u32; 3] = [0u32; 3]
+    let nombre: [u8; 512] = [0u8; 512]
+    let bytes = Reloj.equipo(cola, ventana, mut datos, mut nombre)
+    a.tarjeta = std.text.from_utf8_lossy(nombre[0..bytes])
+    a.software = datos[0] != 0u32
+    a.sincronizacion_vertical = datos[1] != 0u32
+    a.hz = datos[2]
+    if a.software { return guardar(mut a, ruta, "Tarjeta por software") }
+    if bytes == 0 || !(puntos.w > 0.0) { return guardar(mut a, ruta, "No se identificó la tarjeta o la ventana") }
+    app.scale = a.ancho.to_f32() / puntos.w
+    let zonas = visor.vista.Zones.of(puntos.w, puntos.h, app.scale, app.left, app.right)
+    let (w, h) = zonas.pixels(app.scale)
+    if w == 0 || h == 0 { return guardar(mut a, ruta, "Vista vacía") }
+    let inicio = trazo.dibujo.Orbit { pitch: 0.95 }.fit(app.solid, w.to_f32(), h.to_f32())
+    let tiempos: Vec<Tiempos> = []
+    let veces = a.repeticiones
+    let calentar = a.calentamiento
+    for tramo in 0..TRAMOS.len {
+        let intervalos: Vec<u64> = []
+        let trabajo: Vec<u64> = []
+        let dibujo: Vec<u64> = []
+        let cpu: u64 = 0
+        app.note = TRAMOS[tramo].clone()
+        if tramo == 5 { app.solid.despegar([suelta(base, n)]); gpu.renew() }
+        let med = Medidor.abrir()
+        for _ in 0..veces {
+            let anterior: u64 = 0
+            let hilo: u64 = 0
+            for k in 0..calentar + cuadros {
+                let caliente = k >= calentar
+                if k == calentar { hilo = Reloj.hilo() }
+                let t = std.perf.now_ns()
+                if t - desde > 51000000000 { return guardar(mut a, ruta, "Medición incompleta por tiempo") }
+                let i = if caliente { k - calentar } else { 0 }
+                let .Some(p) = paso(tramo, i, cuadros) else { return guardar(mut a, ruta, "Recorrido incompleto") }
+                if !aplicar(mut app, inicio, base, lista, arbol, p, tramo == 3, w.to_f32(), h.to_f32()) { return guardar(mut a, ruta, "No se pudo elegir la pieza") }
+                med.suma(CONSTRUIR, std.perf.now_ns() - t)
+                if tramo == 3 { gpu.renew() }
+                if tramo == 5 { app.solid.llevar(motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0), motor.v3(0.0, 0.0, p.subir.to_f64())) }
+                let t2 = std.perf.now_ns()
+                let estado = visor.gpu.Shown.Failed
+                let _ = r.with_window(ui.app.MAIN) { mut win =>
+                    let px = win.pixel_size()
+                    if px.w == a.ancho && px.h == a.alto && win.gpu_queue() == cola {
+                        estado = gpu.show(mut win, app.solid, app.cam, w, h, true, visor.tinta.vista(false), app.scale, true)
+                    }
+                }
+                med.dibujo(std.perf.now_ns() - t2, gpu.cuenta)
+                let costo = std.perf.now_ns() - t
+                if !(estado is .New) { return guardar(mut a, ruta, "Cambió la ventana o falló el dibujo. ${gpu.why}") }
+                let ahora = presentar(mut r, mut app, mut puntos, mut med)
+                if ahora <= 1 || ahora <= anterior { return guardar(mut a, ruta, "Falta una presentación válida") }
+                // Los de calentamiento solo sirven para saber cuándo empezó el primero.
+                if k + 1 < calentar { med.cuadro(1) } else { med.cuadro(ahora) }
+                if caliente {
+                    intervalos.push(ahora - anterior)
+                    trabajo.push(costo)
+                    dibujo.push(gpu.micros * 1000)
+                }
+                anterior = ahora
+            }
+            let fin = Reloj.hilo()
+            if fin >= hilo { cpu += fin - hilo }
+        }
+        let .Some(v) = medir(mut intervalos) else { return guardar(mut a, ruta, "Sin cuadros") }
+        let .Some(t) = medir(mut trabajo) else { return guardar(mut a, ruta, "Sin tiempos de trabajo") }
+        let .Some(d) = medir(mut dibujo) else { return guardar(mut a, ruta, "Sin tiempos de dibujo") }
+        tiempos.push(v.clone())
+        a.video_bytes = gpu.bytes()
+        a.tramos.push(Tramo { nombre: TRAMOS[tramo].clone(), presentacion: move v, trabajo_sin_presentar: move t, dibujo_hasta_fin_gpu: move d, cpu_hilo_total_ms: cpu.to_f64() / 10000.0, cuenta: med.cuenta(), triangulos_a_la_vista: gpu.cuenta.triangulos, bytes_subidos: med.subidos })
+        if tramo == 0 { a.ram_al_empezar_bytes = Reloj.ram_ahora() }
+        a.ram_al_terminar_bytes = Reloj.ram_ahora()
+    }
+    a.resultado = if prueba { "prueba" } else { veredicto(tiempos, a.software) }
+    guardar(mut a, ruta, "")
+}
