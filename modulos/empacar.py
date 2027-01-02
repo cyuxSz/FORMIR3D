@@ -9,16 +9,23 @@ with open(ficha, encoding="utf-8") as f:
 os.makedirs(destino, exist_ok=True)
 nombre = f"{modulo['nombre']}-{modulo['version']}-{sistema}.zip"
 ruta = os.path.join(destino, nombre)
-with zipfile.ZipFile(ruta, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    for par in archivos:
-        de, adentro = par.rsplit("=", 1)
-        # Sin la fecha del disco: lo mismo adentro da el mismo paquete.
-        datos = zipfile.ZipInfo(adentro, (2020, 1, 1, 0, 0, 0))
-        datos.compress_type = zipfile.ZIP_DEFLATED
-        with open(de, "rb") as f:
-            z.writestr(datos, f.read())
-with open(ruta, "rb") as f:
-    todo = f.read()
+temporal = ruta + ".nuevo"
+try:
+    with zipfile.ZipFile(temporal, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for par in archivos:
+            de, adentro = par.rsplit("=", 1)
+            # Sin la fecha del disco: lo mismo adentro da el mismo paquete.
+            datos = zipfile.ZipInfo(adentro, (2020, 1, 1, 0, 0, 0))
+            datos.compress_type = zipfile.ZIP_DEFLATED
+            with open(de, "rb") as f:
+                z.writestr(datos, f.read())
+    with open(temporal, "rb") as f:
+        todo = f.read()
+    os.replace(temporal, ruta)
+except Exception:
+    if os.path.exists(temporal):
+        os.remove(temporal)
+    raise
 paquete = {"sistema": sistema, "archivo": nombre, "bytes": len(todo), "sha256": hashlib.sha256(todo).hexdigest()}
 if os.environ.get("FORMIR_DESCARGA"):
     paquete["url"] = os.environ["FORMIR_DESCARGA"].rstrip("/") + "/" + nombre

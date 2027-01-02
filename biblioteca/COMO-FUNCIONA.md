@@ -35,6 +35,30 @@ Una serie solo admite órdenes de `hacer`, sin rutas fuera de su carpeta, sin ll
 
 Un nombre de carpeta no puede salir de su sitio ni seguir un enlace.
 
+## Primero reutilizar
+
+```sh
+./salida/formir hacer uno.formir "biblioteca recoger"
+./salida/formir hacer dos.formir "biblioteca parecidas 'mesa redonda'" "biblioteca usar mesa en=0,0,0" "biblioteca usadas"
+./salida/formir hacer dos.formir "biblioteca actualizar mesa"
+```
+
+- **Parecidas** busca por palabras o por una pieza: dice si es igual, si son los mismos pasos con otras medidas o si solo se llama parecido. Al escribir `pieza Mesa`, `hacer` avisa solo si ya hay una.
+- **Recoger** guarda una vez cada pieza distinta y liga las que ya estaban.
+- **Lo igual no se guarda dos veces.** Se compara el contenido; no cuentan el nombre, el lugar, los ids ni el nombre de una imagen. **Repetidas** lo lista.
+- El proyecto anota en `usos` de dónde salió cada cosa, su versión y sus medidas. **Usadas** lo dice y cuenta cuánto se reutiliza.
+- **Una versión nueva no cambia un proyecto viejo.** `usadas` avisa y `actualizar` la trae: conserva nombre, id y lugar. Lo que se cambió en el proyecto se queda, salvo con `encima=si`.
+- La forma sigue dentro del proyecto, así abre aunque falte la biblioteca.
+
+| Tipo | Sale de | Qué guarda |
+|---|---|---|
+| `sustancia` | `TOMA/Líquido` | densidad, viscosidad, tensión, índice, distancia y espuma |
+| `cuerpo` | `TOMA/Pieza` | tipo, materia, densidad, roce y rebote |
+| `accion` | `TOMA/Pieza` | las claves de movimiento de esa pieza |
+| `terreno` | `Nombre` | medidas y pasadas |
+| `lente` | `TOMA` | apertura, distancia y milímetros |
+| `emisor` | `TOMA/particulas`, `volumenes` o `fuego` | lo que suelta |
+
 ## La ficha
 
 ```json

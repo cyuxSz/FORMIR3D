@@ -141,12 +141,21 @@ pub fn recibir(fuente: str, m: Modulo, para: str) needs { std.sys.Fs } fails { F
     let .Some(q) = m.paquete(para) else { return }
     let destino = "$fuente/${q.archivo}"
     let parcial = "$destino.parcial"
+    let estado = "$destino.estado"
     let datos = traer(parcial, PAQUETE_MAX)?
     if datos.len() != q.bytes || std.enc.hex_32(std.crypto.sha256(datos.view_of())) != std.text.ascii_lower_str(q.sha256) {
         let _ = try std.sys.Fs.remove(parcial)
+        let _ = try std.sys.Fs.remove(estado)
         fail Falla { por: "lo que se descargó de «${m.nombre}» no es lo que dice la lista: se borró y no se instaló" }
     }
     try { std.sys.Fs.rename(parcial, destino)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$destino: ${que_paso(kind)}" } }
+    let _ = try std.sys.Fs.remove(estado)
+}
+
+priv fn padre_descarga(parcial: str) needs { std.sys.Fs } fails { Falla } {
+    let k = try { std.text.rfind(parcial, "/")? } catch { _ => return }
+    let padre = if k == 0 { "/" } else { parcial[0..k].clone() }
+    try { std.sys.Fs.make_dir_all(padre)? } catch { std.sys.IoError { kind, .. } => fail Falla { por: "$padre: ${que_paso(kind)}" } }
 }
 
 /// Trae el paquete de internet si no está en la carpeta y espera. Dice si lo descargó.
@@ -154,6 +163,7 @@ pub fn bajar(fuente: str, m: Modulo, para: str) -> bool needs { std.sys.Fs, std.
     if !se_baja(fuente, m, para) { return false }
     let .Some(q) = m.paquete(para) else { return false }
     let parcial = "$fuente/${q.archivo}.parcial"
+    padre_descarga(parcial)?
     let c = curl(q, parcial)
     c.stdout = .Inherit
     c.stderr = .Inherit
@@ -163,13 +173,36 @@ pub fn bajar(fuente: str, m: Modulo, para: str) -> bool needs { std.sys.Fs, std.
     true
 }
 
-/// Empieza a bajarlo sin esperar, para que una ventana siga respondiendo. Luego se mira con `llegado` y se revisa con `recibir`.
+priv fn ps_texto(s: str) -> str { "'${std.text.replace(s, "'", "''")}'" }
+
+priv fn orden_vigilada(q: Paquete, parcial: str, estado: str) -> std.sys.Command {
+    let base = curl(q, parcial)
+    let tmp = "$estado.tmp"
+    if std.os.target() is .Windows {
+        let args_ps: Vec<str> = []
+        for a in base.args { args_ps.push(ps_texto(a)) }
+        let c = std.sys.command("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        c.args = ["-NoProfile", "-NonInteractive", "-Command", "& ${ps_texto(base.program)} ${std.text.join(args_ps, " ")}; $$rc = $$LASTEXITCODE; if ($$rc -ne 0) { Remove-Item -LiteralPath ${ps_texto(parcial)} -Force -ErrorAction SilentlyContinue }; Set-Content -LiteralPath ${ps_texto(tmp)} -Value $$rc -NoNewline; Move-Item -LiteralPath ${ps_texto(tmp)} -Destination ${ps_texto(estado)} -Force"]
+        return c
+    }
+    let c = std.sys.command("/bin/sh")
+    let args: Vec<str> = ["-c", "parcial=\"$$1\"; estado=\"$$2\"; tmp=\"$$3\"; shift 3; \"$$@\"; rc=$$?; if [ \"$$rc\" -ne 0 ]; then rm -f \"$$parcial\"; fi; printf '%s' \"$$rc\" > \"$$tmp\" && mv -f \"$$tmp\" \"$$estado\"", "_", parcial.clone(), estado.clone(), tmp, base.program.clone()]
+    for a in base.args { args.push(a.clone()) }
+    c.args = args
+    c
+}
+
+/// Empieza a bajarlo sin esperar, para que una ventana siga respondiendo. Luego se mira con `avance_descarga` y se revisa con `recibir`.
 pub fn empezar(fuente: str, m: Modulo, para: str) needs { std.sys.Fs, std.sys.Process } fails { Falla } {
     let .Some(q) = m.paquete(para) else { fail Falla { por: "«${m.nombre}» no tiene paquete para este sistema" } }
     let parcial = "$fuente/${q.archivo}.parcial"
+    let estado = "$fuente/${q.archivo}.estado"
+    padre_descarga(parcial)?
     let _ = try std.sys.Fs.remove(parcial)
+    let _ = try std.sys.Fs.remove(estado)
+    let _ = try std.sys.Fs.remove("$estado.tmp")
     try {
-        let hijo = std.sys.spawn_io(curl(q, parcial), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        let hijo = std.sys.spawn_io(orden_vigilada(q, parcial, estado), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
         match move hijo.detach() {
             .Ok(_) => {}
             .Err(e) => { let std.sys.IoDetachError { child, error } = move e; let _ = try std.sys.IoChild.close_exit(move child); fail error }
@@ -181,6 +214,20 @@ pub fn empezar(fuente: str, m: Modulo, para: str) needs { std.sys.Fs, std.sys.Pr
 pub fn llegado(fuente: str, m: Modulo, para: str) -> (u64, u64) needs { std.sys.Fs } {
     let .Some(q) = m.paquete(para) else { return (0, 0) }
     (try { std.sys.Fs.stat("$fuente/${q.archivo}.parcial")?.len } catch { _ => 0u64 }, q.bytes)
+}
+
+/// Como `llegado`, pero distingue un fallo terminal en segundo plano: borra `.parcial` y devuelve `Falla`.
+pub fn avance_descarga(fuente: str, m: Modulo, para: str) -> (u64, u64) needs { std.sys.Fs } fails { Falla } {
+    let .Some(q) = m.paquete(para) else { return (0, 0) }
+    let parcial = "$fuente/${q.archivo}.parcial"
+    let estado = "$fuente/${q.archivo}.estado"
+    let dicho = try { std.text.trim(std.text.from_utf8_lossy(traer(estado, 64)?.view_of())).clone() } catch { _ => "" }
+    if dicho.len > 0 && dicho != "0" {
+        let _ = try std.sys.Fs.remove(parcial)
+        let _ = try std.sys.Fs.remove(estado)
+        fail Falla { por: "no se pudo descargar «${m.nombre}»; revisa tu conexión y repite la orden" }
+    }
+    (try { std.sys.Fs.stat(parcial)?.len } catch { _ => 0u64 }, q.bytes)
 }
 
 /// Comprueba el paquete antes de escribir y cambia la versión anterior de una sola vez: si algo falla, queda la que había.

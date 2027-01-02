@@ -24,13 +24,17 @@ def una():
         class Memoria(ctypes.Structure):
             _fields_ = [("cb", wintypes.DWORD), ("fallos", wintypes.DWORD)] + [(n, ctypes.c_size_t) for n in ("pico", "actual", "a", "b", "c", "d", "paginado", "pico_paginado")]
 
-        p.wait()
+        codigo = p.wait()
         tardo = time.perf_counter() - antes
+        if codigo != 0:
+            sys.exit(f"el programa terminó con código {codigo}")
         m = Memoria(cb=ctypes.sizeof(Memoria))
         if not ctypes.WinDLL("psapi").GetProcessMemoryInfo(wintypes.HANDLE(int(p._handle)), ctypes.byref(m), m.cb):
             sys.exit("Windows no dijo cuánta memoria usó")
         return tardo, m.pico
-    _, _, uso = os.wait4(p.pid, 0)
+    _, estado, uso = os.wait4(p.pid, 0)
+    if estado != 0:
+        sys.exit(f"el programa terminó con estado {estado}")
     return time.perf_counter() - antes, uso.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
