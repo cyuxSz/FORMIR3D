@@ -13,10 +13,16 @@ pub struct Encargo {
     pub tardaron: Vec<u64> = []
     pub letra: motor.Letter = motor.Letter {}
     pub copias: u64 = 1
+    /// El archivo del proyecto, junto al que se guarda lo lento.
+    pub ruta: str = ""
+    /// Las copias ligadas y los conjuntos en que van.
+    pub conjuntos: Vec<proyecto.Conjunto> = []
+    pub ligadas: Vec<proyecto.Copia> = []
 }
 
 pub struct Obra {
     pub hechas: Vec<proyecto.Pieza> = []
+    /// La malla de cada pieza de `hechas`. La de una copia solo está en `malla`: ver `todas`.
     pub partes: Vec<motor.Part> = []
     pub sitios: Vec<visor.vecinos.Pieza> = []
     pub malla: motor.Mesh = motor.Mesh {}
@@ -45,7 +51,7 @@ pub fn situar(all: motor.Mesh, a: proyecto.Pieza, one: motor.Mesh, us: u64) -> v
 
 pub fn construir(move e: Encargo) -> Obra needs { std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
-    let Encargo { piezas, hechas, partes, tardaron, letra, copias } = move e
+    let Encargo { piezas, hechas, partes, tardaron, letra, copias, conjuntos, ligadas, .. } = move e
     let out = Obra {}
     try {
         let donde = std.Map.new<u64, u64>()
@@ -61,6 +67,7 @@ pub fn construir(move e: Encargo) -> Obra needs { std.tasks.Tasks } {
             out.malla.append(one)
             out.partes.push(motor.Part { name: a.nombre.clone(), m: one })
         }
+        if ligadas.len() > 0 { poner_ligadas(mut out, piezas, move conjuntos, move ligadas, letra)? }
         out.hechas = move piezas
         // Lo que se dice que tardó es solo hacer las piezas, como siempre.
         out.ms = (std.perf.now_ns() - t0) / 1000000
@@ -71,6 +78,86 @@ pub fn construir(move e: Encargo) -> Obra needs { std.tasks.Tasks } {
         out.us = (std.perf.now_ns() - t0) / 1000
     } catch { f => { let error = f.texto(); return Obra { error } } }
     out
+}
+
+/// Las partes para guardar en un archivo: las piezas y, sacada de la malla de todas, cada copia.
+pub fn todas(partes: Vec<motor.Part>, malla: motor.Mesh, sitios: Vec<visor.vecinos.Pieza>) -> Vec<motor.Part> {
+    let out = partes.clone()
+    for i in partes.len()..sitios.len() { out.push(motor.Part { name: sitios[i].nombre.clone(), m: sacar(malla, sitios[i].tramo) }) }
+    out
+}
+
+/// La malla de una sola, sacada de la de todas.
+pub fn sacar(malla: motor.Mesh, t: trazo.dibujo.Tramo) -> motor.Mesh {
+    let m = motor.Mesh.new()
+    for k in t.p0.to_u64()..t.p1.to_u64() { m.pts.push(malla.pts[k]) }
+    for f in t.f0.to_u64()..t.f1.to_u64() {
+        for k in malla.from(f)..malla.to(f) { m.idx.push(malla.idx[k] - t.p0) }
+        m.ends.push(m.idx.len().to_u32())
+        m.tags.push(malla.tags[f])
+    }
+    m
+}
+
+/// Las copias van después de las piezas y cada una se reconoce por el id de su copia. Su malla sale de la del original.
+priv fn poner_ligadas(mut out: Obra, piezas: Vec<proyecto.Pieza>, move conjuntos: Vec<proyecto.Conjunto>, move copias: Vec<proyecto.Copia>, letra: motor.Letter) fails { proyecto.Falla } {
+    let p = proyecto.Proyecto { formato: proyecto.FORMATO, piezas: piezas.clone(), conjuntos: move conjuntos, copias: move copias }
+    let todas = p.puestas()
+    let formas = proyecto.formas_de(todas)
+    for q in todas {
+        if q.copia == 0 { continue }
+        let t1 = std.perf.now_ns()
+        let one = if q.pose.len() == 0 && q.semilla.is_none() {
+            let m = out.partes[q.i].m.clone()
+            m.move_by(motor.v3(-p.piezas[q.i].x, -p.piezas[q.i].y, -p.piezas[q.i].z))
+            q.acomodar(mut m)
+            m
+        } else { let (m, _, _) = formas.hacer(p, q, letra)?; m }
+        one.move_by(q.lugar)
+        let nombre = p.nombre_de(q)
+        let sitio = situar(out.malla, proyecto.Pieza { id: q.copia, nombre: nombre.clone() }, one, (std.perf.now_ns() - t1) / 1000)
+        sitio.camino = q.camino.clone()
+        out.sitios.push(sitio)
+        out.malla.append(one)
+    }
+}
+
+/// Como `construir`, sin repetir lo que ya está en el disco: la malla de las piezas lentas y los trazos de cada escultura.
+pub fn construir_en(move e: Encargo, sello: str) -> Obra needs { std.tasks.Tasks, std.sys.Fs } {
+    let ruta = e.ruta.clone()
+    if ruta.len == 0 || sello.len == 0 { return construir(move e) }
+    let t0 = std.perf.now_ns()
+    let nuevas: Vec<u64> = []
+    for a in e.piezas {
+        if e.hechas.contains(a) { continue }
+        let t1 = std.perf.now_ns()
+        let lista = if a.pasos.len() > 0 && a.pasos[a.pasos.len() - 1].escultura.is_some() { try { esculpida(ruta, a, e.letra, sello)? } catch { _ => .None } } else { proyecto.guardadas.malla(ruta, a, sello) }
+        if move lista is .Some(m) {
+            e.hechas.push(a.clone())
+            e.partes.push(motor.Part { name: a.nombre.clone(), m: move m })
+            e.tardaron.push((std.perf.now_ns() - t1) / 1000)
+        } else { nuevas.push(a.id) }
+    }
+    let antes = std.perf.now_ns() - t0
+    let o = construir(move e)
+    o.ms += antes / 1000000
+    o.us += antes / 1000
+    for i in 0..o.hechas.len() {
+        if nuevas.contains(o.hechas[i].id) && !recortada(o.hechas[i], o.partes[i].m) && o.sitios[i].us > proyecto.guardadas.LENTA { let _ = proyecto.guardadas.dejar_malla(ruta, o.hechas[i], o.partes[i].m, sello) }
+    }
+    if nuevas.len() > 0 && o.error.len == 0 { let p = proyecto.Proyecto.nuevo(); p.piezas = o.hechas.clone(); proyecto.guardadas.barrer(ruta, p) }
+    move o
+}
+/// Una jaula de muchas caras pudo quedar más gruesa por falta de memoria: esa no se guarda, porque otra vez puede caber.
+priv fn recortada(a: proyecto.Pieza, m: motor.Mesh) -> bool { if m.faces() < 400000 { return false }; for s in a.pasos { if s.jaula.is_some() { return true } }; false }
+priv fn esculpida(ruta: str, a: proyecto.Pieza, letra: motor.Letter, sello: str) -> Option<motor.Mesh> needs { std.sys.Fs } fails { proyecto.Falla } {
+    let punto = proyecto.guardadas.punto(ruta, a, sello)
+    let t0 = std.perf.now_ns()
+    let (paso, o) = a.obra_desde(letra, move punto)?
+    if (std.perf.now_ns() - t0) / 1000 > proyecto.guardadas.LENTA { let _ = proyecto.guardadas.dejar_punto(ruta, a, o, sello) }
+    let .Some(m) = a.malla_de(paso, o)? else { return .None }
+    m.move_by(motor.v3(a.x, a.y, a.z))
+    .Some(m)
 }
 
 pub struct Trabajo {
@@ -85,13 +172,13 @@ pub fn liberar(move t: Trabajo) {
 }
 
 /// Hace encargos hasta que la ventana cierra la cola. Desde este hilo no se puede repartir el trabajo entre más.
-pub fn atender(move t: Trabajo) {
+pub fn atender(move t: Trabajo) needs { std.sys.Fs } {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let sigue = true
         while sigue {
             let e = try { t.encargos.recv()? } catch { _ => break }
             if t.encargos.is_closed() { break }
-            if t.obras.send(construir(move e)) is .Err(_) { sigue = false }
+            if t.obras.send(construir_en(move e, proyecto.guardadas.SELLO)) is .Err(_) { sigue = false }
         }
     }
     liberar(move t)

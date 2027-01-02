@@ -459,7 +459,16 @@ uint32_t fg_lejos(uint64_t handle, const float *pts, size_t npts, const uint32_t
         ok = ship(g, g->far_mesh, ferry, &one, 1);
     }
     DROP(ferry);
-    if (!ok) { DROP(g->far_mesh); return 0; }
+    if (!ok) {
+        DROP(g->far_mesh);
+        free(g->m.lejos);
+        free(g->m.origen);
+        g->m.lejos = g->m.origen = NULL;
+        g->m.lejos_n = 0;
+        g->m.sin_lejos = 1;
+        g->m.quiere_lejos = 0;
+        return 0;
+    }
     g->far_skin = shape;
     g->far_bytes = all;
     return 1;

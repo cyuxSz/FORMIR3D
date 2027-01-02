@@ -24,6 +24,12 @@ func _ready() -> void:
 	nada.queue_free()
 P
 puente() { "$FORMIR" puente-godot "$J" "$@"; }
+tope() { "$PY" -c 'import subprocess,sys
+try:
+    r = subprocess.run(sys.argv[1:], timeout=120)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+sys.exit(r.returncode)' "$@"; }
 # La orden debe fallar y decir esto.
 no() { local dice="$1"; shift; if puente "$@" > "$T/no.txt" 2>&1; then echo "No falló: $*"; exit 1; fi; grep -qF "$dice" "$T/no.txt" || { echo "Esperaba «$dice» y dijo:"; cat "$T/no.txt"; exit 1; }; }
 tiene() { puente ver > "$T/ver.txt"; grep -qF -- "$1" "$T/ver.txt" || { echo "Falta «$1» en:"; cat "$T/ver.txt"; exit 1; }; }
@@ -170,7 +176,7 @@ tiene "Pala pieza 0.121,0,0"
 puente deshacer guardar; tiene "Pala pieza 9,8,7"
 puente rehacer guardar; tiene "Pala pieza 0.121,0,0"
 cp "$S" "$T/anterior"; parar
-"$GODOT" --headless --path "$J" --script "$DIR/comprobar.gd" > "$T/medida"
+tope "$GODOT" --headless --path "$J" --script "$DIR/comprobar.gd" > "$T/medida"
 cat "$T/medida"; grep -q "Escena comprobada" "$T/medida"
 iniciar --headless
 puente "abrir giro.tscn" "$LLEVAR" guardar > "$T/dicho"
@@ -192,7 +198,7 @@ else: p["piezas"] = [x for x in p["piezas"] if x["nombre"] != "Base"]
 json.dump(p, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
 PY
 }
-editar() { cp "$S" "$T/anterior"; parar; "$GODOT" --headless --path "$J" --script "$DIR/editar.gd" "$@" > "$T/edicion" 2>&1 || true; grep -q "Edición en su lugar" "$T/edicion" || { cat "$T/edicion"; exit 1; }; iniciar --headless; }
+editar() { cp "$S" "$T/anterior"; parar; tope "$GODOT" --headless --path "$J" --script "$DIR/editar.gd" "$@" > "$T/edicion" 2>&1 || { cat "$T/edicion"; exit 1; }; grep -q "Edición en su lugar" "$T/edicion" || { cat "$T/edicion"; exit 1; }; iniciar --headless; }
 puente "cambiar Base escala=2,2,2" guardar
 editar
 proyecto movida

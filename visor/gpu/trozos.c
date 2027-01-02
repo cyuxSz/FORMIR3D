@@ -109,12 +109,21 @@ static void rodea(Malla *m, int tipo, Trozo *t, const float *pts, const float *n
 }
 
 int malla_cambia(Malla *m, const void *const de[LISTAS], const uint64_t bytes[LISTAS], uint32_t flat) {
-    int igual = m->huella != NULL && m->flat == flat;
-    for (int l = 0; l < LISTAS; l++) if (m->bytes[l] != bytes[l]) igual = 0;
-    if (!igual) {
+    // Sin aristas suaves nada depende de dónde empiezan las luces planas.
+    int igual = m->huella != NULL && (m->flat == flat || (!m->bytes[L_SUAVES] && !bytes[L_SUAVES])), otra = m->huella != NULL;
+    for (int l = 0; l < LISTAS; l++) if (m->bytes[l] != bytes[l] && (bytes[l] > m->cabe[l] || l == L_CARAS || l == L_PINTURA)) igual = 0;
+    if (igual) {
+        // Un bloque que se quedó sin datos se olvida, por si la lista vuelve a crecer.
+        for (int l = 0; l < LISTAS; l++) for (uint64_t k = m->bloque[l] + (bytes[l] + BLOQUE - 1) / BLOQUE; k < m->bloque[l + 1]; k++) { m->huella[k] = 0; m->cambio[k] = 0; }
+        memcpy(m->bytes, bytes, sizeof m->bytes);
+        m->flat = flat;
+    } else {
         malla_olvida(m);
-        uint64_t n = 0;
-        for (int l = 0; l < LISTAS; l++) { m->bloque[l] = n; n += (bytes[l] + BLOQUE - 1) / BLOQUE; }
+        uint64_t n = 0, suma = 0;
+        for (int l = 0; l < LISTAS; l++) suma += bytes[l];
+        // La que ya cambió de tamaño una vez seguirá cambiando: se le aparta un octavo más.
+        for (int l = 0; l < LISTAS; l++) m->cabe[l] = bytes[l] + (otra && bytes[l] && l < L_CARAS && suma < 3000000000u ? bytes[l] / 128 * 16 + BLOQUE : 0);
+        for (int l = 0; l < LISTAS; l++) { m->bloque[l] = n; n += (m->cabe[l] + BLOQUE - 1) / BLOQUE; }
         m->bloque[LISTAS] = n;
         m->huella = calloc(n + 1, sizeof *m->huella);
         m->cambio = calloc(n + 1, 1);
@@ -122,13 +131,13 @@ int malla_cambia(Malla *m, const void *const de[LISTAS], const uint64_t bytes[LI
         memcpy(m->bytes, bytes, sizeof m->bytes);
         m->flat = flat;
         // Las listas vacías también necesitan una dirección válida. La pintura va pegada a las caras: así la busca el shader.
-        for (int l = 0; l < L_CARAS; l++) { m->at[l] = m->total; m->total += (bytes[l] + 15) / 16 * 16 + 16; }
+        for (int l = 0; l < L_CARAS; l++) { m->at[l] = m->total; m->total += (m->cabe[l] + 15) / 16 * 16 + 16; }
         m->at[L_CARAS] = m->total;
         m->at[L_PINTURA] = m->total + bytes[L_CARAS];
         m->total += (bytes[L_CARAS] + bytes[L_PINTURA] + 15) / 16 * 16 + 16;
     }
     int malla = !igual, luces = !igual, color = 0;
-    for (int l = 0; l < LISTAS; l++) for (uint64_t k = m->bloque[l]; k < m->bloque[l + 1]; k++) {
+    for (int l = 0; l < LISTAS; l++) for (uint64_t k = m->bloque[l], fin = k + (bytes[l] + BLOQUE - 1) / BLOQUE; k < fin; k++) {
         uint64_t a = (k - m->bloque[l]) * BLOQUE, n = bytes[l] - a < BLOQUE ? bytes[l] - a : BLOQUE;
         uint64_t h = huella_de((const uint8_t *)de[l] + a, n);
         m->cambio[k] = !igual || h != m->huella[k];
@@ -144,18 +153,19 @@ int malla_cambia(Malla *m, const void *const de[LISTAS], const uint64_t bytes[LI
     for (int k = 0; k < TIPOS; k++) {
         uint32_t todos = (uint32_t)(bytes[LISTA[k]] / MIDE[k]), n = (todos + POR_TROZO[k] - 1) / POR_TROZO[k];
         if (!m->t[k]) {
-            m->t[k] = calloc((size_t)n + 1, sizeof(Trozo));
-            m->v[k] = calloc((size_t)n + 1, sizeof(Tanda));
+            uint64_t caben = m->cabe[LISTA[k]] / MIDE[k] / POR_TROZO[k] + 2;
+            m->t[k] = calloc((size_t)caben, sizeof(Trozo));
+            m->v[k] = calloc((size_t)caben, sizeof(Tanda));
             if (!m->t[k] || !m->v[k]) { malla_olvida(m); return 0; }
-            m->nt[k] = n;
         }
+        m->nt[k] = n;
         double filo = 0;
         for (uint32_t i = 0; i < n; i++) {
             Trozo *t = m->t[k] + i;
             uint64_t a = (uint64_t)i * POR_TROZO[k];
             uint32_t c = todos - a < POR_TROZO[k] ? (uint32_t)(todos - a) : POR_TROZO[k];
             // Un pedazo que no cambió conserva su esfera.
-            if (igual && !tocado(m, LISTA[k], a * MIDE[k], (a + c) * MIDE[k] - 1) && !tocado(m, L_PUNTOS, t->p0 * 12ull, t->p1 * 12ull + 11)
+            if (igual && t->cuantos == c && !tocado(m, LISTA[k], a * MIDE[k], (a + c) * MIDE[k] - 1) && !tocado(m, L_PUNTOS, t->p0 * 12ull, t->p1 * 12ull + 11)
                 && (k != T_SUAVES || !tocado(m, L_NORMALES, t->n0 * 12ull, t->n1 * 12ull + 11))) continue;
             t->desde = (uint32_t)a;
             t->cuantos = c;

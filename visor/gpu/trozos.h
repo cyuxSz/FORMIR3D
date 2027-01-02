@@ -23,6 +23,7 @@ typedef struct {
 typedef struct { uint32_t desde, cuantos, lejos; } Tanda;
 
 typedef struct {
+    uint64_t cabe[LISTAS]; // Lo apartado para cada lista: si cambia de tamaño y cabe, no hay que subirla entera.
     uint64_t bytes[LISTAS], at[LISTAS], total; // Dónde empieza cada lista en el bloque de la tarjeta.
     uint32_t flat;
     uint64_t *huella; // Una por bloque de cada lista, seguidas; `bloque[l]` es la primera de la lista `l`.

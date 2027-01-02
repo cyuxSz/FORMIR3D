@@ -174,7 +174,14 @@ func lista_huesos(n: Skeleton3D) -> Array:
 	return out
 
 
-func huesos(n: Skeleton3D, lista: Array) -> void:
+func lista_poses(n: Skeleton3D) -> Array:
+	var out := []
+	for i in n.get_bone_count():
+		out.append(n.get_bone_pose(i))
+	return out
+
+
+func huesos(n: Skeleton3D, lista: Array, poses := []) -> void:
 	n.clear_bones()
 	for h in lista:
 		n.add_bone(h[0])
@@ -182,6 +189,8 @@ func huesos(n: Skeleton3D, lista: Array) -> void:
 		n.set_bone_parent(i, lista[i][1])
 		n.set_bone_rest(i, lista[i][2])
 	n.reset_bone_poses()
+	for i in mini(poses.size(), n.get_bone_count()):
+		n.set_bone_pose(i, poses[i])
 
 
 ## El esqueleto que dobla a esa malla, copiado a la escena una sola vez.
@@ -196,7 +205,7 @@ func esqueleto(m: MeshInstance3D, destinos: Dictionary) -> Skeleton3D:
 			return null
 		var lista := lista_huesos(s)
 		if lista_huesos(n) != lista:
-			obra.paso([self, "huesos", [n, lista]], [self, "huesos", [n, lista_huesos(n)]])
+			obra.paso([self, "huesos", [n, lista]], [self, "huesos", [n, lista_huesos(n), lista_poses(n)]])
 		destinos[s] = n
 	return destinos[s]
 
@@ -254,16 +263,19 @@ func recibir(modelo: Node, datos: Dictionary) -> String:
 		mallas[m] = nodo
 		piezas[nombre] = nodo
 	if toma is Dictionary:
-		var a := preload("animar.gd").new(obra.raiz(), toma.segundos)
+		var reproductor := poner("animacion", "AnimacionFormir", "AnimationPlayer", {}) as AnimationPlayer
+		if not reproductor:
+			return falla
+		var raiz_anim: Node = reproductor.get_node_or_null(reproductor.root_node)
+		if raiz_anim == null:
+			raiz_anim = obra.raiz()
+		var a := preload("animar.gd").new(raiz_anim, toma.segundos)
 		for nombre in pistas:
 			a.pieza(piezas[nombre], pistas[nombre])
 		destinos.merge(mallas)
 		doblar(modelo, a, destinos)
 		a.camara(self, toma.camara)
 		a.luces(self, toma.luces)
-		var reproductor := poner("animacion", "AnimacionFormir", "AnimationPlayer", {}) as AnimationPlayer
-		if not reproductor:
-			return falla
 		a.aplicar(reproductor, self)
 	var resultado := terminar()
 	completo = resultado == ""
