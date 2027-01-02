@@ -64,8 +64,10 @@ ejemplo, abrir proyectos y cambiar sus medidas. Se pueden agregar piezas y pasos
 | `Ctrl+S` | Guarda el proyecto abierto; sin proyecto, la pieza en STL, 3MF o GLB |
 | `Ctrl+E` | Con un proyecto abierto, exporta en STL, 3MF o GLB |
 | `Ctrl+Z` `Ctrl+Y` | Deshace y rehace un cambio del proyecto |
-| `Esc` | Cierra el menú, cancela el arrastre o suelta la selección |
+| Doble clic | Entra en el conjunto o la copia elegidos; en una pieza suelta, la ve completa |
+| `Esc` | Cierra el menú, cancela el arrastre, sube un nivel de la ruta o suelta la selección |
 | `Ctrl+D` | Duplica la pieza, o todo su grupo, a un lado |
+| `Ctrl+Shift+D` | Copia ligada: sigue al original y solo guarda su lugar |
 | `Ctrl+G` | Agrupa las piezas elegidas: después se mueven juntas |
 | `Supr` | Borra el paso o la pieza elegidos; dentro de un campo, texto |
 
@@ -120,7 +122,10 @@ izquierda y el pincel, la capa, el radio y la fuerza a la derecha. Arrastra con 
 
 Pulsa **Esculpir** para trabajar la pieza elegida como si fuera barro. Se ve sola y sin girar; sin piezas, empiezas con una bola.
 Elige pincel, radio, fuerza y simetría a la derecha y arrastra sobre ella; fuera de la pieza, arrastrar gira la vista.
-**Jalar** estira hacia donde lleves el ratón. En **Inflar**, **Surco** y **Ruido**, `Mayús` al empezar invierte. `Esc` cancela la pasada y
+**Jalar** estira hacia donde lleves el ratón. **Barro** suma material y llena los huecos antes de subir; **Pliegue** marca una arruga o costura fina;
+**Raspar** baja lo que sobresale, **Rellenar** sube lo hundido y **Capa** pone una lámina pareja aunque repases. En los que van en mm (Inflar, Surco, Ruido, Barro,
+Pliegue y Capa), `Mayús` al empezar invierte. **Caída** dice cómo se apaga el pincel hacia la orilla; con **Curva** eliges cuánto mueve a medio camino. **Jalar** tiene la opción **Sin agregar volumen** y **Alisar**, **Sin encoger**.
+Jalar puede ir **Sin agregar volumen** y Alisar **Sin encoger**. `Esc` cancela la pasada y
 `Ctrl+Z` la quita entera. Cada pasada queda en el proyecto como un trazo, igual que con la orden `esculpir`, así que tú y una IA pueden seguir la misma pieza.
 
 Pulsa **Notas** o `A`, haz clic en la pieza y escribe corto qué quieres ahí, como «mete cabello». Si arrastras desde el punto, la nota dice
@@ -197,8 +202,63 @@ Cada llamada guarda todos sus cambios juntos y conserva la versión anterior. Co
 ```
 
 En `hacer`, usa `terreno crear`, `terreno ver` o `terreno quitar` seguido del nombre. Para `subir`, `bajar` y `alisar`,
-elige `capa=base`, `forma` o `detalle`. Para `pintar`, elige `pasto`, `tierra`, `roca` o `arena`.
+elige `capa=base`, `forma` o `detalle`. Para `pintar`, elige `pasto`, `tierra`, `roca`, `arena` o `nieve`.
 Cada par de coordenadas en `puntos=0,0;2,0` es una muestra de la misma pasada. La orden usa los puntos tal como los escribes.
+
+### Un paisaje entero
+
+```sh
+./salida/formir hacer valle.formir "terreno crear Valle tamano=2000000,2000000 celda=4000" "terreno relieve Valle alto=180000 escala=700000 cresta=0.5 semilla=7 inclina=0,0.12 borde=420000,0" "terreno erosionar Valle pasos=40" "terreno rios Valle desde=0.008 ancho=30000" "terreno zona Valle roca pendiente=30,90" "terreno zona Valle nieve altura=420000,10000000"
+./salida/formir ver valle.formir terreno Valle angulos=frente,arriba colores=si --imagen valle.png
+```
+
+| Paso | Qué hace |
+|---|---|
+| `relieve` | Sube y baja el suelo con una semilla. `inclina` lo ladea; `borde` sube las orillas (valle) o, con números negativos, las hunde (isla) |
+| `imagen` | Suma las alturas de un PNG en grises de 8 o 16 bits: `archivo=mapa.png alto=180000`. Blanco es `alto` y negro, `bajo`. Cubre todo el terreno o lo que digan `desde` y `tamano`; `orilla` la desvanece |
+| `bloquear`, `soltar` | Un pincel. Lo bloqueado no lo mueven la lluvia, los ríos ni `llenar`. La mitad de adentro queda fija del todo |
+| `llenar` | Quita los hoyos sin salida: abre las barreras de hasta `corta` mm y llena lo demás. Nunca corta lo bloqueado |
+| `erosionar` | La lluvia cava cauces, derrumba lo muy parado y deja tierra abajo |
+| `rios` | Traza los ríos con su lecho, sus orillas y sus lagos. Siempre bajan. El más angosto mide tres celdas |
+| `zona` | Cubre con un material donde se cumplen `pendiente`, `altura`, `humedad`, `curvatura` (−1 hundido, 1 lomo) y `sol` (1 de frente; `rumbo` dice dónde está, sin contar sombras de otras lomas). La última manda |
+
+Son pasos de una lista y se calculan en orden. `terreno ver Valle` los numera; `terreno cambiar Valle paso=2 pasos=60` cambia uno y
+`terreno sacar Valle paso=3` lo quita. Lo que pintes o esculpas después manda. Deja `rios` después de lo que mueva el suelo:
+`--revisar` mide los ríos y avisa si algo los tapa.
+
+La imagen queda dentro del proyecto: el PNG ya no hace falta. Una de 8 bits solo trae 256 alturas y entra con
+`suavizado=4`; si la lluvia deja rayas rectas, súbelo o suma un `relieve` bajito antes de erosionar. Para mapas grandes usa 16 bits.
+`terreno imagen Valle paso=1 archivo=otro.png` cambia la imagen de ese paso y deja lo demás igual.
+
+`terreno ajustar Valle mar=0` pone el mar: ahí terminan los ríos. Con `cerca=x,y fino=60` los cuadros se juntan alrededor de ese punto, sin
+usar más, y `detalle=150,400` agrega ahí un relieve menudo. Lejos del punto los cuadros crecen y un río angosto puede verse cortado.
+El agua es una pieza aparte, `Valle.agua`: dale color y acabado como a cualquiera.
+
+Un terreno grande se revisa antes de calcularlo: si no cabe en la memoria libre, dejando 1.5 GB, lo dice y no hace nada. La memoria nunca
+cambia cómo sale. `--revisar` avisa si un paso se hizo con una versión anterior y hoy puede verse un poco distinto.
+
+### Poblar un terreno
+
+`repartir` con `sobre=` un terreno pone árboles, piedras, casas o gente con la misma regla. Son copias ligadas: cambias el molde y cambian todas.
+
+```sh
+./salida/formir hacer valle.formir "repartir Pino sobre=Valle cantidad=2000 pendiente=0,30 zona=pasto minimo=0.7 tamano=1.3"
+./salida/formir hacer valle.formir "repartir Casa sobre=Valle cantidad=400 catalogo=Casa:5,Torre:1 pendiente=0,15 cuadra=60000,40000 calle=8000 colores=#d9cbb0,#b8a58a"
+```
+
+| Campo | Qué hace |
+|---|---|
+| `pendiente`, `altura`, `humedad`, `zona`, `evita` | Dónde se puede. Nunca en el agua |
+| `centro` y `radio` | Más juntas cerca del centro. Con `curva=Linea`, cerca de esa línea |
+| `calle` con `calles=Linea` o `cuadra=ancho,fondo,giro` | Las fachadas (el lado −Y del molde) miran a la calle más cercana y se alinean con ella |
+| `camina=si` | Van encima de la calle: gente, faroles |
+| `altas=x,y,radio` | Cerca de ese punto sale lo último del catálogo y lo más grande |
+| `alza=a,b` | Vuelan a esa altura sobre el suelo, también sobre el agua |
+| `descanso` y `hueco` | Parte del suelo que queda vacía, en manchas de ese tamaño |
+| `distancia`, `inclina`, `colores` | Aire entre copias, cuánto siguen la ladera y sus tonos |
+
+No se enciman. De pie se apoyan en su esquina más baja, así que dales cimiento si la ladera es fuerte. Cada regla mira solo sus propias
+copias: para que dos no choquen usa `zona`, `evita` o calles. Si cambias el terreno, la regla o un molde, se acomodan solas.
 
 `hacer` aplica todas las órdenes o ninguna. `arreglar` solo aplica lo que no cambia la imagen; lo demás lo propone. Lo que se
 cambia en la ventana queda marcado como hecho a mano al guardar: ninguna orden lo cambia, y si lo intenta dice qué era. Se
@@ -217,7 +277,7 @@ escribe sobre una imagen que ya existe sin `--reemplazar`.
 
 La foto muestra frente y derecha arriba, atrás y esquina abajo. En cada casilla, las marcas indican cuartos.
 `en=foto:frente:0.5,0.5` señala el centro de la primera. Los trazos que nombran una zona la siguen al moverla.
-Para partir de una pieza existente usa `escultura desde Pieza detalle=1`. Por MCP pide a `buscar` «ayuda escultura» o «ayuda esculpir».
+Para partir de una pieza existente usa `escultura desde Pieza detalle=1`. Por MCP pide a `buscar` «ayuda escultura», «ayuda esculpir» o «ayuda barro».
 
 Una `jaula` hace superficies lisas, como una carrocería, con pocos puntos. `vista=franjas` muestra reflejos para comprobar que corren sin quiebres:
 
@@ -290,8 +350,7 @@ perfil o forma ──▶ motor (malla cerrada) ──▶ cortes, tornillos y bor
 
 ## Usarlo
 
-Necesitas Git, `curl` y Clang (LLVM). En Windows usa Git Bash y ten también las herramientas de C++ de Visual Studio y
-Python, con el comando `python` disponible.
+Necesitas Git, `curl`, Clang (LLVM) y Python (`python3` o `python`). En Windows usa Git Bash y ten también las herramientas de C++ de Visual Studio.
 
 ```sh
 ./construir.sh revisar    # revisa el código y las dependencias de la ventana
@@ -330,9 +389,7 @@ grande de sus imágenes y `sin` las que se quedan con su color. En la ventana se
 La primera vez, `preparar.sh` descarga Blood 0.0.28 a `blood/`, comprueba que sea exactamente la versión esperada y le
 aplica los parches. Pesa unos 120 MB. Para usar otro Blood 0.0.28 ya preparado, indica su carpeta en `BLOOD_DIR`.
 
-Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0: copia `mujoco.dll` de su
-[descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa
-`./construir.sh fisica`.
+Las pruebas de `simulacion/` necesitan MuJoCo 4.2.0. En Linux copia `libmujoco.so`; en Windows, `mujoco.dll`, de su [descarga oficial](https://github.com/google-deepmind/mujoco/releases) a `simulacion/terceros/` y usa `./construir.sh fisica`.
 
 ## Límites
 

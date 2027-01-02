@@ -19,8 +19,8 @@ for linea in (gpu / "generar.sh").read_text(encoding="utf8").splitlines():
                 orden = shlex.split(linea.replace("$v", str(v)).replace("$opcion", opcion))[2:]
                 # La salida va primero; `a_hlsl.py` admite la opción al final.
                 ordenes.append(orden[1:] + orden[:1] if orden[0] == "--sin-parejas" else orden)
-# Doce de luz en sus dos versiones, el contraste, el vídeo, el revelado, el banco, ocho de `ser` y nueve variantes en sus dos recorridos.
-assert len(ordenes) == 54
+# Doce de luz en sus dos versiones, el contraste, el vídeo, el revelado, las curvas, el banco, ocho de `ser` y nueve variantes en sus dos recorridos.
+assert len(ordenes) == 55
 assert sum("modo.inc:AMPLIO" in orden for orden in ordenes) == 8
 assert sum("modo.inc:DIBUJO" in orden for orden in ordenes) == 4
 with TemporaryDirectory(dir=gpu) as carpeta:
@@ -37,7 +37,7 @@ with TemporaryDirectory(dir=gpu) as carpeta:
             declaradas.setdefault(m[1], m.start())
         for m in re.finditer(r"\b(\w+)\(", limpio):
             assert m.start() >= declaradas.get(m[1], 0), f"{m[1]} se usa antes de declararse en {archivo}"
-        if "--contrastar" in args or "video.inc" in args or "revelar_gpu.inc" in args:
+        if "--contrastar" in args or "video.inc" in args or "revelar_gpu.inc" in args or "curvas_gpu.inc" in args:
             continue
         # Lo que se llama debe existir: así un nombre viejo no llega a dxc.
         for nombre in ("madera_en", "dibujo_en", "tabla_nueva", "ladrillo_nuevo"):

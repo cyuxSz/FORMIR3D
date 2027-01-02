@@ -93,6 +93,7 @@ sonido() {
 
 bien() { echo "BIEN $1 $2" >"$RAIZ/$1.res"; }
 mal() { echo "MAL $1 $2" >"$RAIZ/$1.res"; }
+omitido() { echo "OMITIDO $1 $2" >"$RAIZ/$1.res"; }
 
 pieza_toma() {
   d="$1"
@@ -425,7 +426,11 @@ caso_glb() {
   mkdir -p "$d"
   cd "$d" || { mal glb "sin carpeta"; return; }
   t0="$(ahora)"
-  if [ -z "$GLBS" ] || [ ! -d "$GLBS" ]; then
+  if [ -z "$GLBS" ]; then
+    omitido glb "sin carpeta"
+    return
+  fi
+  if [ ! -d "$GLBS" ]; then
     mal glb "falta la carpeta de GLB"
     return
   fi
@@ -464,14 +469,44 @@ caso_glb() {
   bien glb "$("$PY" -c "print('%.2f' % ($t1 - $t0))")"
 }
 
+hijos_de() {
+  local padre="$1" st linea pid resto
+  if [ -d /proc ]; then
+    for st in /proc/[0-9]*/stat; do
+      [ -r "$st" ] || continue
+      linea="$(cat "$st" 2>/dev/null)" || continue
+      pid="${linea%% *}"
+      resto="${linea#*)}"
+      set -- $resto
+      [ "$2" = "$padre" ] && echo "$pid"
+    done
+  fi
+  ps 2>/dev/null | awk -v p="$padre" 'NR > 1 && $2 == p { print $1 }'
+}
+
+matar_arbol() {
+  local raiz="$1" h
+  for h in $(hijos_de "$raiz"); do
+    matar_arbol "$h"
+  done
+  kill "$raiz" 2>/dev/null || true
+}
+
 lanzar() {
   nombre="$1"
   (
-    if [ "$("$PY" -c "print(1 if $(pasaron) > $TOPE else 0)")" = 1 ]; then
-      mal "$nombre" "se pasó de cinco minutos"
-      exit 0
-    fi
     "caso_$nombre"
+  ) &
+  hijo=$!
+  (
+    while kill -0 "$hijo" 2>/dev/null; do
+      if [ "$("$PY" -c "print(1 if $(pasaron) > $TOPE else 0)")" = 1 ]; then
+        matar_arbol "$hijo"
+        mal "$nombre" "se pasó de cinco minutos"
+        break
+      fi
+      sleep 1
+    done
   ) &
 }
 
@@ -495,11 +530,13 @@ wait
 
 bien_n=0
 mal_n=0
+omit_n=0
 for nombre in mcp arreglar mano abierto biblioteca estilo boceto malla sprites exr calidad montaje textos sonido glb; do
   if [ -f "$RAIZ/$nombre.res" ]; then
     cat "$RAIZ/$nombre.res"
     case "$(cat "$RAIZ/$nombre.res")" in
       BIEN*) bien_n=$((bien_n + 1)) ;;
+      OMITIDO*) omit_n=$((omit_n + 1)) ;;
       *) mal_n=$((mal_n + 1)) ;;
     esac
   else
@@ -507,4 +544,5 @@ for nombre in mcp arreglar mano abierto biblioteca estilo boceto malla sprites e
     mal_n=$((mal_n + 1))
   fi
 done
-echo "total $bien_n bien, $mal_n mal"
+echo "total $bien_n bien, $mal_n mal, $omit_n omitido"
+if [ "$mal_n" -gt 0 ]; then exit 1; fi

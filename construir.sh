@@ -31,6 +31,9 @@ BLOOD="$BLOOD_DIR/blood"; [ -x "$BLOOD.exe" ] && BLOOD="$BLOOD.exe"
 export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0
 if [ -d "$BLOOD_DIR/std-store" ]; then BLOOD_STD_STORE="$(ruta "$BLOOD_DIR/std-store")"; export BLOOD_STD_STORE; fi
 for p in $PAQUETES_BASE; do mkdir -p "$BLOOD_DIR/apps/$p"; cp "$AQUI/$p"/*.blood "$BLOOD_DIR/apps/$p/"; done
+# Lo que se guarda ya hecho solo vale para el mismo código de modelado: esta cuenta cambia si cambia cualquiera de estos archivos.
+SELLO="$(cat "$AQUI/preparar.sh" "$AQUI"/motor/*.blood "$AQUI"/escultura/*.blood "$AQUI"/jaula/*.blood "$AQUI"/esqueleto/*.blood "$AQUI"/proyecto/*.blood | cksum | tr ' ' '-')"
+sed "s/SELLO: str = \"\"/SELLO: str = \"$SELLO\"/" "$AQUI/proyecto/sello.blood" > "$BLOOD_DIR/apps/proyecto/sello.blood"
 # El `main` de estos va en un paquete aparte: Blood no acepta que un paquete del que otros dependen reparta servicios.
 PROGRAMAS="motor esqueleto estilos orden pantalla sonido tarjeta"
 # Van junto a los demás y no dentro: Blood solo reconoce los paquetes que están directo en `apps`.
@@ -40,6 +43,7 @@ cp -r "$AQUI/ejemplos/estilos" "$BLOOD_DIR/apps/estilos/ejemplos"
 cp -r "$AQUI/estudio/oye" "$BLOOD_DIR/apps/estudio/"
 cp -r "$AQUI/visor/gpu" "$AQUI/visor/recursos/letras" "$BLOOD_DIR/apps/visor/"
 cp -r "$AQUI/tarjeta/gpu" "$BLOOD_DIR/apps/tarjeta/"
+cp -r "$AQUI/motor/c" "$BLOOD_DIR/apps/motor/"
 # Una prueba de pantalla dibuja este ejemplo con sus imágenes.
 mkdir -p "$BLOOD_DIR/apps/pantalla/ejemplos"
 cp -r "$AQUI/ejemplos/materiales.formir" "$AQUI/ejemplos/texturas" "$BLOOD_DIR/apps/pantalla/ejemplos/"
@@ -74,11 +78,14 @@ case "$1" in
       if [ "$(uname -s)" = Linux ]; then
         (
           prueba="$(mktemp)"
-          trap 'rm -f "$prueba"' EXIT
+          salida="$(mktemp)"
+          trap 'rm -f "$prueba" "$salida"' EXIT
           cc -std=gnu17 -Wall -Wextra -Werror -pthread "$AQUI/tarjeta/probar-calor.c" -o "$prueba"
           timeout 10 "$prueba"
           cc -std=gnu17 -O2 -Wall -Wextra -Werror "$AQUI/tarjeta/probar-normales.c" -o "$prueba"
-          timeout 60 "$prueba" | tail -1
+          timeout 60 "$prueba" > "$salida" || { cat "$salida"; exit 1; }
+          tail -1 "$salida"
+          rm -f "$salida"
         )
       fi
       cp -r "$AQUI/biblioteca/entradas" apps/biblioteca/
@@ -94,6 +101,7 @@ case "$1" in
       case "$p" in
         tarjeta) if [ "$1" = test ]; then
           "$PY" -B "$AQUI/tarjeta/test_vulkan.py"
+          "$PY" -B "$AQUI/tarjeta/test_copias.py"
         fi ;;
         materiales) sh "$AQUI/materiales/armar.sh" "$BLOOD_DIR" ;;
         simulacion) copiar_simulacion ;;

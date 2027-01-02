@@ -29,7 +29,7 @@ static bool vk_enlaces(void) {
     return vk_subir(&K.cajas[VK_LUZ_AZUL], 0, TABLAS_BYTES);
 }
 
-static const char *const vk_nombres[] = {"sencillo", "completo", "amplio", "rapida"};
+static const char *const vk_nombres[] = {"sencillo", "completo", "amplio", "rapida", "imagen"};
 
 #if __has_include("huellas.inc")
 #include "huellas.inc"
@@ -58,7 +58,7 @@ static bool vk_comprobar(unsigned modo, const uint8_t *datos, size_t n) {
 
 static bool vk_programa(unsigned modo) {
     static const char *const entradas[] = {"exponer_tarjeta", "exponer_tarjeta_completo",
-                                           "exponer_tarjeta_amplio", "exponer_tarjeta_rapida"};
+                                           "exponer_tarjeta_amplio", "exponer_tarjeta_rapida", "exponer_tarjeta_imagen"};
     const char *dir = getenv("FORMIR_VULKAN_DIR");
     if (!dir || !*dir) dir = "tarjeta/vulkan";
     char ruta[4096];
@@ -80,12 +80,43 @@ static bool vk_programa(unsigned modo) {
         .codeSize=n, .pCode=codigo};
     VkShaderModule modulo;
     bien = VK_BIEN(K.f.CreateShaderModule(K.d, &info, NULL, &modulo));
+    VkPipelineCache cache = VK_NULL_HANDLE;
+#ifdef _WIN32
+    wchar_t archivo[MAX_PATH];
+    ClavePrograma clave = {0};
+    if (bien && directorio[0]) {
+        clave.formato = UINT64_C(0x564b50534f000001);
+        clave.modelo = ((uint64_t)K.propiedades.vendorID << 32) | K.propiedades.deviceID;
+        clave.controlador = K.propiedades.driverVersion;
+        clave.firma = huella(K.propiedades.pipelineCacheUUID, VK_UUID_SIZE);
+        clave.programa = huella(codigo, n);
+        swprintf(archivo, MAX_PATH, L"%ls\\vk-%016llx.bin", directorio, (unsigned long long)clave.programa);
+        D3D12_CACHED_PIPELINE_STATE previo = leer_estado(archivo, clave);
+        VkPipelineCacheCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            .initialDataSize=previo.CachedBlobSizeInBytes, .pInitialData=previo.pCachedBlob};
+        VkResult r = K.f.CreatePipelineCache(K.d, &ci, NULL, &cache);
+        free((void *)previo.pCachedBlob);
+        if (r != VK_SUCCESS) cache = VK_NULL_HANDLE;
+    }
+#endif
     free(codigo);
     if (!bien) return false;
     VkComputePipelineCreateInfo p = {.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout=K.firma, .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage=VK_SHADER_STAGE_COMPUTE_BIT, .module=modulo, .pName=entradas[modo]}};
-    bien = VK_CREAR(K.programas[modo], K.f.CreateComputePipelines(K.d, VK_NULL_HANDLE, 1, &p, NULL, &K.programas[modo]));
+    bien = VK_CREAR(K.programas[modo], K.f.CreateComputePipelines(K.d, cache, 1, &p, NULL, &K.programas[modo]));
+#ifdef _WIN32
+    if (cache) {
+        size_t bytes = 0;
+        if (bien && K.f.GetPipelineCacheData(K.d, cache, &bytes, NULL) == VK_SUCCESS && bytes && bytes <= MAX_ESTADO) {
+            void *datos = malloc(bytes);
+            if (datos && K.f.GetPipelineCacheData(K.d, cache, &bytes, datos) == VK_SUCCESS)
+                guardar_estado(archivo, clave, datos, bytes);
+            free(datos);
+        }
+        K.f.DestroyPipelineCache(K.d, cache, NULL);
+    }
+#endif
     K.f.DestroyShaderModule(K.d, modulo, NULL);
     return bien;
 }

@@ -657,6 +657,7 @@ def verificar_derivadas_y_quiebres():
                 dp2 = [0.0, 0.0, 0.0]; dp2[ax] = eps * 0.5
                 d2 = (alto_material(m, add3(q, dp2), mira, canto, Contador()) - alto_material(m, sub3(q, dp2), mira, canto, Contador())) / eps
                 if abs(d1 - d2) <= 1e-3 * (1.0 + abs(d1)):
+                    assert math.isfinite(ga[ax]) and math.isfinite(d1)
                     peor = max(peor, abs(ga[ax] - d1))
         # Quiebres explicitos: origen, costuras exactas, borde ±ORIGEN -> siempre finito, sin NaN.
         for qk in [(0.0, 0.0, 0.0), mul3(v, 42.0), mul3(v, 21.0), (ORIGEN, -ORIGEN, 0.0)]:

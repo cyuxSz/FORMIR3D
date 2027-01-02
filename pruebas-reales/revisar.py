@@ -183,7 +183,10 @@ def exr(ruta, ancho, alto):
 def stl_tris(ruta):
     b = leer(ruta)
     if len(b) >= 84 and b[:5] != b"solid":
-        print(u32(b, 80))
+        n = u32(b, 80)
+        if len(b) < 84 + 50 * n:
+            fallo(ruta + ": STL truncado")
+        print(n)
         return
     n = b.count(b"facet ")
     if n == 0:
@@ -292,7 +295,7 @@ def sprites(png, js):
     for y in range(h):
         for x in range(w):
             p = pix[y * w + x]
-            if p[3] == 0:
+            if p != (0x14, 0x18, 0x20, 255):
                 continue
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 xx, yy = x + dx, y + dy
@@ -320,13 +323,14 @@ def textos(a, b):
             dif.append((i % wa, i // wa))
     if not dif:
         fallo("el texto no cambió la imagen")
-    xs = [p[0] for p in dif]
-    ys = [p[1] for p in dif]
-    if max(xs) - min(xs) > wa * 0.9 or max(ys) - min(ys) > ha * 0.7:
-        fallo("el texto cambió fuera de su sitio")
     margen = 4
-    x0, x1 = max(0, min(xs) - margen), min(wa - 1, max(xs) + margen)
-    y0, y1 = max(0, min(ys) - margen), min(ha - 1, max(ys) + margen)
+    # El rótulo centra HOLA en x=0.15 y=0.75; alto=0.2 es la mayúscula. HOLA cabe en cinco altos.
+    alto_px = 0.2 * ha
+    ancho_hola = 5.0 * alto_px
+    x0 = max(0, int(0.15 * wa - ancho_hola / 2) - margen)
+    x1 = min(wa - 1, int(0.15 * wa + ancho_hola / 2) + margen)
+    y0 = max(0, int(0.75 * ha - alto_px / 2) - margen)
+    y1 = min(ha - 1, int(0.75 * ha + alto_px / 2) + margen)
     for i, (x, y) in enumerate(zip(pa, pb)):
         px, py = i % wa, i // wa
         if x != y and not (x0 <= px <= x1 and y0 <= py <= y1):

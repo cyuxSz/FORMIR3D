@@ -93,10 +93,12 @@ def principal():
             g = np.array([c.g.x, c.g.y, c.g.z])
             t = s.en_grad(m, base(f), q, mira, f(.8), canto, True)
             assert abs(c.v - alto(q)) <= 1e-11 * (1 + abs(c.v) + e), (cl, i, c.v, alto(q))
+            assert np.isfinite(g).all() and np.isfinite(t.grad).all()
             tarjeta = max(tarjeta, np.max(np.abs(g - t.grad) / (1 + np.abs(g))))
             if i % 8:
                 d = min(e * 1e-7, 1e-6)
                 dif = np.array([(alto(q + x) - alto(q - x)) / (2 * d) for x in np.eye(3) * d])
+                assert np.isfinite(dif).all()
                 resta = max(resta, np.max(np.abs(g - dif) / (1 + np.abs(dif))))
         if cl == PAPEL:
             print(f"Clase {cl:2}: conserva las diferencias en los dos")

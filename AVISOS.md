@@ -88,6 +88,15 @@ con sus licencias, a `salida/letras/`:
 - **Barlow**, Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow).
   Licencia en `visor/recursos/letras/Barlow-OFL.txt`.
 
+## Terreno: agua y erosión
+
+Código propio en `terreno/flujo.blood`. Las ideas vienen de estos artículos:
+
+- Adaptado de R. Barnes, C. Lehman y D. Mulla, «Priority-flood» (2014): llenar hoyos desde la orilla.
+- Adaptado de T. G. Freeman, «Calculating catchment area with divergent flow based on a regular grid» (1991): repartir el agua de una ladera entre sus vecinos más bajos.
+- Adaptado de J. Braun y S. D. Willett (2013): tallar cauces en orden, sin pasos diminutos.
+- Adaptado de X. P. Yuan y otros (2019): la tierra que se queda río abajo.
+
 ## Revisión de video
 
 Las mediciones, la lectura de imágenes y las reglas de `revisor/` se adaptaron de
@@ -114,3 +123,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Ideas de artículos
+
+El código es propio; la idea sale de:
+
+- `trazo/lampara.blood` y `tarjeta/gpu/camino.inc`, cómo se elige un punto de la luz de panel. Adaptado de Carlos Ureña, Marcos Fajardo y Alan King,
+  «An Area-Preserving Parametrization for Spherical Rectangles», *Computer Graphics Forum* 32(4), 2013.
+- `pantalla/cine.blood`, la curva de cine. Parte de la idea de AgX, de Troy Sobotka.
+- `escultura/pinceles.blood`, alisar con `conserva`: adaptado de G. Taubin, «A Signal Processing Approach to Fair Surface Design», SIGGRAPH 1995.
+- `escultura/caida.blood`, la curva por puntos: adaptado de F. N. Fritsch y J. Butland, «A Method for Constructing Local Monotone Piecewise Cubic Interpolants», SIAM J. Sci. Stat. Comput., 1984.
