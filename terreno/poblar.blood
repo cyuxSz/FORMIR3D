@@ -1,0 +1,237 @@
+/// Busca lugar para muchas copias sobre el terreno: dónde se puede, hacia dónde miran y que no se encimen.
+namespace terreno
+
+/// Lo que ocupa un molde visto desde arriba, medido desde su punto de apoyo, y hasta dónde baja.
+@derive(Copy)
+pub struct Molde { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64, pub pie: f64, pub peso: f64 = 1.0 }
+
+pub struct Siembra {
+    pub cantidad: u64, pub semilla: u64 = 0
+    /// Lo que queda libre entre una y otra.
+    pub aire: f64 = 0.0
+    pub minimo: f64 = 1.0, pub maximo: f64 = 1.0
+    pub pendiente: [f64; 2] = [0.0, 90.0], pub altura: [f64; 2] = [-1.0e300, 1.0e300], pub humedad: [f64; 2] = [0.0, 1.0]
+    /// El material que buscan y el que evitan, como en `Regla`.
+    pub zona: Option<u64> = .None, pub evita: Option<u64> = .None
+    /// Más juntas cerca de estos puntos unidos; a `radio` ya no hay.
+    pub guia: Vec<Punto> = [], pub radio: f64 = 0.0
+    /// x, y, radio.
+    pub altas: [f64; 3] = [0.0, 0.0, 0.0]
+    /// Parte del suelo que queda sin nada, en manchas de `hueco` milímetros.
+    pub descanso: f64 = 0.0, pub hueco: f64 = 0.0
+    pub calles: Vec<Vec<Punto>> = []
+    pub cuadra: [f64; 3] = [0.0, 0.0, 0.0]
+    pub calle: f64 = 0.0
+    pub camina: bool = false
+    pub inclina: f64 = 0.0
+    pub alza: [f64; 2] = [0.0, 0.0]
+}
+
+/// `giro` va en grados. `clave` es el intento en que salió: no cambia al pedir más.
+@derive(Copy, Eq)
+pub struct Sembrada { pub clave: u64, pub cual: u64, pub x: f64, pub y: f64, pub z: f64, pub giro: f64, pub escala: f64, pub nx: f64, pub ny: f64 }
+
+/// Un rectángulo girado, con su centro y sus medios lados.
+@derive(Copy)
+priv struct Planta { x: f64, y: f64, ux: f64, uy: f64, a: f64, b: f64 }
+
+priv fn Planta.esquina(p: Planta, s: f64, t: f64) -> Punto { Punto { x: p.x + s * p.a * p.ux - t * p.b * p.uy, y: p.y + s * p.a * p.uy + t * p.b * p.ux } }
+priv fn Planta.esquinas(p: Planta) -> [Punto; 4] { [p.esquina(-1.0, -1.0), p.esquina(1.0, -1.0), p.esquina(1.0, 1.0), p.esquina(-1.0, 1.0)] }
+
+/// Por ejes separadores: dos rectángulos no se tocan si en alguno de sus cuatro rumbos queda un hueco.
+priv fn encimadas(p: Planta, q: Planta, aire: f64) -> bool {
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let c = std.f64.abs(p.ux * q.ux + p.uy * q.uy)
+    let s = std.f64.abs(p.ux * q.uy - p.uy * q.ux)
+    if std.f64.abs(dx * p.ux + dy * p.uy) >= p.a + q.a * c + q.b * s + aire { return false }
+    if std.f64.abs(dy * p.ux - dx * p.uy) >= p.b + q.a * s + q.b * c + aire { return false }
+    if std.f64.abs(dx * q.ux + dy * q.uy) >= q.a + p.a * c + p.b * s + aire { return false }
+    std.f64.abs(dy * q.ux - dx * q.uy) < q.b + p.a * s + p.b * c + aire
+}
+
+priv fn dado(h: u64, k: u64) -> f64 {
+    let x = h.wrapping_add(k.wrapping_mul(0x9e3779b97f4a7c15u64))
+    x = (x ^ (x >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    x = (x ^ (x >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    ((x ^ (x >> 31u64)) >> 11u64).to_f64() / 9007199254740992.0
+}
+
+/// El punto más cercano de un trazo y hacia dónde corre ahí.
+priv fn cercano(v: Vec<Punto>, x: f64, y: f64, mut mejor: f64, mut en: Punto, mut rumbo: Punto) {
+    for k in 1..v.len() {
+        let (a, b) = (v[k - 1], v[k])
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let largo = dx * dx + dy * dy
+        if largo <= 0.0 { continue }
+        let t = std.f64.clamp(((x - a.x) * dx + (y - a.y) * dy) / largo, 0.0, 1.0)
+        let q = Punto { x: a.x + t * dx, y: a.y + t * dy }
+        let d = std.f64.hypot(x - q.x, y - q.y)
+        if d < mejor { mejor = d; en = q; let l = std.f64.sqrt(largo); rumbo = Punto { x: dx / l, y: dy / l } }
+    }
+}
+
+priv fn casilla(x: f64, y: f64, lado: f64) -> (u64, u64) { ((std.f64.floor(x / lado) + 1073741824.0).to_u64(), (std.f64.floor(y / lado) + 1073741824.0).to_u64()) }
+
+fn Siembra.hay_calles(s: Siembra) -> bool { s.calles.len() > 0 || s.cuadra[0] > 0.0 }
+
+fn Siembra.calle_en(s: Siembra, x: f64, y: f64) -> (f64, Punto, Punto) {
+    let d: f64 = 1.0e300
+    let en = Punto { x, y }
+    let rumbo = Punto { x: 1.0, y: 0.0 }
+    for v in s.calles { cercano(v, x, y, mut d, mut en, mut rumbo) }
+    if s.cuadra[0] > 0.0 {
+        let g = s.cuadra[2] * 0.017453292519943295
+        let (c, q) = (std.f64.cos(g), std.f64.sin(g))
+        let a = x * c + y * q
+        let b = y * c - x * q
+        let i = std.f64.round(a / s.cuadra[0]) * s.cuadra[0]
+        let j = std.f64.round(b / s.cuadra[1]) * s.cuadra[1]
+        if std.f64.abs(a - i) < d { d = std.f64.abs(a - i); en = Punto { x: i * c - b * q, y: i * q + b * c }; rumbo = Punto { x: -q, y: c } }
+        if std.f64.abs(b - j) < d { d = std.f64.abs(b - j); en = Punto { x: a * c - j * q, y: a * q + j * c }; rumbo = Punto { x: c, y: q } }
+    }
+    (d, en, rumbo)
+}
+
+priv fn cuanto_de(w: [f64; 4], q: u64) -> f64 { if q < 4 { w[q] } else { std.f64.max(0.0, 1.0 - w[0] - w[1] - w[2] - w[3]) } }
+
+/// Tantas como quepan, hasta `cantidad`. Con la misma semilla salen siempre iguales.
+pub fn poblar(t: Terreno, m: Marco, mar: f64, x0: f64, y0: f64, x1: f64, y1: f64, huellas: Vec<Molde>, s: Siembra) -> Vec<Sembrada> {
+    let out: Vec<Sembrada> = []
+    if huellas.len() == 0 || !(x1 > x0 && y1 > y0) { return out }
+    let peso: f64 = 0.0
+    let grande: f64 = 0.0
+    let media: f64 = 0.0
+    for h in huellas { peso += h.peso; let d = std.f64.hypot(h.x1 - h.x0, h.y1 - h.y0); grande = std.f64.max(grande, d); media += h.peso * d }
+    media = media / peso * 0.5 * (s.minimo + s.maximo)
+    let lado = std.f64.max(grande * std.f64.max(s.minimo, s.maximo) + s.aire, 0.000001)
+    let mojado: Vec<f64> = if s.humedad[0] > 0.0 || s.humedad[1] < 1.0 { rejilla(t, m, mar).humedad() } else { [] }
+    // La parte vacía es justo la pedida: el corte sale de ordenar muestras del mismo ruido.
+    let hueco = if s.hueco > 0.0 { s.hueco } else { 10.0 * media }
+    let corte: f64 = -2.0
+    if s.descanso > 0.0 {
+        let v: Vec<f64> = []
+        for k in 0..4096u64 { v.push(ruido((x0 + (x1 - x0) * dado(s.semilla, 2 * k + 1)) / hueco, (y0 + (y1 - y0) * dado(s.semilla, 2 * k + 2)) / hueco, s.semilla % 1000003 + 77)) }
+        v.sort_unstable_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        corte = v[std.num.min((s.descanso * 4096.0).to_u64(), 4095)]
+    }
+    // Solo se busca donde la guía deja.
+    let (bx0, by0, bx1, by1) = (x0, y0, x1, y1)
+    if s.radio > 0.0 && s.guia.len() > 0 {
+        let (lx, ly, hx, hy) = (s.guia[0].x, s.guia[0].y, s.guia[0].x, s.guia[0].y)
+        for q in s.guia { lx = std.f64.min(lx, q.x); ly = std.f64.min(ly, q.y); hx = std.f64.max(hx, q.x); hy = std.f64.max(hy, q.y) }
+        bx0 = std.f64.max(x0, lx - s.radio)
+        by0 = std.f64.max(y0, ly - s.radio)
+        bx1 = std.f64.min(x1, hx + s.radio)
+        by1 = std.f64.min(y1, hy + s.radio)
+        if !(bx1 > bx0 && by1 > by0) { return out }
+    }
+    let plantas: Vec<Planta> = []
+    let red = std.Map.new<u64, u32>()
+    let atras: Vec<u32> = []
+    let c = consulta(4)
+    let intento: u64 = 0
+    let vuela = s.alza[1] > 0.0
+    let parado = std.f64.tan(std.f64.min(s.pendiente[1], 89.0) * 0.017453292519943295)
+    while out.len() < s.cantidad && intento < 2000 + s.cantidad * 60 {
+        intento += 1
+        let h = s.semilla.wrapping_mul(0x2545f4914f6cdd1du64) ^ intento.wrapping_mul(0xd6e8feb86659fd93u64)
+        let x = bx0 + (bx1 - bx0) * dado(h, 1)
+        let y = by0 + (by1 - by0) * dado(h, 2)
+        if corte > -2.0 && ruido(x / hueco, y / hueco, s.semilla % 1000003 + 77) < corte { continue }
+        if s.radio > 0.0 && s.guia.len() > 0 {
+            let d: f64 = std.f64.hypot(x - s.guia[0].x, y - s.guia[0].y)
+            let (en, r) = (Punto { x, y }, Punto { x: 1.0, y: 0.0 })
+            cercano(s.guia, x, y, mut d, mut en, mut r)
+            if dado(h, 3) >= 1.0 - d / s.radio { continue }
+        }
+        // Lejos del punto sale lo primero del catálogo; cerca, lo último. El dado rompe los anillos.
+        let arriba = dado(h, 4)
+        let talla = dado(h, 5)
+        if s.altas[2] > 0.0 {
+            let cerca = std.f64.max(0.0, 1.0 - std.f64.hypot(x - s.altas[0], y - s.altas[1]) / s.altas[2])
+            arriba = std.f64.min(0.999999, std.f64.pow(arriba, 0.15 + 8.0 * (1.0 - cerca) * (1.0 - cerca)))
+            talla = std.f64.clamp(cerca + 0.5 * (talla - 0.5), 0.0, 1.0)
+        }
+        let cual: u64 = 0
+        let junta = arriba * peso - huellas[0].peso
+        while junta >= 0.0 && cual + 1 < huellas.len() { cual += 1; junta -= huellas[cual].peso }
+        let k = s.minimo + (s.maximo - s.minimo) * talla
+        let e = huellas[cual]
+        let giro = 6.283185307179586 * dado(h, 6)
+        if s.hay_calles() {
+            let (d, en, rumbo) = s.calle_en(x, y)
+            if s.camina {
+                if d + 0.5 * std.f64.hypot(e.x1 - e.x0, e.y1 - e.y0) * k > 0.5 * s.calle { continue }
+                giro = std.f64.atan2(rumbo.y, rumbo.x) + (if dado(h, 7) < 0.5 { 1.5707963267948966 } else { -1.5707963267948966 }) + 0.5 * (dado(h, 8) - 0.5)
+            } else {
+                // El frente de una pieza mira hacia -y.
+                let lado_calle = if (x - en.x) * -rumbo.y + (y - en.y) * rumbo.x >= 0.0 { 1.0f64 } else { -1.0 }
+                let n = Punto { x: -rumbo.y * lado_calle, y: rumbo.x * lado_calle }
+                giro = std.f64.atan2(n.y, n.x) - 1.5707963267948966
+                // A menos de una fila de la banqueta, la fachada se alinea con ella.
+                let frente = 0.5 * s.calle - e.y0 * k
+                let fondo = (e.y1 - e.y0) * k
+                if d < 0.5 * s.calle + 1.5 * fondo { x = en.x + n.x * frente; y = en.y + n.y * frente }
+            }
+        }
+        let (co, se) = (std.f64.cos(giro), std.f64.sin(giro))
+        let (mx, my) = (0.5 * (e.x0 + e.x1) * k, 0.5 * (e.y0 + e.y1) * k)
+        let planta = Planta { x: x + mx * co - my * se, y: y + mx * se + my * co, ux: co, uy: se, a: 0.5 * (e.x1 - e.x0) * k, b: 0.5 * (e.y1 - e.y0) * k }
+        let esquinas = planta.esquinas()
+        let sirve = true
+        for q in esquinas {
+            if q.x < x0 || q.y < y0 || q.x > x1 || q.y > y1 { sirve = false; break }
+            if s.hay_calles() && !s.camina { let (d, _, _) = s.calle_en(q.x, q.y); if d < 0.475 * s.calle { sirve = false; break } }
+        }
+        if !sirve { continue }
+        let (i, j) = casilla(planta.x, planta.y, lado)
+        for a in i - 1..i + 2 { for b in j - 1..j + 2 {
+            let n = red.lookup(a * 4294967296 + b) ?? 0u32
+            while sirve && n > 0u32 {
+                if encimadas(planta, plantas[n.to_u64() - 1], s.aire) { sirve = false }
+                n = atras[n.to_u64() - 1]
+            }
+        } }
+        if !sirve { continue }
+        let suelo = superficie(t, mut c, x, y)
+        let arriba_de = perpendicular(suelo, t.celda)
+        let grados = std.f64.acos(std.f64.clamp(arriba_de.z, -1.0, 1.0)) * 57.29577951308232
+        if grados < s.pendiente[0] || grados > s.pendiente[1] || suelo.z < s.altura[0] || suelo.z > s.altura[1] || (!vuela && suelo.z < mar) { continue }
+        if mojado.len() > 0 {
+            let u = std.num.min((std.f64.floor(x / t.celda + 0.5) + CENTRO).to_u64() - m.x, m.ancho - 1)
+            let v = std.num.min((std.f64.floor(y / t.celda + 0.5) + CENTRO).to_u64() - m.y, m.alto - 1)
+            let w = mojado[v * m.ancho + u]
+            if w < s.humedad[0] || w > s.humedad[1] { continue }
+        }
+        let bajo = suelo.z
+        for q in esquinas {
+            let z = superficie(t, mut c, q.x, q.y)
+            bajo = std.f64.min(bajo, z.z)
+            if !vuela && z.z < mar { sirve = false }
+            // La pendiente se cumple en toda la base: al filo de un barranco, el centro puede estar en lo plano y una esquina en el aire.
+            if !vuela && s.pendiente[1] < 90.0 && std.f64.abs(z.z - suelo.z) > parado * std.f64.hypot(q.x - x, q.y - y) { sirve = false }
+        }
+        if !vuela && t.agua.len() > 0 {
+            if t.agua[0].en(x, y) != SECO { sirve = false }
+            for q in esquinas { if t.agua[0].en(q.x, q.y) != SECO { sirve = false } }
+        }
+        if !sirve { continue }
+        if s.zona.is_some() || s.evita.is_some() {
+            let w = pesos(t, x, y)
+            if s.zona is .Some(q) { if dado(h, 9) >= cuanto_de(w, q) { continue } }
+            if s.evita is .Some(q) { if dado(h, 10) < cuanto_de(w, q) { continue } }
+        }
+        // De pie se apoya en su esquina más baja, para que ninguna quede en el aire.
+        let (nx, ny) = (arriba_de.x * s.inclina, arriba_de.y * s.inclina)
+        let nz = std.f64.sqrt(std.f64.max(0.0, 1.0 - nx * nx - ny * ny))
+        let z = bajo + (suelo.z - bajo) * s.inclina + s.alza[0] + (s.alza[1] - s.alza[0]) * dado(h, 11)
+        let clave = i * 4294967296 + j
+        atras.push(red.lookup(clave) ?? 0u32)
+        plantas.push(planta)
+        red.insert(clave, plantas.len().to_u32())
+        let grados_giro = giro * 57.29577951308232
+        out.push(Sembrada { clave: intento, cual, x: x - nx * e.pie * k, y: y - ny * e.pie * k, z: z - nz * e.pie * k, giro: grados_giro, escala: k, nx, ny })
+    }
+    out
+}

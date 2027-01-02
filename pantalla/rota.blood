@@ -14,16 +14,32 @@ priv fn aclarar(c: u32) -> u32 {
 /// Cambia por sus trozos cada pieza que se rompe en esa toma. Si nada se rompe, la escena queda igual.
 pub fn Escena.partir(mut e: Escena, p: proyecto.Proyecto, toma: str) fails { Falla } {
     let f = try { fisica.leer(p)? } catch { x => fail Falla { por: x.por } }
+    e.restos = f.clone()
+    e.toma_restos = toma.clone()
+    e.colores_pieza = []
+    for i in 0..e.cosas.len() { if e.tintas_de(i).len() > 0 { let k = e.tintas_de(i)[0].to_u64(); e.colores_pieza.push((e.cosas[i].nombre.clone(), e.tintas[k].color)) } }
+    // Sin física en el proyecto nada se rompe: basta con ver si algo se dobla.
+    if p.modulo("fisica").is_none() { e.vestir_pieles(p, toma)?; return }
     e.tender(f, toma)?
     let nombres: Vec<str> = []
     let mallas: Vec<motor.Mesh> = []
-    for c in e.cosas { nombres.push(c.nombre.clone()); let m = c.malla.clone_flat(); m.move_by(c.lugar); mallas.push(move m) }
+    let rompen: Vec<str> = []
+    for s in f.simulaciones {
+        if s.apagada || s.toma != toma { continue }
+        if s.grabado is .Some(g) { for q in g.quiebres { rompen.push(q.pieza.clone()) } }
+    }
+    // Solo lo que se rompe necesita su malla aparte.
+    let sitios: Vec<u64> = []
+    for i in 0..e.cosas.len() { if rompen.contains(e.cosas[i].nombre) { sitios.push(i) } }
+    e.soltar_de(sitios)
+    for i in sitios { nombres.push(e.cosas[i].nombre.clone()); let m = e.cosas[i].malla.clone_flat(); m.move_by(e.cosas[i].lugar); mallas.push(move m) }
     let rotas = try { f.rotas(nombres, mallas, toma)? } catch { x => fail Falla { por: x.por } }
     for r in rotas {
-        let k: u64 = 0
-        while k < nombres.len() && nombres[k] != r.pieza { k += 1 }
-        let entera = Ligera.de(mallas[k], e.cosas[k].tintas, 0u32)
-        let (lo, hi) = mallas[k].bounds()
+        let j: u64 = 0
+        while j < nombres.len() && nombres[j] != r.pieza { j += 1 }
+        let k = sitios[j]
+        let entera = Ligera.de(mallas[j], e.cosas[k].tintas, 0u32)
+        let (lo, hi) = mallas[j].bounds()
         let dentro: Option<u32> = .None
         for (n, t) in e.dentros { if n == r.pieza { dentro = .Some(e.tinta(t)) } }
         let base = e.tintas[e.cosas[k].tintas[0].to_u64()]
@@ -57,8 +73,58 @@ pub fn Escena.partir(mut e: Escena, p: proyecto.Proyecto, toma: str) fails { Fal
                     l.normales.push(entera.normales[entera.luces[o].to_u64()].mul(1.0 - v - w).add(entera.normales[entera.luces[o + 1].to_u64()].mul(v)).add(entera.normales[entera.luces[o + 2].to_u64()].mul(w)).unit())
                 }
             }
-            e.cosas.push(Cosa { nombre: "${r.pieza}#$i", malla: move m, lugar: motor.v3(0.0, 0.0, 0.0), tintas, lista: .Some(move l), centro: .Some(lo.add(hi).mul(0.5)) })
+            // El trozo pierde el eje y las marcas de la cara. Las coordenadas de la cara original quedan en reposo.
+            let reposo: Vec<Coordenadas> = []
+            if e.fotos.len() > 0 {
+                let original = e.cosas[k]
+                // Una sola copia del trozo para todas sus caras de adentro.
+                let corte = Cosa { nombre: "", malla: if t.de.contains(fisica.DENTRO) { m.clone_flat() } else { motor.Mesh.new() }, lugar: motor.v3(0.0, 0.0, 0.0), tintas: tintas.clone() }
+                for n in 0..t.de.len() {
+                    let .Some(tex) = e.tintas[tintas[n].to_u64()].textura else {
+                        reposo.push(Coordenadas { u: parejo(0.0), v: parejo(0.0), signo: 1.0 })
+                        continue
+                    }
+                    let p = [t.puntos[t.esquinas[n * 3].to_u64()], t.puntos[t.esquinas[n * 3 + 1].to_u64()], t.puntos[t.esquinas[n * 3 + 2].to_u64()]]
+                    if t.de[n] == fisica.DENTRO {
+                        reposo.push(e.uv(corte, n, p, tex))
+                    } else {
+                        let cara = entera.caras[t.de[n].to_u64()].to_u64()
+                        reposo.push(e.uv(original, cara, [p[0].sub(original.lugar), p[1].sub(original.lugar), p[2].sub(original.lugar)], tex))
+                    }
+                }
+            }
+            e.cosas.push(Cosa { nombre: "${r.pieza}#$i", malla: move m, lugar: motor.v3(0.0, 0.0, 0.0), tintas, lista: .Some(move l), centro: .Some(lo.add(hi).mul(0.5)), reposo: move reposo })
         }
+    }
+    // Al salir las rotas se recorren los números de las que siguen: cada tela conserva su pieza.
+    let telas: Vec<TelaEn> = []
+    while e.telas.len() > 0 {
+        let .Some(t) = e.telas.try_remove(e.telas.len() - 1) else { break }
+        let antes: u64 = 0
+        let suya = false
+        for i in 0..t.cosa + 1 {
+            let sale = false
+            for r in rotas { if r.pieza == e.cosas[i].nombre { sale = true } }
+            if sale && i == t.cosa { suya = true } else if sale { antes += 1 }
+        }
+        if suya { continue }
+        t.cosa -= antes
+        telas.push(move t)
+    }
+    telas.reverse()
+    e.telas = move telas
+    // Las copias siguen a su original, que también se recorre.
+    let nuevo: Vec<Option<u64>> = []
+    let van: u64 = 0
+    for c in e.cosas {
+        let sale = false
+        for r in rotas { if r.pieza == c.nombre { sale = true } }
+        nuevo.push(if sale { .None } else { .Some(van) })
+        if !sale { van += 1 }
+    }
+    for i in 0..e.cosas.len() {
+        if e.cosas[i].forma is .Some(k) { e.cosas[i].forma = nuevo[k] }
+        if e.cosas[i].ropa is .Some(k) { e.cosas[i].ropa = nuevo[k] }
     }
     let quedan: Vec<Cosa> = []
     while e.cosas.len() > 0 {
@@ -69,4 +135,5 @@ pub fn Escena.partir(mut e: Escena, p: proyecto.Proyecto, toma: str) fails { Fal
     }
     quedan.reverse()
     e.cosas = move quedan
+    e.vestir_pieles(p, toma)?
 }

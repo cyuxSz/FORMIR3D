@@ -1,0 +1,218 @@
+/// Lo que tardó en hacerse, guardado junto al historial: el punto de cada escultura cada pocos trazos y la malla de las piezas lentas.
+/// Cada archivo lleva la huella de lo que lo hizo y del código con que se hizo; si algo cambió, no se usa. La carpeta se puede borrar sin perder nada.
+namespace proyecto.guardadas
+
+const COLA: str = ".historial/hechas"
+/// Se guarda lo que tarda más que esto, en microsegundos.
+pub const LENTA: u64 = 150000
+const MARCA: u64 = 5570193308531903815
+const LARGO_HUELLA: u64 = 32
+/// El punto de una escultura se guarda en trozos con nombre según lo que llevan: un retoque solo escribe los que cambiaron.
+const TROZO: u64 = 262144
+
+priv fn mezcla(a: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str(a).view_of())) }
+priv fn con_texto(a: proyecto.Pieza) -> bool { for s in a.pasos { if s.tipo == "texto" { return true } }; false }
+priv fn sola(a: proyecto.Pieza, pasos: Vec<proyecto.Paso>) -> str {
+    let b = a.derecha()
+    b.id = 1
+    b.nombre = "p"
+    b.x = 0.0
+    b.y = 0.0
+    b.z = 0.0
+    b.pasos = pasos.clone()
+    b.controles = .None
+    let p = proyecto.Proyecto.nuevo()
+    p.piezas.push(b)
+    p.a_texto()
+}
+
+/// La huella de la escultura de una pieza tras cada trazo; la primera es sin ninguno. Vacía si no tiene o depende de algo de fuera.
+fn huellas(a: proyecto.Pieza, sello: str) -> (u64, Vec<str>) {
+    let i = a.pasos.len()
+    while i > 0 && a.pasos[i - 1].escultura.is_none() { i -= 1 }
+    if i == 0 || con_texto(a) { return (0, []) }
+    let pasos: Vec<proyecto.Paso> = []
+    for k in 0..i { pasos.push(a.pasos[k].clone()) }
+    let .Some(e) = a.pasos[i - 1].escultura else { return (0, []) }
+    let sin = e.clone()
+    sin.trazos = []
+    pasos[i - 1].escultura = .Some(sin)
+    let cae = a.recoger(motor.v3(0.0, 0.0, -1.0))
+    let h = mezcla("$sello|${sola(a, pasos)}")
+    let out: Vec<str> = [h.clone()]
+    // Hacia dónde está el suelo solo importa a la suciedad y a lo que escurre: a una pieza girada sin eso le sirve el mismo punto.
+    let aqui = "${cae.x} ${cae.y} ${cae.z}|"
+    let suelo = ""
+    for k in 0..i - 1 { if a.pasos[k].escultura.is_some() { suelo = aqui.clone() } }
+    for t in e.trazos {
+        if escultura.es_efecto(t.pincel) { suelo = aqui.clone() }
+        h = mezcla("$h$suelo${std.json.encode<escultura.Trazo>(t)}")
+        out.push(h.clone())
+    }
+    (i - 1, out)
+}
+/// La huella de una pieza entera en su lugar, sin su nombre.
+fn huella_entera(a: proyecto.Pieza, sello: str) -> str {
+    let g = a.giro
+    mezcla("$sello|${g.x} ${g.y} ${g.z} ${a.escala} ${a.reflejada} ${a.x} ${a.y} ${a.z}|${sola(a, a.pasos)}")
+}
+
+priv fn leer(ruta: str, huella: str) -> Option<(motor.Lector, Vec<u8>)> needs { std.sys.Fs } {
+    let b = try { std.sys.Fs.read(ruta)? } catch { _ => return .None }
+    let n = b.len()
+    if n < 24 + LARGO_HUELLA * 2 { return .None }
+    let suma = std.bytes.load_u64_le(b.view_of(), n - 8)
+    if std.hash.xxh64(b.view_of()[0..n - 8], 0) != suma { return .None }
+    b.truncate(n - 8)
+    let c = motor.Lector {}
+    if c.sacar_u64(b.view_of()) != [MARCA] || c.sacar_texto(b.view_of()) != huella { return .None }
+    .Some((c, move b))
+}
+priv fn escribir(ruta: str, move c: motor.Cajon) -> bool needs { std.sys.Fs } {
+    let suma = std.hash.xxh64(c.b.view_of(), 0)
+    c.b.push_u64_le(suma)
+    try { std.sys.Fs.write_atomic(ruta, c.b.view_of())?; true } catch { _ => false }
+}
+priv fn empezar(huella: str) -> motor.Cajon { let c = motor.Cajon {}; c.poner_u64([MARCA]); c.poner_texto(huella); c }
+
+priv fn nombre_trozo(id: u64, t: [u64]) -> str { "t$id-${t[0]}-${t[1]}-${t[2]}" }
+/// Los tres números de cada trozo: dos huellas y su largo.
+priv fn indice(ruta: str, n: str, huella: str) -> Vec<u64> needs { std.sys.Fs } {
+    let .Some((c, b)) = leer("$ruta$COLA/$n", huella) else { return [] }
+    let v = c.sacar_u64(b.view_of())
+    if c.corto || v.len() % 3 != 0 { [] } else { v }
+}
+priv fn juntar(ruta: str, id: u64, v: Vec<u64>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if v.len() == 0 { return .None }
+    let b: Vec<u8> = []
+    for k in 0..v.len() / 3 {
+        let t = [v[k * 3], v[k * 3 + 1], v[k * 3 + 2]]
+        let n = "$ruta$COLA/${nombre_trozo(id, t)}"
+        let x = try { std.sys.Fs.read(n)? } catch { _ => return .None }
+        if x.len() != t[2] || std.hash.xxh64(x.view_of(), 0) != t[0] || std.hash.xxh64(x.view_of(), 1) != t[1] {
+            // Uno dañado se quita para que la próxima vez se escriba bien.
+            try { std.sys.Fs.remove(n)? } catch { _ => {} }
+            return .None
+        }
+        b.push_bytes(x.view_of())
+    }
+    .Some(move b)
+}
+
+priv fn nombres(ruta: str) -> Vec<str> needs { std.sys.Fs } { let v: Vec<str> = []; for e in (try { std.sys.Fs.list("$ruta$COLA")? } catch { _ => [] }) { v.push(e.name.clone()) }; v }
+priv fn archivo(clase: str, id: u64, n: u64, huella: str) -> str { "$clase$id-$n-${huella[0..24]}" }
+
+/// El punto más avanzado que sirve para la escultura de esa pieza.
+pub fn punto(ruta: str, a: proyecto.Pieza, sello: str) -> Option<escultura.Guardada> needs { std.sys.Fs } {
+    let .Some(h) = traer(ruta, a, sello) else { return .None }
+    escultura.sacar_guardada(h.datos.view_of())
+}
+/// Lee para cada escultura el punto que sirve y lo deja en la letra: así quien hace la malla sin tocar el disco tampoco la repite.
+pub fn preparar(mut letra: motor.Letter, ruta: str, p: proyecto.Proyecto, sello: str) needs { std.sys.Fs } {
+    for a in p.piezas { if traer(ruta, a, sello) is .Some(h) { letra.hechas.push(move h) } }
+}
+/// El punto que trae la letra para la escultura del paso `i`. Si no es justo de esa, ninguno.
+pub fn de_letra(letra: motor.Letter, a: proyecto.Pieza, i: u64) -> Option<escultura.Guardada> {
+    if letra.hechas.len() == 0 { return .None }
+    let (paso, h) = huellas(a, letra.hechas[0].sello)
+    if paso != i { return .None }
+    for x in letra.hechas { if x.n < h.len() && h[x.n] == x.clave { return escultura.sacar_guardada(x.datos.view_of()) } }
+    .None
+}
+priv fn traer(ruta: str, a: proyecto.Pieza, sello: str) -> Option<motor.Hecha> needs { std.sys.Fs } {
+    if ruta.len == 0 || sello.len == 0 { return .None }
+    let v = nombres(ruta)
+    if v.len() == 0 { return .None }
+    let (paso, h) = huellas(a, sello)
+    let k = h.len()
+    while k > 0 {
+        k -= 1
+        let n = archivo("e", a.pasos[paso].id, k, h[k])
+        if !v.contains(n) { continue }
+        let id = a.pasos[paso].id
+        if juntar(ruta, id, indice(ruta, n, h[k])) is .Some(b) { return .Some(motor.Hecha { clave: h[k].clone(), sello: sello.clone(), n: k, datos: move b }) }
+    }
+    .None
+}
+/// Sin esperar a que el disco confirme cada uno: si se corta la luz, al leerlo no cuadra con su huella y se repite.
+priv fn dejar_trozo(ruta: str, x: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(ruta, .Truncate)? } catch { _ => return false }
+    let bien = try { std.sys.Fs.write_all(fd, x)?; true } catch { _ => false }
+    std.sys.Fs.close_quiet(move fd)
+    bien
+}
+/// Deja el punto de ahora y conserva el anterior más cercano, para deshacer pronto. Si no se puede, no pasa nada.
+pub fn dejar_punto(ruta: str, a: proyecto.Pieza, o: escultura.Obra, sello: str) -> bool needs { std.sys.Fs } {
+    if ruta.len == 0 || sello.len == 0 { return false }
+    let (paso, h) = huellas(a, sello)
+    if h.len() == 0 { return false }
+    let id = a.pasos[paso].id
+    let k = h.len() - 1
+    let c = motor.Cajon {}
+    o.guardar_en(mut c)
+    let n = archivo("e", id, k, h[k])
+    try { std.sys.Fs.make_dir_all("$ruta$COLA")? } catch { _ => return false }
+    let hay = nombres(ruta)
+    let ya = std.Map.new<str, bool>()
+    for x in hay { let _ = ya.insert(x.clone(), true) }
+    let v: Vec<u64> = []
+    let vivos: Vec<str> = []
+    for (desde, hasta) in c.trozos(TROZO) {
+        let x = c.b.view_of()[desde..hasta]
+        let t = [std.hash.xxh64(x, 0), std.hash.xxh64(x, 1), hasta - desde]
+        for u in t { v.push(u) }
+        let nombre = nombre_trozo(id, t)
+        if !ya.contains(nombre) {
+            if !dejar_trozo("$ruta$COLA/$nombre", x) { return false }
+            let _ = ya.insert(nombre.clone(), true)
+        }
+        vivos.push(nombre)
+    }
+    let lista = empezar(h[k])
+    lista.poner_u64(v)
+    if !escribir("$ruta$COLA/$n", move lista) { return false }
+    let queda = ""
+    for i in 0..k { let x = archivo("e", id, i, h[i]); if ya.contains(x) { queda = x.clone(); let w = indice(ruta, x, h[i]); for j in 0..w.len() / 3 { vivos.push(nombre_trozo(id, [w[j * 3], w[j * 3 + 1], w[j * 3 + 2]])) } } }
+    limpiar(ruta, "e$id-", [n, queda])
+    limpiar(ruta, "t$id-", vivos)
+    true
+}
+
+/// La malla de una pieza lenta, ya en su lugar.
+pub fn malla(ruta: str, a: proyecto.Pieza, sello: str) -> Option<motor.Mesh> needs { std.sys.Fs } {
+    if !sirve(ruta, a, sello) { return .None }
+    let v = nombres(ruta)
+    if v.len() == 0 { return .None }
+    let h = huella_entera(a, sello)
+    let n = archivo("m", a.id, 0, h)
+    if !v.contains(n) { return .None }
+    let .Some((c, b)) = leer("$ruta$COLA/$n", h) else { return .None }
+    let m = c.sacar_malla(b.view_of())
+    if c.corto || m.faces() == 0 || m.tags.len() != m.faces() { return .None }
+    .Some(m)
+}
+pub fn dejar_malla(ruta: str, a: proyecto.Pieza, m: motor.Mesh, sello: str) -> bool needs { std.sys.Fs } {
+    if !sirve(ruta, a, sello) { return false }
+    let h = huella_entera(a, sello)
+    let c = empezar(h)
+    c.poner_malla(m)
+    let n = archivo("m", a.id, 0, h)
+    try { std.sys.Fs.make_dir_all("$ruta$COLA")? } catch { _ => return false }
+    if !escribir("$ruta$COLA/$n", move c) { return false }
+    limpiar(ruta, "m${a.id}-", [n])
+    true
+}
+/// Los controles y el texto dependen de algo más que de sus pasos.
+priv fn sirve(ruta: str, a: proyecto.Pieza, sello: str) -> bool { ruta.len > 0 && sello.len > 0 && a.controles.is_none() && !con_texto(a) }
+
+priv fn limpiar(ruta: str, de: str, quedan: Vec<str>) needs { std.sys.Fs } {
+    let si = std.Map.new<str, bool>()
+    for x in quedan { let _ = si.insert(x.clone(), true) }
+    for x in nombres(ruta) { if x.starts_with(de) && !si.contains(x) { try { std.sys.Fs.remove("$ruta$COLA/$x")? } catch { _ => {} } } }
+}
+/// Quita lo de piezas que ya no están.
+pub fn barrer(ruta: str, p: proyecto.Proyecto) needs { std.sys.Fs } {
+    let vivos: Vec<str> = []
+    for a in p.piezas { vivos.push("m${a.id}"); for s in a.pasos { if s.escultura.is_some() { vivos.push("e${s.id}"); vivos.push("t${s.id}") } } }
+    for x in nombres(ruta) { if !vivos.contains(std.text.split(x, "-")[0]) { try { std.sys.Fs.remove("$ruta$COLA/$x")? } catch { _ => {} } } }
+}

@@ -1,0 +1,157 @@
+/// Los pinceles que comparan la piel con su plano medio: barro, raspar y rellenar.
+namespace escultura
+
+/// Un pedazo de piel del que se saca un plano.
+@derive(Copy)
+struct Apoyo { semilla: u64, c: motor.V3, r: f64 }
+
+/// Pasadas que cuentan en un mismo trazo.
+const PASADAS: f64 = 32.0
+
+fn por_planos(pincel: str) -> bool { pincel == "barro" || pincel == "raspar" || pincel == "rellenar" }
+
+/// Cuánto camino le toca a cada sello. Un toque suelto no tiene camino.
+fn tramos_de(sellos: Vec<Sello>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = sellos.len()
+    for s in 0..n {
+        let x = 0.0f64
+        if s > 0 { x += sellos[s].c.sub(sellos[s - 1].c).len() * 0.5 }
+        if s + 1 < n { x += sellos[s + 1].c.sub(sellos[s].c).len() * 0.5 }
+        out.push(x)
+    }
+    out
+}
+
+/// Lo que deja una pasada recta por el centro, en partes del radio: con eso, repasar cuenta otra pasada sin dejar escalón donde da la vuelta.
+fn paso_entero(cae: Caida) -> f64 {
+    let sum = 0.0f64
+    for i in 0..64u64 { sum += cae.peso((i.to_f64() + 0.5) / 64.0) }
+    std.f64.max(sum / 32.0, 1.0e-3)
+}
+
+/// Apoyos repartidos por una zona entera, con su reflejo si hay simetría.
+fn apoyos_zona(m: Malla, mut w: Trabajo, ids: Vec<u64>, radio: f64, ejes: Ejes) -> Vec<Apoyo> {
+    let out: Vec<Apoyo> = []
+    let cubre = std.Vec.filled<bool>(ids.len(), false)
+    let signos = signos_sim(ejes)
+    let pts: Vec<u64> = []
+    for k in 0..ids.len() {
+        if cubre[k] { continue }
+        for r in 0..signos.len() {
+            let c = reflejar(pos(m, ids[k]), signos[r])
+            let semilla = if r == 0 { ids[k] } else { mas_cercano(m, c) }
+            pts.clear()
+            alcance(m, mut w, semilla, c, radio * 0.5, mut pts)
+            for v in pts { if w.pos_vuelta[v] == w.pos_turno { cubre[w.pos_p[v].to_u64()] = true } }
+            out.push(Apoyo { semilla, c, r: radio })
+        }
+    }
+    out
+}
+
+/// Hasta qué altura llega `dosis` de material vertido de abajo hacia arriba: primero llena lo hondo y luego sube parejo.
+priv fn nivel(alto: Vec<f64>, area_de: Vec<f64>, dosis: f64) -> f64 {
+    let top = -1.0e300
+    let todo = 0.0f64
+    for j in 0..alto.len() { top = std.f64.max(top, alto[j]); todo += area_de[j] }
+    let meta = dosis * todo
+    let l = top + dosis
+    // Newton desde arriba: lo vertido crece cada vez más aprisa, así que baja sin pasarse.
+    for _ in 0..32u64 {
+        let cabe = 0.0f64
+        let moja = 0.0f64
+        for j in 0..alto.len() { if alto[j] < l { cabe += area_de[j] * (l - alto[j]); moja += area_de[j] } }
+        if !(moja > 0.0) || cabe <= meta * (1.0 + 1.0e-9) { break }
+        l -= (cabe - meta) / moja
+    }
+    l
+}
+
+/// Mueve la piel según el plano medio de cada apoyo. Donde se enciman varios, gana el más cercano poco a poco.
+fn mover_planos(mut m: Malla, mut h: Cambio, mut w: Trabajo, t: Trazo, ids: Vec<u64>, ejes: Ejes, eps: f64, lado_paso: f64, turno_guardado: u32, mut movidos: u64) {
+    let n = ids.len()
+    let apoyos = w.apoyos.clone()
+    let cantidad = w.cantidad.clone()
+    let mayor = 0.0f64
+    for x in cantidad { mayor = std.f64.max(mayor, x) }
+    let pasadas = std.f64.ceil(std.f64.min(mayor, PASADAS) - 1.0e-6).to_u64()
+    let pts: Vec<u64> = []
+    let normales: Vec<motor.V3> = []
+    let areas: Vec<f64> = []
+    let lugar_de: Vec<u64> = []
+    let alto: Vec<f64> = []
+    let cerca: Vec<f64> = []
+    let parte: Vec<f64> = []
+    // Raspar es rellenar de cabeza.
+    let sube = if t.fuerza < 0.0 || t.pincel == "raspar" { -1.0 } else { 1.0 }
+    let hacia = if t.pincel == "barro" { 1.0 } else { t.fuerza }
+    for q in 0..pasadas {
+        let doble: Vec<motor.V3> = []
+        for v in ids { doble.push(doble_area(m, v)) }
+        let suma = std.Vec.filled<motor.V3>(n, cero())
+        let peso = std.Vec.filled<f64>(n, 0.0)
+        for a in apoyos {
+            pts.clear()
+            alcance(m, mut w, a.semilla, a.c, a.r, mut pts)
+            normales.clear()
+            areas.clear()
+            for v in pts {
+                let d = if w.pos_vuelta[v] == w.pos_turno { doble[w.pos_p[v].to_u64()] } else { doble_area(m, v) }
+                normales.push(d.unit())
+                areas.push(d.len())
+            }
+            let frente = frente_sello(m, a.semilla, a.c, a.r, pts, normales)
+            let centro = cero()
+            let mira = cero()
+            let sum = 0.0f64
+            for j in 0..pts.len() {
+                if !(normales[j].dot(frente) > 0.0) { continue }
+                let g = areas[j] * peso_caida("suave", pos(m, pts[j]).sub(a.c).len() / a.r)
+                centro = centro.add(pos(m, pts[j]).mul(g))
+                mira = mira.add(normales[j].mul(g))
+                sum += g
+            }
+            if !(sum > 0.0) { continue }
+            centro = centro.mul(1.0 / sum)
+            mira = mira.unit()
+            if !(mira.len() > 0.5) { continue }
+            lugar_de.clear()
+            alto.clear()
+            cerca.clear()
+            parte.clear()
+            for j in 0..pts.len() {
+                let v = pts[j]
+                if w.pos_vuelta[v] != w.pos_turno || !(normales[j].dot(frente) > 0.0) { continue }
+                let g = peso_caida("suave", pos(m, v).sub(a.c).len() / a.r) + 1.0e-6
+                lugar_de.push(w.pos_p[v].to_u64())
+                alto.push(pos(m, v).sub(centro).dot(mira))
+                cerca.push(g)
+                parte.push(g * areas[j])
+            }
+            if alto.len() == 0 { continue }
+            for x in 0..alto.len() { alto[x] = alto[x] * sube }
+            // Raspar y rellenar van hacia el plano; barro, hacia donde alcance su material.
+            let llega = if t.pincel == "barro" { nivel(alto, parte, std.f64.abs(t.fuerza)) } else { 0.0 }
+            for j in 0..alto.len() {
+                let k = lugar_de[j]
+                suma[k] = suma[k].add(mira.mul(sube * hacia * std.f64.max(llega - alto[j], 0.0) * cerca[j]))
+                peso[k] += cerca[j]
+            }
+        }
+        let largo_m = 0.0f64
+        for k in 0..n {
+            let parte_q = std.f64.clamp(cantidad[k] - q.to_f64(), 0.0, 1.0)
+            suma[k] = if peso[k] > 0.0 { suma[k].mul(parte_q / peso[k]) } else { cero() }
+            largo_m = std.f64.max(largo_m, suma[k].len())
+        }
+        if !(largo_m > 0.0) { continue }
+        let pasos = std.num.clamp(std.f64.ceil(largo_m / std.f64.max(lado_paso, 1.0e-6)).to_u64(), 1u64, 64u64)
+        for k in 0..n { suma[k] = suma[k].mul(1.0 / pasos.to_f64()) }
+        let antes: Vec<motor.V3> = []
+        for a in apoyos { antes.push(pos(m, a.semilla)) }
+        for _ in 0..pasos { aplicar_paso(mut m, mut h, mut w, ids, suma, ejes, eps, turno_guardado, mut movidos) }
+        // El apoyo sigue a la piel para la pasada que viene.
+        for x in 0..apoyos.len() { apoyos[x].c = apoyos[x].c.add(pos(m, apoyos[x].semilla).sub(antes[x])) }
+    }
+}

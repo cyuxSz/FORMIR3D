@@ -1,5 +1,32 @@
 # Avisos
 
+## Bob
+
+El corte por regiones, la triangulación con huecos y la prueba de punto interior de `motor/malla.blood` y `motor/cortes.blood`
+están adaptados de **Bob** (https://github.com/bndrwe/bob), con licencia MIT:
+
+MIT License
+
+Copyright (c) 2026 Andrew
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## MuJoCo
 
 `simulacion/terceros/include/` contiene las cabeceras de **MuJoCo 4.2.0**, con licencia Apache 2.0
@@ -61,6 +88,15 @@ con sus licencias, a `salida/letras/`:
 - **Barlow**, Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow).
   Licencia en `visor/recursos/letras/Barlow-OFL.txt`.
 
+## Terreno: agua y erosión
+
+Código propio en `terreno/flujo.blood`. Las ideas vienen de estos artículos:
+
+- Adaptado de R. Barnes, C. Lehman y D. Mulla, «Priority-flood» (2014): llenar hoyos desde la orilla.
+- Adaptado de T. G. Freeman, «Calculating catchment area with divergent flow based on a regular grid» (1991): repartir el agua de una ladera entre sus vecinos más bajos.
+- Adaptado de J. Braun y S. D. Willett (2013): tallar cauces en orden, sin pasos diminutos.
+- Adaptado de X. P. Yuan y otros (2019): la tierra que se queda río abajo.
+
 ## Revisión de video
 
 Las mediciones, la lectura de imágenes y las reglas de `revisor/` se adaptaron de
@@ -87,3 +123,22 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Ideas de artículos
+
+El código es propio; la idea sale de:
+
+- `trazo/lampara.blood` y `tarjeta/gpu/camino.inc`, cómo se elige un punto de la luz de panel. Adaptado de Carlos Ureña, Marcos Fajardo y Alan King,
+  «An Area-Preserving Parametrization for Spherical Rectangles», *Computer Graphics Forum* 32(4), 2013.
+- `pantalla/cine.blood`, la curva de cine. Parte de la idea de AgX, de Troy Sobotka.
+- `escultura/pinceles.blood`, alisar con `conserva`: adaptado de G. Taubin, «A Signal Processing Approach to Fair Surface Design», SIGGRAPH 1995.
+- `escultura/caida.blood`, la curva por puntos: adaptado de F. N. Fritsch y J. Butland, «A Method for Constructing Local Monotone Piecewise Cubic Interpolants», SIAM J. Sci. Stat. Comput., 1984.
+
+## Ideas de artículos en `agua/`
+
+El código es propio; las ideas vienen de:
+
+- Piel por cubos (`agua/superficie.blood`): adaptada de W. Lorensen y H. Cline, «Marching Cubes» (1987).
+- Relleno de láminas (`agua/relleno.blood`): adaptado de R. Ando, N. Thürey y R. Tsuruno, «Preserving Fluid Sheets with Adaptively Sampled Anisotropic Particles» (2012).
+- Giro propio al partir y juntar partículas (`agua/relleno.blood`): adaptado de C. Jiang, C. Schroeder y J. Teran, «An Angular Momentum Conserving Affine-Particle-In-Cell Method» (2015).
+- Orilla del mar que absorbe olas (`agua/abierto_3d.blood`): adaptado de N. G. Jacobsen, D. R. Fuhrman y J. Fredsøe, «A wave generation toolbox for the open-source CFD library: OpenFoam®» (2012). Solo el método publicado.

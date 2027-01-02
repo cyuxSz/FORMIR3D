@@ -1,0 +1,97 @@
+namespace proyecto
+
+pub fn Proyecto.medir_hileras(p: Proyecto, mut r: Reparto, de: u64) fails { Falla } {
+    let .Some(i) = p.buscar(r.sobre) else { fail Falla.NoEsta { por: "hileras: indica sobre qué pieza" } }
+    let .Some(j) = p.buscar(de) else { fail Falla.NoEsta { por: "hileras: falta el molde" } }
+    let (lo, hi) = p.piezas[i].malla()?.bounds()
+    let (a, b) = p.piezas[j].malla()?.bounds()
+    let ancho = (b.x - a.x) * r.tamano
+    let fondo = (b.y - a.y) * (1.0 - r.encima) * r.tamano
+    if ancho <= 0.0 || fondo <= 0.0 || i == j { fail Falla.NoSale { por: "hileras: revisa tamaño, solape y superficie" } }
+    if r.columnas == 1 && r.cantidad == 0 {
+        let largo = if r.radial { 3.141592653589793 * motor.most(hi.x-lo.x, hi.y-lo.y) } else { hi.x-lo.x }
+        r.columnas = std.f64.ceil(largo / ancho).to_u64()
+    }
+    if r.cantidad == 0 {
+        let alto = if r.radial { hi.z-lo.z } else { hi.y-lo.y }
+        r.cantidad = r.columnas * std.f64.ceil(alto / fondo).to_u64()
+    }
+}
+
+// Cada tramo aporta su tangente más cerca del trazo que lejos de él.
+priv fn direccion_fila(guias: Vec<Vec<motor.V3>>, q: motor.V3, n: motor.V3, eje: motor.V3) -> motor.V3 fails { Falla } {
+    let suma = motor.v3(0.0, 0.0, 0.0)
+    let total = 0.0f64
+    for g in guias {
+        for i in 1..g.len() {
+            let t = g[i].sub(g[i-1])
+            let a = q.sub(g[i-1])
+            let h = motor.least(1.0, motor.most(0.0, a.dot(t) / motor.most(0.000001, t.dot(t))))
+            let d = a.sub(t.mul(h))
+            let peso = t.len() / (0.000001 + d.dot(d))
+            suma = suma.add(t.unit().mul(peso))
+            total += peso
+        }
+    }
+    if guias.len() == 0 { suma = eje; total = 1.0 }
+    let v = suma.sub(n.mul(n.dot(suma)))
+    if v.len() <= total * 0.05 { fail Falla.NoSale { por: "hileras: los rumbos chocan en ${q.x},${q.y},${q.z}; añade otra línea" } }
+    v.unit()
+}
+
+pub fn Proyecto.hileras(p: Proyecto, r: Reparto, de: u64) -> Vec<SitioRepartido> fails { Falla } {
+    let .Some(i) = p.buscar(r.sobre) else { fail Falla.NoEsta { por: "hileras: falta la superficie" } }
+    let .Some(j) = p.buscar(de) else { fail Falla.NoEsta { por: "hileras: falta el molde" } }
+    let b = p.piezas[i]
+    let centro = motor.v3(b.x, b.y, b.z)
+    let m = b.malla()?
+    let zonas = b.zonas()
+    let (lo, hi) = m.bounds()
+    let medio = lo.add(hi).mul(0.5)
+    let (a, z) = p.piezas[j].malla()?.bounds()
+    let guias: Vec<Vec<motor.V3>> = []
+    if r.sigue.len > 0 { for nombre in std.text.split(r.sigue, ",") { guias.push(p.camino_linea(p.trazados()?, nombre, motor.Letter {})?) } }
+    let filas = if r.filas > 0 { r.filas } else { 1 + (r.cantidad-1) / r.columnas }
+    let sitios: Vec<SitioRepartido> = []
+    let arriba = motor.v3(0.0, 0.0, 1.0)
+    for k in 0..r.cantidad {
+        let fila = k / r.columnas
+        let col = k % r.columnas
+        let desplaza = if fila % 2 == 0 { 0.0f64 } else { r.desfase }
+        let x = (col.to_f64() + 0.5 + desplaza) / r.columnas.to_f64()
+        // El desfase se reparte en los dos aleros. Nunca falta media teja al inicio.
+        if !r.radial && r.columnas > 1 {
+            x = (col.to_f64() + 0.5 + (desplaza - 0.5*r.desfase)) / r.columnas.to_f64()
+        }
+        // Las ampliaciones intercalan nuevas filas sin mover las anteriores.
+        let vuelta = fila / filas
+        let fraccion = 0.5f64
+        let bits = vuelta
+        let paso = 0.5f64
+        while bits > 0 { paso *= 0.5; fraccion += if bits % 2 == 1 { -paso } else { paso }; bits = (bits-1)/2 }
+        let y = ((fila%filas).to_f64() + fraccion) / filas.to_f64()
+        let lado = arriba
+        let inicio = motor.v3(lo.x + (hi.x-lo.x)*motor.least(0.999999,x), lo.y + (hi.y-lo.y)*y, hi.z+1.0)
+        if r.radial {
+            let ang = x * 6.283185307179586
+            lado = motor.v3(std.f64.cos(ang), std.f64.sin(ang), 0.0)
+            inicio = motor.v3(medio.x, medio.y, lo.z + (hi.z-lo.z)*y).add(lado.mul(hi.sub(lo).len()+1.0))
+        }
+        let .Some((q, f)) = escultura.senalar.cruce_cara(m, inicio, lado.mul(-1.0)) else { continue }
+        if r.evita.len > 0 && en_zona(zonas, r.evita, m.tags[f]) { continue }
+        if r.zona.len > 0 && !en_zona(zonas, r.zona, m.tags[f]) { continue }
+        let n = m.normal(f)
+        let eje = if r.radial { arriba } else { motor.v3(0.0, 1.0, 0.0) }
+        let v = direccion_fila(guias, q.add(centro), n, eje)?
+        let u = v.cross(n)
+        let alza = if r.encima == 0.0 { 0.0f64 } else { (z.z-a.z) / motor.most(0.000001, (z.y-a.y)*(1.0-r.encima)) }
+        let largo = v.add(n.mul(alza)).unit()
+        let normal = u.cross(largo)
+        let pie = normal.mul(a.z).add(largo.mul((a.y+z.y)*0.5)).add(u.mul((a.x+z.x)*0.5))
+        let sitio = centro.add(q).sub(pie.mul(r.tamano)).add(n.mul((z.y-a.y)*0.5*largo.dot(n)*r.tamano))
+        let marco = Marco { ejes: [u, largo, normal], veces: r.tamano, desde: motor.v3(p.piezas[j].x, p.piezas[j].y, p.piezas[j].z), hasta: sitio }
+        sitios.push(SitioRepartido { clave: k, de, marco })
+    }
+    if sitios.len() == 0 { fail Falla.NoSale { por: "hileras: revisa la dirección de los rayos o la zona" } }
+    sitios
+}

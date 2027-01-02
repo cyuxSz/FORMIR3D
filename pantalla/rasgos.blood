@@ -1,0 +1,792 @@
+/// Rasgos de la forma, una vez por malla: filo, hueco, altura y escurrimiento. Arriba se mira al dibujar, con el giro de la pieza.
+/// Ocho bytes por punto. Las aristas duras van aparte, para leer el filo al dibujar aunque la malla sea gruesa.
+namespace pantalla
+
+/// Coseno de 35 grados: un cubo quiebra y una esfera lisa no.
+const QUIEBRA: f64 = 0.82
+const RAYOS_HUECO: u64 = 12
+const SEMILLA_RASGOS: u64 = 0x51f15eedu64
+/// Bytes por punto: dist, signo, hueco, altura, escurre, largo, ancho, reserva.
+pub const BYTES_RASGO: u64 = 8
+/// Tope de la malla auxiliar de hueco y agua: no se toca la pieza.
+const TOPE_RASGO: u64 = 20000
+const NINGUNA_RASGO: u64 = 0xffffffffffffffffu64
+const ORO_RASGO: f64 = 0.618033988749895
+
+@derive(Copy)
+struct AristaDura { a: u32, b: u32, signo: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64 }
+
+@derive(Copy)
+struct FiloRasgo { dist: f64 = 1.0e30, signo: f64 = 0.0 }
+
+/// Lo guardado de una forma. `datos` lleva `BYTES_RASGO` por punto, en el orden de `pts`.
+pub struct RasgosForma {
+    pub pts: Vec<motor.V3> = []
+    pub datos: Vec<u8> = []
+    pub esquinas: Vec<u32> = []
+    aristas: Vec<AristaDura> = []
+    /// A qué vecino baja el agua; el mismo índice si ya no baja. Índices de la malla auxiliar.
+    pub baja: Vec<u32> = []
+    lado: f64 = 4.0
+    cubos: u64 = 1
+    celdas: Vec<Vec<u32>> = []
+    radio: f64 = 20.0
+    /// Malla con orilla: el hueco se mide hacia el lado de dentro.
+    abierta: bool = false
+    z0: f64 = 0.0
+    z1: f64 = 1.0
+    /// Esquina baja de la caja, guardada al armar: el filo no recorre los puntos en cada lectura.
+    lo: motor.V3 = motor.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Malla auxiliar para hueco y agua. La pieza no se parte.
+    aux_pts: Vec<motor.V3> = []
+    aux_esquinas: Vec<u32> = []
+    aux_datos: Vec<u8> = []
+    /// Triángulos auxiliares por cada cara de la pieza.
+    partes: u64 = 1
+}
+
+/// Lo leído en un punto, listo para una capa.
+@derive(Copy)
+pub struct RasgoLeido {
+    pub filo: f64 = 0.0
+    pub hueco: f64 = 0.0
+    pub altura: f64 = 0.0
+    pub escurre: f64 = 0.0
+    pub largo: f64 = 0.0
+    /// Distancia a la arista dura, en mm, y su signo: se lee al dibujar.
+    pub dist: f64 = 1.0e30
+    pub signo: f64 = 0.0
+}
+
+@derive(Copy)
+struct LadoR { clave: u64, t: u32, frente: u32 }
+
+fn clave_lados(e: Vec<u32>) -> Vec<LadoR> {
+    let out: Vec<LadoR> = []
+    for t in 0..e.len() / 3 {
+        let ia = e[t * 3]
+        let ib = e[t * 3 + 1]
+        let ic = e[t * 3 + 2]
+        if ia == ib || ib == ic || ic == ia { continue }
+        for k in 0..3u64 {
+            let a = e[t * 3 + k]
+            let b = e[t * 3 + (k + 1) % 3]
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+            out.push(LadoR { clave: (lo.to_u64() << 32u64) | hi.to_u64(), t: t.to_u32(), frente: e[t * 3 + (k + 2) % 3] })
+        }
+    }
+    out.sort_unstable_by({ x, y => if x.clave != y.clave { x.clave.cmp(y.clave) } else { x.t.cmp(y.t) } })
+    out
+}
+
+fn mira_rasgo(pts: Vec<motor.V3>, e: Vec<u32>, t: u64) -> motor.V3 {
+    let a = pts[e[t * 3].to_u64()]
+    let g = pts[e[t * 3 + 1].to_u64()].sub(a).cross(pts[e[t * 3 + 2].to_u64()].sub(a))
+    if g.len() > 1.0e-18 { g.unit() } else { motor.v3(0.0, 0.0, 1.0) }
+}
+
+fn lejos_tramo(p: motor.V3, a: motor.V3, b: motor.V3) -> f64 {
+    let ab = b.sub(a)
+    let l2 = ab.dot(ab)
+    if !(l2 > 0.0) { return p.sub(a).len() }
+    let t = std.f64.clamp(p.sub(a).dot(ab) / l2, 0.0, 1.0)
+    p.sub(a.add(ab.mul(t))).len()
+}
+
+fn caja_pts(pts: Vec<motor.V3>) -> (motor.V3, motor.V3) {
+    if pts.len() == 0 { return (parejo(0.0), parejo(0.0)) }
+    let lo = pts[0]
+    let hi = lo
+    for p in pts { lo = lo.low(p); hi = hi.high(p) }
+    (lo, hi)
+}
+
+/// Huella de la malla en su propio espacio: las copias ligadas dan la misma.
+pub fn clave_forma(pts: Vec<motor.V3>, esquinas: Vec<u32>) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for p in pts { for x in [p.x, p.y, p.z] { h = h.wrapping_mul(1099511628211u64) ^ x.to_bits() } }
+    for i in esquinas { h = h.wrapping_mul(1099511628211u64) ^ i.to_u64() }
+    h
+}
+
+fn cubo_de(p: motor.V3, lo: motor.V3, lado: f64, n: u64) -> u64 {
+    let x = std.num.min<u64>(((p.x - lo.x) / lado).to_u64(), n - 1)
+    let y = std.num.min<u64>(((p.y - lo.y) / lado).to_u64(), n - 1)
+    let z = std.num.min<u64>(((p.z - lo.z) / lado).to_u64(), n - 1)
+    (x * n + y) * n + z
+}
+
+fn RasgosForma.armar_rejilla(mut r: RasgosForma, lo: motor.V3, hi: motor.V3) {
+    r.lo = lo
+    let d = hi.sub(lo).len()
+    r.lado = std.f64.max(d / 32.0, 1.0)
+    r.cubos = 32
+    let n = r.cubos * r.cubos * r.cubos
+    r.celdas = std.Vec.filled<Vec<u32>>(n, [])
+    for i in 0..r.aristas.len() {
+        let e = r.aristas[i]
+        let a = motor.v3(e.ax, e.ay, e.az)
+        let b = motor.v3(e.bx, e.by, e.bz)
+        let largo = b.sub(a).len()
+        let pasos = std.num.max<u64>(1, (largo / r.lado).to_u64() + 1)
+        for s in 0..pasos + 1 {
+            let t = s.to_f64() / pasos.to_f64()
+            let p = a.add(b.sub(a).mul(t))
+            let c = cubo_de(p, lo, r.lado, r.cubos)
+            if !r.celdas[c].contains(i.to_u32()) { r.celdas[c].push(i.to_u32()) }
+        }
+    }
+}
+
+/// Distancia a la arista dura más cercana y su signo. Recorre la rejilla, no todas las aristas.
+fn RasgosForma.filo_en(r: RasgosForma, p: motor.V3, alcance: f64) -> (f64, f64) {
+    if r.aristas.len() == 0 { return (1.0e30, 0.0) }
+    let lo = r.lo
+    let mejor: f64 = 1.0e30
+    let signo: f64 = 0.0
+    let paso = std.num.max<u64>(1, (alcance / r.lado).to_u64() + 1)
+    let cx = std.num.min<u64>(std.f64.max((p.x - lo.x) / r.lado, 0.0).to_u64(), r.cubos - 1)
+    let cy = std.num.min<u64>(std.f64.max((p.y - lo.y) / r.lado, 0.0).to_u64(), r.cubos - 1)
+    let cz = std.num.min<u64>(std.f64.max((p.z - lo.z) / r.lado, 0.0).to_u64(), r.cubos - 1)
+    let x0 = if cx > paso { cx - paso } else { 0 }
+    let y0 = if cy > paso { cy - paso } else { 0 }
+    let z0 = if cz > paso { cz - paso } else { 0 }
+    let x1 = std.num.min<u64>(cx + paso, r.cubos - 1)
+    let y1 = std.num.min<u64>(cy + paso, r.cubos - 1)
+    let z1 = std.num.min<u64>(cz + paso, r.cubos - 1)
+    for x in x0..x1 + 1 { for y in y0..y1 + 1 { for z in z0..z1 + 1 {
+        for k in r.celdas[(x * r.cubos + y) * r.cubos + z] {
+            let e = r.aristas[k.to_u64()]
+            let d = lejos_tramo(p, motor.v3(e.ax, e.ay, e.az), motor.v3(e.bx, e.by, e.bz))
+            if d < mejor { mejor = d; signo = e.signo }
+        }
+    } } }
+    (mejor, signo)
+}
+
+fn a_u8(x: f64) -> u8 { (std.f64.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+fn de_u8(x: u8) -> f64 { x.to_f64() / 255.0 }
+
+fn guardar_punto(mut datos: Vec<u8>, i: u64, dist: f64, signo: f64, hueco: f64, altura: f64, escurre: f64, largo: f64, ancho: f64) {
+    let k = i * BYTES_RASGO
+    let d = std.num.min<u64>((std.f64.clamp(dist, 0.0, 2047.0) * 32.0 + 0.5).to_u64(), 65535)
+    datos[k] = (d & 255u64).to_u8()
+    datos[k + 1] = (d >> 8u64).to_u8()
+    datos[k + 2] = (std.f64.clamp(signo * 127.0 + 128.0, 0.0, 255.0)).to_u8()
+    datos[k + 3] = a_u8(hueco)
+    datos[k + 4] = a_u8(altura)
+    datos[k + 5] = a_u8(escurre)
+    datos[k + 6] = a_u8(largo)
+    datos[k + 7] = a_u8(ancho)
+}
+
+fn leer_dist(datos: Vec<u8>, i: u64) -> f64 {
+    let k = i * BYTES_RASGO
+    (datos[k].to_u64() | (datos[k + 1].to_u64() << 8u64)).to_f64() / 32.0
+}
+
+fn solido_rasgos(pts: Vec<motor.V3>, esquinas: Vec<u32>) -> trazo.dibujo.Solid {
+    let s = trazo.dibujo.Solid {}
+    for p in pts { s.pts.push(trazo.dibujo.narrow(p)) }
+    for i in 0..esquinas.len() / 3 {
+        for k in 0..3u64 { s.corners.push(trazo.dibujo.Corner { p: esquinas[i * 3 + k], n: 0u32 }) }
+    }
+    s
+}
+
+fn hemisferio(n: motor.V3, u: f64, v: f64) -> motor.V3 {
+    let (t, b) = trazo.lampara.ejes(n)
+    let phi = u * 6.283185307179586
+    let c = std.f64.sqrt(v)
+    let s = std.f64.sqrt(1.0 - v)
+    n.mul(c).add(t.mul(s * std.f64.cos(phi))).add(b.mul(s * std.f64.sin(phi))).unit()
+}
+
+fn hueco_punto(arbol: trazo.arbol.Arbol, solido: trazo.dibujo.Solid, p: motor.V3, n: motor.V3, radio: f64) -> f64 {
+    let tapa: f64 = 0.0
+    let o = trazo.dibujo.narrow(p.add(n.mul(0.05)))
+    for k in 0..RAYOS_HUECO {
+        let u = (k.to_f64() * ORO_RASGO) - std.f64.floor(k.to_f64() * ORO_RASGO)
+        let v = (k.to_f64() + 0.5) / RAYOS_HUECO.to_f64()
+        let d = hemisferio(n, u, v)
+        let r = trazo.arbol.Rayo { o, d: trazo.dibujo.narrow(d), near: 0.0001f32, far: radio.to_f32(), lid: true }
+        if arbol.elegir(r, solido).is_some() { tapa += 1.0 }
+    }
+    tapa / RAYOS_HUECO.to_f64()
+}
+
+fn normales_pts(pts: Vec<motor.V3>, e: Vec<u32>) -> Vec<motor.V3> {
+    let n = std.Vec.filled<motor.V3>(pts.len(), parejo(0.0))
+    for t in 0..e.len() / 3 {
+        let m = mira_rasgo(pts, e, t)
+        for k in 0..3u64 { let i = e[t * 3 + k].to_u64(); n[i] = n[i].add(m) }
+    }
+    for i in 0..n.len() { n[i] = if n[i].len() > 0.0 { n[i].unit() } else { motor.v3(0.0, 0.0, 1.0) } }
+    n
+}
+
+fn vecinos_pts(n: u64, e: Vec<u32>) -> Vec<Vec<u32>> {
+    let v = std.Vec.filled<Vec<u32>>(n, [])
+    for t in 0..e.len() / 3 {
+        for k in 0..3u64 {
+            let a = e[t * 3 + k]
+            let b = e[t * 3 + (k + 1) % 3]
+            if !v[a.to_u64()].contains(b) { v[a.to_u64()].push(b) }
+            if !v[b.to_u64()].contains(a) { v[b.to_u64()].push(a) }
+        }
+    }
+    v
+}
+
+fn rasgo_eje(x: f64) -> f64 { if x == 0.0 { 0.0 } else { x } }
+
+fn rasgo_punto(p: motor.V3) -> motor.V3 { motor.v3(rasgo_eje(p.x), rasgo_eje(p.y), rasgo_eje(p.z)) }
+
+/// Junta vértices que ocupan el mismo sitio: costuras, redondeo, polos y triángulos sueltos no abren las aristas.
+fn rasgo_juntos(pts: Vec<motor.V3>) -> (Vec<motor.V3>, Vec<u32>) {
+    let n = pts.len()
+    let unicos: Vec<motor.V3> = []
+    let mapa = std.Vec.filled<u32>(n, 4294967295u32)
+    if n == 0 { return (unicos, mapa) }
+    let (lo, hi) = caja_pts(pts)
+    let diag = hi.sub(lo).len()
+    // El polo de un torno no cae en cero exacto: hay que juntar por distancia, no por bits.
+    let tol = std.f64.max(diag * 1.0e-9, 1.0e-12)
+    let t2 = tol * tol
+    let dir = motor.v3(0.48735, 0.62193, 0.61296)
+    let ord: Vec<motor.Ranked> = std.Vec.with_capacity<motor.Ranked>(n)
+    for i in 0..n { ord.push(motor.Ranked { key: motor.order_key(rasgo_punto(pts[i]).dot(dir)), id: i.to_u32() }) }
+    ord.sort_unstable_by({ a, b => a.key.cmp(b.key) })
+    for k in 0..n {
+        let i = ord[k].id.to_u64()
+        if mapa[i] != 4294967295u32 { continue }
+        let p = rasgo_punto(pts[i])
+        let limit = p.dot(dir) + tol * 1.001
+        let id = unicos.len().to_u32()
+        unicos.push(p)
+        mapa[i] = id
+        let j = k + 1
+        while j < n {
+            let o = ord[j].id.to_u64()
+            let q = rasgo_punto(pts[o])
+            if q.dot(dir) > limit { break }
+            if mapa[o] == 4294967295u32 { let d = q.sub(p); if d.dot(d) <= t2 { mapa[o] = id } }
+            j += 1
+        }
+    }
+    (unicos, mapa)
+}
+
+fn rasgo_remap(e: Vec<u32>, mapa: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in e { out.push(if i.to_u64() < mapa.len() { mapa[i.to_u64()] } else { 0u32 }) }
+    out
+}
+
+fn rasgo_lado_mayor(pts: Vec<motor.V3>, e: Vec<u32>) -> f64 {
+    let m: f64 = 0.0
+    for t in 0..e.len() / 3 {
+        for k in 0..3u64 {
+            let d = pts[e[t * 3 + k].to_u64()].sub(pts[e[t * 3 + (k + 1) % 3].to_u64()]).len()
+            m = std.f64.max(m, d)
+        }
+    }
+    m
+}
+
+fn rasgo_partir(pts: Vec<motor.V3>, e: Vec<u32>, dura: Vec<bool>) -> (Vec<motor.V3>, Vec<u32>, Vec<bool>) {
+    let out_p = pts.clone()
+    let out_e: Vec<u32> = []
+    let out_d = dura.clone()
+    let visto = std.Map.new<u64, u32>()
+    for t in 0..e.len() / 3 {
+        let ia = e[t * 3]
+        let ib = e[t * 3 + 1]
+        let ic = e[t * 3 + 2]
+        let mids: Vec<u32> = [0u32, 0u32, 0u32]
+        let pares: Vec<(u32, u32)> = [(ia, ib), (ib, ic), (ic, ia)]
+        for k in 0..3u64 {
+            let (a, b) = pares[k]
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+            let clave = (lo.to_u64() << 32u64) | hi.to_u64()
+            if visto.lookup(clave) is .Some(id) { mids[k] = id } else {
+                let p = out_p[a.to_u64()].add(out_p[b.to_u64()]).mul(0.5)
+                mids[k] = out_p.len().to_u32()
+                out_p.push(p)
+                out_d.push(dura[a.to_u64()] && dura[b.to_u64()])
+                visto.insert(clave, mids[k])
+            }
+        }
+        let (ab, bc, ca) = (mids[0], mids[1], mids[2])
+        out_e.push(ia); out_e.push(ab); out_e.push(ca)
+        out_e.push(ab); out_e.push(ib); out_e.push(bc)
+        out_e.push(ca); out_e.push(bc); out_e.push(ic)
+        out_e.push(ab); out_e.push(bc); out_e.push(ca)
+    }
+    (out_p, out_e, out_d)
+}
+
+/// Parte caras grandes hasta un lado parecido al detalle, con tope. No toca la pieza.
+fn rasgo_malla_aux(pts: Vec<motor.V3>, e: Vec<u32>, dura: Vec<bool>, lado: f64) -> (Vec<motor.V3>, Vec<u32>, Vec<bool>, u64) {
+    let p = pts.clone()
+    let q = e.clone()
+    let d = dura.clone()
+    let partes: u64 = 1
+    let meta = std.f64.max(lado, 0.5)
+    while rasgo_lado_mayor(p, q) > meta && p.len() < TOPE_RASGO {
+        let (np, nq, nd) = rasgo_partir(p, q, d)
+        if np.len() > TOPE_RASGO { break }
+        p = np
+        q = nq
+        d = nd
+        partes = partes * 4
+    }
+    (p, q, d, partes)
+}
+
+fn rasgo_areas(pts: Vec<motor.V3>, e: Vec<u32>) -> Vec<f64> {
+    let a = std.Vec.filled<f64>(pts.len(), 0.0)
+    for t in 0..e.len() / 3 {
+        let p0 = pts[e[t * 3].to_u64()]
+        let g = pts[e[t * 3 + 1].to_u64()].sub(p0).cross(pts[e[t * 3 + 2].to_u64()].sub(p0))
+        let area = g.len() * 0.5
+        for k in 0..3u64 { let i = e[t * 3 + k].to_u64(); a[i] = a[i] + area / 3.0 }
+    }
+    a
+}
+
+fn rasgo_curva_agua(area: f64, paso: f64) -> f64 {
+    let a0 = std.f64.max(paso * paso, 1.0)
+    area / (area + a0)
+}
+
+fn rasgo_suave_hueco(huecos: Vec<f64>, vec: Vec<Vec<u32>>) -> Vec<f64> {
+    let out = std.Vec.filled<f64>(huecos.len(), 0.0)
+    for i in 0..huecos.len() {
+        let s = huecos[i]
+        let n: f64 = 1.0
+        for j in vec[i] { s = s + huecos[j.to_u64()]; n = n + 1.0 }
+        out[i] = s / n
+    }
+    out
+}
+
+/// El agua baja al vecino más bajo. En lo plano busca la orilla. Nunca sube. El caudal es el área de arriba, en mm².
+fn correr_agua(pts: Vec<motor.V3>, vec: Vec<Vec<u32>>, dura: Vec<bool>, areas: Vec<f64>, paso: f64) -> (Vec<u32>, Vec<f64>, Vec<f64>) {
+    let n = pts.len()
+    let baja = std.Vec.filled<u32>(n, 0u32)
+    for i in 0..n { baja[i] = i.to_u32() }
+    for i in 0..n {
+        let mejor = i
+        for j in vec[i] {
+            let q = pts[j.to_u64()]
+            if q.z < pts[mejor].z - 1.0e-12 || (std.f64.abs(q.z - pts[mejor].z) <= 1.0e-12 && j.to_u64() < mejor && dura[j.to_u64()]) { mejor = j.to_u64() }
+        }
+        if mejor == i {
+            // Plano: camina hacia un vecino de arista dura, sin subir.
+            let cerca = i
+            let d0: f64 = 1.0e30
+            for j in vec[i] {
+                if pts[j.to_u64()].z > pts[i].z + 1.0e-9 { continue }
+                let d = if dura[j.to_u64()] { 0.0 } else { pts[i].sub(pts[j.to_u64()]).len() }
+                if d < d0 || (d == d0 && j.to_u64() < cerca) { d0 = d; cerca = j.to_u64() }
+            }
+            if cerca != i && pts[cerca].z <= pts[i].z + 1.0e-9 { mejor = cerca }
+        }
+        baja[i] = mejor.to_u32()
+    }
+    let orden: Vec<u32> = []
+    for i in 0..n { orden.push(i.to_u32()) }
+    // De arriba abajo, y a igual altura el índice menor: el mismo orden con cualquier hilo.
+    orden.sort_unstable_by({ a, b => if pts[a.to_u64()].z != pts[b.to_u64()].z { pts[b.to_u64()].z.cmp(pts[a.to_u64()].z) } else { a.cmp(b) } })
+    let agua = std.Vec.filled<f64>(n, 0.0)
+    for i in 0..n { agua[i] = if i < areas.len() { areas[i] } else { 0.0 } }
+    let largo = std.Vec.filled<f64>(n, 0.0)
+    for i in orden {
+        let j = baja[i.to_u64()].to_u64()
+        if j == i.to_u64() { continue }
+        if pts[j].z > pts[i.to_u64()].z + 1.0e-9 { continue }
+        agua[j] = agua[j] + agua[i.to_u64()]
+        largo[j] = std.f64.max(largo[j], largo[i.to_u64()] + pts[j].sub(pts[i.to_u64()]).len())
+    }
+    let largo_tope: f64 = 1.0
+    for x in largo { largo_tope = std.f64.max(largo_tope, x) }
+    for i in 0..n { agua[i] = rasgo_curva_agua(agua[i], paso); largo[i] = largo[i] / largo_tope }
+    (baja, agua, largo)
+}
+
+fn rasgo_mismo_giro(a: Cosa, b: Cosa) -> bool {
+    if a.ejes is .Some(x) {
+        let .Some(y) = b.ejes else { return false }
+        return x[0].sub(y[0]).len() < 1.0e-9 && x[1].sub(y[1]).len() < 1.0e-9 && x[2].sub(y[2]).len() < 1.0e-9
+    }
+    b.ejes is .None
+}
+
+/// Calcula los rasgos de una malla ya triangulada, en su propio espacio. `radio` 0 elige uno según la pieza.
+pub fn rasgos_de(pts: Vec<motor.V3>, esquinas: Vec<u32>, radio: f64 = 0.0) -> RasgosForma needs { std.tasks.Tasks } {
+    let n = pts.len()
+    let r = RasgosForma { pts: pts.clone(), esquinas: esquinas.clone(), datos: std.Vec.filled<u8>(n * BYTES_RASGO, 0u8) }
+    if n == 0 || esquinas.len() < 3 { return r }
+    let (lo, hi) = caja_pts(pts)
+    r.lo = lo
+    r.z0 = lo.z
+    r.z1 = hi.z
+    r.radio = if radio > 0.0 { radio } else { std.f64.max(hi.sub(lo).len() * 0.5, 4.0) }
+    let (soldados, mapa) = rasgo_juntos(pts)
+    let juntos = rasgo_remap(esquinas, mapa)
+    let lados = clave_lados(juntos)
+    let miras = std.Vec.with_capacity<motor.V3>(juntos.len() / 3)
+    for t in 0..juntos.len() / 3 { miras.push(mira_rasgo(soldados, juntos, t)) }
+    let i: u64 = 0
+    while i < lados.len() {
+        let a = lados[i]
+        let j = i + 1
+        while j < lados.len() && lados[j].clave == a.clave { j += 1 }
+        let par = j == i + 2
+        if !par { r.abierta = true }
+        let dura = !par
+        let signo: f64 = 1.0
+        if par {
+            let b = lados[i + 1]
+            let c = miras[a.t.to_u64()].dot(miras[b.t.to_u64()])
+            dura = c < QUIEBRA
+            let p = soldados[b.frente.to_u64()]
+            let o = soldados[a.clave >> 32u64]
+            signo = if p.sub(o).dot(miras[a.t.to_u64()]) < 0.0 { 1.0 } else { -1.0 }
+        }
+        i = j
+        if !dura { continue }
+        let ia = a.clave >> 32u64
+        let ib = a.clave & 4294967295u64
+        let pa = soldados[ia]
+        let pb = soldados[ib]
+        r.aristas.push(AristaDura { a: ia.to_u32(), b: ib.to_u32(), signo, ax: pa.x, ay: pa.y, az: pa.z, bx: pb.x, by: pb.y, bz: pb.z })
+    }
+    r.armar_rejilla(lo, hi)
+    let dura_pt = std.Vec.filled<bool>(n, false)
+    let dura_sitio = std.Vec.filled<bool>(soldados.len(), false)
+    for e in r.aristas { dura_sitio[e.a.to_u64()] = true; dura_sitio[e.b.to_u64()] = true }
+    for k in 0..n { dura_pt[k] = dura_sitio[mapa[k].to_u64()] }
+    let meta = std.f64.min(r.radio, std.f64.max(hi.sub(lo).len() * 0.125, 1.0))
+    let (aux_pts, aux_e, dura_aux, partes) = rasgo_malla_aux(pts, esquinas, dura_pt, meta)
+    r.aux_pts = aux_pts
+    r.aux_esquinas = aux_e
+    r.partes = partes
+    let na = r.aux_pts.len()
+    let ns = normales_pts(r.aux_pts, r.aux_esquinas)
+    let solido = solido_rasgos(pts, esquinas)
+    let arbol = trazo.arbol.Arbol.rapido(solido)
+    let huecos = std.Vec.filled<f64>(na, 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut huecos.view_of_mut(), 64, |j: u64, mut grupo: [f64]| -> () {
+        for k in 0..grupo.len {
+            let i = j * 64 + k
+            let n = if r.abierta { ns[i].mul(-1.0) } else { ns[i] }
+            grupo[k] = hueco_punto(arbol, solido, r.aux_pts[i], n, r.radio)
+        }
+    })
+    let vec_aux = vecinos_pts(na, r.aux_esquinas)
+    huecos = rasgo_suave_hueco(huecos, vec_aux)
+    let filos = std.Vec.filled<FiloRasgo>(n, FiloRasgo {})
+    std.tasks.par_for_chunks_mut<FiloRasgo>(mut filos.view_of_mut(), 64, |j: u64, mut grupo: [FiloRasgo]| -> () {
+        for k in 0..grupo.len {
+            let i = j * 64 + k
+            let (d, s) = r.filo_en(pts[i], r.radio * 2.0)
+            grupo[k] = FiloRasgo { dist: d, signo: s }
+        }
+    })
+    let areas = rasgo_areas(r.aux_pts, r.aux_esquinas)
+    let (baja, agua, largo) = correr_agua(r.aux_pts, vec_aux, dura_aux, areas, r.radio)
+    r.baja = baja
+    r.aux_datos = std.Vec.filled<u8>(na * BYTES_RASGO, 0u8)
+    let alto = r.z1 - r.z0
+    for i in 0..n {
+        let alt = if alto > 1.0e-9 { (pts[i].z - r.z0) / alto } else { 0.0 }
+        guardar_punto(mut r.datos, i, filos[i].dist, filos[i].signo, 0.0, alt, 0.0, 0.0, 0.0)
+    }
+    for i in 0..na {
+        let alt = if alto > 1.0e-9 { (r.aux_pts[i].z - r.z0) / alto } else { 0.0 }
+        let ancho = 1.0 - agua[i]
+        guardar_punto(mut r.aux_datos, i, 0.0, 0.0, huecos[i], alt, agua[i], largo[i], ancho)
+    }
+    r
+}
+
+fn baricentro_malla(pts: Vec<motor.V3>, e: Vec<u32>, t: u64, p: motor.V3) -> (f64, f64, f64) {
+    let a = pts[e[t * 3].to_u64()]
+    let b = pts[e[t * 3 + 1].to_u64()]
+    let c = pts[e[t * 3 + 2].to_u64()]
+    let g = b.sub(a).cross(c.sub(a))
+    let gg = g.dot(g)
+    if !(gg > 0.0) { return (1.0, 0.0, 0.0) }
+    let ap = p.sub(a)
+    let wb = std.f64.clamp(ap.cross(c.sub(a)).dot(g) / gg, 0.0, 1.0)
+    let wc = std.f64.clamp(b.sub(a).cross(ap).dot(g) / gg, 0.0, 1.0)
+    let wa = std.f64.clamp(1.0 - wb - wc, 0.0, 1.0)
+    let s = wa + wb + wc
+    if s > 0.0 { (wa / s, wb / s, wc / s) } else { (1.0, 0.0, 0.0) }
+}
+
+fn RasgosForma.baricentro(r: RasgosForma, t: u64, p: motor.V3) -> (f64, f64, f64) {
+    baricentro_malla(r.pts, r.esquinas, t, p)
+}
+
+fn mezcla_u8(datos: Vec<u8>, ia: u64, ib: u64, ic: u64, w: (f64, f64, f64), canal: u64) -> f64 {
+    de_u8(datos[ia * BYTES_RASGO + canal]) * w.0 + de_u8(datos[ib * BYTES_RASGO + canal]) * w.1 + de_u8(datos[ic * BYTES_RASGO + canal]) * w.2
+}
+
+fn RasgosForma.aux_en(r: RasgosForma, t: u64, p: motor.V3) -> (u64, u64, u64, (f64, f64, f64)) {
+    if r.aux_pts.len() == 0 || r.aux_esquinas.len() < 3 { return (0, 0, 0, (1.0, 0.0, 0.0)) }
+    let t0 = t * r.partes
+    let t1 = std.num.min<u64>(t0 + r.partes, r.aux_esquinas.len() / 3)
+    let mejor = t0
+    let mejor_d: f64 = 1.0e30
+    let mejor_w: (f64, f64, f64) = (1.0, 0.0, 0.0)
+    for u in t0..t1 {
+        let a = r.aux_pts[r.aux_esquinas[u * 3].to_u64()]
+        let b = r.aux_pts[r.aux_esquinas[u * 3 + 1].to_u64()]
+        let c = r.aux_pts[r.aux_esquinas[u * 3 + 2].to_u64()]
+        let g = b.sub(a).cross(c.sub(a))
+        if !(g.len() > 0.0) { continue }
+        let n = g.unit()
+        let fuera = std.f64.abs(p.sub(a).dot(n))
+        let w = baricentro_malla(r.aux_pts, r.aux_esquinas, u, p)
+        let q = a.mul(w.0).add(b.mul(w.1)).add(c.mul(w.2))
+        let d = p.sub(q).len() + fuera
+        if d < mejor_d { mejor_d = d; mejor = u; mejor_w = w }
+        if fuera <= 0.05 && b.sub(a).cross(p.sub(a)).dot(n) >= -0.05 && c.sub(b).cross(p.sub(b)).dot(n) >= -0.05 && a.sub(c).cross(p.sub(c)).dot(n) >= -0.05 {
+            return (r.aux_esquinas[u * 3].to_u64(), r.aux_esquinas[u * 3 + 1].to_u64(), r.aux_esquinas[u * 3 + 2].to_u64(), w)
+        }
+    }
+    if mejor * 3 + 2 >= r.aux_esquinas.len() { return (0, 0, 0, (1.0, 0.0, 0.0)) }
+    (r.aux_esquinas[mejor * 3].to_u64(), r.aux_esquinas[mejor * 3 + 1].to_u64(), r.aux_esquinas[mejor * 3 + 2].to_u64(), mejor_w)
+}
+
+/// Lee los rasgos en un punto de la cara `t`. El filo sale de la distancia a la arista, no solo de los vértices.
+pub fn RasgosForma.en(r: RasgosForma, t: u64, p: motor.V3, tamano: f64, irregular: f64, semilla: u64) -> RasgoLeido {
+    if r.datos.len() < BYTES_RASGO || t * 3 + 2 >= r.esquinas.len() { return RasgoLeido {} }
+    let ancho = std.f64.max(tamano, 0.2)
+    let ruido = if irregular > 0.0 { nubes(p.mul(1.0 / ancho), 3, semilla) } else { 0.0 }
+    let alcance = ancho * (1.0 + irregular * (0.35 + 0.65 * (0.5 + 0.5 * ruido)))
+    let (d, signo) = r.filo_en(p, std.f64.max(alcance * 2.0, r.lado))
+    let filo = if d >= alcance { 0.0 } else { signo * (1.0 - suave01(d / alcance)) }
+    let alto = r.z1 - r.z0
+    let altura = if alto > 1.0e-9 { std.f64.clamp((p.z - r.z0) / alto, 0.0, 1.0) } else { 0.0 }
+    let (ia, ib, ic, w) = r.aux_en(t, p)
+    let hueco = if r.aux_datos.len() >= BYTES_RASGO { mezcla_u8(r.aux_datos, ia, ib, ic, w, 3) } else { 0.0 }
+    let escurre = if r.aux_datos.len() >= BYTES_RASGO { mezcla_u8(r.aux_datos, ia, ib, ic, w, 5) } else { 0.0 }
+    let largo = if r.aux_datos.len() >= BYTES_RASGO { mezcla_u8(r.aux_datos, ia, ib, ic, w, 6) } else { 0.0 }
+    RasgoLeido { filo, hueco, altura, escurre, largo, dist: d, signo }
+}
+
+pub fn RasgosForma.bytes_punto(r: RasgosForma) -> u64 { if r.pts.len() == 0 { 0 } else { r.datos.len() / r.pts.len() } }
+
+pub fn RasgosForma.dist_punto(r: RasgosForma, i: u64) -> f64 { if i < r.pts.len() { leer_dist(r.datos, i) } else { 0.0 } }
+
+/// El filo con el tamaño y la irregularidad de la capa.
+pub fn filo_ancho(r: RasgoLeido, p: motor.V3, tamano: f64, irregular: f64, semilla: u64) -> f64 {
+    let ancho = std.f64.max(tamano, 0.2)
+    let ruido = if irregular > 0.0 { nubes(p.mul(1.0 / ancho), 3, semilla) } else { 0.0 }
+    let alcance = ancho * (1.0 + irregular * (0.35 + 0.65 * (0.5 + 0.5 * ruido)))
+    if r.dist >= alcance { 0.0 } else { r.signo * (1.0 - suave01(r.dist / alcance)) }
+}
+
+fn RasgosForma.poner_huecos(mut r: RasgosForma, huecos: Vec<f64>) {
+    if r.aux_datos.len() >= BYTES_RASGO {
+        for i in 0..std.num.min<u64>(huecos.len(), r.aux_pts.len()) { r.aux_datos[i * BYTES_RASGO + 3] = a_u8(huecos[i]) }
+    } else {
+        for i in 0..std.num.min<u64>(huecos.len(), r.pts.len()) { r.datos[i * BYTES_RASGO + 3] = a_u8(huecos[i]) }
+    }
+}
+
+/// Máscara 0..1 de un `donde`. `sube` es la normal del mundo en z.
+pub fn mascara_donde(donde: str, r: RasgoLeido, sube: f64, fuerza: f64) -> f64 {
+    if donde.len() == 0 || donde == "todo" { return 1.0 }
+    let v = if donde == "filo" { std.f64.clamp(r.filo, 0.0, 1.0) }
+        else if donde == "hueco" { r.hueco }
+        else if donde == "arriba" { std.f64.clamp(sube, 0.0, 1.0) }
+        else if donde == "abajo" { std.f64.clamp(0.0 - sube, 0.0, 1.0) }
+        else if donde == "altura" { r.altura }
+        else if donde == "escurre" { r.escurre }
+        else { 1.0 }
+    std.f64.clamp(v * fuerza, 0.0, 1.0)
+}
+
+pub const DONDE_CAPA: [str; 7] = ["todo", "filo", "hueco", "arriba", "abajo", "altura", "escurre"]
+
+pub fn donde_vale(donde: str) -> bool {
+    if donde.len() == 0 { return true }
+    for x in DONDE_CAPA { if x == donde { return true } }
+    false
+}
+
+fn Plato.pide_rasgos(s: Plato) -> (bool, bool, f64) {
+    let pide = false
+    let vecinas = false
+    let radio: f64 = 0.0
+    for capas in s.capas_listas {
+        for c in capas {
+            if c.donde.len() > 0 && c.donde != "todo" { pide = true; radio = std.f64.max(radio, c.tamano) }
+            if c.vecinas { vecinas = true }
+        }
+    }
+    (pide, vecinas, radio)
+}
+
+/// Si ese color lleva una capa que se acomoda a la forma.
+fn Plato.tinta_con_rasgos(s: Plato, tinta: u64) -> bool {
+    if tinta >= s.detalles.len() { return false }
+    if s.detalles[tinta].capas is .Some(k) { for c in s.capas_listas[k] { if c.donde.len() > 0 && c.donde != "todo" { return true } } }
+    false
+}
+
+/// La malla de una pieza en reposo. Sus triángulos van seguidos, de `t0` a `t1`.
+fn Plato.malla_pieza(s: Plato, i: u64, origen: motor.V3, t0: u64, t1: u64) -> (Vec<motor.V3>, Vec<u32>) {
+    let p0 = if i == 0 { 0u64 } else if i - 1 < s.hasta_punto.len() { s.hasta_punto[i - 1] } else { 0u64 }
+    let p1 = if i < s.hasta_punto.len() { s.hasta_punto[i] } else { p0 }
+    let pts: Vec<motor.V3> = []
+    for k in p0..p1 { pts.push(amplio(s.puntos[k]).sub(origen)) }
+    let esquinas: Vec<u32> = []
+    for t in t0..t1 {
+        for k in 0..3u64 {
+            let g = s.solido.corners[t * 3 + k].p.to_u64()
+            esquinas.push(if g >= p0 && g < p1 { (g - p0).to_u32() } else { 0u32 })
+        }
+    }
+    (pts, esquinas)
+}
+
+priv fn malla_molde(m: trazo.arbol.Molde) -> (Vec<motor.V3>, Vec<u32>) {
+    let esquinas: Vec<u32> = []
+    for c in m.esquinas { esquinas.push(c.p) }
+    (m.puntos.clone(), esquinas)
+}
+
+/// Solo si alguna capa pide `donde`. Las copias ligadas reusan la misma forma.
+fn Plato.buscar_rasgos(mut s: Plato, e: Escena) needs { std.tasks.Tasks } {
+    s.rasgos = []
+    s.rasgo_de = []
+    s.rasgo_p0 = []
+    s.rasgo_t0 = []
+    s.rasgo_o = []
+    s.rasgos_hechos = 0
+    let (pide, vecinas, radio) = s.pide_rasgos()
+    if !pide { return }
+    let n = s.hasta_punto.len()
+    s.rasgo_de = std.Vec.filled<u32>(n, 0u32)
+    s.rasgo_p0 = std.Vec.filled<u64>(n, 0)
+    s.rasgo_t0 = std.Vec.filled<u64>(n, 0)
+    s.rasgo_o = std.Vec.filled<motor.V3>(n, parejo(0.0))
+    let claves: Vec<u64> = []
+    // Las copias que comparten malla leen los rasgos de su molde.
+    let de_molde = std.Vec.filled<u32>(s.arbol.ligadas.moldes.len(), NADIE)
+    let vestido_pide = std.Vec.filled<bool>(s.vestidos.len(), false)
+    // De una pasada: qué triángulos son de cada pieza y cuáles piden rasgos.
+    let desde = std.Vec.filled<u64>(n, 0)
+    let hasta = std.Vec.filled<u64>(n, 0)
+    let usa = std.Vec.filled<bool>(n, false)
+    let piden = std.Vec.filled<bool>(s.detalles.len(), false)
+    for k in 0..piden.len() { piden[k] = s.tinta_con_rasgos(k) }
+    for t in 0..s.tinta.len() {
+        let i = s.pieza[t].to_u64()
+        if i >= n { continue }
+        if hasta[i] == 0 { desde[i] = t }
+        hasta[i] = t + 1
+        let k = s.tinta[t].to_u64()
+        if k < piden.len() && piden[k] { usa[i] = true }
+    }
+    for v in 0..s.vestidos.len() { for t in s.vestidos[v] { if t.to_u64() < piden.len() && piden[t.to_u64()] { vestido_pide[v] = true; break } } }
+    // La última pieza con cada clave, y la anterior con la misma.
+    let ultima = std.Map.new<u64, u64>()
+    let previa = std.Vec.filled<u64>(n, NINGUNA_RASGO)
+    for i in 0..n {
+        let origen = if i < e.cosas.len() { e.cosas[i].lugar } else { parejo(0.0) }
+        s.rasgo_o[i] = origen
+        let p0 = if i == 0 { 0u64 } else { s.hasta_punto[i - 1] }
+        s.rasgo_p0[i] = p0
+        s.rasgo_t0[i] = desde[i]
+        let molde = NADIE
+        if s.es_ligada(i) {
+            let c = s.arbol.ligadas.copias[s.ligada_de[i].to_u64() - 1]
+            if vestido_pide[c.vestido.to_u64()] {
+                molde = c.molde
+                let k = de_molde[molde.to_u64()]
+                if k != NADIE { s.rasgo_de[i] = k; claves.push(0); continue }
+            }
+        }
+        let (pts, esquinas) = if usa[i] { s.malla_pieza(i, origen, desde[i], hasta[i]) } else if molde != NADIE { malla_molde(s.arbol.ligadas.moldes[molde.to_u64()]) } else { (std.Vec.new<motor.V3>(), std.Vec.new<u32>()) }
+        if pts.len() == 0 || esquinas.len() < 3 {
+            s.rasgos.push(RasgosForma {})
+            s.rasgo_de[i] = (s.rasgos.len() - 1).to_u32()
+            claves.push(0)
+            continue
+        }
+        let clave = clave_forma(pts, esquinas)
+        let hallada: Option<u32> = .None
+        if !vecinas {
+            if i < e.cosas.len() { if e.cosas[i].forma is .Some(f) { if f < i && f < e.cosas.len() && rasgo_mismo_giro(e.cosas[i], e.cosas[f]) && claves[f] == clave { hallada = .Some(s.rasgo_de[f]) } } }
+            if hallada.is_none() {
+                let k = ultima.lookup(clave) ?? NINGUNA_RASGO
+                while k != NINGUNA_RASGO {
+                    if k < e.cosas.len() && i < e.cosas.len() && rasgo_mismo_giro(e.cosas[i], e.cosas[k]) { hallada = .Some(s.rasgo_de[k]); break }
+                    k = previa[k]
+                }
+            }
+        }
+        if hallada.is_none() {
+            previa[i] = ultima.lookup(clave) ?? NINGUNA_RASGO
+            ultima.insert(clave, i)
+        }
+        if hallada is .Some(k) {
+            s.rasgo_de[i] = k
+            if molde != NADIE { de_molde[molde.to_u64()] = k }
+            claves.push(clave)
+            continue
+        }
+        s.rasgos.push(rasgos_de(pts, esquinas, radio))
+        s.rasgo_de[i] = (s.rasgos.len() - 1).to_u32()
+        if molde != NADIE { de_molde[molde.to_u64()] = s.rasgo_de[i] }
+        s.rasgos_hechos += 1
+        claves.push(clave)
+    }
+    if vecinas { s.hueco_vecinas() }
+}
+
+fn Plato.hueco_vecinas(mut s: Plato) needs { std.tasks.Tasks } {
+    if s.puntos.len() == 0 { return }
+    let arbol = trazo.arbol.Arbol.rapido(s.solido)
+    for i in 0..s.rasgo_de.len() {
+        let k = s.rasgo_de[i].to_u64()
+        if k >= s.rasgos.len() || s.rasgos[k].pts.len() == 0 { continue }
+        let pts = if s.rasgos[k].aux_pts.len() > 0 { s.rasgos[k].aux_pts.clone() } else { s.rasgos[k].pts.clone() }
+        let esquinas = if s.rasgos[k].aux_esquinas.len() > 0 { s.rasgos[k].aux_esquinas.clone() } else { s.rasgos[k].esquinas.clone() }
+        let radio = s.rasgos[k].radio
+        let ns = normales_pts(pts, esquinas)
+        let huecos = std.Vec.filled<f64>(pts.len(), 0.0)
+        let origen = s.rasgo_o[i]
+        std.tasks.par_for_chunks_mut<f64>(mut huecos.view_of_mut(), 64, |j: u64, mut grupo: [f64]| -> () {
+            for t in 0..grupo.len {
+                let u = j * 64 + t
+                let n = if s.rasgos[k].abierta { ns[u].mul(-1.0) } else { ns[u] }
+                grupo[t] = hueco_punto(arbol, s.solido, pts[u].add(origen), n, radio)
+            }
+        })
+        let vec = vecinos_pts(pts.len(), esquinas)
+        s.rasgos[k].poner_huecos(rasgo_suave_hueco(huecos, vec))
+    }
+}
+
+fn Plato.rasgo_en(s: Plato, tri: u64, x: Punto, marco: Marco) -> RasgoLeido {
+    let ligado = tri >= trazo.arbol.ES_LIGADO
+    if s.rasgos.len() == 0 || (!ligado && tri >= s.pieza.len()) { return RasgoLeido {} }
+    let quien = s.pieza_de(tri).to_u64()
+    if quien >= s.rasgo_de.len() { return RasgoLeido {} }
+    let k = s.rasgo_de[quien].to_u64()
+    if k >= s.rasgos.len() { return RasgoLeido {} }
+    let t0 = s.rasgo_t0[quien]
+    if !ligado && tri < t0 { return RasgoLeido {} }
+    let suyo = if ligado { let (_, t) = s.arbol.ligadas.cual(tri); t } else { tri - t0 }
+    let reposo = marco.vuelve(x.p.sub(marco.o))
+    let p = reposo.sub(s.rasgo_o[quien])
+    s.rasgos[k].en(suyo, p, 4.0, 0.0, SEMILLA_RASGOS)
+}

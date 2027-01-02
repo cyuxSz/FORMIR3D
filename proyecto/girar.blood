@@ -22,19 +22,34 @@ priv fn seno_coseno(grados: f64) -> (f64, f64) {
 }
 
 /// `v` girado alrededor de `eje`, que mide 1.
-priv fn rodar(v: motor.V3, eje: motor.V3, grados: f64) -> motor.V3 {
+fn rodar(v: motor.V3, eje: motor.V3, grados: f64) -> motor.V3 {
     let (s, c) = seno_coseno(grados)
     v.mul(c).add(eje.cross(v).mul(s)).add(eje.mul(eje.dot(v) * (1.0 - c)))
 }
 
-pub fn Pieza.torcida(a: Pieza) -> bool { a.escala != 1.0 || a.giro.x != 0.0 || a.giro.y != 0.0 || a.giro.z != 0.0 }
+pub fn Pieza.torcida(a: Pieza) -> bool { a.reflejada || a.escala != 1.0 || a.giro.x != 0.0 || a.giro.y != 0.0 || a.giro.z != 0.0 }
 
 /// Hacia dónde quedan en el proyecto los ejes x, y, z de la pieza. Primero gira en X, luego en Y y al final en Z.
 pub fn Pieza.ejes(a: Pieza) -> [motor.V3; 3] {
-    let (sx, cx) = seno_coseno(a.giro.x)
-    let (sy, cy) = seno_coseno(a.giro.y)
-    let (sz, cz) = seno_coseno(a.giro.z)
+    let e = a.rotacion()
+    if a.reflejada { e[0] = e[0].mul(-1.0) }
+    e
+}
+
+priv fn Pieza.rotacion(a: Pieza) -> [motor.V3; 3] { ejes_de(a.giro) }
+fn ejes_de(giro: motor.V3) -> [motor.V3; 3] {
+    let (sx, cx) = seno_coseno(giro.x)
+    let (sy, cy) = seno_coseno(giro.y)
+    let (sz, cz) = seno_coseno(giro.z)
     [motor.v3(cz * cy, sz * cy, -sy), motor.v3(cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx), motor.v3(cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx)]
+}
+
+/// El espejo también cambia el sentido de las caras.
+pub fn Pieza.orientar(a: Pieza, mut m: motor.Mesh) {
+    if !a.torcida() { return }
+    let e = a.ejes()
+    m.place(e[0].mul(a.escala), e[1].mul(a.escala), e[2].mul(a.escala), motor.v3(0.0, 0.0, 0.0))
+    if a.reflejada { m.voltear() }
 }
 
 /// Una dirección de la pieza, vista en el proyecto, y al revés.
@@ -51,28 +66,74 @@ pub fn Pieza.dentro(a: Pieza, q: motor.V3) -> motor.V3 {
     if a.torcida() { a.recoger(v).mul(1.0 / a.escala) } else { v }
 }
 
+/// Un cambio de lugar con giro y tamaño: lo que estaba en `desde` queda en `hasta`.
+@derive(Copy, Eq, Show)
+pub struct Marco { pub ejes: [motor.V3; 3], pub veces: f64, pub desde: motor.V3, pub hasta: motor.V3 }
+
+fn correr(v: motor.V3) -> Marco { Marco { ejes: [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(0.0, 0.0, 1.0)], veces: 1.0, desde: motor.v3(0.0, 0.0, 0.0), hasta: v } }
+/// Solo el giro.
+pub fn Marco.rumbo(m: Marco, v: motor.V3) -> motor.V3 { m.ejes[0].mul(v.x).add(m.ejes[1].mul(v.y)).add(m.ejes[2].mul(v.z)) }
+pub fn Marco.punto(m: Marco, q: motor.V3) -> motor.V3 { m.rumbo(q.sub(m.desde)).mul(m.veces).add(m.hasta) }
+
 /// La misma pieza sin su giro ni su escala.
 pub fn Pieza.derecha(a: Pieza) -> Pieza {
     let b = a.clone()
     b.giro = motor.v3(0.0, 0.0, 0.0)
     b.escala = 1.0
+    b.reflejada = false
     b
 }
 
 /// Los ángulos que dan esos ejes.
-priv fn angulos(u: motor.V3, v: motor.V3, w: motor.V3) -> motor.V3 {
+fn angulos(u: motor.V3, v: motor.V3, w: motor.V3) -> motor.V3 {
     let grado = 57.29577951308232
     if std.f64.abs(u.z) > 0.999999999999 { return motor.v3(0.0, if u.z < 0.0 { 90.0 } else { -90.0 }, vuelta(std.f64.atan2(-v.x, v.y) * grado)) }
     motor.v3(vuelta(std.f64.atan2(v.z, w.z) * grado), vuelta(std.f64.atan2(-u.z, std.f64.sqrt(u.x * u.x + u.y * u.y)) * grado), vuelta(std.f64.atan2(u.y, u.x) * grado))
 }
 
-/// El punto medio de los lugares de esas piezas: ahí giran y crecen juntas. De una sola es su lugar.
+/// Eje X sobre el plano, como al orientar una malla.
+priv fn tangente(n: motor.V3) -> motor.V3 {
+    let x = if std.f64.abs(n.x) < 0.9 { motor.v3(1.0, 0.0, 0.0) } else { motor.v3(0.0, 1.0, 0.0) }
+    x.sub(n.mul(n.dot(x))).unit()
+}
+
+/// Deja Z en la normal y gira sobre ella.
+fn Pieza.apuntar(mut a: Pieza, n: motor.V3, grados: f64) fails { Falla } {
+    if !sirve(grados) { fail Falla.PasoMalo { por: "el giro va en grados" } }
+    let u = rodar(tangente(n), n, grados)
+    a.giro = angulos(u, n.cross(u), n)
+}
+
+priv fn Pieza.giro_en(a: Pieza, eje: motor.V3, grados: f64) -> motor.V3 { sumar_giro(a.giro, eje, grados) }
+priv fn sumar_giro(giro: motor.V3, eje: motor.V3, grados: f64) -> motor.V3 {
+    let e = ejes_de(giro)
+    angulos(rodar(e[0], eje, grados), rodar(e[1], eje, grados), rodar(e[2], eje, grados))
+}
+
+/// Cada lugar y giro se cuentan desde el primero.
+pub fn Pieza.en_circulo(mut a: Pieza, centro: motor.V3, radio: f64, eje: motor.V3, grados: f64) -> motor.V3 {
+    if grados != 0.0 { a.giro = a.giro_en(eje, grados) }
+    centro.add(rodar(tangente(eje).mul(radio), eje, grados))
+}
+
+/// Refleja en un plano del proyecto. El cambio de mano queda en X local.
+pub fn Pieza.reflejar(mut a: Pieza, eje: motor.V3, plano: f64) -> motor.V3 {
+    let o = motor.v3(a.x, a.y, a.z)
+    let g = a.giro
+    a.reflejada = !a.reflejada
+    a.giro = if eje.x == 1.0 { motor.v3(g.x, vuelta(-g.y), vuelta(-g.z)) }
+        else if eje.y == 1.0 { motor.v3(g.x, vuelta(-g.y), vuelta(180.0 - g.z)) }
+        else { motor.v3(g.x, vuelta(180.0 - g.y), g.z) }
+    o.add(eje.mul(2.0 * (plano - o.dot(eje))))
+}
+
+/// El punto medio de los lugares de esas piezas y copias: ahí giran y crecen juntas. De una sola es su lugar.
 priv fn Proyecto.medio(p: Proyecto, ids: Vec<u64>) -> motor.V3 fails { Falla } {
     let c = motor.v3(0.0, 0.0, 0.0)
     if ids.len() == 0 { fail Falla.NoEsta { por: "no hay piezas" } }
     for id in ids {
-        let .Some(i) = p.buscar(id) else { fail Falla.NoEsta { por: "no hay una pieza $id" } }
-        c = c.add(motor.v3(p.piezas[i].x, p.piezas[i].y, p.piezas[i].z))
+        let .Some(o) = p.apoyo(id) else { fail Falla.NoEsta { por: "no hay una pieza $id" } }
+        c = c.add(o)
     }
     c.mul(1.0 / ids.len().to_f64())
 }
@@ -94,12 +155,19 @@ pub fn Proyecto.girar(mut p: Proyecto, ids: Vec<u64>, eje: motor.V3, grados: f64
     if centro is .Some(x) { c = x; mueve = true }
     let u = eje.unit()
     for id in ids {
+        if q.cual_copia(id) is .Some(k) {
+            let o = motor.v3(q.copias[k].x, q.copias[k].y, q.copias[k].z)
+            let era = q.copias[k].clone()
+            q.poner_copia(k, if mueve { rodar(o.sub(c), u, grados).add(c) } else { o }, sumar_giro(era.giro, u, grados), era.escala)?
+            continue
+        }
         let .Some(i) = q.buscar(id) else { continue }
-        let e = q.piezas[i].ejes()
-        q.piezas[i].giro = angulos(rodar(e[0], u, grados), rodar(e[1], u, grados), rodar(e[2], u, grados))
+        q.piezas[i].giro = q.piezas[i].giro_en(u, grados)
         if mueve { q.situar(i, rodar(motor.v3(q.piezas[i].x, q.piezas[i].y, q.piezas[i].z).sub(c), u, grados).add(c))? }
     }
+    if mueve { q.llevar_apoyos(ids, Marco { ejes: [rodar(motor.v3(1.0, 0.0, 0.0), u, grados), rodar(motor.v3(0.0, 1.0, 0.0), u, grados), rodar(motor.v3(0.0, 0.0, 1.0), u, grados)], veces: 1.0, desde: c, hasta: c }) }
     p = q
+    p.enlazar(motor.Letter {})?
 }
 
 /// Multiplica el tamaño. Varias piezas crecen juntas, sin separarse ni encimarse.
@@ -107,22 +175,39 @@ pub fn Proyecto.escalar(mut p: Proyecto, ids: Vec<u64>, veces: f64) fails { Fall
     let q = p.clone()
     let c = p.medio(ids)?
     for id in ids {
+        if q.cual_copia(id) is .Some(k) {
+            let o = motor.v3(q.copias[k].x, q.copias[k].y, q.copias[k].z)
+            let era = q.copias[k].clone()
+            q.poner_copia(k, if ids.len() > 1 { o.sub(c).mul(veces).add(c) } else { o }, era.giro, era.escala * veces)?
+            continue
+        }
         let .Some(i) = q.buscar(id) else { continue }
         q.fijar_escala(id, q.piezas[i].escala * veces)?
         if ids.len() > 1 { q.situar(i, motor.v3(q.piezas[i].x, q.piezas[i].y, q.piezas[i].z).sub(c).mul(veces).add(c))? }
     }
+    if ids.len() > 1 { let m = correr(c); m.veces = veces; m.desde = c; q.llevar_apoyos(ids, m) }
     p = q
+    p.enlazar(motor.Letter {})?
 }
 
 /// Deja la pieza con ese giro, en grados sobre X, Y y Z.
 pub fn Proyecto.fijar_giro(mut p: Proyecto, id: u64, giro: motor.V3) fails { Falla } {
+    if p.cual_copia(id) is .Some(k) {
+        if !sirve(giro.x) || !sirve(giro.y) || !sirve(giro.z) { fail Falla.PasoMalo { por: "el giro va en grados" } }
+        let era = p.copias[k].clone()
+        p.poner_copia(k, motor.v3(era.x, era.y, era.z), motor.v3(vuelta(giro.x), vuelta(giro.y), vuelta(giro.z)), era.escala)?
+        return
+    }
     let .Some(i) = p.buscar(id) else { fail Falla.NoEsta { por: "no hay una pieza $id" } }
     if !sirve(giro.x) || !sirve(giro.y) || !sirve(giro.z) { fail Falla.PasoMalo { por: "el giro va en grados" } }
     p.piezas[i].giro = motor.v3(vuelta(giro.x), vuelta(giro.y), vuelta(giro.z))
+    p.enlazar(motor.Letter {})?
 }
 
 pub fn Proyecto.fijar_escala(mut p: Proyecto, id: u64, escala: f64) fails { Falla } {
-    let .Some(i) = p.buscar(id) else { fail Falla.NoEsta { por: "no hay una pieza $id" } }
     if !std.f64.is_finite(escala) || escala < ESCALA_MIN || escala > ESCALA_MAX { fail Falla.PasoMalo { por: "la escala va de $ESCALA_MIN a $ESCALA_MAX; 1 es el tamaño de sus medidas" } }
+    if p.cual_copia(id) is .Some(k) { let era = p.copias[k].clone(); p.poner_copia(k, motor.v3(era.x, era.y, era.z), era.giro, escala)?; return }
+    let .Some(i) = p.buscar(id) else { fail Falla.NoEsta { por: "no hay una pieza $id" } }
     p.piezas[i].escala = redondo(escala)
+    p.enlazar(motor.Letter {})?
 }

@@ -4,7 +4,18 @@ extends SceneTree
 func _initialize() -> void:
 	await process_frame
 	var r: Node = load("res://giro.tscn").instantiate()
-	var a: Animation = r.get_node("AnimacionFormir").get_animation("Formir/Toma")
+	var reproductor := r.get_node_or_null("AnimacionFormir") as AnimationPlayer
+	if reproductor == null:
+		push_error("falta AnimacionFormir")
+		r.free()
+		quit(1)
+		return
+	var a: Animation = reproductor.get_animation("Formir/Toma")
+	if a == null:
+		push_error("falta Formir/Toma")
+		r.free()
+		quit(1)
+		return
 	var p := a.find_track("Pala", Animation.TYPE_POSITION_3D)
 	var g := a.find_track("Pala", Animation.TYPE_ROTATION_3D)
 	var f := a.find_track("CamaraFormir:fov", Animation.TYPE_VALUE)

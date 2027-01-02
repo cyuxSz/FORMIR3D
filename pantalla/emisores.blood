@@ -1,0 +1,393 @@
+/// De dónde y cuándo nacen las partículas que salen de una pieza, de un grupo o de un suceso, y a qué pieza sigue cada una.
+namespace pantalla
+
+/// Entre todas las piezas de las que sale un grupo de partículas.
+const CARAS_DE_ORIGEN: u64 = 4000000
+/// Lo que se adelanta el reloj para medir a qué velocidad va una pieza.
+const PASO_VEL: f64 = 0.001
+
+/// Qué caras de una pieza son de la zona pedida.
+struct Filtro { todo: bool = false, pasos: Vec<u64> = [], zonas: Vec<proyecto.Zona> = [] }
+
+priv fn Filtro.vale(f: Filtro, m: motor.Mesh, cara: u64) -> bool {
+    if f.todo { return true }
+    if cara >= m.tags.len() { return false }
+    let t = m.tags[cara]
+    for p in f.pasos { if t.op.to_u64() == p { return true } }
+    for z in f.zonas { if z.toca(t) { return true } }
+    false
+}
+
+/// Las caras de esa zona: un paso gana a una parte o a una marca que se llame igual. Vacío si la pieza no la tiene.
+priv fn filtro_de(a: proyecto.Pieza, zona: str) -> Option<Filtro> {
+    let f = Filtro {}
+    for s in a.pasos { if s.nombre == zona || "#${s.id}" == zona { f.pasos.push(s.id) } }
+    if f.pasos.len() == 0 { for (nombre, z) in a.zonas() { if nombre == zona { f.zonas.push(z) } } }
+    if f.pasos.len() + f.zonas.len() == 0 { .None } else { .Some(f) }
+}
+
+/// Los triángulos de esa zona, cada uno con su cara.
+priv fn triangulos_de(c: Cosa, f: Filtro) -> (Vec<u32>, Vec<u32>) {
+    let todas: Vec<u32> = []
+    c.malla.triangles(mut todas)
+    let esquinas: Vec<u32> = []
+    let caras: Vec<u32> = []
+    let t: u64 = 0
+    for k in 0..c.malla.faces() {
+        let lados = c.malla.to(k) - c.malla.from(k)
+        if lados < 3 { continue }
+        let vale = f.vale(c.malla, k)
+        for _ in 0..lados - 2 {
+            if vale { for j in 0..3u64 { esquinas.push(todas[t * 3 + j]) }; caras.push(k.to_u32()) }
+            t += 1
+        }
+    }
+    (esquinas, caras)
+}
+
+fn caras_de(c: Cosa, f: Filtro, corre: motor.V3, mut out: Vec<[motor.V3; 3]>) {
+    let (e, _) = triangulos_de(c, f)
+    for t in 0..e.len() / 3 {
+        let a = c.malla.pts[e[t * 3].to_u64()]
+        let b = c.malla.pts[e[t * 3 + 1].to_u64()]
+        let d = c.malla.pts[e[t * 3 + 2].to_u64()]
+        if b.sub(a).cross(d.sub(a)).len() > 1.0e-12 { out.push([a.add(corre), b.add(corre), d.add(corre)]) }
+    }
+}
+
+/// Los cantos: donde se doblan dos caras o donde termina la zona. Los lados van en fila por clave, así que los que se tocan quedan juntos.
+fn orillas_de(c: Cosa, f: Filtro, corre: motor.V3, mut out: Vec<[motor.V3; 2]>) {
+    let (todas, todas_caras) = triangulos_de(c, f)
+    let e: Vec<u32> = []
+    let caras: Vec<u32> = []
+    for t in 0..todas.len() / 3 {
+        let a = c.malla.pts[todas[t * 3].to_u64()]
+        let b = c.malla.pts[todas[t * 3 + 1].to_u64()]
+        let d = c.malla.pts[todas[t * 3 + 2].to_u64()]
+        if b.sub(a).cross(d.sub(a)).len() > 1.0e-12 {
+            for j in 0..3u64 { e.push(todas[t * 3 + j]) }
+            caras.push(todas_caras[t])
+        }
+    }
+    let miras: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(c.malla.faces())
+    for k in 0..c.malla.faces() { miras.push(c.malla.normal(k)) }
+    let l = lados(e)
+    let i: u64 = 0
+    while i < l.len() {
+        let una = miras[caras[l[i].t.to_u64()].to_u64()]
+        let j = i + 1
+        let dobla = false
+        while j < l.len() && l[j].clave == l[i].clave {
+            if una.dot(miras[caras[l[j].t.to_u64()].to_u64()]) < 0.999 { dobla = true }
+            j += 1
+        }
+        if j == i + 1 || dobla {
+            let p = l[i].puntas()
+            let (a, b) = (c.malla.pts[p[0].to_u64()], c.malla.pts[p[1].to_u64()])
+            if a != b { out.push([a.add(corre), b.add(corre)]) }
+        }
+        i = j
+    }
+}
+
+/// Cuándo, dónde y con qué fuerza, en segundos de la simulación.
+priv fn sucesos_de(e: Escena, toma: escena.Toma, em: particulas.Emision) -> Vec<particulas.Suceso> {
+    let out: Vec<particulas.Suceso> = []
+    let cual = em.suceso_de()
+    if cual.len() == 0 { return out }
+    if cual == "segundo" {
+        out.push(particulas.Suceso { cuando: toma.reloj(em.cuando_de()), lugar: em.centro(), fuerza: 1.0 })
+        return out
+    }
+    if cual == "pisada" {
+        let quien = em.de_quien()
+        let cuerpos: Vec<str> = []
+        if quien.len() > 0 { cuerpos.push(quien.clone()) }
+        else { for m in toma.andares() { cuerpos.push(m.cuerpo.clone()) } }
+        for cuerpo in cuerpos {
+            let n = std.f64.ceil(toma.segundos * 240.0).to_u64()
+            let prev = toma.apoyos(cuerpo, 0.0)
+            for k in 1..n + 1 {
+                let s = std.f64.min(k.to_f64() / 240.0, toma.segundos)
+                let cur = toma.apoyos(cuerpo, s)
+                for i in 0..cur.len() {
+                    if i >= prev.len() { continue }
+                    if cur[i].pisa && (!prev[i].pisa || cur[i].vuelta != prev[i].vuelta) {
+                        out.push(particulas.Suceso { cuando: toma.reloj(s), lugar: cur[i].lugar, fuerza: 1.0, hacia: cur[i].normal })
+                    }
+                }
+                prev = cur
+            }
+        }
+        return out
+    }
+    let f = e.restos
+    let toma_r = if e.toma_restos.len() > 0 { e.toma_restos.clone() } else { toma.nombre.clone() }
+    let .Some(i) = f.de_toma(toma_r) else { return out }
+    if f.simulaciones[i].apagada { return out }
+    let .Some(g) = f.simulaciones[i].grabado else { return out }
+    let de = em.de_quien()
+    for c in g.contactos {
+        if c.tipo != "golpe" { continue }
+        if de.len() > 0 && c.a != de && c.b != de { continue }
+        let fuerza = std.f64.max(c.impulso, std.f64.max(c.fuerza, c.choca))
+        if !(fuerza > 0.0) { continue }
+        out.push(particulas.Suceso { cuando: c.desde, lugar: motor.v3(c.punto[0], c.punto[1], c.punto[2]), fuerza, hacia: motor.v3(c.normal[0], c.normal[1], c.normal[2]) })
+    }
+    out
+}
+
+/// Las piezas puestas con ese nombre, o las de ese grupo o copia. Lo segundo es de qué pieza del proyecto salió cada una.
+priv fn fuentes(e: Escena, nombre: str) -> (Vec<u64>, Vec<u64>) fails { Falla } {
+    let cuales: Vec<u64> = []
+    let de: Vec<u64> = []
+    let una = e.cual(nombre)
+    if una < e.cosas.len() { cuales.push(una) }
+    let .Some(p) = e.obra else {
+        if cuales.len() > 0 { return (cuales, de) }
+        fail Falla { por: "no hay una pieza ni grupo «$nombre»" }
+    }
+    // Las primeras cosas de la escena son las piezas puestas, en el mismo orden. Una que se rompe en la toma ya no está.
+    let puestas = p.puestas()
+    let quedan: Vec<u64> = []
+    for k in 0..puestas.len() {
+        let j = de.len()
+        if j < e.cosas.len() && e.cosas[j].nombre == p.ficha(puestas[k]).nombre { de.push(puestas[k].i); quedan.push(k) }
+    }
+    if cuales.len() > 0 { return (cuales, de) }
+    let ids = std.Map.new<u64, bool>()
+    for id in (try { p.varias(nombre)? } catch { f => fail Falla { por: f.texto() } }) { ids.insert(id, true) }
+    for j in 0..quedan.len() {
+        let q = puestas[quedan[j]]
+        let id = if q.copia == 0 { p.piezas[q.i].id } else { q.copia }
+        if ids.contains(id) { cuales.push(j) }
+    }
+    if cuales.len() == 0 { fail Falla { por: if quedan.len() < puestas.len() { "«$nombre» se rompe en esta toma; usa el suceso golpe o una pieza que siga entera" } else { "«$nombre» no tiene piezas de donde salir" } } }
+    (cuales, de)
+}
+
+/// El emisor listo para nacer y las piezas de las que sale.
+fn armar_emision(e: Escena, toma: escena.Toma, v: Vuelo) -> (particulas.Emision, Vec<u64>) fails { Falla } {
+    let em = v.emision(v.nombre)?
+    let siguen: Vec<u64> = []
+    if em.de_pieza() {
+        let (cuales, de) = try { fuentes(e, em.pieza_de())? } catch { f => fail Falla { por: "partículas «${v.nombre}»: ${f.por}" } }
+        let zona = em.zona_de()
+        let base = e.cosas[cuales[0]].lugar
+        let tris: Vec<[motor.V3; 3]> = []
+        let orillas: Vec<[motor.V3; 2]> = []
+        let cortes: Vec<u64> = []
+        let con_zona = zona.len() == 0
+        for i in cuales {
+            // Una copia que comparte su malla la pide girada un momento.
+            let suelta = e.suelta(i)
+            let c = if suelta.len() > 0 { suelta[0] } else { e.cosas[i] }
+            let f = Filtro { todo: true }
+            if zona.len() > 0 {
+                if i >= de.len() { continue }
+                let .Some(p) = e.obra else { continue }
+                let .Some(suya) = filtro_de(p.piezas[de[i]], zona) else { continue }
+                f = move suya
+                con_zona = true
+            }
+            if tris.len() + orillas.len() + c.malla.idx.len() > CARAS_DE_ORIGEN * 3 { fail Falla { por: "partículas «${v.nombre}»: «${em.pieza_de()}» tiene demasiadas caras para salir de ellas; usa una pieza más simple o menos piezas" } }
+            let corre = c.lugar.sub(base)
+            if em.de_orilla() { orillas_de(c, f, corre, mut orillas) } else { caras_de(c, f, corre, mut tris) }
+            let van = tris.len() + orillas.len()
+            if van > (if cortes.len() > 0 { cortes[cortes.len() - 1] } else { 0 }) { cortes.push(van); siguen.push(i) }
+        }
+        if !con_zona { fail Falla { por: "partículas «${v.nombre}»: «${em.pieza_de()}» no tiene una zona «$zona»; quita en o usa el nombre de un paso, de una parte o de una zona marcada" } }
+        if zona.len() > 0 && cortes.len() == 0 { fail Falla { por: "partículas «${v.nombre}»: la zona «$zona» no deja caras en «${em.pieza_de()}»" } }
+        if tris.len() > CARAS_DE_ORIGEN { fail Falla { por: "partículas «${v.nombre}»: «${em.pieza_de()}» pasa de $CARAS_DE_ORIGEN triángulos; usa una pieza más simple o menos piezas" } }
+        em = try { if em.de_orilla() { (move em).con_orillas(move orillas, base, move cortes)? } else { (move em).con_caras(move tris, base, move cortes)? } } catch { f => fail Falla { por: "partículas «${v.nombre}»: ${f.por}" } }
+    }
+    if em.suceso_de().len() > 0 { em = em.con_sucesos(sucesos_de(e, toma, em)) }
+    if (em.de_pieza() || em.suceso_de().len() > 0) && em.pico() > particulas.MAX_VIVAS {
+        fail Falla { por: "partículas «${v.nombre}»: llegan a ${em.pico()} a la vez y caben ${particulas.MAX_VIVAS}; baja por_segundo o vida" }
+    }
+    (em, siguen)
+}
+
+/// Dónde está una pieza cuando nace algo de ella, y un momento después para saber a qué velocidad va.
+@derive(Copy)
+priv struct Paso2 { cuando: f64 = -1.0, aqui: escena.Lugar = escena.Lugar {}, luego: escena.Lugar = escena.Lugar {}, entre: f64 = 0.0, escala: f64 = 1.0, escala_luego: f64 = 1.0 }
+
+/// Rehacer la malla en cada nacimiento sale caro: se guardan 8 formas repartidas en la toma.
+const FORMAS_NACE: u64 = 8
+
+/// El proyecto con las medidas de ese segundo, como al rehacer la forma.
+priv fn obra_con_forma(p: proyecto.Proyecto, toma: escena.Toma, segundo: f64) -> proyecto.Proyecto fails { Falla } {
+    let q = p.clone()
+    for v in toma.campos_en(segundo) {
+        if !es_forma_ruta(v.ruta) || campo_de_ruta(v.ruta) == "escala" { continue }
+        let quien = quien_de(v.ruta)
+        let campo = campo_de_ruta(v.ruta)
+        if quien.contains("/") {
+            let partes = std.text.split(quien, "/")
+            let puesta = false
+            for a in 0..q.piezas.len() {
+                if q.piezas[a].nombre != partes[0] { continue }
+                for b in 0..q.piezas[a].pasos.len() {
+                    if q.piezas[a].pasos[b].nombre == partes[1] || "#${q.piezas[a].pasos[b].id}" == partes[1] {
+                        for m in 0..q.piezas[a].pasos[b].medidas.len() {
+                            if q.piezas[a].pasos[b].medidas[m].nombre == campo { q.piezas[a].pasos[b].medidas[m].valor = v.numero; puesta = true }
+                        }
+                    }
+                }
+            }
+            if !puesta { fail Falla { por: "no se pudo poner «${v.ruta}» en el segundo $segundo" } }
+        } else {
+            for a in 0..q.piezas.len() {
+                if q.piezas[a].nombre != quien { continue }
+                if campo == "giro x" { q.piezas[a].giro.x = v.numero }
+                else if campo == "giro y" { q.piezas[a].giro.y = v.numero }
+                else if campo == "giro z" { q.piezas[a].giro.z = v.numero }
+            }
+        }
+    }
+    q
+}
+
+priv fn hay_medida_toma(toma: escena.Toma) -> bool {
+    if !toma.hay_campos() { return false }
+    hay_medida(toma.campos_en(0.0))
+}
+
+/// Las formas del emisor en `FORMAS_NACE` segundos. Vacío si la medida no cambia.
+fn formas_nace(e: Escena, toma: escena.Toma, v: Vuelo) -> Vec<particulas.Emision> fails { Falla } {
+    let out: Vec<particulas.Emision> = []
+    if !hay_medida_toma(toma) { return out }
+    let .Some(p) = e.obra else { return out }
+    for k in 0..FORMAS_NACE {
+        let s = if FORMAS_NACE <= 1 { 0.0 } else { toma.segundos * k.to_f64() / (FORMAS_NACE - 1).to_f64() }
+        let q = obra_con_forma(p, toma, s)?
+        let e2 = try { Escena.de(q, e.letra, false)? } catch { f => fail Falla { por: "${f.por} (segundo $s)" } }
+        e2.restos = e.restos.clone()
+        e2.toma_restos = e.toma_restos.clone()
+        e2.colores_pieza = e.colores_pieza.clone()
+        let (em, siguen_forma) = armar_emision(e2, toma, v)?
+        let _ = siguen_forma
+        out.push(move em)
+    }
+    out
+}
+
+priv fn cual_forma(cuando: f64, toma: escena.Toma) -> u64 {
+    if FORMAS_NACE <= 1 || !(toma.segundos > 0.0) { return 0 }
+    let u = std.f64.clamp(toma.de_reloj(cuando) / toma.segundos, 0.0, 1.0)
+    let k = std.f64.round(u * (FORMAS_NACE - 1).to_f64()).to_u64()
+    if k >= FORMAS_NACE { FORMAS_NACE - 1 } else { k }
+}
+
+/// Lugar de la pieza con giro, pistas de x/y/z y el segundo de la toma.
+priv fn lugar_nace(efectos: Efectos, toma: escena.Toma, i: u64, cuando: f64) -> escena.Lugar {
+    let l = toma.pieza_en_reloj(i, cuando)
+    if !toma.hay_campos() || i >= efectos.nombres.len() || i >= efectos.bases.len() { return l }
+    let nombre = efectos.nombres[i].clone()
+    let reposo = efectos.bases[i]
+    let s = toma.de_reloj(cuando)
+    for v in toma.campos_en(s) {
+        if !es_lugar_ruta(v.ruta) || quien_de(v.ruta) != nombre { continue }
+        let campo = campo_de_ruta(v.ruta)
+        if campo == "x" { l.mueve.x += v.numero - reposo.x }
+        else if campo == "y" { l.mueve.y += v.numero - reposo.y }
+        else if campo == "z" { l.mueve.z += v.numero - reposo.z }
+    }
+    l
+}
+
+priv fn escala_nace(efectos: Efectos, toma: escena.Toma, i: u64, cuando: f64) -> f64 {
+    let base = if i < efectos.escalas.len() { efectos.escalas[i] } else { 1.0 }
+    let escala = base
+    if toma.hay_campos() && i < efectos.nombres.len() {
+        let nombre = efectos.nombres[i].clone()
+        for v in toma.campos_en(toma.de_reloj(cuando)) {
+            if campo_de_ruta(v.ruta) == "escala" && es_forma_ruta(v.ruta) && quien_de(v.ruta) == nombre { escala = v.numero }
+        }
+    }
+    if base > 0.0 && escala > 0.0 { escala / base } else { 1.0 }
+}
+
+priv fn punto_escala(p: motor.V3, o: motor.V3, k: f64) -> motor.V3 {
+    if k == 1.0 { return p }
+    o.add(p.sub(o).mul(k))
+}
+
+/// Las que están vivas en ese segundo. Cada una nace donde iba su pieza: solo se busca esa pieza, una vez por instante distinto.
+fn vivas_de(efectos: Efectos, b: Bandada, segundo: f64) -> Vec<particulas.Particula> {
+    // Lo de piezas y sucesos ya se revisó al preparar; a lo demás `--revisar` le dice si no cabe.
+    let .Some(k) = b.emisor else { return try { b.e.en(segundo)? } catch { _ => [] } }
+    let e = efectos.emisores[k]
+    let formas: Vec<particulas.Emision> = if k < efectos.formas.len() { efectos.formas[k].clone() } else { [] }
+    let nacen = try { e.nacidas(segundo)? } catch { _ => [] }
+    let por_forma: Vec<Vec<particulas.Nacida>> = []
+    if formas.len() > 0 {
+        for i in 0..formas.len() { por_forma.push(try { formas[i].nacidas(segundo)? } catch { _ => [] }) }
+    }
+    let out = std.Vec.with_capacity<particulas.Particula>(nacen.len())
+    if efectos.toma is .Some(toma) {
+        if b.siguen.len() > 0 {
+            let hereda = e.hereda_de()
+            let fin = toma.reloj(toma.segundos)
+            let vistas = std.Vec.filled<Paso2>(b.siguen.len(), Paso2 {})
+            for n in 0..nacen.len() {
+                let x = nacen[n]
+                if por_forma.len() > 0 {
+                    let f = cual_forma(x.cuando, toma)
+                    if f < por_forma.len() && n < por_forma[f].len() { x.lugar = por_forma[f][n].lugar }
+                }
+                if vistas[x.cual].cuando != x.cuando {
+                    let i = b.siguen[x.cual]
+                    let q = Paso2 { cuando: x.cuando, aqui: lugar_nace(efectos, toma, i, x.cuando), escala: escala_nace(efectos, toma, i, x.cuando) }
+                    if hereda > 0.0 {
+                        let otro = if x.cuando + PASO_VEL <= fin { x.cuando + PASO_VEL } else { std.f64.max(x.cuando - PASO_VEL, 0.0) }
+                        q.entre = otro - x.cuando
+                        q.luego = lugar_nace(efectos, toma, i, otro)
+                        q.escala_luego = escala_nace(efectos, toma, i, otro)
+                    }
+                    vistas[x.cual] = q
+                }
+                let q = vistas[x.cual]
+                let y = x
+                let o = if x.cual < b.siguen.len() && b.siguen[x.cual] < efectos.bases.len() { efectos.bases[b.siguen[x.cual]] } else { motor.v3(0.0, 0.0, 0.0) }
+                let aqui = punto_escala(x.lugar, o, q.escala)
+                y.lugar = q.aqui.punto(aqui)
+                if q.entre != 0.0 {
+                    let luego = punto_escala(x.lugar, o, q.escala_luego)
+                    y.extra = x.extra.add(q.luego.punto(luego).sub(y.lugar).mul(hereda / q.entre))
+                }
+                out.push(e.llevar(y))
+            }
+            return out
+        }
+    }
+    for n in 0..nacen.len() {
+        let x = nacen[n]
+        if por_forma.len() > 0 {
+            if efectos.toma is .Some(toma) {
+                let f = cual_forma(x.cuando, toma)
+                if f < por_forma.len() && n < por_forma[f].len() { x.lugar = por_forma[f][n].lugar }
+            }
+        }
+        out.push(e.llevar(x))
+    }
+    out
+}
+
+/// Lo que solo se sabe con la escena armada: si falta la pieza o la zona, si no caben o si el suceso no ocurre.
+fn Escena.emisores_mal(e: Escena, m: Imagen, t: escena.Toma) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    for v in m.particulas {
+        if !v.activo { continue }
+        try {
+            let (em, siguen) = armar_emision(e, t, v)?
+            if em.suceso_de().len() > 0 && em.pico() == 0 { out.push(Aviso { regla: "partículas", que: "Las partículas «${v.nombre}» esperan un suceso «${em.suceso_de()}» que no ocurre en la toma", arreglo: "revisa de, o graba antes la simulación o el andar" }) }
+            for i in siguen {
+                let dobla = t.con_piel(e.cosas[i].nombre)
+                for x in e.telas { if x.cosa == i { dobla = true } }
+                if dobla { out.push(Aviso { regla: "partículas", que: "Las partículas «${v.nombre}» salen de «${e.cosas[i].nombre}» como está en reposo: no siguen su piel ni su tela", arreglo: "sácalas de una pieza rígida cercana" }); break }
+            }
+        } catch { f => out.push(Aviso { regla: "partículas", que: f.por, arreglo: "sin eso la toma no se dibuja" }) }
+    }
+    out
+}

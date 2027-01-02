@@ -5,6 +5,9 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include "programas.inc"
+#if __has_include("programas-imagen.inc")
+#include "programas-imagen.inc"
+#endif
 #include "cache.inc"
 
 #define SUELTA(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
@@ -17,7 +20,7 @@ static struct {
     ID3D12Device *disp; ID3D12CommandQueue *cola; ID3D12CommandAllocator *mem; ID3D12GraphicsCommandList *lista;
     ID3D12Fence *valla; HANDLE aviso; uint64_t van; ID3D12RootSignature *firma;
     ID3D12DescriptorHeap *vistas, *copia; // Lugar 0: la imagen de los pasos con `mapa`. Lugar 1: lo que se borra.
-    ID3D12Resource *sube, *baja, *tex; uint64_t sube_bytes, baja_bytes;
+    ID3D12Resource *sube, *baja, *tex; uint64_t sube_bytes, baja_bytes; unsigned sube_ocio;
     ID3D12QueryHeap *reloj;
     ID3D12Resource *marcas;
     UINT64 frecuencia;
@@ -27,6 +30,7 @@ static struct {
     Caja azul;
     HRESULT cierre;
     char nombre[200];
+    bool liquido;
     bool programada; // Windows la imita con el procesador.
     IDXGIAdapter3 *adaptador; // Solo para preguntar cuánta memoria de vídeo queda.
 } G;
@@ -51,7 +55,16 @@ static void g_cerrar(void) {
     if (G.aviso) CloseHandle(G.aviso);
     memset(&G, 0, sizeof G);
 }
+static bool g_memoria(uint64_t *concedida, uint64_t *libre);
 static ID3D12Resource *intentar_reserva(uint64_t bytes, D3D12_HEAP_TYPE donde, D3D12_RESOURCE_STATES e) {
+    if (G.liquido && donde == D3D12_HEAP_TYPE_DEFAULT) {
+        uint64_t concedida, libre;
+        uint64_t paginas = (bytes + 65535u) & ~UINT64_C(65535);
+        if (!g_memoria(&concedida, &libre) || libre < paginas + UINT64_C(500000000)) {
+            snprintf(motivo, sizeof motivo, "sin presupuesto local para el líquido y 0.5 GB de margen");
+            return NULL;
+        }
+    }
     D3D12_HEAP_PROPERTIES h = {.Type = donde, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (bytes + 3) / 4 * 4, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = donde == D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
     ID3D12Resource *r = NULL;
@@ -97,7 +110,7 @@ static void marcar(UINT indice) {
 static void g_tiempos(void) {
     D3D12_RANGE todo = {0, reloj.n * PASO_MARCA}, nada = {0, 0};
     void *p = NULL;
-    if (FAILED(ID3D12Resource_Map(G.marcas, 0, &todo, &p))) return;
+    if (FAILED(ID3D12Resource_Map(G.marcas, 0, &todo, &p))) { reloj.parcial = true; return; }
     sumar_marcas(p, 1.0e6 / G.frecuencia);
     ID3D12Resource_Unmap(G.marcas, 0, &nada);
 }
@@ -175,6 +188,9 @@ static __attribute__((unused)) bool g_copiar(Caja *a, uint64_t en, Caja *de, uin
 }
 static bool g_subida(uint64_t bytes) {
     if (!recoger_copia()) return false;
+    // La subida de una escena grande no se queda ocupando RAM si ya solo pasan cosas chicas.
+    G.sube_ocio = bytes > G.sube_bytes / 4 ? 0 : G.sube_ocio + 1;
+    if (G.sube_bytes > 16u << 20 && G.sube_ocio >= 64) { SUELTA(G.sube); G.sube_bytes = 0; G.sube_ocio = 0; }
     if (bytes <= G.sube_bytes) return true;
     SUELTA(G.sube); G.sube = bloque(bytes, D3D12_HEAP_TYPE_UPLOAD); G.sube_bytes = G.sube ? bytes : 0;
     return G.sube != NULL;

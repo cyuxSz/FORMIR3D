@@ -1,0 +1,745 @@
+/// Reglas de una línea entre campos de la toma: `Rueda.giro y = grados(camino(Moto) / 310)`. Sin ciclos; apagadas no cambian nada.
+/// La línea se lee una vez al abrir la toma; en cada instante solo se hacen las cuentas.
+namespace escena
+
+const TOPE_REGLAS: u64 = 64
+const TOPE_LINEA: u64 = 256
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ReglaCampo { pub destino: str, pub expr: str }
+
+@derive(Copy, Eq, Show)
+enum OpRegla { Numero, Campo, Suma, Resta, Por, Entre, Menos, Minimo, Maximo, Tope, Abs, Grados, Dist, Camino }
+
+/// Un paso de la cuenta. `a` y `b` dicen cuál campo o cuál pieza de la regla.
+@derive(Copy, Eq, Show)
+struct PasoRegla { op: OpRegla, n: f64 = 0.0, a: u64 = 0, b: u64 = 0 }
+
+/// De dónde sale un valor: un carril, otra regla, la pose de una pieza o una luz. Los ejes 0 a 2 son el lugar, 3 a 5 el giro del proyecto, 6 la escala y 7 lo que gira en la toma.
+@derive(Copy, Eq, Show)
+enum Fuente { Pista(u64), Regla(u64), Pose(u64, u64), Luz(u64, u64) }
+
+struct ReglaViva {
+    destino: str, expr: str
+    pasos: Vec<PasoRegla> = [], lee: Vec<str> = [], piezas: Vec<str> = []
+    fuentes: Vec<Fuente> = [], sitios: Vec<u64> = []
+    /// Mueve o gira una pieza: eso ya sale en su lugar.
+    en_pose: bool = false
+}
+
+/// Una pieza de la que se mide distancia o camino.
+struct SitioRegla { pieza: u64, ejes: Vec<Fuente> = [], camino: Option<u64> = .None }
+
+/// Lo que lleva recorrido una pieza cada `1 / PASOS_BRAZO` segundos. Así un cuadro suelto no depende de los anteriores.
+struct CaminoRegla { sitio: u64, largo: Vec<f64> = [], puntos: Vec<motor.V3> = [], saltos: Vec<f64> = [], pide: Vec<u8> = [], mal: Option<u64> = .None, por: str = "" }
+
+/// Una pieza con reglas en su lugar o su giro: cuál manda en cada eje.
+struct Guiada { pieza: u64, ejes: Vec<Option<u64>> }
+
+fn es_hueco_regla(c: u8) -> bool { c == 32u8 || c == 9u8 }
+fn es_letra_regla(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8 }
+fn es_cifra_regla(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+fn es_nombre_regla(c: u8) -> bool { es_letra_regla(c) || es_cifra_regla(c) || c == 35u8 }
+
+fn recortar_regla(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && es_hueco_regla(s.byte(a)) { a += 1 }
+    while b > a && es_hueco_regla(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+/// Parte una ruta en quién y campo, por el último punto. Sin punto, el campo es todo.
+fn partes_ruta(ruta: str) -> (str, str) {
+    let corte: Option<u64> = .None
+    for i in 0..ruta.len() { if ruta.byte(i) == 46u8 { corte = .Some(i) } }
+    if corte is .Some(k) { return (ruta[0..k].clone(), ruta[k + 1..ruta.len()].clone()) }
+    ("", ruta.clone())
+}
+
+fn eje_pose(campo: str) -> Option<u64> {
+    let ejes = ["x", "y", "z", "giro x", "giro y", "giro z", "escala", "gira"]
+    for i in 0..8u64 { if ejes[i] == campo { return .Some(i) } }
+    .None
+}
+
+fn partir_regla(linea: str, donde: str) -> (str, str) fails { Falla } {
+    if linea.len() > TOPE_LINEA || linea.contains("\n") { fail Falla { por: "$donde va en una línea de hasta $TOPE_LINEA letras" } }
+    let corte: Option<u64> = .None
+    for i in 0..linea.len() { if linea.byte(i) == 61u8 && corte.is_none() { corte = .Some(i) } }
+    let .Some(k) = corte else { fail Falla { por: "$donde se escribe campo = cuenta, como Rueda.giro y = Moto.x / 5" } }
+    let destino = recortar_regla(std.text.replace(std.text.replace(linea[0..k].clone(), "'", ""), "\"", ""))
+    let expr = recortar_regla(linea[k + 1..linea.len()].clone())
+    if destino.len() == 0 || destino.len() > 128 || expr.len() == 0 { fail Falla { por: "$donde se escribe campo = cuenta, como Rueda.giro y = Moto.x / 5" } }
+    (destino, expr)
+}
+
+struct LectorRegla {
+    texto: str, donde: str, nombres: Vec<str> = [], i: u64 = 0
+    pasos: Vec<PasoRegla> = [], lee: Vec<str> = [], piezas: Vec<str> = []
+    /// Nombres que hay que guardar entre comillas para leerlos sin conocer las piezas.
+    comillas: Vec<(u64, u64, str)> = []
+}
+
+fn LectorRegla.byte(l: LectorRegla) -> u8 { if l.i < l.texto.len() { l.texto.byte(l.i) } else { 0u8 } }
+fn LectorRegla.hueco(mut l: LectorRegla) { while l.i < l.texto.len() && es_hueco_regla(l.texto.byte(l.i)) { l.i += 1 } }
+
+fn LectorRegla.pide(mut l: LectorRegla, c: u8, dice: str) fails { Falla } {
+    l.hueco()
+    if l.byte() != c { fail Falla { por: "${l.donde}: $dice" } }
+    l.i += 1
+}
+
+fn LectorRegla.suma(mut l: LectorRegla) fails { Falla } {
+    l.producto()?
+    loop {
+        l.hueco()
+        let c = l.byte()
+        if c != 43u8 && c != 45u8 { return }
+        l.i += 1
+        l.producto()?
+        l.pasos.push(PasoRegla { op: if c == 43u8 { .Suma } else { .Resta } })
+    }
+}
+
+fn LectorRegla.producto(mut l: LectorRegla) fails { Falla } {
+    l.unario()?
+    loop {
+        l.hueco()
+        let c = l.byte()
+        if c != 42u8 && c != 47u8 { return }
+        l.i += 1
+        l.unario()?
+        l.pasos.push(PasoRegla { op: if c == 42u8 { .Por } else { .Entre } })
+    }
+}
+
+fn LectorRegla.unario(mut l: LectorRegla) fails { Falla } {
+    l.hueco()
+    if l.byte() == 45u8 {
+        l.i += 1
+        l.unario()?
+        l.pasos.push(PasoRegla { op: .Menos })
+        return
+    }
+    l.atomo()?
+}
+
+fn LectorRegla.atomo(mut l: LectorRegla) fails { Falla } {
+    let c = l.byte()
+    if c == 40u8 {
+        l.i += 1
+        l.suma()?
+        l.pide(41u8, "falta cerrar un paréntesis")?
+        return
+    }
+    if es_cifra_regla(c) || c == 46u8 {
+        let a = l.i
+        while es_cifra_regla(l.byte()) || l.byte() == 46u8 { l.i += 1 }
+        let s = l.texto[a..l.i].clone()
+        if c == 46u8 { s = "0$s" }
+        let n = try { std.json.decode<f64>(s)? } catch { _ => fail Falla { por: "${l.donde}: «$s» no es un número" } }
+        if !std.f64.is_finite(n) { fail Falla { por: "${l.donde}: «$s» no es un número finito" } }
+        l.pasos.push(PasoRegla { op: .Numero, n })
+        return
+    }
+    if c == 0u8 { fail Falla { por: "${l.donde}: la cuenta quedó a medias" } }
+    if !es_letra_regla(c) && c != 39u8 && c != 34u8 { fail Falla { por: "${l.donde} no entiende «${l.texto[l.i..l.i + 1].clone()}»" } }
+    if l.funcion()? { return }
+    let ruta = l.ruta()?
+    let k = l.lee.len()
+    for j in 0..l.lee.len() { if l.lee[j] == ruta { k = j } }
+    if k == l.lee.len() { l.lee.push(ruta) }
+    l.pasos.push(PasoRegla { op: .Campo, a: k })
+}
+
+/// Si aquí hay una función, la lee entera.
+fn LectorRegla.funcion(mut l: LectorRegla) -> bool fails { Falla } {
+    let j = l.i
+    while j < l.texto.len() && es_letra_regla(l.texto.byte(j)) { j += 1 }
+    let n = l.texto[l.i..j].clone()
+    while j < l.texto.len() && es_hueco_regla(l.texto.byte(j)) { j += 1 }
+    if n.len() == 0 || j >= l.texto.len() || l.texto.byte(j) != 40u8 { return false }
+    l.i = j + 1
+    if n == "dist" || n == "camino" {
+        let a = l.pieza()?
+        let b: u64 = 0
+        if n == "dist" { l.pide(44u8, "se escribe dist(Pieza, Otra)")?; b = l.pieza()? }
+        l.pide(41u8, if n == "dist" { "se escribe dist(Pieza, Otra)" } else { "se escribe camino(Pieza)" })?
+        l.pasos.push(PasoRegla { op: if n == "dist" { .Dist } else { .Camino }, a, b })
+        return true
+    }
+    let (op, pide): (OpRegla, u64) = if n == "abs" { (.Abs, 1) } else if n == "grados" { (.Grados, 1) } else if n == "min" { (.Minimo, 2) } else if n == "max" { (.Maximo, 2) } else if n == "clamp" { (.Tope, 3) } else {
+        fail Falla { por: "${l.donde} no conoce «$n»; hay min, max, clamp, abs, grados, dist y camino" }
+    }
+    for k in 0..pide {
+        if k > 0 { l.pide(44u8, "$n pide $pide valores")? }
+        l.suma()?
+    }
+    l.pide(41u8, "$n pide $pide ${if pide == 1 { "valor" } else { "valores" }}")?
+    l.pasos.push(PasoRegla { op })
+    true
+}
+
+/// Un nombre: entre comillas, el más largo de los conocidos o una sola palabra.
+fn LectorRegla.nombre(mut l: LectorRegla, suelto: bool) -> str fails { Falla } {
+    let a = l.i
+    let c = l.byte()
+    if c == 39u8 || c == 34u8 {
+        l.i += 1
+        while l.i < l.texto.len() && l.texto.byte(l.i) != c { l.i += 1 }
+        if l.i >= l.texto.len() { fail Falla { por: "${l.donde}: falta cerrar una comilla" } }
+        l.i += 1
+        return l.texto[a + 1..l.i - 1].clone()
+    }
+    let out = ""
+    for n in l.nombres {
+        if n.len() <= out.len() || a + n.len() > l.texto.len() || !l.texto[a..l.texto.len()].starts_with(n) { continue }
+        let d = if a + n.len() < l.texto.len() { l.texto.byte(a + n.len()) } else { 0u8 }
+        let cabe = if suelto { d == 0u8 || d == 44u8 || d == 41u8 || es_hueco_regla(d) } else { d == 46u8 || d == 47u8 }
+        if cabe { out = n.clone() }
+    }
+    if out.len() > 0 { l.i = a + out.len() } else {
+        while es_nombre_regla(l.byte()) { l.i += 1 }
+        out = l.texto[a..l.i].clone()
+    }
+    let simple = true
+    for k in 0..out.len() { if !es_nombre_regla(out.byte(k)) { simple = false } }
+    if !simple { l.comillas.push((a, l.i, if out.contains("'") { "\"$out\"" } else { "'$out'" })) }
+    out
+}
+
+fn LectorRegla.pieza(mut l: LectorRegla) -> u64 fails { Falla } {
+    l.hueco()
+    let n = l.nombre(true)?
+    if n.len() == 0 { fail Falla { por: "${l.donde}: falta el nombre de una pieza" } }
+    for j in 0..l.piezas.len() { if l.piezas[j] == n { return j } }
+    l.piezas.push(n)
+    l.piezas.len() - 1
+}
+
+/// La ruta de un campo, como la escriben las pistas. Después del punto, una diagonal ya es división.
+fn LectorRegla.ruta(mut l: LectorRegla) -> str fails { Falla } {
+    let out = l.nombre(false)?
+    if l.byte() == 47u8 {
+        let a = l.i
+        l.i += 1
+        while es_nombre_regla(l.byte()) { l.i += 1 }
+        // Sin campo detrás era una división.
+        if l.byte() != 46u8 { l.i = a } else { out.push(l.texto[a..l.i]) }
+    }
+    let campo = ""
+    while l.byte() == 46u8 && l.i + 1 < l.texto.len() && es_letra_regla(l.texto.byte(l.i + 1)) {
+        let a = l.i
+        l.i += 1
+        while es_nombre_regla(l.byte()) { l.i += 1 }
+        out.push(l.texto[a..l.i])
+        campo = l.texto[a + 1..l.i].clone()
+    }
+    if campo == "giro" {
+        let j = l.i
+        while j < l.texto.len() && es_hueco_regla(l.texto.byte(j)) { j += 1 }
+        if j > l.i && j < l.texto.len() {
+            let e = l.texto.byte(j)
+            if e >= 120u8 && e <= 122u8 && (j + 1 == l.texto.len() || !(es_nombre_regla(l.texto.byte(j + 1)) || l.texto.byte(j + 1) == 46u8)) {
+                out.push(" ${l.texto[j..j + 1].clone()}")
+                l.i = j + 1
+            }
+        }
+    }
+    out
+}
+
+/// Lee una línea. `expr` queda con los nombres de varias palabras entre comillas.
+fn leer_regla(linea: str, nombres: Vec<str>, donde: str) -> ReglaViva fails { Falla } {
+    let (destino, texto) = partir_regla(linea, donde)?
+    let l = LectorRegla { texto: texto.clone(), donde: "$donde «$destino»", nombres: nombres.clone() }
+    l.suma()?
+    l.hueco()
+    if l.i < l.texto.len() {
+        let c = l.byte()
+        fail Falla { por: if c == 41u8 { "${l.donde} cierra un paréntesis de más" } else if c == 44u8 { "${l.donde} tiene una coma fuera de una función" } else { "${l.donde}: no se entiende desde «${l.texto[l.i..l.texto.len()].clone()}»" } }
+    }
+    let expr = ""
+    let va: u64 = 0
+    for (a, b, n) in l.comillas { expr.push(texto[va..a]); expr.push(n); va = b }
+    expr.push(texto[va..texto.len()])
+    ReglaViva { destino, expr, pasos: l.pasos.clone(), lee: l.lee.clone(), piezas: l.piezas.clone() }
+}
+
+/// Lo que una línea escribe, los campos que lee y las piezas que mide. Sirve para revisarla antes de guardarla.
+pub fn partes_de_regla(linea: str, nombres: Vec<str>) -> (str, Vec<str>, Vec<str>) fails { Falla } {
+    let r = leer_regla(linea, nombres, "la regla")?
+    (r.destino.clone(), r.lee.clone(), r.piezas.clone())
+}
+
+fn texto_ciclo(regs: Vec<ReglaViva>, pila: Vec<u64>, hasta: u64) -> str {
+    let camino: Vec<str> = []
+    let desde = false
+    for i in pila {
+        if i == hasta { desde = true }
+        if desde { camino.push(regs[i].destino.clone()) }
+    }
+    camino.push(regs[hasta].destino.clone())
+    std.text.join(camino, " → ")
+}
+
+/// Pone antes lo que otra regla lee. Un ciclo se dice entero.
+fn orden_reglas(regs: Vec<ReglaViva>, donde: str) -> Vec<u64> fails { Falla } {
+    let n = regs.len()
+    let deps: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let d: Vec<u64> = []
+        for k in 0..n {
+            if k < i && regs[k].destino == regs[i].destino { fail Falla { por: "$donde repite la regla de «${regs[i].destino}»" } }
+            let lee = regs[i].lee.contains(regs[k].destino)
+            let (quien, campo) = partes_ruta(regs[k].destino)
+            if (campo == "x" || campo == "y" || campo == "z") && regs[i].piezas.contains(quien) { lee = true }
+            if lee { d.push(k) }
+        }
+        deps.push(d)
+    }
+    // 0 sin ver, 1 en la pila, 2 listo.
+    let color = std.Vec.filled<u8>(n, 0u8)
+    let orden: Vec<u64> = []
+    for raiz in 0..n {
+        if color[raiz] != 0u8 { continue }
+        let pila: Vec<u64> = [raiz]
+        let paso: Vec<u64> = [0]
+        color[raiz] = 1u8
+        while pila.len() > 0 {
+            let u = pila[pila.len() - 1]
+            let q = paso[paso.len() - 1]
+            if q < deps[u].len() {
+                let v = deps[u][q]
+                paso[paso.len() - 1] = q + 1
+                if color[v] == 1u8 { fail Falla { por: "$donde: las reglas dan vuelta en un ciclo: ${texto_ciclo(regs, pila, v)}" } }
+                if color[v] == 0u8 { color[v] = 1u8; pila.push(v); paso.push(0) }
+            } else {
+                color[u] = 2u8
+                orden.push(u)
+                let _ = pila.try_remove(pila.len() - 1)
+                let _ = paso.try_remove(paso.len() - 1)
+            }
+        }
+    }
+    orden
+}
+
+/// Un campo lo mandan sus claves o una regla, no las dos.
+fn chocar_regla(e: Escrita, destino: str, donde: str) fails { Falla } {
+    let (quien, campo) = partes_ruta(destino)
+    let eje = eje_pose(campo)
+    let gira = campo.starts_with("giro ")
+    for p in e.pistas {
+        let (otro, suyo) = partes_ruta(p.ruta)
+        if p.ruta == destino { fail Falla { por: "$donde: «$destino» ya tiene claves; quítalas con pista ${e.nombre} $destino quitar, o quita la regla" } }
+        if gira && otro == quien && suyo.starts_with("giro ") { fail Falla { por: "$donde: el giro de «$quien» ya tiene claves en «${p.ruta}»; usa solo claves o solo reglas" } }
+    }
+    if eje is .Some(k) {
+        if k < 3 {
+            for (n, pasos) in e.piezas.entries() {
+                if n != quien { continue }
+                for c in pasos { if c.mueve.len() == 3 && c.mueve[k] != 0.0 { fail Falla { por: "$donde: «$destino» ya tiene claves: «$quien» se mueve en $campo a los ${proyecto.cifra(c.segundo)} s; quita esas claves o la regla" } } }
+            }
+        }
+    }
+    if campo == "fuerza" { for l in e.luces { if quien == "luz#${l.id}" && l.claves.len() > 0 { fail Falla { por: "$donde: «$destino» ya tiene claves; quítalas o quita la regla" } } } }
+}
+
+/// Las reglas de una toma, leídas y en orden de cuenta. Lo que depende de las piezas se ve en `atar_reglas`.
+fn reglas_leidas(e: Escrita, donde: str) -> Vec<ReglaViva> fails { Falla } {
+    let escritas = e.reglas ?? []
+    if escritas.len() > TOPE_REGLAS { fail Falla { por: "$donde supera las $TOPE_REGLAS reglas" } }
+    let vivas: Vec<ReglaViva> = []
+    for i in 0..escritas.len() {
+        let r = leer_regla("${escritas[i].destino} = ${escritas[i].expr}", [], "$donde.reglas[$i]")?
+        chocar_regla(e, r.destino, "$donde.reglas[$i]")?
+        vivas.push(move r)
+    }
+    let out: Vec<ReglaViva> = []
+    for i in orden_reglas(vivas, donde)? { out.push(vivas[i].clone()) }
+    out
+}
+
+fn Toma.luz_regla(t: Toma, ruta: str) -> Option<(u64, u64)> {
+    let (quien, campo) = partes_ruta(ruta)
+    if !quien.starts_with("luz#") { return .None }
+    let cual: u64 = if campo == "fuerza" { 0 } else if campo == "tamano" { 1 } else if campo == "cono" { 2 } else { return .None }
+    for i in 0..t.ids_luz.len() { if t.ids_luz[i] != 0 && quien == "luz#${t.ids_luz[i]}" { return .Some((i, cual)) } }
+    .None
+}
+
+fn Toma.fuente_de(t: Toma, ruta: str, donde: str) -> Fuente fails { Falla } {
+    for k in 0..t.reglas.len() { if t.reglas[k].destino == ruta { return .Regla(k) } }
+    for k in 0..t.carriles.len() { if t.carriles[k].ruta == ruta {
+        if t.carriles[k].es_color { fail Falla { por: "$donde: «$ruta» es un color y la cuenta pide números" } }
+        return .Pista(k)
+    } }
+    let (quien, campo) = partes_ruta(ruta)
+    if t.cual_pieza(quien) is .Some(i) {
+        if eje_pose(campo) is .Some(e) { return .Pose(i, e) }
+        if campo == "giro" { fail Falla { por: "$donde: «$ruta» necesita su eje: giro x, giro y o giro z" } }
+    }
+    if t.luz_regla(ruta) is .Some((i, e)) { return .Luz(i, e) }
+    fail Falla { por: "$donde: «$ruta» no cambia en esta toma; ponle claves con pista, o escribe su número" }
+}
+
+fn Toma.sitio_regla(mut t: Toma, nombre: str, donde: str) -> u64 fails { Falla } {
+    let i = sitio_de(t.cajas, nombre, donde)?
+    for k in 0..t.sitios.len() { if t.sitios[k].pieza == i { return k } }
+    let s = SitioRegla { pieza: i }
+    for e in ["x", "y", "z"] { s.ejes.push(t.fuente_de("$nombre.$e", donde)?) }
+    t.sitios.push(move s)
+    t.sitios.len() - 1
+}
+
+/// Une cada regla con sus piezas, pistas y luces. Con `tolera`, la que se quedó sin lo que lee no cuenta.
+fn Toma.atar_reglas(mut t: Toma, vivas: Vec<ReglaViva>, tolera: bool, donde: str) fails { Falla } {
+    t.reglas = []
+    t.sitios = []
+    t.caminos = []
+    t.guiadas = []
+    for i in 0..t.movimientos.len() { if t.movimientos[i].guiada.is_some() { t.movimientos[i].guiada = .None; t.movimientos[i].cubre = .None } }
+    for v in vivas { try { t.atar_regla(v, donde)? } catch { f => if !tolera { fail Falla { por: f.por.clone() } } } }
+    t.preparar_reglas()
+}
+
+fn Toma.atar_regla(mut t: Toma, v: ReglaViva, lugar: str) fails { Falla } {
+    let donde = "$lugar, regla «${v.destino}»"
+    let r = v.clone()
+    r.fuentes = []
+    r.sitios = []
+    for x in v.lee { r.fuentes.push(t.fuente_de(x, donde)?) }
+    for x in v.piezas { r.sitios.push(t.sitio_regla(x, donde)?) }
+    let (quien, campo) = partes_ruta(v.destino)
+    let pieza = t.cual_pieza(quien)
+    if pieza is .Some(i) {
+        if campo == "giro" || campo == "gira" { fail Falla { por: "$donde: di sobre qué eje: $quien.giro x, $quien.giro y o $quien.giro z" } }
+        if eje_pose(campo) is .Some(e) {
+            if e < 6 {
+                let m = t.movimientos[i]
+                if m.papel.is_some() || m.hueso.is_some() || m.piel.is_some() { fail Falla { por: "$donde: a «$quien» ya la mueve un andar o un esqueleto" } }
+                r.en_pose = true
+                let g = t.movimientos[i].guiada ?? t.guiadas.len()
+                if g == t.guiadas.len() { t.guiadas.push(Guiada { pieza: i, ejes: [.None, .None, .None, .None, .None, .None] }) }
+                t.guiadas[g].ejes[e] = .Some(t.reglas.len())
+                t.movimientos[i].guiada = .Some(g)
+            }
+        }
+    } else if quien.starts_with("luz#") {
+        if t.luz_regla(v.destino).is_none() { fail Falla { por: "$donde: no hay esa luz, o una regla no cambia su «$campo»" } }
+    } else if !quien.contains("/") && quien != "cielo" && quien != "estilo" && !quien.starts_with("estilo.") {
+        let hay = quien == "niebla"
+        for x in campos_efecto_imagen() { if x.nombre == v.destino { hay = true } }
+        if !hay { fail Falla { por: "$donde: no existe «${if quien.len() > 0 { quien.clone() } else { campo.clone() }}»" } }
+    }
+    for p in r.pasos {
+        if p.op == .Camino {
+            let k = r.sitios[p.a]
+            if t.sitios[k].camino.is_none() { t.sitios[k].camino = .Some(t.caminos.len()); t.caminos.push(CaminoRegla { sitio: k }) }
+        }
+    }
+    t.reglas.push(move r)
+}
+
+/// Marca la regla `r` y las que mueven lo que lee.
+fn Toma.pedir_regla(t: Toma, r: u64, mut pide: Vec<u8>) {
+    if r >= pide.len() || pide[r] != 0u8 { return }
+    pide[r] = 1u8
+    for f in t.reglas[r].fuentes {
+        match f {
+            .Regla(k) => t.pedir_regla(k, mut pide)
+            .Pose(i, _) => t.pedir_pieza(i, mut pide)
+            _ => {}
+        }
+    }
+    for k in t.reglas[r].sitios { t.pedir_pieza(t.sitios[k].pieza, mut pide) }
+}
+
+/// Las reglas que mueven esa pieza, y lo que ellas leen.
+fn Toma.pedir_pieza(t: Toma, i: u64, mut pide: Vec<u8>) {
+    if t.movimientos[i].guiada is .Some(g) {
+        for e in 0..6u64 { if t.guiadas[g].ejes[e] is .Some(k) { t.pedir_regla(k, mut pide) } }
+    }
+    for s in t.sitios {
+        if s.pieza != i { continue }
+        for e in s.ejes { if e is .Regla(k) { t.pedir_regla(k, mut pide) } }
+    }
+}
+
+/// Mide los caminos y lo que recorre cada pieza guiada. Se repite si cambia lo que mueve a las piezas.
+fn Toma.preparar_reglas(mut t: Toma) {
+    if t.reglas.len() == 0 { return }
+    for j in 0..t.caminos.len() {
+        let s = t.sitios[t.caminos[j].sitio].clone()
+        // Un salto de una clave quieta no es camino recorrido.
+        let saltos = saltos_de(t.movimientos[s.pieza].tiempos, t.movimientos[s.pieza].curvas)
+        for e in s.ejes { if e is .Pista(k) { for x in saltos_de(t.carriles[k].tiempos, t.carriles[k].curvas) { saltos.push(x) } } }
+        t.caminos[j].largo = []
+        t.caminos[j].puntos = []
+        t.caminos[j].saltos = saltos
+        t.caminos[j].mal = .None
+        let pide = std.Vec.filled<u8>(t.reglas.len(), 0u8)
+        t.pedir_pieza(s.pieza, mut pide)
+        t.caminos[j].pide = pide
+    }
+    if t.caminos.len() > 0 {
+        for k in 0..std.f64.ceil(t.segundos * PASOS_BRAZO).to_u64() + 1 {
+            let s = motor.least(k.to_f64() / PASOS_BRAZO, t.segundos)
+            for j in 0..t.caminos.len() {
+                let pide = t.caminos[j].pide.clone()
+                let hay = false
+                for x in pide { if x != 0u8 { hay = true } }
+                // Solo las reglas que mueven esta pieza. Una cuenta ajena no corta el camino.
+                let vals: Vec<f64> = []
+                let fallo = ""
+                if hay { try { vals = t.contar_reglas_de(s, pide)? } catch { f => fallo = f.por.clone() } }
+                if fallo.len() > 0 {
+                    if !t.caminos[j].mal.is_some() { t.caminos[j].mal = .Some(k); t.caminos[j].por = fallo }
+                    let n = t.caminos[j].largo.len()
+                    t.caminos[j].largo.push(if n == 0 { 0.0 } else { t.caminos[j].largo[n - 1] })
+                    t.caminos[j].puntos.push(if n == 0 { motor.v3(0.0, 0.0, 0.0) } else { t.caminos[j].puntos[n - 1] })
+                    continue
+                }
+                let p = t.sitio_en(t.caminos[j].sitio, s, vals)
+                let largo = try { t.caminos[j].hasta(s, p)? } catch { _ => if t.caminos[j].largo.len() == 0 { 0.0 } else { t.caminos[j].largo[t.caminos[j].largo.len() - 1] } }
+                t.caminos[j].largo.push(largo)
+                t.caminos[j].puntos.push(p)
+            }
+        }
+    }
+    if t.guiadas.len() == 0 { return }
+    let cubre: Vec<(motor.V3, motor.V3)> = []
+    for _ in 0..t.guiadas.len() { cubre.push((motor.v3(1.0e30, 1.0e30, 1.0e30), motor.v3(-1.0e30, -1.0e30, -1.0e30))) }
+    for k in 0..std.f64.ceil(t.segundos * 30.0).to_u64() + 1 {
+        let s = motor.least(k.to_f64() / 30.0, t.segundos)
+        let vals = try { t.contar_reglas(s)? } catch { _ => [] }
+        for j in 0..t.guiadas.len() {
+            let i = t.guiadas[j].pieza
+            let l = t.pieza_suelta(i, s)
+            if vals.len() > 0 { l = t.guiar(t.guiadas[j], l, vals) }
+            let (bajo, alto) = (t.cajas[i].bajo, t.cajas[i].alto)
+            for x in [bajo.x, alto.x] { for y in [bajo.y, alto.y] { for z in [bajo.z, alto.z] {
+                let p = l.punto(motor.v3(x, y, z))
+                cubre[j] = (cubre[j].0.low(p), cubre[j].1.high(p))
+            } } }
+        }
+    }
+    for j in 0..t.guiadas.len() { t.movimientos[t.guiadas[j].pieza].cubre = .Some(cubre[j]) }
+}
+
+fn saltos_de(tiempos: Vec<f64>, curvas: Vec<Curva>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 1..tiempos.len() { if curvas[i - 1] == .Quieta { out.push(tiempos[i]) } }
+    out
+}
+
+/// Lo recorrido al llegar a `p` en el segundo `s`. Siempre crece: una curva o un regreso también es camino.
+fn CaminoRegla.hasta(c: CaminoRegla, s: f64, p: motor.V3) -> f64 fails { Falla } {
+    // Después de un instante que no se pudo medir, lo recorrido ya no es cierto.
+    if c.mal is .Some(i) { if std.f64.floor(motor.most(s, 0.0) * PASOS_BRAZO).to_u64() >= i { fail Falla { por: c.por.clone() } } }
+    if c.largo.len() == 0 { return 0.0 }
+    let k = std.num.min(std.f64.floor(motor.most(s, 0.0) * PASOS_BRAZO).to_u64(), c.largo.len() - 1)
+    let desde = k.to_f64() / PASOS_BRAZO
+    for x in c.saltos { if x > desde && x <= s { return c.largo[k] } }
+    c.largo[k] + p.sub(c.puntos[k]).len()
+}
+
+fn eje_v3(v: motor.V3, e: u64) -> f64 { if e == 0 { v.x } else if e == 1 { v.y } else { v.z } }
+
+fn Toma.valor_fuente(t: Toma, f: Fuente, ruta: str, s: f64, vals: Vec<f64>) -> f64 {
+    match f {
+        .Regla(k) => vals[k]
+        .Pista(k) => {
+            let v = t.carriles[k].en(s).numero
+            // Con claves de movimiento y pista, las dos se suman al filmar.
+            let (quien, campo) = partes_ruta(ruta)
+            if eje_pose(campo) is .Some(e) { if e < 3 { if t.cual_pieza(quien) is .Some(i) {
+                let c = t.cajas[i].sitio
+                v += eje_v3(t.pieza_suelta(i, s).punto(c), e) - eje_v3(c, e)
+            } } }
+            v
+        }
+        .Luz(i, e) => { let l = t.focos[i].luz_en(s); if e == 0 { l.fuerza } else if e == 1 { l.tamano } else { l.cono } }
+        .Pose(i, e) => {
+            if e < 3 { return eje_v3(t.pieza_suelta(i, s).punto(t.cajas[i].sitio), e) }
+            if e < 6 { return eje_v3(t.cajas[i].giro, e - 3) }
+            if e == 6 { t.cajas[i].escala } else { t.pieza_suelta(i, s).gira }
+        }
+    }
+}
+
+/// En medio de la caja de la pieza, ya con sus claves, pistas y reglas de lugar. Un giro por regla no lo cambia.
+fn Toma.sitio_en(t: Toma, k: u64, s: f64, vals: Vec<f64>) -> motor.V3 {
+    let q = t.sitios[k]
+    let c = t.cajas[q.pieza]
+    let l = t.pieza_suelta(q.pieza, s)
+    let p = l.punto(c.bajo.add(c.alto).mul(0.5))
+    let o = l.punto(c.sitio)
+    let d = [0.0f64, 0.0, 0.0]
+    for e in 0..3u64 {
+        match q.ejes[e] {
+            .Regla(r) => { d[e] = vals[r] - eje_v3(o, e) },
+            .Pista(r) => { d[e] = t.carriles[r].en(s).numero - eje_v3(c.sitio, e) },
+            _ => {},
+        }
+    }
+    p.add(motor.v3(d[0], d[1], d[2]))
+}
+
+/// El valor de cada regla en ese segundo, en orden de cuenta.
+fn Toma.contar_reglas(t: Toma, s: f64) -> Vec<f64> fails { Falla } {
+    t.contar_reglas_de(s, std.Vec.filled<u8>(t.reglas.len(), 1u8))?
+}
+
+/// Igual, pero solo hace las reglas marcadas en `pide`. Las demás quedan en 0 y no cortan la cuenta.
+fn Toma.contar_reglas_de(t: Toma, s: f64, pide: Vec<u8>) -> Vec<f64> fails { Falla } {
+    let vals: Vec<f64> = []
+    let pila: Vec<f64> = []
+    for r in t.reglas {
+        let i = vals.len()
+        if i < pide.len() && pide[i] == 0u8 { vals.push(0.0); continue }
+        pila.clear()
+        for p in r.pasos {
+            let b = if pila.len() > 0 { pila[pila.len() - 1] } else { 0.0 }
+            let a = if pila.len() > 1 { pila[pila.len() - 2] } else { 0.0 }
+            let quita: u64 = 2
+            let v = match p.op {
+                .Numero => { quita = 0; p.n }
+                .Campo => { quita = 0; t.valor_fuente(r.fuentes[p.a], r.lee[p.a], s, vals) }
+                .Dist => { quita = 0; t.sitio_en(r.sitios[p.a], s, vals).sub(t.sitio_en(r.sitios[p.b], s, vals)).len() }
+                .Camino => { quita = 0; let k = r.sitios[p.a]; t.caminos[t.sitios[k].camino ?? 0].hasta(s, t.sitio_en(k, s, vals))? }
+                .Suma => a + b
+                .Resta => a - b
+                .Por => a * b
+                .Entre => {
+                    if b == 0.0 { fail Falla { por: "la regla «${r.destino}» divide entre cero en el segundo ${proyecto.cifra(s)}" } }
+                    a / b
+                }
+                .Minimo => motor.least(a, b)
+                .Maximo => motor.most(a, b)
+                .Menos => { quita = 1; -b }
+                .Abs => { quita = 1; std.f64.abs(b) }
+                .Grados => { quita = 1; b / RAD }
+                .Tope => {
+                    quita = 3
+                    if a > b { fail Falla { por: "la regla «${r.destino}»: en clamp el mínimo ${proyecto.cifra(a)} pasa del máximo ${proyecto.cifra(b)} en el segundo ${proyecto.cifra(s)}" } }
+                    motor.least(motor.most(pila[pila.len() - 3], a), b)
+                }
+            }
+            if !std.f64.is_finite(v) { fail Falla { por: "la regla «${r.destino}» no da un número finito en el segundo ${proyecto.cifra(s)}" } }
+            for _ in 0..quita { let _ = pila.try_remove(pila.len() - 1) }
+            pila.push(v)
+        }
+        vals.push(pila[0])
+    }
+    vals
+}
+
+fn giro_de_ejes(v: motor.V3) -> fisica.Giro {
+    fisica.Giro.de_eje(motor.v3(0.0, 0.0, 1.0), v.z).por(fisica.Giro.de_eje(motor.v3(0.0, 1.0, 0.0), v.y)).por(fisica.Giro.de_eje(motor.v3(1.0, 0.0, 0.0), v.x))
+}
+
+/// El lugar `l` de una pieza, con lo que mandan sus reglas. Gira sobre el cero de la pieza, como su campo `giro`, y encima va lo que gira en la toma.
+fn Toma.guiar(t: Toma, g: Guiada, l: Lugar, vals: Vec<f64>) -> Lugar {
+    let c = t.cajas[g.pieza]
+    let o = l.punto(c.sitio)
+    let out = l
+    let giro = [c.giro.x, c.giro.y, c.giro.z]
+    let toca: Vec<u64> = []
+    for e in 0..3u64 { if g.ejes[e + 3] is .Some(k) { giro[e] = vals[k]; toca.push(e) } }
+    if toca.len() > 0 {
+        let e = toca[0]
+        // Primero X, luego Y y al final Z: si no hay giro después, es una vuelta pareja sobre ese eje y se cuentan las vueltas enteras.
+        let parejo = toca.len() == 1 && l.gira == 0.0 && (e == 2 || (e == 1 && c.giro.z == 0.0) || (c.giro.y == 0.0 && c.giro.z == 0.0))
+        if parejo {
+            out.eje = motor.v3(if e == 0 { 1.0 } else { 0.0 }, if e == 1 { 1.0 } else { 0.0 }, if e == 2 { 1.0 } else { 0.0 })
+            out.gira = giro[e] - eje_v3(c.giro, e)
+        } else {
+            let va = giro_de_ejes(motor.v3(giro[0], giro[1], giro[2])).por(giro_de_ejes(c.giro).inverso())
+            let (eje, gira) = fisica.Giro.de_eje(l.eje, l.gira).por(va).unidad().eje()
+            out.eje = eje
+            out.gira = gira
+        }
+        out.centro = c.sitio
+        out.mueve = o.sub(c.sitio)
+    }
+    if g.ejes[0] is .Some(k) { out.mueve.x += vals[k] - o.x }
+    if g.ejes[1] is .Some(k) { out.mueve.y += vals[k] - o.y }
+    if g.ejes[2] is .Some(k) { out.mueve.z += vals[k] - o.z }
+    out
+}
+
+fn Toma.valores_con(t: Toma, s: f64, pose: bool) -> Vec<ValorCampo> fails { Falla } {
+    let out = t.campos_en(s)
+    if t.reglas.len() == 0 { return out }
+    let vals = t.contar_reglas(s)?
+    for i in 0..vals.len() {
+        if t.reglas[i].en_pose && !pose { continue }
+        out.push(ValorCampo { ruta: t.reglas[i].destino.clone(), texto: proyecto.cifra(vals[i]), numero: vals[i] })
+    }
+    out
+}
+
+/// Las pistas y las reglas de ese segundo. Sin reglas es lo mismo que `campos_en`.
+pub fn Toma.valores_en(t: Toma, s: f64) -> Vec<ValorCampo> fails { Falla } { t.valores_con(s, true)? }
+
+/// Lo mismo, sin las reglas de lugar y giro: esas ya van en `Toma.en`.
+pub fn Toma.cambios_en(t: Toma, s: f64) -> Vec<ValorCampo> fails { Falla } { t.valores_con(s, false)? }
+
+pub fn Toma.hay_reglas(t: Toma) -> bool { t.reglas.len() > 0 }
+
+/// Si algo cambia aparte del lugar de las piezas.
+pub fn Toma.hay_cambios(t: Toma) -> bool {
+    if t.hay_campos() { return true }
+    for r in t.reglas { if !r.en_pose { return true } }
+    false
+}
+
+/// La toma como está antes de simular, para que una regla no lea lo simulado la vez pasada. Sin reglas de lugar es la misma.
+pub fn Toma.sin_grabar(t: Toma) -> Toma {
+    let out = t.clone()
+    if out.guiadas.len() == 0 { return out }
+    for i in 0..out.movimientos.len() { out.movimientos[i].grabada = .None }
+    out.simulacion = .None
+    out.preparar_reglas()
+    out
+}
+
+/// Por qué no salen las reglas de ese segundo.
+pub fn Toma.mal_reglas(t: Toma, s: f64) -> Option<str> {
+    if t.reglas.len() == 0 { return .None }
+    try { let _ = t.contar_reglas(s)?; .None } catch { f => .Some(f.por.clone()) }
+}
+
+/// Las reglas escritas de esa toma.
+pub fn Guion.reglas(g: Guion, toma: u64) -> Vec<ReglaCampo> fails { Falla } { g.datos.tomas[g.toma(toma)?].reglas.clone() ?? [] }
+
+/// Pone o cambia la regla de un campo. `nombres` son las piezas del proyecto: así un nombre con espacios no pide comillas.
+pub fn Guion.poner_regla(mut g: Guion, toma: u64, linea: str, nombres: Vec<str> = []) fails { Falla } {
+    let i = g.toma(toma)?
+    let r = leer_regla(linea, nombres, "la regla")?
+    let v = g.datos.tomas[i].reglas.clone() ?? []
+    let puesta = false
+    for k in 0..v.len() { if v[k].destino == r.destino { v[k].expr = r.expr.clone(); puesta = true } }
+    if !puesta { v.push(ReglaCampo { destino: r.destino.clone(), expr: r.expr.clone() }) }
+    let t = g.datos.tomas[i].clone()
+    t.reglas = .Some(move v)
+    let _ = reglas_leidas(t, "la toma «${t.nombre}»")?
+    g.datos.tomas[i] = move t
+}
+
+/// Quita la regla de ese campo.
+pub fn Guion.quitar_regla(mut g: Guion, toma: u64, destino: str) fails { Falla } {
+    let i = g.toma(toma)?
+    let v = g.datos.tomas[i].reglas.clone() ?? []
+    for k in 0..v.len() {
+        if v[k].destino != destino { continue }
+        let _ = v.try_remove(k)
+        g.datos.tomas[i].reglas = if v.len() == 0 { .None } else { .Some(move v) }
+        return
+    }
+    fail Falla { por: "«$destino» no tiene regla en esa toma" }
+}

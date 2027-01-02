@@ -1,0 +1,571 @@
+/// Lo que se pinta encima de la piel sin moverla: suciedad, trapo, rayas y escurridos. Usa los mismos sellos, zonas y líneas que
+/// los demás pinceles. Cada punto guarda por separado lo puesto y lo rayado, para que el trapo quite lo primero y no lo segundo, y
+/// cuánto pintó ahí la persona, para que ninguna orden lo tape ni lo borre.
+namespace escultura
+
+pub const EFECTOS: [str; 4] = ["ensuciar", "trapo", "rayar", "escurrir"]
+const ESCURRIR: str = "escurrir"
+const MUCHOS: u64 = 500
+/// Las capas de una malla. De `MANO` solo cuenta cuánto cubre.
+const SUCIO: u64 = 0
+const RAYADO: u64 = 1
+const MANO: u64 = 2
+
+pub fn es_efecto(pincel: str) -> bool { for x in EFECTOS { if x == pincel { return true } }; false }
+
+/// Un punto de una capa: su color en luz lineal, cuánto cubre, su aspereza y los milímetros que sube.
+@derive(Copy, Eq)
+struct Capa { r: f32 = 0.0f32, g: f32 = 0.0f32, b: f32 = 0.0f32, k: f32 = 0.0f32, asp: f32 = 0.0f32, alto: f32 = 0.0f32 }
+
+/// Cómo estaba un punto antes de pintarlo.
+@derive(Copy)
+struct Pintado { i: u32, capa: u32, antes: Capa }
+
+/// Lo que se ve encima de un punto. `cubre` es cuánto tapa todo junto y `tapa` solo lo puesto: una raya deja ver el metal.
+@derive(Copy, Eq, Show)
+pub struct Encima { pub r: f32 = 0.0f32, pub g: f32 = 0.0f32, pub b: f32 = 0.0f32, pub cubre: f32 = 0.0f32, pub tapa: f32 = 0.0f32, pub aspereza: f32 = 0.0f32, pub alto: f32 = 0.0f32 }
+
+/// Los puntos de una escultura y lo que lleva cada uno. Vacía si no hay efectos. Con sus capas, otra escultura puede seguir pintando.
+pub struct Pintura { pub pts: Vec<motor.V3> = [], pub lleva: Vec<Encima> = [], capas: [Vec<Capa>; 3] = [[], [], []] }
+
+struct Fabrica { color: str, aspereza: f64, grueso: f64 }
+/// El grueso va en radios.
+fn de_fabrica(pincel: str) -> Fabrica {
+    if pincel == "rayar" { return Fabrica { color: "#c4c0b8", aspereza: 0.5, grueso: 0.15 } }
+    if pincel == ESCURRIR { return Fabrica { color: "#4a3a2b", aspereza: 0.55, grueso: 0.1 } }
+    Fabrica { color: "#7d6c55", aspereza: 0.95, grueso: 0.02 }
+}
+fn proyectada(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+priv fn cifra_hex(c: u8) -> i64 {
+    let x = c.to_i64()
+    if x >= 48 && x < 58 { x - 48 } else if x >= 97 && x < 103 { x - 87 } else if x >= 65 && x < 71 { x - 55 } else { -1 }
+}
+priv fn canal(texto: str, i: u64) -> f64 {
+    let x = (cifra_hex(texto.byte(i)) * 16 + cifra_hex(texto.byte(i + 1))).to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+priv fn color_bien(texto: str) -> bool {
+    if texto.len != 7 || texto.byte(0) != 35u8 { return false }
+    for i in 1..7u64 { if cifra_hex(texto.byte(i)) < 0 { return false } }
+    true
+}
+
+/// Qué no sirve de un efecto; vacío si está bien.
+fn pega_efecto(t: Trazo) -> str {
+    if !(t.fuerza > 0.0 && t.fuerza <= 1.0) { return "${t.pincel} lleva fuerza de 0 a 1" }
+    if t.pincel == "trapo" && (t.color.len > 0 || t.aspereza.is_some() || t.grueso.is_some()) { return "trapo no lleva color, aspereza ni grueso" }
+    if t.color.len > 0 && !color_bien(t.color) { return "color va como #7d6c55" }
+    if t.aspereza is .Some(x) { if !(x >= 0.0 && x <= 1.0) { return "aspereza va de 0 a 1" } }
+    if t.grueso is .Some(x) { if !(x >= 0.0 && x <= t.radio) { return "grueso son milímetros, de 0 al radio" } }
+    let suelto = t.pincel == "rayar" || t.pincel == ESCURRIR
+    if !suelto && (t.largo.is_some() || t.cuantos.is_some()) { return "largo y cuantos van con rayar y escurrir" }
+    if t.largo is .Some(x) { if !(x >= 0.001 && x <= 1000000.0) { return "largo son milímetros, mayor que 0" } }
+    if t.cuantos is .Some(x) { if x == 0 || x > MUCHOS { return "cuantos va de 1 a $MUCHOS" } }
+    if t.encima is .Some(x) {
+        if t.pincel != "ensuciar" { return "encima va con ensuciar" }
+        if !(x >= 0.0 && x <= 1.0) { return "encima va de 0 a 1" }
+    }
+    if t.escala != 0.0 && t.pincel != "ensuciar" { return "escala va con ensuciar" }
+    ""
+}
+
+/// Si algún punto lleva algo.
+fn pintada(m: Malla) -> bool {
+    for c in 0..2u64 { for x in m.capas[c] { if x.k > 0.0f32 { return true } } }
+    false
+}
+
+priv fn estrenar(mut m: Malla, mut h: Cambio, capa: u64) {
+    if m.capas[capa].len() > 0 { return }
+    m.capas[capa] = std.Vec.filled<Capa>(m.p.len(), Capa {})
+    h.nace[capa] = true
+}
+
+priv fn poner_capa(mut m: Malla, mut h: Cambio, i: u64, capa: u64, c: Capa) {
+    if h.caras > 0 && i < h.puntos { h.pintados.push(Pintado { i: i.to_u32(), capa: capa.to_u32(), antes: m.capas[capa][i] }) }
+    m.capas[capa][i] = c
+}
+
+fn restaurar_capas(mut m: Malla, h: Cambio) {
+    let n = h.pintados.len()
+    while n > 0 {
+        n -= 1
+        let a = h.pintados[n]
+        m.capas[a.capa.to_u64()][a.i.to_u64()] = a.antes
+    }
+    for c in 0..3u64 { if h.nace[c] { m.capas[c] = [] } else if m.capas[c].len() > h.puntos { m.capas[c].truncate(h.puntos) } }
+}
+
+priv fn mitad(a: Capa, b: Capa) -> Capa {
+    let k = (a.k + b.k) * 0.5f32
+    let alto = (a.alto + b.alto) * 0.5f32
+    if !(k > 0.0f32) { return Capa { alto } }
+    // Pesa lo que cubre: un punto limpio no aporta color.
+    let x = a.k / (a.k + b.k)
+    let y = 1.0f32 - x
+    Capa { r: a.r * x + b.r * y, g: a.g * x + b.g * y, b: a.b * x + b.b * y, k, asp: a.asp * x + b.asp * y, alto }
+}
+fn heredar_capas(mut m: Malla, i: u64, a: u64, b: u64) {
+    for c in 0..3u64 { if m.capas[c].len() > 0 { m.capas[c][i] = mitad(m.capas[c][a], m.capas[c][b]) } }
+}
+/// Lo que puso un puente entre dos cuerpos toma lo de su vecino.
+fn rellenar_capas(mut m: Malla, desde: u64) {
+    for c in 0..3u64 {
+        if m.capas[c].len() == 0 { continue }
+        for i in desde..m.p.len() {
+            if m.capas[c][i].k > 0.0f32 { continue }
+            let x = m.capas[c][vert(m, sig(m.inicio[i].to_u64()))]
+            m.capas[c][i] = x
+        }
+    }
+}
+
+/// Una mano de `n` sobre lo que ya había.
+priv fn sobre(antes: Capa, n: Capa, k: f64, alto: f64) -> Capa {
+    let abajo = antes.k.to_f64() * (1.0 - k)
+    let cubre = k + abajo
+    if !(cubre > 0.0) { return antes }
+    let x = (k / cubre).to_f32()
+    let y = 1.0f32 - x
+    Capa { r: antes.r * y + n.r * x, g: antes.g * y + n.g * x, b: antes.b * y + n.b * x, k: cubre.to_f32(), asp: antes.asp * y + n.asp * x, alto: (antes.alto.to_f64() + alto * k).to_f32() }
+}
+
+/// De 0 en `a` a 1 en `b`, sin quiebre.
+fn rampa(a: f64, b: f64, x: f64) -> f64 { let t = std.f64.clamp((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+/// Lado de los triángulos que pide un efecto si no se dice.
+fn detalle_pintado(t: Trazo) -> f64 { if t.escala > 0.0 { std.f64.min(t.radio, t.escala) * 0.25 } else { t.radio * 0.25 } }
+
+fn pintar(mut m: Malla, mut h: Cambio, abajo: motor.V3, t: Trazo, ids: Vec<u64>, pesos: Vec<f64>, origen: motor.V3, ejes: Ejes, mut movidos: u64) {
+    let f = de_fabrica(t.pincel)
+    let color = if t.color.len > 0 { t.color.clone() } else { f.color.clone() }
+    let nueva = Capa { r: canal(color, 1).to_f32(), g: canal(color, 3).to_f32(), b: canal(color, 5).to_f32(), asp: (t.aspereza ?? f.aspereza).to_f32() }
+    let grueso = t.grueso ?? f.grueso * t.radio
+    let raya = t.pincel == "rayar"
+    let trapo = t.pincel == "trapo"
+    let suya = t.mano ?? false
+    if trapo && m.capas[SUCIO].len() == 0 { return }
+    estrenar(mut m, mut h, if raya { RAYADO } else { SUCIO })
+    if suya { estrenar(mut m, mut h, MANO) }
+    // Lo que pintó la persona se queda como ella lo dejó, también si lo limpió.
+    let respeta = !suya && m.capas[MANO].len() > 0
+    let cae = t.encima ?? 0.0
+    for j in 0..ids.len() {
+        let i = ids[j]
+        let k = std.f64.clamp(t.fuerza * pesos[j], 0.0, 1.0)
+        if t.escala > 0.0 {
+            let q = pos(m, i)
+            if ejes.x { q.x = std.f64.abs(q.x) }
+            if ejes.y { q.y = std.f64.abs(q.y) }
+            if ejes.z { q.z = std.f64.abs(q.z) }
+            k *= rampa(-0.2, 0.3, motor.ruidos(q.sub(origen).mul(1.0 / t.escala), 4u64, t.semilla))
+        }
+        if cae > 0.0 { k *= 1.0 - cae + cae * rampa(0.05, 0.9, 0.0 - normal_punto(m, i).dot(abajo)) }
+        if respeta { k *= 1.0 - m.capas[MANO][i].k.to_f64() }
+        if !(k > 0.001) { continue }
+        if suya { let q = m.capas[MANO][i].k.to_f64(); poner_capa(mut m, mut h, i, MANO, Capa { k: (q + k * (1.0 - q)).to_f32() }) }
+        if trapo || (raya && m.capas[SUCIO].len() > 0) {
+            let c = m.capas[SUCIO][i]
+            if c.k > 0.0f32 {
+                let queda = (1.0 - k).to_f32()
+                c.k *= queda
+                c.alto *= queda
+                if c.k < 0.002f32 { c = Capa {} }
+                poner_capa(mut m, mut h, i, SUCIO, c)
+                if trapo { movidos += 1 }
+            }
+            if trapo { continue }
+        }
+        let cual = if raya { RAYADO } else { SUCIO }
+        let c = sobre(m.capas[cual][i], nueva, k, if raya { 0.0 - grueso } else { grueso })
+        poner_capa(mut m, mut h, i, cual, c)
+        movidos += 1
+    }
+}
+
+/// Rayas y escurridos que salen de varios lugares, cada uno con su camino.
+fn se_reparte(t: Trazo) -> bool { t.pincel == ESCURRIR || (t.pincel == "rayar" && (t.cuantos.is_some() || t.largo.is_some() || (t.puntos.len() == 0 && t.por.len == 0))) }
+
+priv fn suerte(t: Trazo, i: u64, cual: u64) -> f64 { (motor.revuelve(motor.revuelve(motor.revuelve(t.semilla.wrapping_add(0x9e3779b97f4a7c15u64)) ^ i) ^ cual.wrapping_mul(0xbf58476d1ce4e5b9u64)) >> 11u64).to_f64() / 9007199254740992.0 }
+
+/// De dónde salen: a lo largo del camino o, sin él, en puntos sueltos de la zona.
+priv fn brotes(m: Malla, w: Trabajo, t: Trazo, pts: Vec<motor.V3>) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    if pts.len() == 0 {
+        let n = t.cuantos ?? 8
+        let vistos = std.Vec.filled<bool>(m.p.len(), false)
+        let lista: Vec<motor.Ranked> = []
+        for f in 0..m.zona.len() {
+            if !cara_dentro_w(w, f) { continue }
+            for k in 0..3u64 {
+                let v = vert(m, f * 3 + k)
+                if vistos[v] { continue }
+                vistos[v] = true
+                lista.push(motor.Ranked { key: motor.revuelve(motor.revuelve(t.semilla.wrapping_add(77u64)) ^ v), id: v.to_u32() })
+            }
+        }
+        lista.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
+        for i in 0..std.num.min(n, lista.len()) { out.push(pos(m, lista[i].id.to_u64())) }
+        return out
+    }
+    let acum: Vec<f64> = [0.0]
+    for i in 1..pts.len() { acum.push(acum[i - 1] + pts[i].sub(pts[i - 1]).len()) }
+    let total = acum[pts.len() - 1]
+    let n = t.cuantos ?? std.num.clamp((total / (t.radio * 5.0)).to_u64(), 1u64, 200u64)
+    for i in 0..n {
+        if !(total > 0.0) {
+            // De un solo lugar, el primero sale justo ahí y los demás alrededor.
+            let r = if i == 0 { 0.0 } else { t.radio * 3.0 }
+            out.push(pts[0].add(motor.v3(suerte(t, i, 1) - 0.5, suerte(t, i, 2) - 0.5, suerte(t, i, 3) - 0.5).mul(r)))
+            continue
+        }
+        let s = (i.to_f64() + 0.5 + (if n > 1 { 0.7 } else { 0.0 }) * (suerte(t, i, 1) - 0.5)) / n.to_f64() * total
+        let j: u64 = 0
+        while j + 2 < pts.len() && acum[j + 1] <= s { j += 1 }
+        let l = acum[j + 1] - acum[j]
+        out.push(pts[j].add(pts[j + 1].sub(pts[j]).mul(if l > 0.0 { std.f64.clamp((s - acum[j]) / l, 0.0, 1.0) } else { 0.0 })))
+    }
+    out
+}
+
+/// El punto del triángulo más cercano a `p`.
+priv fn en_triangulo(p: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> motor.V3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return a.add(ab.mul(d1 / (d1 - d3))) }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return a.add(ac.mul(d2 / (d2 - d6))) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { return b.add(c.sub(b).mul((d4 - d3) / ((d4 - d3) + (d5 - d6)))) }
+    let s = va + vb + vc
+    if !(s > 0.0) { return a }
+    a.add(ab.mul(vb / s)).add(ac.mul(vc / s))
+}
+
+@derive(Copy)
+priv struct Pie { f: u64, p: motor.V3 }
+
+/// Lleva `p` a la piel caminando por caras vecinas desde `f0`, sin pasar a la cara de atrás de algo delgado.
+priv fn pisar(m: Malla, mut w: Trabajo, f0: u64, p: motor.V3, radio: f64) -> Pie {
+    let turno = vuelta_caras(mut w, m.zona.len())
+    let n0 = cara(m, f0 * 3).unit()
+    let mejor = Pie { f: f0, p: en_triangulo(p, en(m, f0 * 3), en(m, f0 * 3 + 1), en(m, f0 * 3 + 2)) }
+    let d2 = mejor.p.sub(p).dot(mejor.p.sub(p))
+    let pila: Vec<u64> = [f0]
+    w.marca_c[f0] = turno
+    while pila.len() > 0 {
+        let f = pila[pila.len() - 1]
+        pila.truncate(pila.len() - 1)
+        for k in 0..3u64 {
+            let g = otro(m, f * 3 + k) / 3
+            if w.marca_c[g] == turno { continue }
+            w.marca_c[g] = turno
+            let q = en_triangulo(p, en(m, g * 3), en(m, g * 3 + 1), en(m, g * 3 + 2))
+            let l2 = q.sub(p).dot(q.sub(p))
+            if l2 > radio * radio || cara(m, g * 3).unit().dot(n0) < -0.3 { continue }
+            pila.push(g)
+            if l2 < d2 { d2 = l2; mejor = Pie { f: g, p: q } }
+        }
+    }
+    mejor
+}
+
+/// El camino de una gota. Cada paso baja; en lo plano sigue un poco el rumbo que traía y si no halla bajada, ahí se queda.
+priv fn bajar(m: Malla, mut w: Trabajo, t: Trazo, de: motor.V3, i: u64, largo: f64, mano: f64) -> Vec<motor.V3> {
+    let g = w.abajo
+    let paso = std.f64.max(t.radio * 0.5, largo / 4000.0)
+    let v = mas_cercano(m, de)
+    let pie = pisar(m, mut w, m.inicio[v].to_u64() / 3, de, pos(m, v).sub(de).len() + paso)
+    let out: Vec<motor.V3> = [pie.p]
+    let azar = suerte(t, i, 5) * 6.283185307179586
+    let rumbo = motor.v3(std.f64.cos(azar) * mano, std.f64.sin(azar), 0.31)
+    let anda = 0.0f64
+    let plano = 0.0f64
+    while anda < largo {
+        let n = cara(m, pie.f * 3).unit()
+        let d = g.sub(n.mul(g.dot(n)))
+        let cae = d.len() > 0.08
+        if !cae && g.dot(n) > 0.0 { break }
+        if cae {
+            d = d.unit()
+            plano = 0.0
+            let tuerce = 0.45 * motor.ruidos(motor.v3(anda / (t.radio * 9.0), i.to_f64() * 3.7, 2.3), 2u64, t.semilla) * mano
+            d = d.add(n.cross(d).mul(tuerce)).unit()
+        } else {
+            d = rumbo.sub(n.mul(rumbo.dot(n)))
+            plano += paso
+            if !(d.len() > 0.0001) || plano > t.radio * 5.0 { break }
+            d = d.unit()
+        }
+        let q = pisar(m, mut w, pie.f, pie.p.add(d.mul(paso)), paso * 1.5)
+        let va = q.p.sub(pie.p)
+        if va.dot(g) < -0.000001 * paso || !(va.len() > paso * 0.05) { break }
+        anda += va.len()
+        rumbo = va.unit()
+        pie = q
+        out.push(pie.p)
+    }
+    out
+}
+
+/// Una raya suelta: sigue un rumbo por la piel y se tuerce apenas.
+priv fn arrastrar(m: Malla, mut w: Trabajo, t: Trazo, de: motor.V3, i: u64, largo: f64) -> Vec<motor.V3> {
+    let paso = std.f64.max(t.radio * 0.5, largo / 4000.0)
+    let v = mas_cercano(m, de)
+    let pie = pisar(m, mut w, m.inicio[v].to_u64() / 3, de, pos(m, v).sub(de).len() + paso)
+    let out: Vec<motor.V3> = [pie.p]
+    let d = motor.v3(suerte(t, i, 6) - 0.5, suerte(t, i, 7) - 0.5, suerte(t, i, 8) - 0.5)
+    let anda = 0.0f64
+    while anda < largo {
+        let n = cara(m, pie.f * 3).unit()
+        d = d.sub(n.mul(d.dot(n)))
+        if !(d.len() > 0.0001) { break }
+        d = d.unit()
+        d = d.add(n.cross(d).mul(0.05 * (suerte(t, i, 100 + out.len()) - 0.5))).unit()
+        let q = pisar(m, mut w, pie.f, pie.p.add(d.mul(paso)), paso * 1.5)
+        let va = q.p.sub(pie.p)
+        if !(va.len() > paso * 0.05) { break }
+        anda += va.len()
+        pie = q
+        out.push(pie.p)
+    }
+    out
+}
+
+/// Una gota nace ancha, deja un hilo delgado y junta material en la punta.
+fn sellos_gota(pts: Vec<motor.V3>, radio: f64) -> Vec<Sello> {
+    let base = hacer_sellos(pts, radio * 0.5, 0.0)
+    let largos: Vec<f64> = [0.0]
+    for i in 1..base.len() { largos.push(largos[i - 1] + base[i].c.sub(base[i - 1].c).len()) }
+    let total = largos[base.len() - 1]
+    let out: Vec<Sello> = []
+    for i in 0..base.len() {
+        let nace = 1.0 - rampa(0.0, radio * 3.0, largos[i])
+        let punta = 1.0 - rampa(0.0, radio * 2.5, total - largos[i])
+        let ancho = std.f64.max(nace * 0.8, punta)
+        out.push(Sello { c: base[i].c, r: radio * (0.5 + 0.5 * ancho), k: 0.6 + 0.4 * ancho })
+    }
+    out
+}
+
+fn esparcir(mut m: Malla, mut h: Cambio, mut w: Trabajo, t: Trazo, pts: Vec<motor.V3>, origen: motor.V3, quietas: Quietas, tope: u64) -> Huella fails { Falla } {
+    let de = brotes(m, w, t, pts)
+    let largo = t.largo ?? t.radio * (if t.pincel == ESCURRIR { 20.0 } else { 14.0 })
+    let caminos: Vec<Vec<motor.V3>> = []
+    // Todos los caminos salen de la forma de antes: el orden en que se pintan no los cambia.
+    for i in 0..de.len() {
+        let suyo = largo * (if de.len() == 1 { 1.0 } else { 0.4 + 0.6 * suerte(t, i, 4) })
+        if t.pincel == ESCURRIR {
+            // El reflejo de una gota también baja: camina por su lado en vez de copiar el camino.
+            for s in signos_sim(ejes_sim(t.simetria)) { caminos.push(bajar(m, mut w, t, reflejar(de[i], s), i, suyo, s.x * s.y * s.z)) }
+        } else {
+            let c = arrastrar(m, mut w, t, de[i], i, suyo)
+            for s in signos_sim(ejes_sim(t.simetria)) {
+                let otra: Vec<motor.V3> = []
+                for p in c { otra.push(reflejar(p, s)) }
+                caminos.push(move otra)
+            }
+        }
+    }
+    let una = t.clone()
+    una.simetria = ""
+    una.zona = ""
+    una.por = ""
+    una.puntos = []
+    if t.pincel == "rayar" && t.puntas == 0.0 { una.puntas = 0.8 }
+    let total = Huella {}
+    for c in caminos {
+        if t.pincel == "rayar" && c.len() < 2 { continue }
+        let r = dar_sellos(mut m, mut h, mut w, una, c, origen, quietas, tope)?
+        total.movidos += r.movidos
+        total.nuevos += r.nuevos
+    }
+    total
+}
+
+fn encima_de(m: Malla, i: u64) -> Encima {
+    encimar(if m.capas[SUCIO].len() > 0 { m.capas[SUCIO][i] } else { Capa {} }, if m.capas[RAYADO].len() > 0 { m.capas[RAYADO][i] } else { Capa {} })
+}
+
+/// Lo que lleva encima cada punto de `malla`, en el mismo orden. Vacía si no hay efectos.
+pub fn Obra.pintura(o: Obra) -> Pintura {
+    if !pintada(o.m) { return Pintura {} }
+    let out = Pintura { capas: [o.m.capas[0].clone(), o.m.capas[1].clone(), o.m.capas[2].clone()] }
+    for i in 0..o.m.p.len() {
+        out.pts.push(pos(o.m, i))
+        out.lleva.push(encima_de(o.m, i))
+    }
+    out
+}
+
+priv fn encimar(s: Capa, r: Capa) -> Encima {
+    let queda = r.k * (1.0f32 - s.k)
+    let cubre = s.k + queda
+    if !(cubre > 0.0f32) { return Encima {} }
+    let x = s.k / cubre
+    let y = queda / cubre
+    Encima { r: s.r * x + r.r * y, g: s.g * x + r.g * y, b: s.b * x + r.b * y, cubre, tapa: s.k, aspereza: s.asp * x + r.asp * y, alto: s.alto + r.alto }
+}
+
+priv fn igual_sitio(a: Vec<motor.V3>, b: Vec<motor.V3>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Puntos repartidos en celdas para hallar los que rodean a otro.
+priv struct Cercanos { pts: Vec<motor.V3>, lado: f64, cabeza: Vec<u32>, sigue: Vec<u32> }
+
+priv fn celda_p(p: motor.V3, lado: f64, dx: u64, dy: u64, dz: u64, n: u64) -> u64 {
+    let x = (std.f64.floor(p.x / lado) + dx.to_f64() + 1048576.0).to_u64()
+    let y = (std.f64.floor(p.y / lado) + dy.to_f64() + 1048576.0).to_u64()
+    let z = (std.f64.floor(p.z / lado) + dz.to_f64() + 1048576.0).to_u64()
+    motor.revuelve(x ^ (y << 21u64) ^ (z << 42u64)) % n
+}
+
+priv fn cercanos(pts: Vec<motor.V3>) -> Cercanos {
+    let lo = pts[0]
+    let hi = lo
+    for p in pts { lo = lo.low(p); hi = hi.high(p) }
+    let lado = std.f64.max(hi.sub(lo).len() * 1.5 / std.f64.sqrt(pts.len().to_f64()), 0.000001)
+    let n = pts.len() * 2 + 1
+    let cabeza = std.Vec.filled<u32>(n, 4294967295u32)
+    let sigue = std.Vec.filled<u32>(pts.len(), 4294967295u32)
+    for i in 0..pts.len() {
+        let h = celda_p(pts[i], lado, 1, 1, 1, n)
+        sigue[i] = cabeza[h]
+        cabeza[h] = i.to_u32()
+    }
+    Cercanos { pts: pts.clone(), lado, cabeza: move cabeza, sigue: move sigue }
+}
+
+/// Los que rodean a `p` y cuánto pesa cada uno. Uno que no se movió manda solo.
+priv fn Cercanos.de(a: Cercanos, p: motor.V3, mut ids: Vec<u64>, mut pesos: Vec<f64>) {
+    ids.clear()
+    pesos.clear()
+    let l2 = a.lado * a.lado
+    for c in 0..27u64 {
+        let k = a.cabeza[celda_p(p, a.lado, c % 3, c / 3 % 3, c / 9, a.cabeza.len())]
+        while k != 4294967295u32 {
+            let i = k.to_u64()
+            k = a.sigue[i]
+            let d = a.pts[i].sub(p)
+            let d2 = d.dot(d)
+            if d2 > l2 { continue }
+            ids.push(i)
+            pesos.push(1.0 / (d2 * d2 + 1.0e-24 * l2 * l2))
+        }
+    }
+}
+
+/// Una capa en los puntos nuevos; `mapa` dice a cuál fue cada uno de antes. Los que no vienen de nadie nacen limpios.
+priv fn llevar_capa(de: Vec<Capa>, mapa: Vec<u32>, n: u64) -> Vec<Capa> {
+    let out = std.Vec.filled<Capa>(n, Capa {})
+    for i in 0..de.len() { if mapa[i] != 4294967295u32 { out[mapa[i].to_u64()] = de[i] } }
+    out
+}
+fn llevar_capas(vieja: Malla, mapa: Vec<u32>, mut nueva: Malla) {
+    for c in 0..3u64 { if vieja.capas[c].len() > 0 { nueva.capas[c] = llevar_capa(vieja.capas[c], mapa, nueva.p.len()) } }
+}
+/// Lo que traía la pieza antes de esta escultura, con `a` repartida en los puntos de la malla de la que sale `m`.
+fn heredar_pintura(mut m: Malla, a: Pintura, mapa: Vec<u32>) {
+    for c in 0..3u64 { if a.capas[c].len() == mapa.len() { m.capas[c] = llevar_capa(a.capas[c], mapa, m.p.len()) } }
+}
+
+priv fn capa_cerca(de: Vec<Capa>, ids: Vec<u64>, pesos: Vec<f64>, queda: f64) -> Capa {
+    let suma: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for j in 0..ids.len() {
+        let c = de[ids[j]]
+        let q = pesos[j] * c.k.to_f64()
+        suma[0] += c.r.to_f64() * q
+        suma[1] += c.g.to_f64() * q
+        suma[2] += c.b.to_f64() * q
+        suma[3] += q
+        suma[4] += c.asp.to_f64() * q
+        suma[5] += c.alto.to_f64() * pesos[j]
+        suma[6] += pesos[j]
+    }
+    if !(suma[3] > 0.0) { return Capa {} }
+    Capa { r: (suma[0] / suma[3]).to_f32(), g: (suma[1] / suma[3]).to_f32(), b: (suma[2] / suma[3]).to_f32(), k: (queda * suma[3] / suma[6]).to_f32(), asp: (suma[4] / suma[3]).to_f32(), alto: (queda * suma[5] / suma[6]).to_f32() }
+}
+
+/// Lo pintado en `vieja` pasa a la piel que la sustituye: igual en los puntos de `mapa` y, desde `desde`, según sus vecinos y cuánto
+/// de la piel de antes sigue en cada uno.
+fn pasar_capas(vieja: Malla, mapa: Vec<u32>, mut nueva: Malla, desde: u64, sigue: Vec<f64>) {
+    llevar_capas(vieja, mapa, mut nueva)
+    let n = nueva.p.len()
+    if desde >= n { return }
+    let pts: Vec<motor.V3> = []
+    for i in 0..vieja.p.len() { pts.push(pos(vieja, i)) }
+    let cerca = cercanos(pts)
+    let ids: Vec<u64> = []
+    let pesos: Vec<f64> = []
+    for i in desde..n {
+        let k = sigue[i - desde]
+        if !(k > 0.0) { continue }
+        cerca.de(pos(nueva, i), mut ids, mut pesos)
+        for c in 0..3u64 { if vieja.capas[c].len() > 0 { nueva.capas[c][i] = capa_cerca(vieja.capas[c], ids, pesos, k) } }
+    }
+}
+
+/// La misma pintura en otros puntos de la pieza, por si un paso la volvió a repartir. `suyo` dice cuáles pueden llevarla.
+pub fn Pintura.repartir(a: Pintura, pts: Vec<motor.V3>, suyo: Vec<bool>) -> Pintura {
+    if a.lleva.len() == 0 || pts.len() == 0 { return Pintura {} }
+    let out = Pintura { pts: pts.clone() }
+    for c in 0..3u64 { if a.capas[c].len() > 0 { out.capas[c] = std.Vec.filled<Capa>(pts.len(), Capa {}) } }
+    let mismos = igual_sitio(a.pts, pts)
+    let cerca = cercanos(a.pts)
+    let ids: Vec<u64> = []
+    let pesos: Vec<f64> = []
+    for i in 0..pts.len() {
+        if suyo[i] {
+            if !mismos { cerca.de(pts[i], mut ids, mut pesos) }
+            for c in 0..3u64 { if a.capas[c].len() > 0 { out.capas[c][i] = if mismos { a.capas[c][i] } else { capa_cerca(a.capas[c], ids, pesos, 1.0) } } }
+        }
+        out.lleva.push(encimar(if out.capas[SUCIO].len() > 0 { out.capas[SUCIO][i] } else { Capa {} }, if out.capas[RAYADO].len() > 0 { out.capas[RAYADO][i] } else { Capa {} }))
+    }
+    out
+}
+
+/// Pasa la pintura a otros puntos de la misma pieza, por si un corte o un doblez la volvió a repartir.
+pub fn Pintura.en_puntos(a: Pintura, pts: Vec<motor.V3>) -> Vec<Encima> {
+    if a.lleva.len() == 0 || pts.len() == 0 { return [] }
+    if igual_sitio(a.pts, pts) { return a.lleva.clone() }
+    let c = cercanos(a.pts)
+    let ids: Vec<u64> = []
+    let pesos: Vec<f64> = []
+    let out: Vec<Encima> = []
+    for p in pts {
+        c.de(p, mut ids, mut pesos)
+        let suma: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for j in 0..ids.len() {
+            let e = a.lleva[ids[j]]
+            let q = pesos[j] * e.cubre.to_f64()
+            suma[0] += e.r.to_f64() * q
+            suma[1] += e.g.to_f64() * q
+            suma[2] += e.b.to_f64() * q
+            suma[3] += q
+            suma[4] += e.tapa.to_f64() * pesos[j]
+            suma[5] += e.aspereza.to_f64() * q
+            suma[6] += e.alto.to_f64() * pesos[j]
+            suma[7] += pesos[j]
+        }
+        if !(suma[7] > 0.0) || !(suma[3] > 0.0) { out.push(Encima {}); continue }
+        out.push(Encima { r: (suma[0] / suma[3]).to_f32(), g: (suma[1] / suma[3]).to_f32(), b: (suma[2] / suma[3]).to_f32(), cubre: (suma[3] / suma[7]).to_f32(), tapa: (suma[4] / suma[7]).to_f32(), aspereza: (suma[5] / suma[3]).to_f32(), alto: (suma[6] / suma[7]).to_f32() })
+    }
+    out
+}

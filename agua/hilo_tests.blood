@@ -1,0 +1,224 @@
+namespace agua
+
+// Un chorro libre se compara con la caída ideal: velocidad raíz(v0² + 2 g z) y radio r0 raíz(v0 / v).
+struct Hilo { radio: Vec<f64> = [], rizo: f64 = 0.0, hondo: f64 = 0.0, rotos: u64 = 0, sesgo: f64 = 0.0 }
+
+/// Área de la piel a una altura, por el contorno de sus triángulos.
+priv fn Superficie.corte_plano(m: Superficie, z: f64) -> f64 {
+    let area: f64 = 0.0
+    for i in 0..m.caras.len() / 3 {
+        let t = [m.puntos[m.caras[i * 3].to_u64()], m.puntos[m.caras[i * 3 + 1].to_u64()], m.puntos[m.caras[i * 3 + 2].to_u64()]]
+        let n = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+        let corta: Vec<motor.V3> = []
+        for j in 0..3u64 {
+            let (a, b) = (t[j], t[(j + 1) % 3])
+            if (a.z > z) != (b.z > z) { corta.push(a.add(b.sub(a).mul((z - a.z) / (b.z - a.z)))) }
+        }
+        if corta.len() != 2 { continue }
+        let (p, q) = (corta[0], corta[1])
+        let gira = (q.y - p.y) * n.x - (q.x - p.x) * n.y
+        let c = (p.x * q.y - p.y * q.x) * 0.5
+        area += if gira > 0.0 { c } else { 0.0 - c }
+    }
+    area
+}
+
+/// Rizo: cuánto se aparta el radio de su propia media en tres radios a cada lado, sin contar la forma general.
+priv fn Superficie.hilo(m: Superficie, r0: f64, v0: f64, arriba: f64, abajo: f64) -> Hilo {
+    let paso = r0 / 20.0
+    let n = ((arriba - abajo) / paso).to_u64()
+    let out = Hilo {}
+    for i in 0..n { out.radio.push(std.f64.sqrt(std.f64.max(0.0, m.corte_plano(arriba - i.to_f64() * paso)) / 3.141592653589793)) }
+    let w: u64 = 40
+    let (suma, cuantos, sesgo) = (0.0f64, 0.0f64, 0.0f64)
+    for i in w..n - w {
+        let media: f64 = 0.0
+        for j in i - w..i + w + 1 { media += out.radio[j] }
+        media = media / (2 * w + 1).to_f64()
+        let d = out.radio[i] / media - 1.0
+        suma += d * d; cuantos += 1.0
+        out.hondo = std.f64.max(out.hondo, std.f64.abs(d))
+        let ideal = r0 * std.f64.sqrt(v0 / std.f64.sqrt(v0 * v0 + 19.62 * (0.0 - arriba + i.to_f64() * paso)))
+        sesgo += out.radio[i] / ideal - 1.0
+        if out.radio[i] < 0.25 * ideal { out.rotos += 1 }
+    }
+    out.rizo = std.f64.sqrt(suma / cuantos); out.sesgo = sesgo / cuantos
+    out
+}
+
+priv fn hilo_libre(h: f64, r0: f64, v0: f64, a: Ajustes, cae: f64, t: f64, parte: bool = false) -> Liquido needs { std.tasks.Tasks } fails { FallaLiquido } {
+    let m = motor.cylinder(r0, 2.0 * h, 72)
+    let caras: Vec<u32> = []
+    m.triangles(mut caras)
+    let l = Liquido.nuevo(a)
+    l.a.lado = h; l.a.espuma = 0.0; l.a.bajo = motor.v3(-1.0, -1.0, 0.0 - cae)
+    l.partir(parte)
+    l.abrir(Pieza.nueva("boca", m.pts, caras, h), motor.v3(0.0, 0.0, 0.0 - v0), 0.0, 9.0)?
+    let n = std.f64.ceil(t * 48.0).to_u64()
+    for _ in 0..n { l.avanzar([], 1.0 / 48.0)? }
+    l
+}
+
+/// Lo que delata a un chorro por tramos: el ritmo de sus capas y cuánto pesa la forma de cruz, los dos de 0 a 1.
+priv fn Liquido.defectos_hilo(l: Liquido, v0: f64, cae: f64) -> (f64, f64) {
+    let (ritmo, cruz) = (0.0f64, 0.0f64)
+    for k in 1..6u64 {
+        let (a, b) = (k.to_f64() * cae / 7.0, (k.to_f64() + 1.0) * cae / 7.0)
+        let tramo: Vec<motor.V3> = []
+        let centro = motor.v3(0.0, 0.0, 0.0)
+        for p in l.pos { if 0.0 - p.z >= a && 0.0 - p.z < b { tramo.push(p); centro = centro.add(p) } }
+        let n = tramo.len().to_f64()
+        centro = centro.mul(1.0 / n)
+        let (c, e, r2) = (0.0f64, 0.0f64, 0.0f64)
+        for p in tramo {
+            let (x, y) = (p.x - centro.x, p.y - centro.y)
+            let r = x * x + y * y
+            r2 += r
+            if r > 0.0 { c += (x * x * x * x - 6.0 * x * x * y * y + y * y * y * y) / r; e += 4.0 * x * y * (x * x - y * y) / r }
+        }
+        cruz = std.f64.max(cruz, std.f64.sqrt(c * c + e * e) / r2)
+        // Una capa por separación se estira junto con la velocidad.
+        let capa = l.separa() * std.f64.sqrt(v0 * v0 + 9.81 * (a + b)) / v0
+        for j in 0..41u64 {
+            let largo = capa * (0.8 + 0.01 * j.to_f64())
+            let (x, y) = (0.0f64, 0.0f64)
+            for p in tramo { let f = 6.283185307 * p.z / largo; x += std.f64.cos(f); y += std.f64.sin(f) }
+            ritmo = std.f64.max(ritmo, std.f64.sqrt(x * x + y * y) / n)
+        }
+    }
+    (ritmo, cruz)
+}
+
+priv fn revisar_hilo(nombre: str, r0: f64, v0: f64, a: Ajustes, cae: f64, t: f64, rizo: f64) needs { std.tasks.Tasks, std.os.Libc, std.r#test.Asserts } fails { FallaLiquido } {
+    let l = hilo_libre(a.lado, r0, v0, a, cae, t)?
+    let x = l.piel([], 4)?.hilo(r0, v0, 0.0 - 0.03 * cae, 0.0 - 0.9 * cae)
+    let (ritmo, cruz) = l.defectos_hilo(v0, cae)
+    try { std.os.print("$nombre lado ${a.lado * 1000.0} mm: rizo ${x.rizo * 100.0}% mayor ${x.hondo * 100.0}% rotos ${x.rotos} sesgo ${x.sesgo * 100.0}% ritmo $ritmo cruz $cruz partículas ${l.pos.len()} pasos ${l.medido.pasos}\n")? } catch { _ => () }
+    assert x.rotos == 0 && x.rizo < rizo && x.hondo < 3.0 * rizo
+    assert std.f64.abs(x.sesgo) < 0.06
+    // Con capas parejas el ritmo daba de 0.75 a 0.96; con la curvatura de segundo orden, la cruz llegaba a 0.87.
+    assert ritmo < 0.35 && cruz < 0.15
+}
+
+test "té que cae sin anillos ni aletas a 4 mm" {
+    provide { std.tasks.PoolTasks, std.os.Libc } { revisar_hilo("té", 0.008, 0.6, Ajustes { lado: 0.004 }, 0.19, 0.3, 0.02)? }
+}
+test "té que cae sin anillos ni aletas a 2.4 mm" {
+    provide { std.tasks.PoolTasks, std.os.Libc } { revisar_hilo("té", 0.008, 0.6, Ajustes { lado: 0.0024 }, 0.19, 0.3, 0.015)? }
+}
+test "jarabe que cae sin anillos a 2 mm" {
+    provide { std.tasks.PoolTasks, std.os.Libc } { revisar_hilo("jarabe", 0.006, 0.4, Ajustes { lado: 0.002, densidad: 1380.0, viscosidad: 1.0, tension: 0.065 }, 0.1, 0.3, 0.015)? }
+}
+test "miel que cae sin anillos a 0.9 mm" {
+    provide { std.tasks.PoolTasks, std.os.Libc } { revisar_hilo("miel", 0.003, 0.32, Ajustes { lado: 0.0009, densidad: 1420.0, viscosidad: 10.0, tension: 0.062 }, 0.038, 0.2, 0.015)? }
+}
+
+priv fn tabla_hilo(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, h: f64) -> Pieza {
+    let m = motor.box(x1 - x0, y1 - y0, z1 - z0, motor.v3((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5))
+    let caras: Vec<u32> = []
+    m.triangles(mut caras)
+    Pieza.nueva("tabla", m.pts, caras, h)
+}
+
+test "un tanque que se vacía por un hueco tampoco hace anillos" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        let h = 0.0035
+        let (r, b, g) = (0.007f64, 0.028f64, 0.0105f64)
+        let p: Vec<Pieza> = [tabla_hilo(0.0 - b - g, b + g, 0.0 - b - g, 0.0 - r, 0.0, g, h), tabla_hilo(0.0 - b - g, b + g, r, b + g, 0.0, g, h), tabla_hilo(0.0 - b - g, 0.0 - r, 0.0 - r, r, 0.0, g, h), tabla_hilo(r, b + g, 0.0 - r, r, 0.0, g, h),
+            tabla_hilo(0.0 - b - g, 0.0 - b, 0.0 - b - g, b + g, g, 0.08, h), tabla_hilo(b, b + g, 0.0 - b - g, b + g, g, 0.08, h), tabla_hilo(0.0 - b, b, 0.0 - b - g, 0.0 - b, g, 0.08, h), tabla_hilo(0.0 - b, b, b, b + g, g, 0.08, h)]
+        let l = Liquido.nuevo(Ajustes { lado: h, espuma: 0.0, bajo: motor.v3(-1.0, -1.0, -0.16) })
+        let m = motor.box(2.0 * b, 2.0 * b, 0.055, motor.v3(0.0, 0.0, g + 0.0275))
+        let caras: Vec<u32> = []
+        m.triangles(mut caras)
+        l.llenar(Pieza.nueva("agua", m.pts, caras, h), p, motor.v3(0.0, 0.0, 0.0))?
+        for _ in 0..12u64 { l.avanzar(p, 1.0 / 48.0)? }
+        let (v, n) = (0.0f64, 0.0f64)
+        for i in 0..l.pos.len() { if l.pos[i].z < -0.005 && l.pos[i].z > -0.015 { v -= l.vel[i].z; n += 1.0 } }
+        v = v / n
+        let x = l.piel(p, 4)?.hilo(r, v, -0.01, -0.145)
+        let (ritmo, cruz) = l.defectos_hilo(v, 0.16)
+        std.os.print("tanque a $v m/s: rizo ${x.rizo * 100.0}% mayor ${x.hondo * 100.0}% rotos ${x.rotos} ritmo $ritmo cruz $cruz\n")?
+        assert x.rotos == 0 && x.rizo < 0.06 && ritmo < 0.35
+    }
+}
+
+test "la boca da el mismo caudal con pasos largos, cortos o partidos, y no suelta capas" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        let m = motor.cylinder(0.01, 0.008, 72)
+        let caras: Vec<u32> = []
+        m.triangles(mut caras)
+        let cuenta: Vec<u64> = []
+        for dt in [0.04f64, 0.01, 0.0025] {
+            let l = Liquido.nuevo(Ajustes { lado: 0.004, tension: 0.0, espuma: 0.0, gravedad: motor.v3(0.0, 0.0, 0.0) })
+            l.abrir(Pieza.nueva("boca", m.pts, caras, 0.004), motor.v3(0.0, 0.0, -0.5), 0.0, 1.0)?
+            // A medio paso del siguiente turno, para que el redondeo no decida.
+            while l.t < 0.1599 { l.avanzar([], dt)? }
+            cuenta.push(l.pos.len())
+        }
+        for n in cuenta { assert std.num.max(n, cuenta[0]) - std.num.min(n, cuenta[0]) <= 1 }
+        // π r² v t entre el volumen de una partícula.
+        let ideal: f64 = 3.141592653589793 * 0.01 * 0.01 * 0.08 / 8.0e-9
+        let puntos: f64 = 0.0
+        let l = Liquido.nuevo(Ajustes { lado: 0.004 })
+        l.abrir(Pieza.nueva("boca", m.pts, caras, 0.004), motor.v3(0.0, 0.0, -0.5), 0.0, 1.0)?
+        for f in l.chorros[0].puntos { puntos += f.len().to_f64() / l.chorros[0].puntos.len().to_f64() }
+        std.os.print("boca: ${cuenta[0]} ${cuenta[1]} ${cuenta[2]} ideal $ideal, puntos por capa $puntos de ${ideal / 40.0}\n")?
+        assert std.f64.abs(cuenta[0].to_f64() / (40.0 * puntos) - 1.0) < 0.02
+        assert std.f64.abs(cuenta[0].to_f64() / ideal - 1.0) < 0.05
+    }
+}
+
+/// Un chorro parejo de `r0` separaciones que ya se estiró `e` veces: misma boca y mismos turnos que `manar`, sin simular nada.
+priv fn hilo_estirado(r0: f64, e: f64) -> Liquido {
+    let s = 0.001
+    let l = Liquido.nuevo(Ajustes { lado: 2.0 * s, espuma: 0.0 })
+    let largo = 24.0
+    let capas = std.f64.ceil(largo / e).to_u64() + 1
+    let n = std.f64.round(3.141592653589793 * r0 * r0).to_u64()
+    for k in 0..capas { for i in 0..n {
+        let turno = i.to_f64() * 0.4472135954999579
+        let radio = std.f64.sqrt((i.to_f64() + 0.5) / 3.141592653589793 / e)
+        let angulo = i.to_f64() * 2.399963229728653 + (l.suerte(1, k) * 7.0) * 0.8975979
+        let z = (k.to_f64() + turno - std.f64.floor(turno)) * e
+        let mueve = motor.v3(l.suerte(k + 2, i * 3) - 0.5, l.suerte(k + 2, i * 3 + 1) - 0.5, l.suerte(k + 2, i * 3 + 2) - 0.5).mul(0.16)
+        l.nacer(motor.v3(radio * std.f64.cos(angulo), radio * std.f64.sin(angulo), 0.0 - z).add(mueve).mul(s), motor.v3(0.0, 0.0, -1.0))
+    } }
+    l
+}
+
+test "un chorro estirado se dibuja parejo, del grueso al de una sola fila" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        // Radio en separaciones y cuántas veces se estiró. Antes el de 1 a 4 veces se ondulaba 25% y el de 1.5 a 4, 3.8%.
+        for (r0, e) in [(1.0f64, 2.0f64), (1.0, 3.0), (1.0, 4.0), (1.5, 1.0), (1.5, 2.0), (1.5, 4.0), (2.5, 1.0), (2.5, 3.0), (2.5, 5.5)] {
+            let x = hilo_estirado(r0, e).piel([], 4)?.hilo(r0 / std.f64.sqrt(e) * 0.001, 1000.0, -0.006, -0.018)
+            let (media, suma) = (0.0f64, 0.0f64)
+            for r in x.radio { media += r / x.radio.len().to_f64() }
+            for r in x.radio { suma += (r / media - 1.0) * (r / media - 1.0) }
+            let rizo = std.f64.sqrt(suma / x.radio.len().to_f64())
+            std.os.print("radio $r0 estirado $e: rizo ${100.0 * rizo}%\n")?
+            assert rizo < 0.015
+        }
+    }
+}
+
+test "un chorro delgado simulado se dibuja parejo mientras cae" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        // El de 1.5 mm mide celda y media de ancho: antes daba 6.8%.
+        for (r0, tope) in [(0.0015f64, 0.04f64), (0.002, 0.02), (0.003, 0.02)] {
+            // Sin tensión: con ella un chorro tan delgado sí se parte en gotas de verdad.
+            let x = hilo_libre(0.002, r0, 0.6, Ajustes { lado: 0.002, tension: 0.0 }, 0.12, 0.2)?.piel([], 4)?.hilo(r0, 0.6, -0.01, -0.105)
+            std.os.print("chorro de ${r0 * 1000.0} mm: rizo ${100.0 * x.rizo}% mayor ${100.0 * x.hondo}% rotos ${x.rotos} sesgo ${100.0 * x.sesgo}%\n")?
+            assert x.rotos == 0 && x.rizo < tope
+        }
+    }
+}
+
+test "un chorro que se estira siete veces no se corta si sus partículas se parten" {
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        // Abajo mide poco más de media celda. Sin partir se cortaba en 153 de las alturas que se miran.
+        let l = hilo_libre(0.002, 0.0015, 0.3, Ajustes { lado: 0.002, tension: 0.0 }, 0.25, 0.25, true)?
+        let x = l.piel([], 4)?.hilo(0.0015, 0.3, -0.04, -0.22)
+        std.os.print("chorro partido: rizo ${100.0 * x.rizo}% rotos ${x.rotos} partículas ${l.pos.len()}\n")?
+        assert x.rotos == 0 && x.rizo < 0.08
+    }
+}

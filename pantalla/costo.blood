@@ -1,0 +1,575 @@
+/// Medición nativa del costo de un cuadro: trazado, texturas y materiales, sombras, niebla,
+/// limpieza, revelado, guardado, esperas y descansos por calor.
+/// En la tarjeta usa marcas de tiempo de hardware cuando el dispositivo las admite; lo que
+/// no se puede separar se informa así y nunca se inventa.
+namespace pantalla
+
+/// Tiempos que entrega la tarjeta gráfica para un cuadro.
+/// Punto de unión para los descansos por calor y la línea de tiempo (`FORMIR_LINEA=1`):
+/// basta llenar o sumar aquí `descanso_calor_us` y `espera_total_us` sin tocar la tabla ni el JSON.
+@derive(Copy, Eq, Show)
+pub struct TiemposTarjeta {
+    pub marcas_activas: bool = false
+    pub trazado_gpu_us: u64 = 0
+    pub limpieza_gpu_us: u64 = 0
+    pub trazado_pared_us: u64 = 0
+    pub limpieza_pared_us: u64 = 0
+    pub espera_total_us: u64 = 0
+    pub subir_us: u64 = 0
+    pub bajar_us: u64 = 0
+    pub armar_dxr_us: u64 = 0
+    pub descanso_calor_us: u64 = 0
+    pub grados_max: u64 = 0
+    pub envios: u64 = 0
+    pub rayos_en_tarjeta: bool = false
+    pub memoria: MemoriaTarjeta = MemoriaTarjeta {}
+}
+
+/// Bytes que ocupa cada cosa en la tarjeta. `normales_sueltas` es lo que medirían sin juntar las repetidas.
+@derive(Copy, Eq, Show)
+pub struct MemoriaTarjeta {
+    pub caras: u64 = 0
+    pub normales: u64 = 0
+    pub normales_sueltas: u64 = 0
+    pub ramas: u64 = 0
+    pub malla_rayos: u64 = 0
+    pub mundo_rayos: u64 = 0
+    pub materiales: u64 = 0
+    pub lugares: u64 = 0
+    pub lamparas: u64 = 0
+    pub entorno: u64 = 0
+    pub suma: u64 = 0
+}
+
+/// Una fila de la memoria en la tarjeta.
+@derive(Eq, Show, std.Json)
+pub struct ParteMemoria {
+    pub clave: str
+    pub nombre: str
+    pub bytes: u64 = 0
+    pub nota: str = ""
+}
+
+/// Solo lo que se subió. Vacía cuando el cuadro no pasó por la tarjeta.
+fn MemoriaTarjeta.partes(m: MemoriaTarjeta) -> Vec<ParteMemoria> {
+    let ahorro = if m.normales_sueltas > m.normales { "sin repetir; sueltas serían ${mb_str(m.normales_sueltas)}" } else { "" }
+    let todas = [
+        ParteMemoria { clave: "caras", nombre: "Puntos y lados", bytes: m.caras, nota: "con su material y su pieza" },
+        ParteMemoria { clave: "normales", nombre: "Normales", bytes: m.normales, nota: ahorro },
+        ParteMemoria { clave: "ramas", nombre: "Árbol a mano", bytes: m.ramas, nota: "respaldo de la unidad de rayos" },
+        ParteMemoria { clave: "malla_rayos", nombre: "Malla de rayos", bytes: m.malla_rayos, nota: "la arma la tarjeta" },
+        ParteMemoria { clave: "mundo_rayos", nombre: "Lugares de rayos", bytes: m.mundo_rayos, nota: "" },
+        ParteMemoria { clave: "materiales", nombre: "Materiales", bytes: m.materiales, nota: "" },
+        ParteMemoria { clave: "lugares", nombre: "Lugar de cada pieza", bytes: m.lugares, nota: "" },
+        ParteMemoria { clave: "lamparas", nombre: "Lámparas", bytes: m.lamparas, nota: "" },
+        ParteMemoria { clave: "entorno", nombre: "Entorno", bytes: m.entorno, nota: "" },
+        ParteMemoria { clave: "suma", nombre: "Imagen sin revelar", bytes: m.suma, nota: "" },
+    ]
+    let out: Vec<ParteMemoria> = []
+    for p in todas { if p.bytes > 0 { out.push(p.clone()) } }
+    out
+}
+
+priv fn mb_str(bytes: u64) -> str { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1000000.0, 2)} MB" }
+
+/// Lee los contadores que ya guarda `tarjeta` al terminar un cuadro.
+fn leer_tiempos_tarjeta() -> TiemposTarjeta needs { tarjeta.Luz } {
+    TiemposTarjeta {
+        marcas_activas: tarjeta.medida(100u32) != 0u64,
+        trazado_gpu_us: tarjeta.medida(101u32),
+        limpieza_gpu_us: tarjeta.medida(102u32),
+        trazado_pared_us: tarjeta.medida(104u32),
+        limpieza_pared_us: tarjeta.medida(105u32),
+        espera_total_us: tarjeta.medida(103u32),
+        subir_us: tarjeta.medida(1u32),
+        bajar_us: tarjeta.medida(3u32),
+        armar_dxr_us: tarjeta.medida(10u32),
+        descanso_calor_us: tarjeta.medida(6u32),
+        grados_max: tarjeta.medida(7u32),
+        envios: tarjeta.medida(5u32),
+        rayos_en_tarjeta: tarjeta.medida(9u32) == 1u64,
+        memoria: MemoriaTarjeta {
+            ramas: tarjeta.medida(110u32),
+            caras: tarjeta.medida(111u32),
+            normales: tarjeta.medida(112u32),
+            normales_sueltas: tarjeta.medida(117u32),
+            materiales: tarjeta.medida(113u32),
+            lugares: tarjeta.medida(114u32),
+            lamparas: tarjeta.medida(115u32),
+            entorno: tarjeta.medida(116u32),
+            malla_rayos: tarjeta.medida(14u32),
+            mundo_rayos: tarjeta.medida(15u32),
+            suma: tarjeta.medida(118u32),
+        },
+    }
+}
+
+/// Acumulador interno por cuadro. Cuando `activo` es falso no se registra ninguna medida.
+struct AcumuladoCosto {
+    activo: bool = false
+    preparar_us: u64 = 0
+    exponer_pared_us: u64 = 0
+    camino_total_ns: u64 = 0
+    materiales_ns: u64 = 0
+    sombras_ns: u64 = 0
+    niebla_ns: u64 = 0
+    limpieza_cpu_us: u64 = 0
+    revelado_us: u64 = 0
+    espera_revelado_us: u64 = 0
+    guardado_us: u64 = 0
+    guardado_en_disco: bool = false
+    en_tarjeta: bool = false
+    video_en_tarjeta: bool = false
+    tiempos_tarjeta: TiemposTarjeta = TiemposTarjeta {}
+    sin_imagen: bool = false
+    hay_niebla: bool = false
+    hay_volumenes: bool = false
+    hay_limpieza: bool = false
+    hay_luces: bool = false
+    hay_materiales: bool = false
+    total_us: u64 = 0
+    causas_tarjeta: Vec<str> = []
+}
+
+fn AcumuladoCosto.reiniciar_cuadro(mut a: AcumuladoCosto) {
+    a.preparar_us = 0
+    a.exponer_pared_us = 0
+    a.camino_total_ns = 0
+    a.materiales_ns = 0
+    a.sombras_ns = 0
+    a.niebla_ns = 0
+    a.limpieza_cpu_us = 0
+    a.revelado_us = 0
+    a.espera_revelado_us = 0
+    a.guardado_us = 0
+    a.guardado_en_disco = false
+    a.en_tarjeta = false
+    a.video_en_tarjeta = false
+    a.tiempos_tarjeta = TiemposTarjeta {}
+    a.total_us = 0
+}
+
+/// Una fila del desglose de tiempo de un cuadro.
+@derive(Eq, Show, std.Json)
+pub struct ParteCosto {
+    pub clave: str
+    pub nombre: str
+    pub us: u64 = 0
+    pub porcentaje: f64 = 0.0
+    pub separable: bool = true
+    pub origen: str = "procesador"
+    pub incluida_en: str = ""
+    pub nota: str = ""
+}
+
+/// Reparto del tiempo de pared: espera a la tarjeta, descanso por calor y trabajo del procesador.
+@derive(Eq, Show, std.Json)
+pub struct RepartoPared {
+    pub espera_tarjeta_us: u64 = 0
+    pub espera_tarjeta_pct: f64 = 0.0
+    pub descanso_calor_us: u64 = 0
+    pub descanso_calor_pct: f64 = 0.0
+    pub procesador_us: u64 = 0
+    pub procesador_pct: f64 = 0.0
+}
+
+/// Informe completo de costo para un cuadro (o una tanda medida): sale como tabla corta o como JSON.
+@derive(Eq, Show, std.Json)
+pub struct InformeCosto {
+    pub toma: str
+    pub cuadro: u64 = 0
+    pub cuadros: u64 = 1
+    pub ancho: u64 = 0
+    pub alto: u64 = 0
+    pub muestras: u64 = 0
+    pub donde: str = "procesador"
+    pub marcas_tarjeta: bool = false
+    pub rayos: str = ""
+    pub envios: u64 = 0
+    pub grados_max: u64 = 0
+    pub total_us: u64 = 0
+    pub pared: RepartoPared = RepartoPared {}
+    pub partes: Vec<ParteCosto> = []
+    pub mas_cara: str = ""
+    pub consejo: str = ""
+    pub memoria: Vec<ParteMemoria> = []
+}
+
+fn restar_us(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+priv fn porc(parte: u64, total: u64) -> f64 {
+    if total == 0u64 { return 0.0 }
+    std.f64.round(parte.to_f64() * 1000.0 / total.to_f64()) / 10.0
+}
+
+priv fn reparto_exponer(pared_us: u64, total_ns: u64, mat_ns: u64, som_ns: u64, nie_ns: u64) -> (u64, u64, u64, u64) {
+    let sub_ns = mat_ns + som_ns + nie_ns
+    let denom = std.num.max(total_ns, sub_ns)
+    if denom == 0u64 || pared_us == 0u64 { return (pared_us, 0u64, 0u64, 0u64) }
+    let d = denom.to_f64()
+    let p = pared_us.to_f64()
+    let m = (p * mat_ns.to_f64() / d + 0.5).to_u64()
+    let s = (p * som_ns.to_f64() / d + 0.5).to_u64()
+    let n = (p * nie_ns.to_f64() / d + 0.5).to_u64()
+    if m + s + n > pared_us {
+        let sobra = m + s + n - pared_us
+        if m >= s && m >= n { m = restar_us(m, sobra) } else if s >= n { s = restar_us(s, sobra) } else { n = restar_us(n, sobra) }
+    }
+    (restar_us(pared_us, m + s + n), m, s, n)
+}
+
+/// Construye el consejo para la parte más cara. Nunca sugiere bajar muestras, resolución ni efectos.
+pub fn consejo_para(clave: str, donde: str, rayos: str, grados_max: u64, hay_volumenes: bool, causas_tarjeta: Vec<str>, transferencias_dominan: bool) -> str {
+    if clave == "trazado" {
+        if donde == "procesador" {
+            if causas_tarjeta.len() == 0 {
+                return "Activa --tarjeta para pasar el trazado a la tarjeta gráfica: esta toma ya es compatible y conserva la misma imagen."
+            }
+            return "El trazado corre en procesador (${std.text.join(causas_tarjeta, ", ")}); revisa mallas muy subdivididas, aprovecha la caché de mallas entre cuadros o activa ahorro por zonas (`ruido`) para concentrar muestras donde hay grano."
+        }
+        if rayos == "mano" {
+            return "El trazado va por recorrido a mano en la tarjeta; activar la unidad de rayos de la tarjeta o quitar triángulos ocultos acelera sin cambiar muestras ni resolución."
+        }
+        return "El trazado ya corre en la unidad de rayos de la tarjeta; mantén la caché de mallas entre cuadros, revisa geometría oculta y valora el ahorro por zonas (`ruido`) sin bajar calidad."
+    }
+    if clave == "materiales" {
+        if donde == "procesador" && causas_tarjeta.len() == 0 {
+            return "Texturas y materiales dominan en procesador; activa --tarjeta para calcularlos en la tarjeta gráfica con el mismo resultado."
+        }
+        return "Texturas y materiales dominan el cuadro; revisa recetas con muchos pasos o relieve lejano en piezas que no lo necesitan, sin quitar el material."
+    }
+    if clave == "sombras" {
+        if donde == "procesador" && causas_tarjeta.len() == 0 {
+            return "Las pruebas de sombra dominan en procesador; activa --tarjeta para acelerar los rayos de sombra manteniendo todas las luces."
+        }
+        return "Las pruebas de sombra dominan el cuadro; revisa lámparas con fuerza casi nula o tapadas por completo que generan rayos sin aportar luz visible."
+    }
+    if clave == "niebla" {
+        if hay_volumenes {
+            return "Los volúmenes de humo dominan el cuadro; ajusta la caja de cada volumen al espacio donde hay humo visible para evitar pasos vacíos sin quitar el efecto."
+        }
+        if donde == "procesador" && causas_tarjeta.len() == 0 {
+            return "La niebla y la atmósfera dominan en procesador; activa --tarjeta para calcularlas en la tarjeta manteniendo el mismo efecto."
+        }
+        return "La niebla y la atmósfera dominan el cuadro; acota lámparas fuera de cuadro para evitar pruebas vacías en el aire."
+    }
+    if clave == "limpieza" {
+        if donde == "procesador" {
+            return "La limpieza domina en procesador; con --tarjeta la limpieza temporal corre en la tarjeta gráfica con el mismo resultado."
+        }
+        return "La limpieza temporal domina en tarjeta; al filmar secuencias seguidas se amortiza la preparación del dispositivo entre cuadros."
+    }
+    if clave == "revelado" {
+        return "El revelado en procesador domina este cuadro (habitual cuando el trazado es corto); al aumentar el trabajo del cuadro su peso relativo baja solo."
+    }
+    if clave == "guardado" {
+        return "El guardado del PNG domina este cuadro; escribe la salida en un disco rápido local (SSD) en vez de red o USB."
+    }
+    if clave == "esperas" {
+        if transferencias_dominan {
+            return "Las esperas de subida, bajada y armado de la tarjeta dominan; filma cuadros seguidos reutilizando la escena en memoria y sin mover piezas quietas."
+        }
+        return "El procesador pasa la mayor parte esperando a la tarjeta entre envíos; revisa la línea de tiempo con FORMIR_LINEA=1 para agrupar trabajo y reducir sincronizaciones."
+    }
+    if clave == "descansos_calor" {
+        let pico = if grados_max > 0 { " (pico $grados_max °C)" } else { "" }
+        return "Los descansos por calor$pico dominan el tiempo del cuadro; mejora la ventilación o la curva de ventiladores de la tarjeta para sostener el ritmo sin bajar calidad."
+    }
+    "La preparación de escena y árboles domina el cuadro; al filmar varios cuadros en la misma carpeta se reutiliza la caché de mallas (.mallas) y solo se mueven las piezas cambiadas."
+}
+
+/// Arma el informe estructurado a partir de los tiempos medidos. Función pura: sirve igual en producción y en pruebas.
+fn construir_informe_costo(toma: str, cuadro: u64, cuadros: u64, ancho: u64, alto: u64, muestras: u64, a: AcumuladoCosto) -> InformeCosto {
+    let tt = a.tiempos_tarjeta
+    let donde = if !a.en_tarjeta { "procesador" } else if a.exponer_pared_us > 0 { "mixto" } else { "tarjeta" }
+    let nota_guardado = if a.guardado_en_disco { "" } else { "solo codificación PNG, sin escribir en disco" }
+    let rayos = if a.en_tarjeta && !a.sin_imagen { if tt.rayos_en_tarjeta { "tarjeta" } else { "mano" } } else { "" }
+
+    let partes: Vec<ParteCosto> = []
+    let total = a.total_us
+    let pared = RepartoPared {}
+
+    if !a.en_tarjeta {
+        let cpu_conocido = a.preparar_us + a.exponer_pared_us + a.limpieza_cpu_us + a.revelado_us + a.guardado_us
+        if total < cpu_conocido { total = cpu_conocido }
+        let prep_us = a.preparar_us + restar_us(total, cpu_conocido)
+        let (traz_us, mat_us, som_us, nie_us) = if a.sin_imagen {
+            (a.exponer_pared_us, 0u64, 0u64, 0u64)
+        } else {
+            reparto_exponer(a.exponer_pared_us, a.camino_total_ns, a.materiales_ns, a.sombras_ns, a.niebla_ns)
+        }
+
+        pared = RepartoPared {
+            espera_tarjeta_us: 0, espera_tarjeta_pct: 0.0,
+            descanso_calor_us: 0, descanso_calor_pct: 0.0,
+            procesador_us: total, procesador_pct: if total > 0 { 100.0 } else { 0.0 },
+        }
+
+        partes.push(ParteCosto { clave: "preparacion", nombre: "Preparación", us: prep_us, porcentaje: porc(prep_us, total), separable: true, origen: "procesador" })
+        partes.push(ParteCosto { clave: "trazado", nombre: "Trazado", us: traz_us, porcentaje: porc(traz_us, total), separable: true, origen: "procesador", nota: if a.sin_imagen { "vista rápida sin imagen final" } else { "" } })
+
+        if a.sin_imagen {
+            partes.push(ParteCosto { clave: "materiales", nombre: "Texturas y materiales", us: 0, porcentaje: 0.0, separable: false, origen: "incluida", incluida_en: "trazado", nota: "sin imagen final va dentro de trazado" })
+            partes.push(ParteCosto { clave: "sombras", nombre: "Sombras", us: 0, porcentaje: 0.0, separable: false, origen: "incluida", incluida_en: "trazado", nota: "sin imagen final va dentro de trazado" })
+            partes.push(ParteCosto { clave: "niebla", nombre: "Niebla", us: 0, porcentaje: 0.0, separable: true, origen: "apagada", nota: "apagada" })
+            partes.push(ParteCosto { clave: "limpieza", nombre: "Limpieza", us: 0, porcentaje: 0.0, separable: true, origen: "apagada", nota: "apagada" })
+            partes.push(ParteCosto { clave: "revelado", nombre: "Revelado", us: 0, porcentaje: 0.0, separable: true, origen: "apagada", nota: "apagado" })
+        } else {
+            let nota_mat = if a.hay_materiales { "" } else { "solo colores lisos" }
+            partes.push(ParteCosto { clave: "materiales", nombre: "Texturas y materiales", us: mat_us, porcentaje: porc(mat_us, total), separable: true, origen: if a.hay_materiales { "procesador" } else { "apagada" }, nota: nota_mat })
+            let nota_som = if a.hay_luces { "" } else { "sin lámparas" }
+            partes.push(ParteCosto { clave: "sombras", nombre: "Sombras", us: som_us, porcentaje: porc(som_us, total), separable: true, origen: if a.hay_luces { "procesador" } else { "apagada" }, nota: nota_som })
+            let hay_aire = a.hay_niebla || a.hay_volumenes
+            let nota_nie = if a.hay_volumenes { "incluye volúmenes de humo" } else if a.hay_niebla { "" } else { "apagada" }
+            partes.push(ParteCosto { clave: "niebla", nombre: "Niebla", us: nie_us, porcentaje: porc(nie_us, total), separable: true, origen: if hay_aire { "procesador" } else { "apagada" }, nota: nota_nie })
+            partes.push(ParteCosto { clave: "limpieza", nombre: "Limpieza", us: a.limpieza_cpu_us, porcentaje: porc(a.limpieza_cpu_us, total), separable: true, origen: if a.hay_limpieza { "procesador" } else { "apagada" }, nota: if a.hay_limpieza { "" } else { "apagada" } })
+            partes.push(ParteCosto { clave: "revelado", nombre: "Revelado", us: a.revelado_us, porcentaje: porc(a.revelado_us, total), separable: true, origen: "procesador" })
+        }
+        partes.push(ParteCosto { clave: "guardado", nombre: "Guardado", us: a.guardado_us, porcentaje: porc(a.guardado_us, total), separable: true, origen: "procesador", nota: nota_guardado.clone() })
+        partes.push(ParteCosto { clave: "esperas", nombre: "Esperas", us: 0, porcentaje: 0.0, separable: true, origen: "procesador", nota: "sin espera a tarjeta" })
+        partes.push(ParteCosto { clave: "descansos_calor", nombre: "Descansos por calor", us: 0, porcentaje: 0.0, separable: true, origen: "procesador", nota: "sin descansos por calor" })
+    } else {
+        // Recorrido en tarjeta (puro o mixto con capas en procesador).
+        let espera_bruta = if tt.espera_total_us > 0 { tt.espera_total_us } else { tt.trazado_pared_us + tt.limpieza_pared_us + tt.armar_dxr_us + tt.subir_us + tt.bajar_us }
+        let cpu_fijo = a.exponer_pared_us + (if a.video_en_tarjeta { 0u64 } else { a.limpieza_cpu_us }) + a.revelado_us + a.guardado_us
+        let minimo = espera_bruta + tt.descanso_calor_us + cpu_fijo
+        if total < minimo { total = minimo }
+        let descanso_us = std.num.min(tt.descanso_calor_us, total)
+        let espera_pared_us = std.num.min(espera_bruta, restar_us(total, descanso_us))
+        let proc_pared_us = restar_us(total, descanso_us + espera_pared_us)
+        if proc_pared_us < cpu_fijo {
+            let falta = cpu_fijo - proc_pared_us
+            espera_pared_us = restar_us(espera_pared_us, falta)
+            proc_pared_us = restar_us(total, descanso_us + espera_pared_us)
+        }
+        let prep_us = restar_us(proc_pared_us, cpu_fijo)
+
+        pared = RepartoPared {
+            espera_tarjeta_us: espera_pared_us,
+            espera_tarjeta_pct: porc(espera_pared_us, total),
+            descanso_calor_us: descanso_us,
+            descanso_calor_pct: porc(descanso_us, total),
+            procesador_us: proc_pared_us,
+            procesador_pct: porc(proc_pared_us, total),
+        }
+
+        partes.push(ParteCosto { clave: "preparacion", nombre: "Preparación", us: prep_us, porcentaje: porc(prep_us, total), separable: true, origen: "procesador" })
+
+        let espera_revelado = std.num.min(a.espera_revelado_us, espera_pared_us)
+        let usado_espera = espera_revelado
+        if a.exponer_pared_us > 0 {
+            // Mixto: trazado en procesador por capas, limpieza en tarjeta.
+            let (traz_us, mat_us, som_us, nie_us) = reparto_exponer(a.exponer_pared_us, a.camino_total_ns, a.materiales_ns, a.sombras_ns, a.niebla_ns)
+            partes.push(ParteCosto { clave: "trazado", nombre: "Trazado", us: traz_us, porcentaje: porc(traz_us, total), separable: true, origen: "procesador", nota: "guías en procesador por capas" })
+            partes.push(ParteCosto { clave: "materiales", nombre: "Texturas y materiales", us: mat_us, porcentaje: porc(mat_us, total), separable: true, origen: if a.hay_materiales { "procesador" } else { "apagada" }, nota: if a.hay_materiales { "" } else { "solo colores lisos" } })
+            partes.push(ParteCosto { clave: "sombras", nombre: "Sombras", us: som_us, porcentaje: porc(som_us, total), separable: true, origen: if a.hay_luces { "procesador" } else { "apagada" }, nota: if a.hay_luces { "" } else { "sin lámparas" } })
+            let hay_aire = a.hay_niebla || a.hay_volumenes
+            partes.push(ParteCosto { clave: "niebla", nombre: "Niebla", us: nie_us, porcentaje: porc(nie_us, total), separable: true, origen: if hay_aire { "procesador" } else { "apagada" }, nota: if hay_aire { "" } else { "apagada" } })
+        } else {
+            let traz_us = if tt.marcas_activas { std.num.min(tt.trazado_gpu_us, espera_pared_us - usado_espera) } else { std.num.min(tt.trazado_pared_us, espera_pared_us - usado_espera) }
+            usado_espera += traz_us
+            let origen_traz = if tt.marcas_activas { "marcas_tarjeta" } else { "pared_tarjeta" }
+            let nota_traz = if tt.marcas_activas { "marcas de tarjeta; incluye materiales, sombras y niebla" } else { "sin marcas de tarjeta; incluye espera del envío, materiales, sombras y niebla" }
+            partes.push(ParteCosto { clave: "trazado", nombre: "Trazado", us: traz_us, porcentaje: porc(traz_us, total), separable: true, origen: origen_traz, nota: nota_traz })
+            partes.push(ParteCosto { clave: "materiales", nombre: "Texturas y materiales", us: 0, porcentaje: 0.0, separable: false, origen: "incluida", incluida_en: "trazado", nota: "no separable en tarjeta (va dentro de trazado)" })
+            if a.hay_luces {
+                partes.push(ParteCosto { clave: "sombras", nombre: "Sombras", us: 0, porcentaje: 0.0, separable: false, origen: "incluida", incluida_en: "trazado", nota: "no separable en tarjeta (va dentro de trazado)" })
+            } else {
+                partes.push(ParteCosto { clave: "sombras", nombre: "Sombras", us: 0, porcentaje: 0.0, separable: true, origen: "apagada", nota: "sin lámparas" })
+            }
+            if a.hay_niebla || a.hay_volumenes {
+                partes.push(ParteCosto { clave: "niebla", nombre: "Niebla", us: 0, porcentaje: 0.0, separable: false, origen: "incluida", incluida_en: "trazado", nota: "no separable en tarjeta (va dentro de trazado)" })
+            } else {
+                partes.push(ParteCosto { clave: "niebla", nombre: "Niebla", us: 0, porcentaje: 0.0, separable: true, origen: "apagada", nota: "apagada" })
+            }
+        }
+
+        if a.video_en_tarjeta {
+            let disp = restar_us(espera_pared_us, usado_espera)
+            let limp_us = if tt.marcas_activas { std.num.min(tt.limpieza_gpu_us, disp) } else { std.num.min(tt.limpieza_pared_us, disp) }
+            usado_espera += limp_us
+            let orig_l = if tt.marcas_activas { "marcas_tarjeta" } else { "pared_tarjeta" }
+            let nota_l = if tt.marcas_activas { "marcas de tarjeta" } else { "sin marcas de tarjeta; incluye espera del envío" }
+            partes.push(ParteCosto { clave: "limpieza", nombre: "Limpieza", us: limp_us, porcentaje: porc(limp_us, total), separable: true, origen: orig_l, nota: nota_l })
+        } else {
+            partes.push(ParteCosto { clave: "limpieza", nombre: "Limpieza", us: a.limpieza_cpu_us, porcentaje: porc(a.limpieza_cpu_us, total), separable: true, origen: if a.hay_limpieza { "procesador" } else { "apagada" }, nota: if a.hay_limpieza { "en procesador" } else { "apagada" } })
+        }
+
+        let revelado = a.revelado_us + espera_revelado
+        partes.push(ParteCosto { clave: "revelado", nombre: "Revelado", us: revelado, porcentaje: porc(revelado, total), separable: true, origen: if espera_revelado > 0 { "pared_tarjeta" } else { "procesador" } })
+        partes.push(ParteCosto { clave: "guardado", nombre: "Guardado", us: a.guardado_us, porcentaje: porc(a.guardado_us, total), separable: true, origen: "procesador", nota: nota_guardado.clone() })
+
+        let esperas_us = restar_us(espera_pared_us, usado_espera)
+        let nota_esp = if tt.armar_dxr_us > 0 { "subida, bajada, armado de rayos y sincronización" } else { "subida, bajada y sincronización" }
+        partes.push(ParteCosto { clave: "esperas", nombre: "Esperas", us: esperas_us, porcentaje: porc(esperas_us, total), separable: true, origen: "pared_tarjeta", nota: nota_esp })
+
+        let nota_calor = if tt.grados_max > 0 { "pico ${tt.grados_max} °C" } else if descanso_us == 0 { "sin descansos por calor" } else { "" }
+        partes.push(ParteCosto { clave: "descansos_calor", nombre: "Descansos por calor", us: descanso_us, porcentaje: porc(descanso_us, total), separable: true, origen: "pared_tarjeta", nota: nota_calor })
+    }
+
+    let mas_cara = "trazado"
+    let mayor_us: u64 = 0
+    for p in partes {
+        if p.separable && p.us > mayor_us {
+            mayor_us = p.us
+            mas_cara = p.clave.clone()
+        }
+    }
+    let transferencias_dominan = tt.subir_us + tt.bajar_us + tt.armar_dxr_us > restar_us(pared.espera_tarjeta_us, tt.trazado_gpu_us + tt.limpieza_gpu_us) / 2
+    let consejo = consejo_para(mas_cara, donde, rayos, tt.grados_max, a.hay_volumenes, a.causas_tarjeta, transferencias_dominan)
+
+    InformeCosto {
+        toma: toma.clone(),
+        cuadro,
+        cuadros,
+        ancho,
+        alto,
+        muestras,
+        donde,
+        marcas_tarjeta: a.en_tarjeta && tt.marcas_activas,
+        rayos,
+        envios: tt.envios,
+        grados_max: tt.grados_max,
+        total_us: total,
+        pared,
+        partes,
+        mas_cara,
+        consejo,
+        memoria: if a.en_tarjeta { tt.memoria.partes() } else { [] },
+    }
+}
+
+priv fn letras_utf8(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+priv fn der(s: str, ancho: u64) -> str {
+    let n = letras_utf8(s)
+    let out = ""
+    if ancho > n { for _ in 0..ancho - n { out.push(" ") } }
+    out.push(s)
+    out
+}
+
+priv fn izq(s: str, ancho: u64) -> str {
+    let n = letras_utf8(s)
+    let out = s.clone()
+    if ancho > n { for _ in 0..ancho - n { out.push(" ") } }
+    out
+}
+
+priv fn ms_str(us: u64) -> str { "${std.text.fmt_f64_fixed(us.to_f64() / 1000.0, 1)} ms" }
+priv fn pct_str(p: f64) -> str { "${std.text.fmt_f64_fixed(p, 1)}%" }
+
+/// Tabla corta legible para terminal o MCP.
+pub fn InformeCosto.tabla(c: InformeCosto) -> str {
+    let detalle_donde = if c.donde == "procesador" {
+        "procesador"
+    } else {
+        let marcas = if c.marcas_tarjeta { "marcas de tiempo" } else { "sin marcas de tiempo" }
+        let r = if c.rayos.len() > 0 { ", rayos en ${c.rayos}" } else { "" }
+        "${c.donde} ($marcas$r)"
+    }
+    let titulo_cuadro = if c.cuadros > 1 { "cuadros ${c.cuadro}-${c.cuadro + c.cuadros - 1} (${c.cuadros})" } else { "cuadro ${c.cuadro}" }
+    let out = "Costo de «${c.toma}» · $titulo_cuadro · ${c.ancho}x${c.alto} · ${c.muestras} muestras · $detalle_donde\n"
+    let extra = ""
+    if c.envios > 0 { extra.push("${c.envios} envíos") }
+    if c.grados_max > 0 { if extra.len() > 0 { extra.push(", ") }; extra.push("pico ${c.grados_max} °C") }
+    out.push("Total: ${ms_str(c.total_us)}${if extra.len() > 0 { " ($extra)" } else { "" }}\n")
+    out.push("Pared: ${pct_str(c.pared.espera_tarjeta_pct)} espera a la tarjeta (${ms_str(c.pared.espera_tarjeta_us)}) · ${pct_str(c.pared.descanso_calor_pct)} descanso por calor (${ms_str(c.pared.descanso_calor_us)}) · ${pct_str(c.pared.procesador_pct)} procesador (${ms_str(c.pared.procesador_us)})\n\n")
+    out.push("${izq("Parte", 22)} ${der("Tiempo", 10)} ${der("%", 6)}  Detalle\n")
+    let nombre_cara = c.mas_cara.clone()
+    let pct_cara: f64 = 0.0
+    for p in c.partes {
+        if p.clave == c.mas_cara { nombre_cara = p.nombre.clone(); pct_cara = p.porcentaje }
+        let t = if p.separable { ms_str(p.us) } else { "—" }
+        let q = if p.separable { pct_str(p.porcentaje) } else { "—" }
+        let nota = if p.nota.len() > 0 { p.nota.clone() } else { p.origen.clone() }
+        out.push("${izq(p.nombre, 22)} ${der(t, 10)} ${der(q, 6)}  $nota\n")
+    }
+    if c.memoria.len() > 0 {
+        let suma: u64 = 0
+        for p in c.memoria { suma += p.bytes }
+        out.push("\nMemoria en la tarjeta: ${mb_str(suma)}\n")
+        for p in c.memoria { out.push("${izq(p.nombre, 22)} ${der(mb_str(p.bytes), 12)}  ${p.nota}\n") }
+    }
+    out.push("\nMás cara: $nombre_cara (${pct_str(pct_cara)}).\n")
+    out.push("Consejo: ${c.consejo}\n")
+    out
+}
+
+pub fn InformeCosto.json(c: InformeCosto) -> str { "${std.json.encode<InformeCosto>(c)}\n" }
+
+/// Avisos de costo para `--revisar`: solo señala configuraciones caras sin contar como falla
+/// ni proponer bajar muestras, resolución ni efectos.
+fn Imagen.costo_mal(m: Imagen, t: escena.Toma) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    // Solo avisa de muestras fijas, rebotes o relieve especialmente costosos.
+    if m.muestras >= 256 && m.ruido == 0.0 {
+        out.push(Aviso {
+            regla: "costo",
+            que: "Pide ${m.muestras} muestras fijas por punto sin ahorro por zonas",
+            arreglo: "mídela con --toma ${t.nombre} --costo y valora activar ahorro por zonas (`ruido`)",
+        })
+    }
+    if m.rebotes >= 8 {
+        out.push(Aviso {
+            regla: "costo",
+            que: "Pide ${m.rebotes} rebotes de luz por camino, lo que alarga el trazado",
+            arreglo: "mídela con --toma ${t.nombre} --costo para ver cuánto pesa el trazado",
+        })
+    }
+    if m.relieve_lejos.fuerza > 0.0 && m.relieve_lejos.puntos >= 16 {
+        out.push(Aviso {
+            regla: "costo",
+            que: "El relieve lejano evalúa ${m.relieve_lejos.puntos} puntos extra por impacto, lo que dispara texturas y materiales",
+            arreglo: "mídela con --toma ${t.nombre} --costo para ver el peso de texturas y materiales",
+        })
+    }
+    out
+}
+
+/// El revelado en tarjeta incluye esperas y pausas que ya figuran en los contadores del cuadro.
+fn AcumuladoCosto.anotar_revelado(mut a: AcumuladoCosto, us: u64, espera_antes: u64, descanso_antes: u64) {
+    let sin_descanso = restar_us(us, restar_us(a.tiempos_tarjeta.descanso_calor_us, descanso_antes))
+    let espera = std.num.min(sin_descanso, restar_us(a.tiempos_tarjeta.espera_total_us, espera_antes))
+    a.espera_revelado_us += espera
+    a.revelado_us += sin_descanso - espera
+}
+
+/// Rellena las banderas de contexto del acumulador a partir del `Plato`.
+fn Plato.contexto_costo(mut s: Plato, capas: Capas) {
+    let hay_mat = false
+    for p in s.pintadas {
+        if p.materia.clase != .Lisa || p.lustre > 0 { hay_mat = true; break }
+    }
+    s.costo.sin_imagen = false
+    s.costo.hay_materiales = hay_mat
+    s.costo.hay_niebla = s.imagen.niebla.densidad > 0.0 || s.aires.len() > 0
+    s.costo.hay_volumenes = s.efectos.medios.len() > 0
+    s.costo.hay_limpieza = s.imagen.limpiar > 0.0
+    s.costo.hay_luces = s.luces.len() > 0 || s.muestreo.entorno
+    if !s.costo.hay_niebla && !s.costo.hay_volumenes { s.costo.niebla_ns = 0 }
+    if !s.costo.hay_materiales { s.costo.materiales_ns = 0 }
+    if !s.costo.hay_limpieza { s.costo.limpieza_cpu_us = 0 }
+    s.costo.causas_tarjeta = s.falta_en_tarjeta(capas)
+}
+
+/// Mide un cuadro sin escribir nada en disco (codifica el PNG en memoria para medir `guardado`).
+/// Sirve tanto en la terminal sin carpeta como por MCP.
+fn Rodaje.medir_costo_solo(mut r: Rodaje, g: Giro, uno: Option<(u64, u64)>, capas: Vec<u64>, en_json: bool) -> Salida needs { std.tasks.Tasks, tarjeta.Luz } {
+    let v = Giro { cuadros: r.toma.cuadros(g.por_segundo), ..g }
+    let (desde, hasta) = uno ?? (0u64, 0u64)
+    if hasta >= v.cuadros { return mal("la toma tiene ${v.cuadros} cuadros, del 0 al ${v.cuadros - 1}") }
+    if hasta != desde { return duda("--costo sin carpeta mide un solo cuadro (por ejemplo --cuadro 0).") }
+    if r.en_tarjeta { tarjeta.marcas(true) }
+    let err = r.medir_cuadro_en_memoria(desde, v, capas)
+    if r.en_tarjeta { tarjeta.marcas(false) }
+    if err is .Some(por) { return mal(por) }
+    let .Some(inf) = r.ultimo_costo else { return mal("no se pudo medir el costo del cuadro") }
+    Salida { codigo: 0, texto: if en_json { inf.json() } else { inf.tabla() } }
+}

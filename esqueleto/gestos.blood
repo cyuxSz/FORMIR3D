@@ -1,0 +1,311 @@
+/// Formas con nombre que se mezclan sobre una cubierta: caras, panzas, orejas o lo que sea. Se mezcla en reposo y luego dobla el esqueleto.
+namespace esqueleto
+
+/// Cuánto se mueve un punto de la malla de donde salieron, por cada unidad del control.
+@derive(Copy)
+pub struct Suelto { pub i: u32, pub va: motor.V3 }
+/// Qué parte de un giro le toca a un punto.
+@derive(Copy)
+pub struct Parte { pub i: u32, pub w: f64 }
+
+/// Un giro en arco alrededor de una recta, en grados por unidad.
+pub struct Giran { pub pasa: motor.V3, pub eje: motor.V3, pub grados: f64, pub partes: Vec<Parte> }
+/// La piel que toma parte del giro que lleve una junta, venga de una clave, de un control o de una meta.
+pub struct Siguen { pub junta: u64, pub partes: Vec<Parte> }
+
+/// Lo que hace un control. Con `de` es una corrección: pesa el producto de esos controles, cada uno de 0 a 1 según su `tope`, y solo
+/// aparece si se combinan. `fijo` es lo que la malla ya trae puesto.
+pub struct Gesto {
+    pub nombre: str, pub tope: f64 = 1.0, pub fijo: f64 = 0.0, pub de: Vec<str> = []
+    pub sueltos: Vec<Suelto> = [], pub arcos: Vec<Giran> = []
+}
+
+/// Una bola centrada en una junta. La piel de alrededor resbala sobre ella sin meterse.
+@derive(Copy, Eq, Show)
+pub struct Ojo { pub junta: u64, pub radio: f64, pub holgura: f64 = 0.0 }
+
+/// `puntos` es la malla en reposo, ya en el mundo, a la que se refieren los números de punto.
+pub struct Receta { pub puntos: Vec<motor.V3>, pub gestos: Vec<Gesto> = [], pub siempre: Vec<Siguen> = [], pub ojos: Vec<Ojo> = [] }
+
+priv struct Arco { pasa: motor.V3, eje: motor.V3, junta: u64 = 0, puntos: Vec<u32> = [], medio: Vec<f32> = [] }
+/// Solo los puntos que se mueven: su número y tres medidas cada uno.
+priv struct Forma { de: Vec<u64> = [], tope: f64 = 1.0, puntos: Vec<u32> = [], va: Vec<f32> = [], arcos: Vec<Arco> = [] }
+priv struct Bola { junta: u64, caras: Vec<u32> = [], libre: Vec<f64> = [] }
+
+/// Ya resueltos sobre los puntos de una cubierta.
+pub struct Gestos {
+    pub nombres: Vec<str> = [], pub aviso: str = ""
+    formas: Vec<Forma> = [], siempre: Vec<Arco> = [], bolas: Vec<Bola> = []
+    total: u64 = 0, fijos: Vec<f64> = []
+}
+
+priv const GESTOS: u64 = 1024
+/// Un punto es el mismo si está a menos de esto.
+priv const MISMO: f64 = 0.004
+priv const SIN: u32 = 4294967295u32
+
+/// Celdas de 0.02 mm. Dos lugares lejanos pueden dar la misma: al leer se mide la distancia de verdad.
+priv fn celda(p: motor.V3) -> u64 {
+    let q = p.mul(50.0)
+    let v: u64 = 0
+    for x in [q.x, q.y, q.z] { v = (v << 21u64) | ((std.f64.floor(x) + 1073741824.0).to_u64() & 0x1fffffu64) }
+    v
+}
+
+/// Puntos por lugar, para reconocer los mismos en otra lista.
+pub struct Buscador { puntos: Vec<motor.V3>, primero: std.Map<u64, u64>, sigue: Vec<u64> }
+
+pub fn buscador(v: Vec<motor.V3>) -> Buscador {
+    let b = Buscador { puntos: v.clone(), primero: std.Map.new<u64, u64>(), sigue: [] }
+    for i in 0..v.len() {
+        let k = celda(v[i])
+        b.sigue.push(b.primero.lookup(k) ?? v.len())
+        b.primero.insert(k, i)
+    }
+    b
+}
+
+pub fn Buscador.en(b: Buscador, p: motor.V3) -> Option<u64> {
+    let mejor: f64 = MISMO
+    let cual: Option<u64> = .None
+    let vistas: Vec<u64> = []
+    for x in [-MISMO, MISMO] { for y in [-MISMO, MISMO] { for z in [-MISMO, MISMO] {
+        let k = celda(p.add(motor.v3(x, y, z)))
+        if vistas.contains(k) { continue }
+        vistas.push(k)
+        let i = b.primero.lookup(k) ?? b.puntos.len()
+        while i < b.puntos.len() {
+            let d = b.puntos[i].sub(p).len()
+            if d < mejor { mejor = d; cual = .Some(i) }
+            i = b.sigue[i]
+        }
+    } } }
+    cual
+}
+
+/// Pasa partes de la malla original a la afinada. Los puntos que nacieron al afinar van en medio de los suyos, que siempre están antes.
+priv fn Cubierta.partes(c: Cubierta, sitio: Vec<u32>, n: u64, v: Vec<Parte>) -> Vec<f64> {
+    let de = std.Vec.filled<f64>(n, 0.0)
+    for x in v { if x.i.to_u64() < n { de[x.i.to_u64()] = x.w } }
+    let out = std.Vec.filled<f64>(c.puntos.len(), 0.0)
+    for i in 0..sitio.len() { if sitio[i] != SIN { out[i] = de[sitio[i].to_u64()] } }
+    for k in 0..c.medios.len() { let (a, b) = c.medios[k]; out[sitio.len() + k] = (out[a.to_u64()] + out[b.to_u64()]) * 0.5 }
+    out
+}
+
+priv fn Cubierta.arco(c: Cubierta, sitio: Vec<u32>, n: u64, v: Vec<Parte>, pasa: motor.V3, eje: motor.V3, junta: u64, k: f64) -> Arco {
+    let r = Arco { pasa, eje, junta }
+    let w = c.partes(sitio, n, v)
+    for i in 0..w.len() { if w[i] * k != 0.0 { r.puntos.push(i.to_u32()); r.medio.push((w[i] * k).to_f32()) } }
+    r
+}
+
+priv fn Cubierta.forma(c: Cubierta, sitio: Vec<u32>, n: u64, g: Gesto) -> Forma fails { Falla } {
+    let f = Forma { tope: g.tope }
+    if g.sueltos.len() > 0 {
+        let de = std.Vec.filled<motor.V3>(n, O)
+        for x in g.sueltos {
+            if x.i.to_u64() >= n || !finito(x.va) { fail Falla { por: "«${g.nombre}» mueve un punto que no existe" } }
+            de[x.i.to_u64()] = x.va
+        }
+        let va = std.Vec.filled<motor.V3>(c.puntos.len(), O)
+        for i in 0..sitio.len() { if sitio[i] != SIN { va[i] = de[sitio[i].to_u64()] } }
+        for k in 0..c.medios.len() { let (a, b) = c.medios[k]; va[sitio.len() + k] = va[a.to_u64()].add(va[b.to_u64()]).mul(0.5) }
+        for i in 0..va.len() {
+            if va[i].len() < 1.0e-9 { continue }
+            f.puntos.push(i.to_u32())
+            f.va.push(va[i].x.to_f32())
+            f.va.push(va[i].y.to_f32())
+            f.va.push(va[i].z.to_f32())
+        }
+    }
+    for x in g.arcos {
+        if !finito(x.pasa) || !finito(x.eje) || x.eje.len() < 1.0e-9 || !std.f64.is_finite(x.grados) { fail Falla { por: "«${g.nombre}» gira sobre un eje no válido" } }
+        let r = c.arco(sitio, n, x.partes, x.pasa, x.eje.unit(), 0, x.grados * RAD * 0.5)
+        if r.puntos.len() > 0 { f.arcos.push(r) }
+    }
+    f
+}
+
+/// Lo más cerca que pasa un triángulo de un punto.
+pub fn cerca(o: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> f64 {
+    let (ab, ac, ao) = (b.sub(a), c.sub(a), o.sub(a))
+    let n = ab.cross(ac)
+    let nn = n.dot(n)
+    if nn > 1.0e-24 {
+        let u = ao.cross(ac).dot(n) / nn
+        let v = ab.cross(ao).dot(n) / nn
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 { return std.f64.abs(ao.dot(n)) / std.f64.sqrt(nn) }
+    }
+    motor.least(cerca_lado(o, a, b), motor.least(cerca_lado(o, b, c), cerca_lado(o, c, a)))
+}
+
+priv fn cerca_lado(o: motor.V3, a: motor.V3, b: motor.V3) -> f64 {
+    let v = b.sub(a)
+    let l = v.dot(v)
+    let u = if l > 0.0 { std.f64.clamp(o.sub(a).dot(v) / l, 0.0, 1.0) } else { 0.0 }
+    a.add(v.mul(u)).sub(o).len()
+}
+
+/// Resuelve una receta sobre los puntos de esta cubierta.
+pub fn Cubierta.gestos(c: Cubierta, a: Arbol, r: Receta) -> Gestos fails { Falla } {
+    if a.reposo.len() != c.reposo.len() { fail Falla { por: "la cubierta es de otro esqueleto" } }
+    if r.gestos.len() > GESTOS { fail Falla { por: "caben hasta $GESTOS gestos por pieza" } }
+    let out = Gestos { total: c.puntos.len() }
+    let cual = std.Map.new<str, u64>()
+    for g in r.gestos {
+        if g.nombre.len == 0 { fail Falla { por: "a un gesto le falta nombre" } }
+        if cual.lookup(g.nombre).is_some() { fail Falla { por: "«${g.nombre}» está repetido" } }
+        if !(g.tope > 0.0) || !std.f64.is_finite(g.tope + g.fijo) { fail Falla { por: "«${g.nombre}» necesita un tope mayor que 0" } }
+        cual.insert_str_view(g.nombre, out.nombres.len())
+        out.nombres.push(g.nombre.clone())
+    }
+    let b = buscador(r.puntos)
+    let n = r.puntos.len()
+    let perdidos: u64 = 0
+    let sitio: Vec<u32> = []
+    for i in 0..c.puntos.len() - c.medios.len() {
+        if b.en(c.puntos[i]) is .Some(k) { sitio.push(k.to_u32()) } else { sitio.push(SIN); perdidos += 1 }
+    }
+    let fijos: Vec<f64> = []
+    for g in r.gestos {
+        let f = c.forma(sitio, n, g)?
+        for x in g.de {
+            let .Some(k) = cual.lookup(x) else { fail Falla { por: "«${g.nombre}» corrige «$x», que no existe" } }
+            if r.gestos[k].de.len() > 0 { fail Falla { por: "«${g.nombre}» no puede corregir a otra corrección" } }
+            f.de.push(k)
+        }
+        if g.de.len() == 1 { fail Falla { por: "«${g.nombre}» corrige al menos dos controles juntos" } }
+        out.formas.push(f)
+        fijos.push(g.fijo)
+    }
+    out.fijos = out.pesos(fijos)
+    for x in r.siempre {
+        let i = a.indice(x.junta)?
+        let v = c.arco(sitio, n, x.partes, a.reposo[i].lugar, X, i, 1.0)
+        if v.puntos.len() > 0 { out.siempre.push(v) }
+    }
+    let toca = std.Vec.filled<bool>(c.puntos.len(), false)
+    for f in out.formas {
+        for i in f.puntos { toca[i.to_u64()] = true }
+        for x in f.arcos { for i in x.puntos { toca[i.to_u64()] = true } }
+    }
+    for x in out.siempre { for i in x.puntos { toca[i.to_u64()] = true } }
+    let metidas: u64 = 0
+    for o in r.ojos {
+        if !(o.radio > 0.0) || !(o.holgura >= 0.0) || !std.f64.is_finite(o.radio + o.holgura) { fail Falla { por: "un ojo necesita radio mayor que 0 y holgura desde 0" } }
+        let j = a.indice(o.junta)?
+        let b = Bola { junta: j }
+        let q = a.reposo[j].lugar
+        for t in 0..c.esquinas.len() / 3 {
+            let (x, y, z) = (c.esquinas[t * 3], c.esquinas[t * 3 + 1], c.esquinas[t * 3 + 2])
+            if !toca[x] && !toca[y] && !toca[z] { continue }
+            let d = cerca(q, c.puntos[x], c.puntos[y], c.puntos[z])
+            if d > (o.radio + o.holgura) * 2.5 { continue }
+            if d < o.radio { metidas += 1 }
+            b.caras.push(t.to_u32())
+            // En reposo nada cambia: a una cara solo se le pide lo que ya cumplía.
+            b.libre.push(motor.least(d, o.radio + o.holgura))
+        }
+        out.bolas.push(b)
+    }
+    let avisos: Vec<str> = []
+    if perdidos > 0 { avisos.push("$perdidos puntos de la malla no se reconocen y no se mueven con sus controles") }
+    if metidas > 0 { avisos.push("$metidas triángulos ya se meten en el ojo en reposo") }
+    out.aviso = std.text.join(avisos, "; ")
+    out
+}
+
+/// Cuánto ocupan en memoria las formas, sin contar los nombres.
+pub fn Gestos.bytes(g: Gestos) -> u64 {
+    let n: u64 = 0
+    for f in g.formas {
+        n += f.puntos.len() * 4 + f.va.len() * 4
+        for x in f.arcos { n += x.puntos.len() * 8 }
+    }
+    for x in g.siempre { n += x.puntos.len() * 8 }
+    for b in g.bolas { n += b.caras.len() * 12 }
+    n
+}
+
+pub fn Gestos.indice(g: Gestos, nombre: str) -> Option<u64> {
+    for i in 0..g.nombres.len() { if g.nombres[i] == nombre { return .Some(i) } }
+    .None
+}
+
+/// Lo que pesa cada gesto contado desde neutro: las correcciones multiplican a los suyos, sin pasar de 1 ni bajar de 0.
+pub fn Gestos.pesos(g: Gestos, dados: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..g.formas.len() {
+        let w = if i < dados.len() && std.f64.is_finite(dados[i]) { dados[i] } else { 0.0 }
+        if g.formas[i].de.len() > 0 {
+            w = 1.0
+            for k in g.formas[i].de { w *= if k < dados.len() { std.f64.clamp(dados[k] / g.formas[k].tope, 0.0, 1.0) } else { 0.0 } }
+        }
+        out.push(w)
+    }
+    out
+}
+
+priv fn Arco.dar(x: Arco, mut p: Vec<motor.V3>, eje: motor.V3, w: f64) {
+    for k in 0..x.puntos.len() {
+        let i = x.puntos[k].to_u64()
+        let m = x.medio[k].to_f64() * w
+        let g = Giro { w: std.f64.cos(m), v: eje.mul(std.f64.sin(m)) }
+        p[i] = g.girar(p[i].sub(x.pasa)).add(x.pasa)
+    }
+}
+
+/// Como `poner`, con los gestos antes de doblar y los ojos al final. `dados` lleva un número por gesto, contado desde neutro. Lo que
+/// coincide con lo que la malla ya trae no cambia ni un bit.
+pub fn Cubierta.poner_con(c: Cubierta, a: Arbol, pose: Pose, g: Gestos, dados: Vec<f64>, mut puntos: Vec<motor.V3>, mut normales: Vec<motor.V3>) fails { Falla } {
+    if g.total != c.puntos.len() { fail Falla { por: "los gestos son de otra malla" } }
+    if pose.mundo.len() != c.reposo.len() || a.reposo.len() != c.reposo.len() { fail Falla { por: "la pose y la cubierta tienen distinta cantidad de juntas" } }
+    let w = g.pesos(dados)
+    for i in 0..w.len() { w[i] -= g.fijos[i] }
+    let base: Vec<motor.V3> = []
+    let cambia = false
+    for i in 0..w.len() { if w[i] != 0.0 { cambia = true } }
+    let giros: Vec<(motor.V3, f64)> = []
+    for x in g.siempre {
+        let j = x.junta
+        let q = a.reposo[a.padres[j]].giro
+        if a.padres[j] == j { q = Giro {} }
+        let d = q.por(pose.local[j].giro).por(a.reposo[j].giro.inverso())
+        let largo = d.v.len()
+        if largo < 1.0e-12 { giros.push((X, 0.0)); continue }
+        cambia = true
+        giros.push((d.v.mul((if d.w < 0.0 { -1.0 } else { 1.0 }) / largo), std.f64.atan2(largo, std.f64.abs(d.w))))
+    }
+    if !cambia { c.poner(pose, mut puntos, mut normales)?; return }
+    base = c.puntos.clone()
+    for i in 0..w.len() {
+        if w[i] == 0.0 { continue }
+        let f = g.formas[i]
+        for k in 0..f.puntos.len() {
+            let n = f.puntos[k].to_u64()
+            base[n] = base[n].add(motor.v3(f.va[k * 3].to_f64(), f.va[k * 3 + 1].to_f64(), f.va[k * 3 + 2].to_f64()).mul(w[i]))
+        }
+    }
+    for i in 0..w.len() { if w[i] != 0.0 { for x in g.formas[i].arcos { x.dar(mut base, x.eje, w[i]) } } }
+    for i in 0..g.siempre.len() { if giros[i].1 != 0.0 { g.siempre[i].dar(mut base, giros[i].0, giros[i].1) } }
+    c.doblar(pose, base, mut puntos)
+    // Cada triángulo que se mete se aleja del centro. Al alejar cada punto lo que pida su peor cara, todas quedan fuera de una vez.
+    for b in g.bolas {
+        let q = pose.mundo[b.junta].lugar
+        let k = std.Map.new<u64, f64>()
+        for n in 0..b.caras.len() {
+            let t = b.caras[n].to_u64() * 3
+            let d = cerca(q, puntos[c.esquinas[t]], puntos[c.esquinas[t + 1]], puntos[c.esquinas[t + 2]])
+            if d >= b.libre[n] - 1.0e-9 { continue }
+            let pide = b.libre[n] / motor.most(d, b.libre[n] * 0.02)
+            for e in 0..3u64 { let i = c.esquinas[t + e]; if pide > (k.lookup(i) ?? 1.0) { k.insert(i, pide) } }
+        }
+        for (i, x) in k.entries() { puntos[i] = q.add(puntos[i].sub(q).mul(x)) }
+    }
+    normales.clear()
+    c.normales_pose(pose, puntos, mut normales)
+}
+
+/// Lo que vale un control en ese segundo: pasa por sus claves sin frenar ni rebasarlas. Sin claves, `fijo`.
+pub fn valor_en(pista: Vec<Cita>, s: f64, fijo: f64) -> f64 { interpolar(pista, s, motor.v3(fijo, 0.0, 0.0), true).x }

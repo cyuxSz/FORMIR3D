@@ -1,0 +1,890 @@
+/// Acciones con nombre: giros por junta, avance de la raíz, apoyos. Se mezclan, se pasan a otro cuerpo y se cruzan.
+namespace esqueleto
+
+priv const RITMO_ACCION: f64 = 60.0
+priv const QUIETO: f64 = 2.0
+priv const CIERRE_ACCION: f64 = 0.1
+
+/// Un apoyo de un extremo: de `desde` a `hasta` queda clavado en `lugar`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ApoyoAccion {
+    pub extremo: str
+    pub desde: f64
+    pub hasta: f64
+    pub lugar: Vec<f64>
+}
+
+/// Una muestra: segundo, un giro [w,x,y,z] por junta y el avance de la raíz.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct FotoAccion {
+    pub segundo: f64
+    pub giros: Vec<Vec<f64>>
+    pub raiz: Vec<f64>
+}
+
+/// Junta de la acción: nombre, padre por índice y lugar en reposo.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct JuntaAccion {
+    pub nombre: str
+    @std.Json(omit_empty: true) pub padre: Option<u64> = .None
+    pub lugar: Vec<f64>
+    pub id: u64 = 0
+}
+
+/// Un tramo de movimiento. Los nombres de junta son datos, no papeles fijos.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Accion {
+    pub nombre: str
+    pub juntas: Vec<JuntaAccion> = []
+    pub fotos: Vec<FotoAccion> = []
+    pub dura: f64 = 0.0
+    pub repite: bool = false
+    @std.Json(omit_empty: true) pub apoyos: Vec<ApoyoAccion> = []
+    pub zancada: f64 = 0.0
+    pub largo: f64 = 0.0
+    /// Si ya se pasó a otro cuerpo: entonces se clavan los apoyos.
+    pub pasada: bool = false
+}
+
+/// Cómo entra una acción en un cuerpo.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct UsoAccion {
+    pub nombre: str
+    pub peso: f64 = 1.0
+    pub desde: f64 = 0.0
+    @std.Json(omit_empty: true) pub rama: str = ""
+    pub suma: bool = false
+    pub entra: f64 = 0.0
+    pub sale: f64 = 0.0
+    /// Avance que se suma a la raíz para no saltar al cruzar.
+    @std.Json(omit_empty: true) pub avance: Vec<f64> = []
+}
+
+/// Cruce de una acción a otra, alineado por el apoyo.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct CruceAccion {
+    pub de: str
+    pub a: str
+    pub segundo: f64
+    pub dura: f64 = 0.3
+}
+
+@derive(Eq, Show)
+pub struct PoseAccion {
+    pub extras: Vec<Giro> = []
+    pub raiz: motor.V3 = O
+    pub aviso: str = ""
+}
+
+priv fn v3_de(v: Vec<f64>) -> motor.V3 {
+    if v.len() < 3 { return O }
+    motor.v3(v[0], v[1], v[2])
+}
+
+priv fn tres_accion(v: motor.V3) -> Vec<f64> { [v.x, v.y, v.z] }
+
+priv fn giro_de(v: Vec<f64>) -> Giro {
+    if v.len() < 4 { return Giro {} }
+    Giro { w: v[0], v: motor.v3(v[1], v[2], v[3]) }.unidad()
+}
+
+priv fn giro_xyz(q: Giro) -> Vec<f64> { [q.w, q.v.x, q.v.y, q.v.z] }
+
+priv fn suave_u(u: f64) -> f64 {
+    let x = std.f64.clamp(u, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn corto_giro(a: Giro, b: Giro) -> Giro {
+    if a.w * b.w + a.v.dot(b.v) < 0.0 { Giro { w: -b.w, v: b.v.mul(-1.0) } } else { b }
+}
+
+priv fn slerp_giro(a: Giro, b: Giro, u: f64) -> Giro {
+    let q = corto_giro(a, b)
+    let d = std.f64.clamp(a.w * q.w + a.v.dot(q.v), -1.0, 1.0)
+    if d > 0.9995 {
+        return Giro { w: a.w + (q.w - a.w) * u, v: a.v.add(q.v.sub(a.v).mul(u)) }.unidad()
+    }
+    let ang = std.f64.acos(d)
+    let s = std.f64.sin(ang)
+    let wa = std.f64.sin((1.0 - u) * ang) / s
+    let wb = std.f64.sin(u * ang) / s
+    Giro { w: a.w * wa + q.w * wb, v: a.v.mul(wa).add(q.v.mul(wb)) }.unidad()
+}
+
+priv fn log_giro(q: Giro) -> motor.V3 {
+    let r = if q.w < 0.0 { Giro { w: -q.w, v: q.v.mul(-1.0) } } else { q }
+    let n = r.v.len()
+    if n < 1.0e-12 { return O }
+    r.v.mul(2.0 * std.f64.atan2(n, r.w) / n)
+}
+
+priv fn exp_giro(v: motor.V3) -> Giro {
+    let n = v.len()
+    if n < 1.0e-12 { return Giro {} }
+    let h = n * 0.5
+    Giro { w: std.f64.cos(h), v: v.mul(std.f64.sin(h) / n) }
+}
+
+priv fn Accion.tiempo(a: Accion, s: f64) -> (f64, f64) {
+    if a.dura <= 0.0 { return (0.0, 0.0) }
+    if !a.repite { return (std.f64.clamp(s, 0.0, a.dura), 0.0) }
+    let ciclo = std.f64.floor(s / a.dura)
+    (s - ciclo * a.dura, ciclo)
+}
+
+priv fn mezclar_foto(a: FotoAccion, b: FotoAccion, w: f64) -> FotoAccion {
+    let giros: Vec<Vec<f64>> = []
+    for k in 0..a.giros.len() {
+        let g = if k < b.giros.len() { slerp_giro(giro_de(a.giros[k]), giro_de(b.giros[k]), w) } else { giro_de(a.giros[k]) }
+        giros.push(giro_xyz(g))
+    }
+    let ra = v3_de(a.raiz)
+    let rb = v3_de(b.raiz)
+    FotoAccion { segundo: a.segundo, giros, raiz: tres_accion(ra.add(rb.sub(ra).mul(w))) }
+}
+
+priv fn Accion.foto_en(a: Accion, s: f64) -> FotoAccion {
+    if a.fotos.len() == 0 { return FotoAccion { segundo: 0.0, giros: [], raiz: [0.0, 0.0, 0.0] } }
+    let (u, ciclo) = a.tiempo(s)
+    let ultimo = a.fotos.len() - 1
+    let f = if u <= a.fotos[0].segundo { foto_cuadro(a, 0, ciclo) }
+    else if u >= a.fotos[ultimo].segundo { foto_cuadro(a, ultimo, ciclo) }
+    else {
+        let i: u64 = 0
+        let j = ultimo
+        while i + 1 < j {
+            let k = (i + j) / 2
+            if a.fotos[k].segundo <= u { i = k } else { j = k }
+        }
+        let t = if a.fotos[j].segundo > a.fotos[i].segundo { (u - a.fotos[i].segundo) / (a.fotos[j].segundo - a.fotos[i].segundo) } else { 0.0 }
+        let giros: Vec<Vec<f64>> = []
+        for k in 0..a.fotos[i].giros.len() {
+            let g = if k < a.fotos[j].giros.len() { slerp_giro(giro_de(a.fotos[i].giros[k]), giro_de(a.fotos[j].giros[k]), t) } else { giro_de(a.fotos[i].giros[k]) }
+            giros.push(giro_xyz(g))
+        }
+        let ra = v3_de(a.fotos[i].raiz)
+        let rb = v3_de(a.fotos[j].raiz)
+        con_ciclo(a, FotoAccion { segundo: u, giros, raiz: tres_accion(ra.add(rb.sub(ra).mul(t))) }, ciclo)
+    }
+    if !a.repite || a.dura <= 0.0 { return f }
+    let cierre = motor.least(CIERRE_ACCION, a.dura * 0.5)
+    if u <= a.dura - cierre { return f }
+    mezclar_foto(f, foto_cuadro(a, 0, ciclo + 1.0), suave_u((u - (a.dura - cierre)) / cierre))
+}
+
+priv fn foto_cuadro(a: Accion, i: u64, ciclo: f64) -> FotoAccion {
+    let giros: Vec<Vec<f64>> = []
+    for g in a.fotos[i].giros { giros.push(g.clone()) }
+    con_ciclo(a, FotoAccion { segundo: a.fotos[i].segundo, giros, raiz: a.fotos[i].raiz.clone() }, ciclo)
+}
+
+priv fn con_ciclo(a: Accion, move f: FotoAccion, ciclo: f64) -> FotoAccion {
+    if ciclo == 0.0 || a.fotos.len() == 0 { return f }
+    let d = v3_de(a.fotos[a.fotos.len() - 1].raiz).sub(v3_de(a.fotos[0].raiz))
+    FotoAccion { segundo: f.segundo, giros: f.giros.clone(), raiz: tres_accion(v3_de(f.raiz).add(d.mul(ciclo))) }
+}
+
+/// Pose de la acción en ese segundo. Un cuadro suelto vale igual que en la serie.
+pub fn Accion.en(a: Accion, s: f64) -> PoseAccion {
+    let f = a.foto_en(s)
+    let extras: Vec<Giro> = []
+    for g in f.giros { extras.push(giro_de(g)) }
+    PoseAccion { extras, raiz: v3_de(f.raiz) }
+}
+
+priv fn nombre_junta(nombres: Vec<str>, i: u64, id: u64) -> str {
+    if i < nombres.len() && nombres[i].len() > 0 { nombres[i].clone() } else { "$id" }
+}
+
+priv fn extremos_de(a: Arbol) -> Vec<u64> {
+    let hijo = std.Vec.filled<bool>(a.cuantas(), false)
+    for i in 0..a.cuantas() { if a.padres[i] != i { hijo[a.padres[i]] = true } }
+    let out: Vec<u64> = []
+    for i in 0..a.cuantas() { if !hijo[i] { out.push(i) } }
+    out
+}
+
+/// Largo medio de las cadenas que se apoyan, para pasar una acción y escalar la zancada.
+pub fn largo_cuerpo(a: Arbol) -> f64 { largo_cadenas(a) }
+
+priv fn hojas_apoyo(a: Arbol) -> Vec<u64> { extremos_de(a) }
+
+priv fn largo_cadenas(a: Arbol) -> f64 {
+    let hojas = hojas_apoyo(a)
+    if hojas.len() == 0 { return 0.0 }
+    let suma = 0.0
+    for h in hojas {
+        let i = h
+        let d = 0.0
+        while a.padres[i] != i {
+            d += a.reposo[i].lugar.sub(a.reposo[a.padres[i]].lugar).len()
+            i = a.padres[i]
+        }
+        suma += d
+    }
+    suma / hojas.len().to_f64()
+}
+
+priv fn raiz_de(a: Arbol) -> u64 {
+    for i in 0..a.cuantas() { if a.padres[i] == i { return i } }
+    0
+}
+
+/// Guarda las poses de `desde` a `hasta`. `nombres` lleva uno por junta, en el orden del árbol.
+pub fn guardar_accion(nombre: str, a: Arbol, nombres: Vec<str>, poses: Vec<Pose>, tiempos: Vec<f64>, repite: bool) -> Accion fails { Falla } {
+    if nombre.len() == 0 { fail Falla { por: "a una acción le falta nombre" } }
+    if poses.len() == 0 || poses.len() != tiempos.len() { fail Falla { por: "faltan poses para guardar la acción" } }
+    let acc = Accion { nombre: nombre.clone(), dura: tiempos[tiempos.len() - 1] - tiempos[0], repite }
+    let ids = a.ids()
+    for i in 0..a.cuantas() {
+        let padre: Option<u64> = if a.padres[i] == i { .None } else { .Some(a.padres[i]) }
+        acc.juntas.push(JuntaAccion { nombre: nombre_junta(nombres, i, ids[i]), padre, lugar: tres_accion(a.reposo[i].lugar.sub(if a.padres[i] == i { O } else { a.reposo[a.padres[i]].lugar })), id: ids[i] })
+    }
+    let raiz = raiz_de(a)
+    let origen = a.reposo[raiz].lugar
+    let hojas = hojas_apoyo(a)
+    let pisos: Vec<f64> = []
+    for h in hojas {
+        let z = poses[0].mundo[h].lugar.z
+        for p in poses { z = motor.least(z, p.mundo[h].lugar.z) }
+        pisos.push(z)
+    }
+    for k in 0..poses.len() {
+        let extras = a.extras(poses[k])
+        let giros: Vec<Vec<f64>> = []
+        for g in extras { giros.push(giro_xyz(g)) }
+        acc.fotos.push(FotoAccion { segundo: tiempos[k] - tiempos[0], giros, raiz: tres_accion(poses[k].mundo[raiz].lugar.sub(origen)) })
+    }
+    acc.largo = largo_cadenas(a)
+    let avance = v3_de(acc.fotos[acc.fotos.len() - 1].raiz).sub(v3_de(acc.fotos[0].raiz))
+    acc.zancada = motor.most(avance.len(), 1.0)
+    for h in 0..hojas.len() {
+        let i = hojas[h]
+        let nom = nombre_junta(nombres, i, ids[i])
+        let abierto = false
+        let desde = 0.0
+        let sitio = O
+        for k in 0..poses.len() {
+            let p = poses[k].mundo[i].lugar
+            let quieto = true
+            if k > 0 {
+                let dt = tiempos[k] - tiempos[k - 1]
+                if dt > 1.0e-12 && p.sub(poses[k - 1].mundo[i].lugar).len() > QUIETO * dt { quieto = false }
+            }
+            let pisa = quieto && p.z <= pisos[h] + QUIETO && (!abierto || p.sub(origen).sub(sitio).len() <= QUIETO)
+            if pisa && !abierto { abierto = true; desde = acc.fotos[k].segundo; sitio = p.sub(origen) }
+            if (!pisa || k + 1 == poses.len()) && abierto {
+                acc.apoyos.push(ApoyoAccion { extremo: nom.clone(), desde, hasta: acc.fotos[k].segundo, lugar: tres_accion(sitio) })
+                abierto = false
+            }
+        }
+    }
+    acc
+}
+
+/// Guarda un tramo de una caminata ya preparada.
+pub fn guardar_marcha(nombre: str, m: Marcha, nombres: Vec<str>, desde: f64, hasta: f64, repite: bool) -> Accion fails { Falla } {
+    if !(hasta > desde) { fail Falla { por: "el tramo de la acción no dura" } }
+    let n = motor.most(1.0, std.f64.ceil((hasta - desde) * RITMO_ACCION)).to_u64()
+    let poses: Vec<Pose> = []
+    let tiempos: Vec<f64> = []
+    for k in 0..n + 1 {
+        let s = desde + (hasta - desde) * k.to_f64() / n.to_f64()
+        poses.push(m.pose(s)?)
+        tiempos.push(s)
+    }
+    let acc = guardar_accion(nombre, m.arbol, nombres, poses, tiempos, repite)?
+    acc.apoyos = []
+    let origen = m.arbol.reposo[raiz_de(m.arbol)].lugar
+    for i in 0..m.arbol.cuantas() {
+        let hoja = true
+        for j in 0..m.arbol.cuantas() { if m.arbol.padres[j] == i && j != i { hoja = false } }
+        if !hoja { continue }
+        let pisa = false
+        let d0 = 0.0
+        let sitio = O
+        for k in 0..tiempos.len() {
+            let apoyado = false
+            let lugar = poses[k].mundo[i].lugar
+            for p in 0..m.plan(tiempos[k]).marcha.len() {
+                let meta = m.plan(tiempos[k]).marcha[p]
+                if meta.punta == m.arbol.ids()[i] {
+                    let ap = m.apoyo(p, tiempos[k])
+                    apoyado = ap.pisa
+                    lugar = ap.lugar
+                }
+            }
+            if apoyado && !pisa { pisa = true; d0 = tiempos[k] - desde; sitio = lugar.sub(origen) }
+            if (!apoyado || k + 1 == tiempos.len()) && pisa {
+                acc.apoyos.push(ApoyoAccion { extremo: nombre_junta(nombres, i, m.arbol.ids()[i]), desde: d0, hasta: tiempos[k] - desde, lugar: tres_accion(sitio) })
+                pisa = false
+            }
+        }
+    }
+    acc
+}
+
+/// Guarda poses del árbol entre dos segundos, a 60 por segundo.
+pub fn guardar_arbol(nombre: str, a: Arbol, plan: Plan, nombres: Vec<str>, desde: f64, hasta: f64, repite: bool) -> Accion fails { Falla } {
+    if !(hasta > desde) { fail Falla { por: "el tramo de la acción no dura" } }
+    let n = motor.most(1.0, std.f64.ceil((hasta - desde) * RITMO_ACCION)).to_u64()
+    let poses: Vec<Pose> = []
+    let tiempos: Vec<f64> = []
+    for k in 0..n + 1 {
+        let s = desde + (hasta - desde) * k.to_f64() / n.to_f64()
+        poses.push(a.pose(s, plan)?)
+        tiempos.push(s)
+    }
+    guardar_accion(nombre, a, nombres, poses, tiempos, repite)?
+}
+
+priv fn indice_nombre(a: Arbol, nombres: Vec<str>, cual: str) -> Option<u64> {
+    let ids = a.ids()
+    for i in 0..a.cuantas() {
+        if nombre_junta(nombres, i, ids[i]) == cual { return .Some(i) }
+    }
+    for i in 0..a.cuantas() {
+        if cual == "$ids[i]" || cual == "${ids[i]}" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rama_marca(a: Arbol, nombres: Vec<str>, rama: str) -> Vec<bool> {
+    let usa = std.Vec.filled<bool>(a.cuantas(), rama.len() == 0)
+    if rama.len() == 0 { return usa }
+    let .Some(r) = indice_nombre(a, nombres, rama) else { return usa }
+    for i in 0..a.cuantas() {
+        let k = i
+        while true {
+            if k == r { usa[i] = true; break }
+            if a.padres[k] == k { break }
+            k = a.padres[k]
+        }
+    }
+    usa
+}
+
+priv fn peso_uso(u: UsoAccion, s: f64, dura: f64, repite: bool) -> f64 {
+    let w = u.peso
+    if w <= 0.0 { return 0.0 }
+    let t = s - u.desde
+    if t < 0.0 { return 0.0 }
+    if u.entra > 0.0 && t < u.entra { w *= suave_u(t / u.entra) }
+    if !repite && dura > 0.0 && u.sale > 0.0 && t > dura - u.sale { w *= suave_u((dura - t) / u.sale) }
+    w
+}
+
+priv fn orden_usos(usos: Vec<UsoAccion>) -> Vec<UsoAccion> {
+    let out = usos.clone()
+    out.sort_by(|x: UsoAccion, y: UsoAccion| -> Ordering {
+        let c = x.nombre.cmp(y.nombre)
+        if c != .Equal { return c }
+        let r = x.rama.cmp(y.rama)
+        if r != .Equal { return r }
+        if x.desde < y.desde { return .Less }
+        if x.desde > y.desde { return .Greater }
+        if x.peso < y.peso { return .Less }
+        if x.peso > y.peso { return .Greater }
+        .Equal
+    })
+    out
+}
+
+priv fn cual_accion(acciones: Vec<Accion>, nombre: str) -> Option<u64> {
+    for i in 0..acciones.len() { if acciones[i].nombre == nombre { return .Some(i) } }
+    .None
+}
+
+priv fn parejas_de(acciones: Vec<Accion>, a: Arbol, nombres: Vec<str>) -> Vec<Vec<Option<u64>>> {
+    let out: Vec<Vec<Option<u64>>> = []
+    for i in 0..acciones.len() { out.push(emparejar(acciones[i], a, nombres)) }
+    out
+}
+
+/// Aplica cada cruce como cambio de pesos. Guarda el desfase de tiempo en `desde` y el avance de la raíz.
+priv fn usos_cruce(acciones: Vec<Accion>, usos: Vec<UsoAccion>, cruces: Vec<CruceAccion>, s: f64) -> Vec<UsoAccion> {
+    let lista = usos.clone()
+    for c in cruces {
+        let .Some(ida) = cual_accion(acciones, c.a) else { continue }
+        let hay_de = false
+        let n = lista.len()
+        for i in 0..n { if lista[i].nombre == c.de { hay_de = true } }
+        if !hay_de {
+            let desde_a = 0.0
+            if s < c.segundo { continue }
+            if s >= c.segundo + c.dura || c.dura <= 0.0 {
+                lista.push(UsoAccion { nombre: c.a.clone(), peso: 1.0, desde: desde_a })
+                continue
+            }
+            let w = suave_u((s - c.segundo) / c.dura)
+            lista.push(UsoAccion { nombre: c.a.clone(), peso: w, desde: desde_a })
+            continue
+        }
+        let .Some(ide) = cual_accion(acciones, c.de) else { continue }
+        for i in 0..n {
+            if lista[i].nombre != c.de { continue }
+            let s_de = c.segundo - lista[i].desde
+            let t_a = alinear_cruce(acciones[ide], acciones[ida], s_de)
+            let desde_a = c.segundo - t_a
+            let vieja = acciones[ide].en(s_de)
+            let nueva = acciones[ida].en(t_a)
+            let av = v3_de(lista[i].avance).add(vieja.raiz).sub(nueva.raiz)
+            if s >= c.segundo + c.dura || c.dura <= 0.0 && s >= c.segundo {
+                lista[i].nombre = c.a.clone()
+                lista[i].desde = desde_a
+                lista[i].avance = tres_accion(av)
+                lista[i].entra = 0.0
+                continue
+            }
+            if s < c.segundo { continue }
+            let u = (s - c.segundo) / c.dura
+            let w = suave_u(u)
+            let peso0 = lista[i].peso
+            lista[i].peso = peso0 * (1.0 - w)
+            lista.push(UsoAccion { nombre: c.a.clone(), peso: peso0 * w, desde: desde_a, rama: lista[i].rama.clone(), suma: lista[i].suma, entra: 0.0, sale: 0.0, avance: tres_accion(av) })
+        }
+    }
+    lista
+}
+
+/// Mezcla las acciones sobre el árbol. El orden de la lista no cambia el resultado.
+pub fn mezclar_acciones(a: Arbol, nombres: Vec<str>, acciones: Vec<Accion>, usos: Vec<UsoAccion>, s: f64, plan: Plan = Plan {}) -> PoseAccion fails { Falla } {
+    let n = a.cuantas()
+    let base = a.pose(s, plan)?
+    let extras0 = a.extras(base)
+    if usos.len() == 0 { return PoseAccion { extras: extras0, raiz: base.mundo[raiz_de(a)].lugar } }
+    let lista = orden_usos(usos)
+    let parejas = parejas_de(acciones, a, nombres)
+    let sw: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let sx: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let sy: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let sz: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let peso_r: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let refq: Vec<Giro> = std.Vec.filled<Giro>(n, Giro {})
+    let hay_r: Vec<bool> = std.Vec.filled<bool>(n, false)
+    let raiz_suma = O
+    let raiz_peso = 0.0
+    let log_suma: Vec<motor.V3> = std.Vec.filled<motor.V3>(n, O)
+    let raiz_log = O
+    let avisos: Vec<str> = []
+    for u in lista {
+        let .Some(kacc) = cual_accion(acciones, u.nombre) else { avisos.push("no está la acción «${u.nombre}»"); continue }
+        let pose = acciones[kacc].en(s - u.desde)
+        pose.raiz = pose.raiz.add(v3_de(u.avance))
+        let w0 = peso_uso(u, s, acciones[kacc].dura, acciones[kacc].repite)
+        if w0 <= 0.0 { continue }
+        let marca = rama_marca(a, nombres, u.rama)
+        if u.rama.len() > 0 && indice_nombre(a, nombres, u.rama).is_none() { avisos.push("no hay rama «${u.rama}»") }
+        if u.suma {
+            let base = acciones[kacc].en(0.0)
+            let raiz_ahora = pose.raiz.sub(v3_de(u.avance))
+            for i in 0..n {
+                if !marca[i] { continue }
+                let .Some(j) = parejas[kacc][i] else { continue }
+                if j >= pose.extras.len() || j >= base.extras.len() { continue }
+                let d = base.extras[j].inverso().por(pose.extras[j])
+                // Sumar logaritmos es una aproximación: el orden de las sumas no cambia el resultado.
+                log_suma[i] = log_suma[i].add(log_giro(d).mul(w0))
+            }
+            raiz_log = raiz_log.add(raiz_ahora.sub(base.raiz).mul(w0))
+            continue
+        }
+        if u.rama.len() > 0 { continue }
+        for i in 0..n {
+            if !marca[i] { continue }
+            let .Some(j) = parejas[kacc][i] else { continue }
+            if j >= pose.extras.len() { continue }
+            let q = pose.extras[j]
+            if !hay_r[i] { refq[i] = q; hay_r[i] = true }
+            let c = corto_giro(refq[i], q)
+            sw[i] += w0 * c.w
+            sx[i] += w0 * c.v.x
+            sy[i] += w0 * c.v.y
+            sz[i] += w0 * c.v.z
+            peso_r[i] += w0
+        }
+        raiz_suma = raiz_suma.add(pose.raiz.mul(w0))
+        raiz_peso += w0
+        for m in 0..parejas[kacc].len() {
+            if parejas[kacc][m].is_none() && marca[m] { avisos.push("no hay junta para «${nombre_junta(nombres, m, a.ids()[m])}»") }
+            if parejas[kacc][m] is .Some(j) && marca[m] && j < acciones[kacc].juntas.len() && acciones[kacc].juntas[j].nombre != nombre_junta(nombres, m, a.ids()[m]) {
+                avisos.push("se adivina «${nombre_junta(nombres, m, a.ids()[m])}» por «${acciones[kacc].juntas[j].nombre}»")
+            }
+        }
+    }
+    let mw: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let mx: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let my: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let mz: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let mp: Vec<f64> = std.Vec.filled<f64>(n, 0.0)
+    let mref: Vec<Giro> = std.Vec.filled<Giro>(n, Giro {})
+    let mhay: Vec<bool> = std.Vec.filled<bool>(n, false)
+    for u in lista {
+        if u.suma || u.rama.len() == 0 { continue }
+        let .Some(kacc) = cual_accion(acciones, u.nombre) else { continue }
+        let pose = acciones[kacc].en(s - u.desde)
+        let w0 = peso_uso(u, s, acciones[kacc].dura, acciones[kacc].repite)
+        if w0 <= 0.0 { continue }
+        let marca = rama_marca(a, nombres, u.rama)
+        for i in 0..n {
+            if !marca[i] { continue }
+            let .Some(j) = parejas[kacc][i] else { continue }
+            if j >= pose.extras.len() { continue }
+            let q = pose.extras[j]
+            if !mhay[i] { mref[i] = q; mhay[i] = true }
+            let c = corto_giro(mref[i], q)
+            mw[i] += w0 * c.w
+            mx[i] += w0 * c.v.x
+            my[i] += w0 * c.v.y
+            mz[i] += w0 * c.v.z
+            mp[i] += w0
+        }
+    }
+    let extras: Vec<Giro> = []
+    for i in 0..n {
+        let q = extras0[i]
+        if hay_r[i] && peso_r[i] > 0.0 {
+            let mezclado = Giro { w: sw[i], v: motor.v3(sx[i], sy[i], sz[i]) }.unidad()
+            let t = std.f64.clamp(peso_r[i], 0.0, 1.0)
+            q = slerp_giro(extras0[i], mezclado, t)
+        }
+        if mhay[i] && mp[i] > 0.0 {
+            let encima = Giro { w: mw[i], v: motor.v3(mx[i], my[i], mz[i]) }.unidad()
+            let t = std.f64.clamp(mp[i], 0.0, 1.0)
+            q = slerp_giro(q, encima, t)
+        }
+        if log_suma[i].len() > 0.0 { q = q.por(exp_giro(log_suma[i])) }
+        extras.push(q)
+    }
+    let raiz0 = base.mundo[raiz_de(a)].lugar
+    let origen = a.reposo[raiz_de(a)].lugar
+    let raiz = raiz0.add(raiz_log)
+    if raiz_peso > 1.0 { raiz = origen.add(raiz_suma.mul(1.0 / raiz_peso)).add(raiz_log) }
+    else if raiz_peso > 0.0 {
+        let t = raiz_peso
+        raiz = raiz0.mul(1.0 - t).add(origen.mul(t)).add(raiz_suma).add(raiz_log)
+    }
+    PoseAccion { extras, raiz, aviso: std.text.join(avisos, "; ") }
+}
+
+priv fn mundo_acc(acc: Accion, k: u64) -> motor.V3 {
+    let cadena: Vec<u64> = []
+    let i = k
+    for _ in 0..acc.juntas.len() {
+        cadena.push(i)
+        let .Some(p) = acc.juntas[i].padre else { break }
+        if p >= acc.juntas.len() { break }
+        i = p
+    }
+    let w = O
+    let n = cadena.len()
+    for t in 0..n { w = w.add(v3_de(acc.juntas[cadena[n - 1 - t]].lugar)) }
+    w
+}
+
+priv fn largo_acc(acc: Accion, k: u64) -> f64 {
+    let mejor = 0.0
+    for j in 0..acc.juntas.len() {
+        let d = 0.0
+        let i = j
+        let llega = i == k
+        for _ in 0..acc.juntas.len() {
+            if i == k { llega = true; break }
+            let .Some(p) = acc.juntas[i].padre else { break }
+            d += v3_de(acc.juntas[i].lugar).len()
+            i = p
+        }
+        if llega { mejor = motor.most(mejor, d) }
+    }
+    mejor
+}
+
+priv fn largo_junta(a: Arbol, i: u64) -> f64 {
+    let mejor = 0.0
+    for j in 0..a.cuantas() {
+        let d = 0.0
+        let k = j
+        let llega = k == i
+        for _ in 0..a.cuantas() {
+            if k == i { llega = true; break }
+            if a.padres[k] == k { break }
+            d += a.reposo[k].lugar.sub(a.reposo[a.padres[k]].lugar).len()
+            k = a.padres[k]
+        }
+        if llega { mejor = motor.most(mejor, d) }
+    }
+    mejor
+}
+
+priv fn mismo_lado(y0: f64, y1: f64) -> bool {
+    if std.f64.abs(y0) < 1.0 && std.f64.abs(y1) < 1.0 { return true }
+    y0 * y1 >= 0.0
+}
+
+/// Para cada junta del cuerpo, el índice en la acción. Nombre, luego lado y forma de la cadena. Un hueso no se usa dos veces.
+priv fn emparejar(acc: Accion, a: Arbol, nombres: Vec<str>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = std.Vec.filled<Option<u64>>(a.cuantas(), .None)
+    let usado = std.Vec.filled<bool>(acc.juntas.len(), false)
+    let ids = a.ids()
+    for i in 0..a.cuantas() {
+        let nom = nombre_junta(nombres, i, ids[i])
+        for k in 0..acc.juntas.len() {
+            if usado[k] || acc.juntas[k].nombre != nom { continue }
+            out[i] = .Some(k)
+            usado[k] = true
+            break
+        }
+    }
+    let cambio = true
+    while cambio {
+        cambio = false
+        for i in 0..a.cuantas() {
+            if out[i].is_some() { continue }
+            let padre_acc: Option<u64> = .None
+            if a.padres[i] != i {
+                let .Some(p) = out[a.padres[i]] else { continue }
+                padre_acc = .Some(p)
+            }
+            let mejor: Option<u64> = .None
+            let dist = 1.0e300
+            let lado = a.reposo[i].lugar.y
+            let forma = largo_junta(a, i)
+            for k in 0..acc.juntas.len() {
+                if usado[k] { continue }
+                let mismo_padre = if padre_acc is .Some(p) { acc.juntas[k].padre == .Some(p) } else { acc.juntas[k].padre.is_none() }
+                if !mismo_padre { continue }
+                if !mismo_lado(lado, mundo_acc(acc, k).y) { continue }
+                let d = std.f64.abs(forma - largo_acc(acc, k))
+                if d < dist { dist = d; mejor = .Some(k) }
+            }
+            if mejor is .Some(k) { out[i] = .Some(k); usado[k] = true; cambio = true }
+        }
+    }
+    out
+}
+
+/// Pasa la acción a otro cuerpo: escala la raíz por el largo de cadena y avisa ramas que no hay.
+pub fn pasar_accion(acc: Accion, a: Arbol, nombres: Vec<str>) -> (Accion, str) {
+    let avisos: Vec<str> = []
+    let mapa = emparejar(acc, a, nombres)
+    for i in 0..a.cuantas() {
+        if mapa[i].is_none() { avisos.push("se ignora «${nombre_junta(nombres, i, a.ids()[i])}»") }
+        else if mapa[i] is .Some(k) && acc.juntas[k].nombre != nombre_junta(nombres, i, a.ids()[i]) {
+            avisos.push("se adivina «${nombre_junta(nombres, i, a.ids()[i])}» por «${acc.juntas[k].nombre}»")
+        }
+    }
+    for k in 0..acc.juntas.len() {
+        let hay = false
+        for i in 0..mapa.len() { if mapa[i] == .Some(k) { hay = true } }
+        if !hay { avisos.push("no hay rama para «${acc.juntas[k].nombre}»") }
+    }
+    let escala = if acc.largo > 1.0e-9 { largo_cadenas(a) / acc.largo } else { 1.0 }
+    let out = Accion { nombre: acc.nombre.clone(), dura: acc.dura, repite: acc.repite, zancada: acc.zancada * escala, largo: largo_cadenas(a), pasada: true }
+    let ids = a.ids()
+    for i in 0..a.cuantas() {
+        let padre: Option<u64> = if a.padres[i] == i { .None } else { .Some(a.padres[i]) }
+        out.juntas.push(JuntaAccion { nombre: nombre_junta(nombres, i, ids[i]), padre, lugar: tres_accion(a.reposo[i].lugar.sub(if a.padres[i] == i { O } else { a.reposo[a.padres[i]].lugar })), id: ids[i] })
+    }
+    for f in acc.fotos {
+        let giros: Vec<Vec<f64>> = []
+        for i in 0..a.cuantas() {
+            if mapa[i] is .Some(k) && k < f.giros.len() { giros.push(f.giros[k].clone()) } else { giros.push(giro_xyz(Giro {})) }
+        }
+        out.fotos.push(FotoAccion { segundo: f.segundo, giros, raiz: tres_accion(v3_de(f.raiz).mul(escala)) })
+    }
+    for p in acc.apoyos {
+        let lugar = v3_de(p.lugar).mul(escala)
+        let nom = p.extremo.clone()
+        for i in 0..a.cuantas() {
+            if mapa[i] is .Some(k) && acc.juntas[k].nombre == p.extremo { nom = nombre_junta(nombres, i, ids[i]) }
+        }
+        out.apoyos.push(ApoyoAccion { extremo: nom, desde: p.desde, hasta: p.hasta, lugar: tres_accion(lugar) })
+    }
+    (out, std.text.join(avisos, "; "))
+}
+
+priv fn Accion.apoyo_cerca(a: Accion, s: f64) -> f64 {
+    let mejor = 0.0
+    let dist = 1.0e300
+    for p in a.apoyos {
+        for t in [p.desde, p.hasta] {
+            let d = std.f64.abs(t - s)
+            if d < dist { dist = d; mejor = t }
+        }
+    }
+    mejor
+}
+
+/// Tiempo de la acción `a` alineado al apoyo de `de` en el cruce.
+pub fn alinear_cruce(de: Accion, a: Accion, s_de: f64) -> f64 {
+    if de.apoyos.len() == 0 || a.apoyos.len() == 0 { return s_de }
+    let apoyo = de.apoyo_cerca(s_de)
+    let otro = a.apoyo_cerca(s_de)
+    s_de - apoyo + otro
+}
+
+/// Cruce suave de `de` a `a`. `u` va de 0 a 1. Alinea por el apoyo, no por el segundo.
+pub fn cruzar_acciones(de: Accion, a: Accion, s: f64, u: f64) -> PoseAccion {
+    let w = suave_u(u)
+    let pa = de.en(s)
+    let pb = a.en(alinear_cruce(de, a, s))
+    let extras: Vec<Giro> = []
+    let n = if de.juntas.len() > 0 { de.juntas.len() } else { std.num.max(pa.extras.len(), pb.extras.len()) }
+    for i in 0..n {
+        let qa = if i < pa.extras.len() { pa.extras[i] } else { Giro {} }
+        let cual: Option<u64> = .None
+        if i < de.juntas.len() {
+            for k in 0..a.juntas.len() { if a.juntas[k].nombre == de.juntas[i].nombre { cual = .Some(k); break } }
+        } else if i < pb.extras.len() { cual = .Some(i) }
+        let qb = if cual is .Some(k) && k < pb.extras.len() { pb.extras[k] } else { qa }
+        extras.push(slerp_giro(qa, qb, w))
+    }
+    PoseAccion { extras, raiz: pa.raiz.add(pb.raiz.sub(pa.raiz).mul(w)) }
+}
+
+/// Plan que clava los extremos apoyados en ese segundo, con el solucionador de siempre.
+pub fn plan_apoyos(a: Arbol, nombres: Vec<str>, acc: Accion, s: f64, origen: motor.V3) -> Plan {
+    let plan = Plan {}
+    let (u, ciclo) = acc.tiempo(s)
+    let avance = if acc.fotos.len() > 0 { v3_de(acc.fotos[acc.fotos.len() - 1].raiz).sub(v3_de(acc.fotos[0].raiz)) } else { O }
+    for p in acc.apoyos {
+        if u + 1.0e-9 < p.desde || u - 1.0e-9 > p.hasta { continue }
+        let .Some(i) = indice_nombre(a, nombres, p.extremo) else { continue }
+        let meta = origen.add(v3_de(p.lugar)).add(avance.mul(ciclo))
+        let tramos: u64 = 0
+        let k = i
+        while a.padres[k] != k { tramos += 1; k = a.padres[k] }
+        if tramos > 0 { tramos -= 1 }
+        if tramos < 2 { continue }
+        plan.marcha.push(Meta { punta: a.ids()[i], lugar: meta })
+        if tramos == 2 { plan.dos.push(Dos { punta: a.ids()[i], meta }) }
+        else { plan.cadenas.push(Cadena { punta: a.ids()[i], tramos, meta }) }
+    }
+    plan
+}
+
+priv fn meter_clavo(mut plan: Plan, a: Arbol, i: u64, meta: motor.V3) {
+    let tramos: u64 = 0
+    let k = i
+    while a.padres[k] != k { tramos += 1; k = a.padres[k] }
+    if tramos > 0 { tramos -= 1 }
+    if tramos < 2 { return }
+    plan.marcha.push(Meta { punta: a.ids()[i], lugar: meta })
+    if tramos == 2 { plan.dos.push(Dos { punta: a.ids()[i], meta }) }
+    else { plan.cadenas.push(Cadena { punta: a.ids()[i], tramos, meta }) }
+}
+
+/// Apoyos de la mezcla: cada extremo se clava donde manda el uso de mayor peso y se suelta con ese margen.
+pub fn plan_apoyos_mezcla(a: Arbol, nombres: Vec<str>, acciones: Vec<Accion>, usos: Vec<UsoAccion>, cruces: Vec<CruceAccion>, s: f64, origen: motor.V3, pose: Pose) -> Plan {
+    let lista = usos_cruce(acciones, usos, cruces, s)
+    let plan = Plan {}
+    let fade = 1.0 / RITMO_ACCION
+    for h in extremos_de(a) {
+        let hay = false
+        let mejor: f64 = 0.0
+        let otro: f64 = 0.0
+        let pin = O
+        let borde: f64 = 1.0
+        let nom = nombre_junta(nombres, h, a.ids()[h])
+        for u in lista {
+            if u.suma || u.rama.len() > 0 { continue }
+            let .Some(kacc) = cual_accion(acciones, u.nombre) else { continue }
+            let w = peso_uso(u, s, acciones[kacc].dura, acciones[kacc].repite)
+            if w <= 0.0 { continue }
+            let (uu, ciclo) = acciones[kacc].tiempo(s - u.desde)
+            let avance = if acciones[kacc].fotos.len() > 0 { v3_de(acciones[kacc].fotos[acciones[kacc].fotos.len() - 1].raiz).sub(v3_de(acciones[kacc].fotos[0].raiz)) } else { O }
+            for poyo in acciones[kacc].apoyos {
+                if poyo.extremo != nom { continue }
+                if uu + 1.0e-9 < poyo.desde || uu - 1.0e-9 > poyo.hasta { continue }
+                let meta = origen.add(v3_de(poyo.lugar)).add(avance.mul(ciclo)).add(v3_de(u.avance))
+                let b: f64 = 1.0
+                if w < 1.0 - 1.0e-9 || otro > 0.0 || hay {
+                    if uu < poyo.desde + fade { b = suave_u((uu - poyo.desde) / fade) }
+                    if uu > poyo.hasta - fade { b = motor.least(b, suave_u((poyo.hasta - uu) / fade)) }
+                }
+                if !hay || w > mejor + 1.0e-12 {
+                    if hay { otro = motor.most(otro, mejor) }
+                    mejor = w
+                    pin = meta
+                    borde = b
+                    hay = true
+                } else { otro = motor.most(otro, w) }
+            }
+        }
+        if !hay { continue }
+        let fuerza = std.f64.clamp(mejor - otro, 0.0, 1.0) * borde
+        if fuerza <= 1.0e-6 { continue }
+        let libre = pose.mundo[h].lugar
+        meter_clavo(mut plan, a, h, libre.add(pin.sub(libre).mul(fuerza)))
+    }
+    plan
+}
+
+/// Pose mezclada, con apoyos clavados y luego resortes del plan.
+pub fn pose_mezcla(a: Arbol, nombres: Vec<str>, acciones: Vec<Accion>, usos: Vec<UsoAccion>, cruces: Vec<CruceAccion>, plan: Plan, s: f64) -> Pose fails { Falla } {
+    let lista = usos_cruce(acciones, usos, cruces, s)
+    let pose_a = mezclar_acciones(a, nombres, acciones, lista, s, plan)?
+    let locales_pose = a.pose_extras(pose_a.extras, pose_a.raiz)?
+    let claves_t: Vec<f64> = [s]
+    let extras: Vec<Vec<Giro>> = [pose_a.extras.clone()]
+    let raices: Vec<motor.V3> = [pose_a.raiz]
+    let arbol = a.con_claves(claves_t, extras, raices)?
+    let p = plan.clone()
+    let origen = a.reposo[raiz_de(a)].lugar
+    let sola = usos.len() == 1 && cruces.len() == 0 && usos[0].peso == 1.0 && usos[0].rama.len() == 0 && !usos[0].suma && usos[0].entra == 0.0 && usos[0].sale == 0.0
+    let clavar = false
+    let llenos: u64 = 0
+    for u in lista {
+        if !u.suma && u.rama.len() == 0 && peso_uso(u, s, 0.0, true) > 0.0 { llenos += 1 }
+    }
+    for u in lista {
+        let .Some(kacc) = cual_accion(acciones, u.nombre) else { continue }
+        if acciones[kacc].pasada || acciones[kacc].juntas.len() != a.cuantas() { clavar = true }
+        if acciones[kacc].apoyos.len() > 0 && (llenos > 1 || cruces.len() > 0) { clavar = true }
+    }
+    if sola && !clavar && plan.resortes.len() == 0 { return locales_pose }
+    if clavar {
+        let ap = plan_apoyos_mezcla(a, nombres, acciones, usos, cruces, s, origen, locales_pose)
+        for m in ap.marcha { p.marcha.push(m.clone()) }
+        for d in ap.dos { p.dos.push(d.clone()) }
+        for cad in ap.cadenas { p.cadenas.push(cad.clone()) }
+    }
+    if p.marcha.len() == 0 && p.dos.len() == 0 && p.cadenas.len() == 0 && p.miradas.len() == 0 && p.resortes.len() == 0 {
+        return locales_pose
+    }
+    arbol.pose(s, p)?
+}
+
+/// Lo que se desvía un extremo apoyado, en mm, y la zancada.
+pub fn resbala_accion(a: Arbol, nombres: Vec<str>, acc: Accion, poses: Vec<Pose>, tiempos: Vec<f64>, desde: f64 = 0.0) -> (f64, f64) {
+    let peor = 0.0
+    let origen = a.reposo[raiz_de(a)].lugar
+    for p in acc.apoyos {
+        let .Some(i) = indice_nombre(a, nombres, p.extremo) else { continue }
+        let sitio = origen.add(v3_de(p.lugar))
+        for k in 0..tiempos.len() {
+            let (u, ciclo) = acc.tiempo(tiempos[k] - desde)
+            if u + 1.0e-9 < p.desde || u - 1.0e-9 > p.hasta { continue }
+            let avance = if acc.fotos.len() > 0 { v3_de(acc.fotos[acc.fotos.len() - 1].raiz).sub(v3_de(acc.fotos[0].raiz)) } else { O }
+            peor = motor.most(peor, poses[k].mundo[i].lugar.sub(sitio.add(avance.mul(ciclo))).len())
+        }
+    }
+    (peor, acc.zancada)
+}
+
+pub fn accion_a_texto(a: Accion) -> str { std.json.encode<Accion>(a) }
+
+pub fn accion_de_texto(texto: str) -> Accion fails { Falla } {
+    try { std.json.decode<Accion>(texto)? } catch { _ => fail Falla { por: "el archivo de la acción no se entiende" } }
+}
+
+pub fn Arbol.reaccionar(a: Arbol, i: u64, de: Giro, a_pose: Giro, peso: f64) -> Giro {
+    a.juntas[i].ejes.limitar(slerp_giro(de, a_pose, peso))
+}

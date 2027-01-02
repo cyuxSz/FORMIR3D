@@ -1,0 +1,167 @@
+/// La fuente y las paredes se reconstruyen desde la toma. La rejilla dura un paso.
+namespace agua
+
+priv struct CursorAgua { i: u64 = 0 }
+priv fn roto_agua() -> FallaLiquido { FallaLiquido { por: "cuadro de líquido dañado" } }
+priv fn poner64(mut b: Vec<u8>, x: u64) {
+    for i in 0..8u64 { b.push(((x >> (8 * i)) & 255u64).to_u8()) }
+}
+priv fn CursorAgua.numero(mut c: CursorAgua, b: Vec<u8>) -> u64 fails { FallaLiquido } {
+    if c.i + 8 > b.len() { fail roto_agua() }
+    let x: u64 = 0
+    for i in 0..8u64 { x = x | (b[c.i + i].to_u64() << (8 * i)) }
+    c.i += 8
+    x
+}
+priv fn CursorAgua.real(mut c: CursorAgua, b: Vec<u8>) -> f64 fails { FallaLiquido } {
+    let x = std.f64.from_bits(c.numero(b)?)
+    if !std.f64.is_finite(x) { fail roto_agua() }
+    x
+}
+priv fn CursorAgua.vector(mut c: CursorAgua, b: Vec<u8>) -> motor.V3 fails { FallaLiquido } {
+    let x = c.real(b)?
+    let y = c.real(b)?
+    motor.v3(x, y, c.real(b)?)
+}
+priv fn poner3(mut b: Vec<u8>, p: motor.V3) {
+    poner64(mut b, p.x.to_bits()); poner64(mut b, p.y.to_bits()); poner64(mut b, p.z.to_bits())
+}
+
+pub fn Liquido.estado(l: Liquido) -> Vec<u8> {
+    let b: Vec<u8> = []
+    poner64(mut b, l.cuadro)
+    poner64(mut b, l.t.to_bits())
+    poner64(mut b, l.nacidas)
+    poner64(mut b, l.medido.pasos)
+    poner64(mut b, l.medido.vueltas)
+    poner64(mut b, l.medido.cortos)
+    poner64(mut b, l.medido.divergencia.to_bits())
+    poner64(mut b, l.medido.salieron)
+    poner64(mut b, l.medido.detenidas)
+    poner64(mut b, l.medido.frenados)
+    poner64(mut b, l.medido.memoria.to_bits())
+    poner64(mut b, l.chorros.len())
+    for j in l.chorros { poner64(mut b, j.lleva.to_bits()); poner64(mut b, j.capas) }
+    poner64(mut b, l.espumas.len())
+    for e in l.espumas {
+        poner3(mut b, e.p); poner3(mut b, e.v)
+        poner64(mut b, e.edad.to_bits()); poner64(mut b, e.vida.to_bits()); poner64(mut b, e.numero); poner64(mut b, if e.vuela { 1 } else if e.encima { 2 } else { 0 })
+    }
+    // El aire encerrado: cuánto debe medir cada bolsa.
+    poner64(mut b, l.reservas.len())
+    for a in l.reservas {
+        poner64(mut b, a.meta.to_bits()); poner64(mut b, a.puntos.len())
+        for p in a.puntos { poner3(mut b, p) }
+    }
+    poner64(mut b, l.pos.len())
+    for p in l.pos { poner3(mut b, p) }
+    for p in l.vel { poner3(mut b, p) }
+    for p in l.cx { poner3(mut b, p.vector()) }
+    for p in l.cy { poner3(mut b, p.vector()) }
+    for p in l.cz { poner3(mut b, p.vector()) }
+    // Historia del avance de segundo orden. Sin ella el paso siguiente no sería el mismo.
+    poner64(mut b, l.dt1.to_bits()); poner64(mut b, l.dt0.to_bits())
+    poner64(mut b, l.acel.len())
+    for p in l.acel { poner3(mut b, p.vector()) }
+    // Solo si hay partidas.
+    for m in l.masa { poner64(mut b, m.to_f64().to_bits()) }
+    std.compress.deflate.deflate_zlib_level(b.view_of(), 3u8)
+}
+
+/// El mar guarda también lo que su orilla lleva entrado, para seguir igual desde cualquier cuadro.
+pub fn MarLocal.estado_mar(r: MarLocal) -> Vec<u8> {
+    let b: Vec<u8> = []
+    poner64(mut b, r.avance.len())
+    for x in r.avance { poner64(mut b, x.to_bits()) }
+    poner64(mut b, r.inicial.to_bits()); poner64(mut b, r.agua.borde.intercambio.to_bits())
+    poner64(mut b, r.entradas); poner64(mut b, r.salidas)
+    for x in r.agua.estado() { b.push(x) }
+    b
+}
+
+pub fn MarLocal.retomar_mar(mut r: MarLocal, datos: Vec<u8>, cuadro: u64) fails { FallaLiquido } {
+    let c = CursorAgua {}
+    if c.numero(datos)? != r.avance.len() { fail roto_agua() }
+    let avance: Vec<f64> = []
+    for _ in 0..r.avance.len() { avance.push(c.real(datos)?) }
+    let (inicial, intercambio) = (c.real(datos)?, c.real(datos)?)
+    let (entradas, salidas) = (c.numero(datos)?, c.numero(datos)?)
+    let resto: Vec<u8> = []
+    for i in c.i..datos.len() { resto.push(datos[i]) }
+    let borde = r.agua.borde.clone()
+    let dura = r.agua.dura_espuma
+    r.agua.retomar(resto, cuadro)?
+    r.agua.borde = move borde
+    r.agua.borde.intercambio = intercambio
+    r.agua.dura_espuma = dura
+    r.avance = move avance; r.inicial = inicial; r.entradas = entradas; r.salidas = salidas
+}
+
+/// Solo sustituye el estado si todo el cuadro se pudo leer.
+pub fn Liquido.retomar(mut l: Liquido, datos: Vec<u8>, cuadro: u64) fails { FallaLiquido } {
+    let b = try { std.compress.deflate.inflate_zlib(datos.view_of(), std.compress.deflate.Options { max_out: 1073741824, size_hint: datos.len() })? } catch { _ => fail roto_agua() }
+    let c = CursorAgua {}
+    let r = Liquido.nuevo(l.a)
+    r.cuadro = c.numero(b)?
+    r.t = c.real(b)?
+    r.nacidas = c.numero(b)?
+    r.medido.pasos = c.numero(b)?
+    r.medido.vueltas = c.numero(b)?
+    r.medido.cortos = c.numero(b)?
+    r.medido.divergencia = c.real(b)?
+    r.medido.salieron = c.numero(b)?
+    r.medido.detenidas = c.numero(b)?
+    r.medido.frenados = c.numero(b)?
+    r.medido.memoria = c.real(b)?
+    if r.cuadro != cuadro || c.numero(b)? != l.chorros.len() { fail roto_agua() }
+    let lleva: Vec<f64> = []
+    let capas: Vec<u64> = []
+    for j in 0..l.chorros.len() { lleva.push(c.real(b)?); capas.push(c.numero(b)?) }
+    let m = c.numero(b)?
+    if m > b.len() / 80 { fail roto_agua() }
+    for j in 0..m {
+        let p = c.vector(b)?
+        let v = c.vector(b)?
+        let edad = c.real(b)?
+        let vida = c.real(b)?
+        let (numero, fase) = (c.numero(b)?, c.numero(b)?)
+        r.espumas.push(Burbuja { p, v, edad, vida, numero, vuela: fase == 1, encima: fase == 2 })
+    }
+    let bolsas = c.numero(b)?
+    if bolsas > (b.len() - c.i) / 16 { fail roto_agua() }
+    for _ in 0..bolsas {
+        let a = ReservaGas { meta: c.real(b)?, puntos: [] }
+        let m = c.numero(b)?
+        if m > (b.len() - c.i) / 24 { fail roto_agua() }
+        for _ in 0..m { a.puntos.push(c.vector(b)?) }
+        r.reservas.push(move a)
+    }
+    let n = c.numero(b)?
+    if n > (b.len() - c.i) / 120 { fail roto_agua() }
+    let resto = b.len() - c.i - n * 120
+    let partida = resto == 24 + n * 8 || resto == 24 + n * 32
+    if n > 0 && !partida && resto != 24 && resto != 24 + n * 24 { fail roto_agua() }
+    for i in 0..n { r.pos.push(c.vector(b)?) }
+    for i in 0..n { r.vel.push(c.vector(b)?) }
+    for i in 0..n { r.cx.push(afin(c.vector(b)?)) }
+    for i in 0..n { r.cy.push(afin(c.vector(b)?)) }
+    for i in 0..n { r.cz.push(afin(c.vector(b)?)) }
+    r.dt1 = c.real(b)?
+    r.dt0 = c.real(b)?
+    let na = c.numero(b)?
+    if (na != 0 && na != n) || r.dt1 < 0.0 || r.dt0 < 0.0 || resto != 24 + na * 24 + (if partida { n * 8 } else { 0 }) { fail roto_agua() }
+    for i in 0..na { r.acel.push(afin(c.vector(b)?)) }
+    if partida { for i in 0..n {
+        let m = c.real(b)?
+        if !(m > 0.0 && m <= 1.0) { fail roto_agua() }
+        r.masa.push(m.to_f32())
+    } }
+    if c.i != b.len() { fail roto_agua() }
+    r.orden = l.orden
+    r.atrapa = l.atrapa
+    r.parte = l.parte
+    r.cos_contacto = l.cos_contacto
+    r.chorros = move l.chorros
+    for i in 0..r.chorros.len() { r.chorros[i].lleva = lleva[i]; r.chorros[i].capas = capas[i] }
+    l = move r
+}

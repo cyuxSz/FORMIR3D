@@ -189,6 +189,14 @@ priv fn liberar_numero(carpeta: str, id: u64) needs { std.sys.Fs } {
     try { std.sys.Fs.remove(reserva(carpeta, id))? } catch { _ => {} }
 }
 
+priv fn reservar_existente(carpeta: str, id: u64) needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    let fd = try { std.sys.Fs.open(reserva(carpeta, id), .CreateNew)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => fail Falla.Ocupado,
+        x => fail x,
+    }
+    std.sys.Fs.close(move fd)?
+}
+
 /// Aparta el primer número libre desde `id` creando su reserva: si otra ventana lo tomó antes, crearla falla.
 priv fn apartar(carpeta: str, id: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = id
@@ -223,12 +231,20 @@ pub fn guardar(carpeta: str, datos: [u8], nombre: str, resumen: str, fecha: i64,
         let v = l.versiones[0].clone()
         // Se vuelve a leer: si el contenido de esa versión se dañó, hace falta otra.
         if v.huella == suya && (titulo.len == 0 || v.nombre.len == 0 || v.nombre == titulo) && (try { let _ = leer(carpeta, v.id)?; true } catch { _ => false }) {
-            if titulo.len == 0 || v.nombre == titulo { return v }
-            return poner(carpeta, v.id, titulo)?
+            let _ = l.versiones.try_remove(0)
+            l.disco -= v.disco
+            let fijo = l.disco
+            for x in l.versiones { if x.nombre.len == 0 { fijo -= x.disco } }
+            if fijo > topes.bytes { fail Falla.Lleno }
+            if titulo.len > 0 && v.nombre.len == 0 {
+                v = poner(carpeta, v.id, titulo, solo, topes.bytes - fijo)?
+            } else if v.disco > topes.bytes - fijo || (v.nombre.len == 0 && topes.sueltas == 0) { fail Falla.Lleno }
+            limpiar(carpeta, l, v, topes, solo)
+            return v
         }
     }
     let v = Version { id: l.siguiente, fecha, nombre: titulo, resumen: corto(resumen, RESUMEN_MAX), bytes: datos.len, disco: 0, huella: suya }
-    if datos.len > BYTES_MAX { fail Falla.Lleno }
+    if (v.nombre.len == 0 && topes.sueltas == 0) || datos.len > BYTES_MAX { fail Falla.Lleno }
     // Nivel 1: casi tan chico como el normal en texto y mucho más rápido.
     let archivo = armar(v, std.compress.deflate.deflate_zlib_level(datos, 1u8).view_of())
     v.disco = archivo.len()
@@ -254,6 +270,8 @@ priv fn limpiar(carpeta: str, l: Lista, nueva: Version, topes: Topes, solo: bool
         i -= 1
         let v = l.versiones[i]
         if v.nombre.len > 0 { continue }
+        if !solo { try { reservar_existente(carpeta, v.id)? } catch { _ => continue } }
+        defer { if !solo { liberar_numero(carpeta, v.id) } }
         // Sin turno, otra ventana pudo ponerle nombre hace un instante.
         if !solo {
             let .Some(hoy) = (try { mirar(carpeta, v.id)?.0 } catch { _ => Option<Version>.None }) else { continue }
@@ -271,7 +289,9 @@ priv fn limpiar(carpeta: str, l: Lista, nueva: Version, topes: Topes, solo: bool
 }
 
 /// Cambia el nombre sin tocar el contenido. Pide tener el turno.
-priv fn poner(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+priv fn poner(carpeta: str, id: u64, nombre: str, solo: bool, limite: u64) -> Version needs { std.sys.Fs } fails { std.sys.IoError, Falla } {
+    if !solo { reservar_existente(carpeta, id)? }
+    defer { if !solo { liberar_numero(carpeta, id) } }
     // Primero se comprueba completa: a una dañada no se le escribe encima.
     let _ = leer(carpeta, id)?
     let b = archivo_de(carpeta, id)?
@@ -279,6 +299,7 @@ priv fn poner(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs 
     v.nombre = corto(nombre, NOMBRE_MAX)
     let archivo = armar(v, b.view_of()[desde..b.len()])
     v.disco = archivo.len()
+    if v.disco > limite { fail Falla.Lleno }
     std.sys.Fs.write_durable(ruta(carpeta, id), archivo.view_of(), .Stable)?
     v
 }
@@ -288,8 +309,9 @@ pub fn nombrar(carpeta: str, id: u64, nombre: str) -> Version needs { std.sys.Fs
     // Sin esto, pedir una de una carpeta que no existe daría otro error.
     if !std.sys.Fs.exists(ruta(carpeta, id))? { fail Falla.NoEsta }
     let t = turno(carpeta)?
+    let solo = t.is_some()
     defer soltar(move t)
-    poner(carpeta, id, nombre)?
+    poner(carpeta, id, nombre, solo, 18446744073709551615u64)?
 }
 
 const MESES: [str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]

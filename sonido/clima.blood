@@ -1,0 +1,544 @@
+/// Viento, lluvia y truenos que no se repiten, en una sola receta y sin grabaciones:
+///   clima [viento=6 rafagas=0.5 silba=0 canto=8 hojas=0 hueco=0] [lluvia=20 sobre=hoja|metal|vidrio|tierra|charco]
+///         [truenos=3 lejos=2500 rayos=2;7] [de=X.formir toma=T punto=x,y,z desde=0] [dura=] [semilla=]
+/// `viento` va en m/s, `lluvia` en mm por hora y las dos cambian con el tiempo: `lluvia=0:2;8:40` va de llovizna a aguacero en 8 segundos.
+/// `sobre` junta varias con +. `truenos` son por minuto y `lejos`, sus metros; `rayos` son los segundos en que se ven, y su trueno llega
+/// después. Con `de` y `toma` sopla el viento de esa toma: la ráfaga que mueve la tela es la que se oye.
+namespace sonido
+
+const CAMPOS_CLIMA: str = "viento rafagas silba canto hojas hueco lluvia sobre truenos lejos rayos de toma punto desde dura"
+const SUPERFICIES: [str; 5] = ["hoja", "metal", "vidrio", "tierra", "charco"]
+
+/// Cada cuántas muestras cambia el tiempo.
+const TRECHO: u64 = 64
+
+/// El viento que ya sopla en una toma, visto desde un punto y a partir de un segundo.
+@derive(Copy)
+pub struct Prestado { pub viento: motor.Viento, pub punto: motor.V3, pub desde: f64 = 0.0 }
+
+/// Las curvas son pares de segundo y valor.
+pub struct Clima {
+    pub viento: Vec<(f64, f64)> = []
+    pub rafagas: f64 = 0.5
+    pub silba: f64 = 0.0
+    /// El grueso en mm del canto o cable donde silba: más delgado, más agudo.
+    pub canto: f64 = 8.0
+    pub hojas: f64 = 0.0
+    pub hueco: f64 = 0.0
+    pub lluvia: Vec<(f64, f64)> = []
+    pub sobre: Vec<str> = []
+    pub truenos: f64 = 0.0
+    pub lejos: f64 = 2500.0
+    pub rayos: Vec<f64> = []
+    pub dura: f64 = 12.0
+    pub semilla: u64 = 1
+    pub presta: Option<Prestado> = .None
+}
+
+/// Un número suelto, o `segundo:valor` separados por ; en orden.
+priv fn curva_de(texto: str, campo: str, mayor: f64) -> Vec<(f64, f64)> fails { Falla } {
+    let out: Vec<(f64, f64)> = []
+    if texto.len() == 0 { return out }
+    let v = std.text.split(texto, ";")
+    if v.len() > 64 { fail Falla { por: "$campo llega a 64 puntos" } }
+    for x in v {
+        let par = std.text.split(x, ":")
+        if par.len() == 1 && v.len() == 1 { out.push((0.0, numero(par[0], campo, 0.0, mayor)?)); return out }
+        if par.len() != 2 { fail Falla { por: "$campo es un número o segundo:valor;segundo:valor" } }
+        let t = numero(par[0], "el segundo de $campo", 0.0, LARGO)?
+        if out.len() > 0 && t <= out[out.len() - 1].0 { fail Falla { por: "los segundos de $campo van en orden" } }
+        out.push((t, numero(par[1], campo, 0.0, mayor)?))
+    }
+    out
+}
+
+priv fn en_curva(c: Vec<(f64, f64)>, t: f64) -> f64 {
+    if c.len() == 0 { return 0.0 }
+    if t <= c[0].0 { return c[0].1 }
+    for i in 1..c.len() { if t < c[i].0 { let (a, b) = (c[i - 1], c[i]); return a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0) } }
+    c[c.len() - 1].1
+}
+
+priv fn mayor_de(v: Vec<f64>) -> f64 { let x = 0.0f64; for y in v { x = std.num.max(x, y) }; x }
+
+/// Lee y revisa los campos. `cabe` es lo que debe durar si no se dice; 0 son 12 segundos.
+fn clima_de(d: Datos, cabe: f64) -> Clima fails { Falla } {
+    for (n, _) in d.campos { if n != "semilla" && !std.text.split(CAMPOS_CLIMA, " ").contains(n) { fail Falla { por: "clima no lleva «$n»" } } }
+    let c = Clima { rafagas: d.real("rafagas", 0.5, 0.0, 1.0)?, silba: d.real("silba", 0.0, 0.0, 1.0)?, canto: d.real("canto", 8.0, 1.0, 200.0)?, hojas: d.real("hojas", 0.0, 0.0, 1.0)?, hueco: d.real("hueco", 0.0, 0.0, 1.0)?, truenos: d.real("truenos", 0.0, 0.0, 30.0)?, lejos: d.real("lejos", 2500.0, 50.0, 20000.0)?, semilla: d.real("semilla", 1.0, 0.0, 1000000000.0)?.to_u64() }
+    c.dura = d.real("dura", if cabe > 0.0 { std.num.clamp(cabe, 1.0, LARGO) } else { 12.0 }, 1.0, LARGO)?
+    c.lluvia = curva_de(d.texto("lluvia", ""), "lluvia", 200.0)?
+    let rayos = d.texto("rayos", "")
+    if rayos.len() > 0 { for x in std.text.split(rayos, ";") { c.rayos.push(numero(x, "rayos", 0.0, LARGO)?) } }
+    if c.rayos.len() > 64 { fail Falla { por: "rayos llega a 64" } }
+    let otra_cosa = c.lluvia.len() > 0 || c.truenos > 0.0 || c.rayos.len() > 0
+    let presta = d.texto("toma", "").len() > 0 || d.texto("de", "").len() > 0
+    c.viento = curva_de(d.texto("viento", if otra_cosa || presta { "" } else { "6" }), "viento", 60.0)?
+    for x in std.text.split(d.texto("sobre", "hoja"), "+") {
+        let sabe = false
+        for s in SUPERFICIES { if s == x { sabe = true } }
+        if !sabe || c.sobre.contains(x) { fail Falla { por: "sobre es hoja, metal, vidrio, tierra o charco, y se juntan con + sin repetir" } }
+        c.sobre.push(x.clone())
+    }
+    if d.texto("sobre", "").len() > 0 && c.lluvia.len() == 0 { fail Falla { por: "sobre va junto con lluvia" } }
+    for r in c.rayos { if r + c.lejos / AIRE >= c.dura - 0.2 { fail Falla { por: "el trueno del rayo en ${std.text.fmt_f64_fixed(r, 1)} s llega a los ${std.text.fmt_f64_fixed(r + c.lejos / AIRE, 1)} s: alarga dura o baja lejos" } } }
+    c
+}
+
+/// La velocidad del aire en m/s, un valor cada 64 muestras. Se juntan rachas de décimas, de segundos y de medio minuto; ninguna lleva el
+/// compás de otra.
+pub fn Clima.velocidades(c: Clima) -> Vec<f64> {
+    let n = (c.dura * HZ).to_u64() / TRECHO + 2
+    let out = std.Vec.with_capacity<f64>(n)
+    let paso_ = TRECHO.to_f64() / HZ
+    if c.presta is .Some(q) {
+        let base = q.viento.va.len()
+        for i in 0..n {
+            let t = i.to_f64() * paso_
+            let v = q.viento.en(q.punto, q.desde + t).len()
+            out.push(if c.viento.len() > 0 { if base > 0.0 { en_curva(c.viento, t) * v / base } else { 0.0 } } else { std.num.min(v / 1000.0, 60.0) })
+        }
+        return out
+    }
+    let azar = Azar.de(c.semilla.wrapping_mul(8u64) + 1)
+    let (larga, media, corta, fina) = (Vaga {}, Vaga {}, Vaga {}, Vaga {})
+    for i in 0..n {
+        let a = larga.sigue(paso_, 7.0, 25.0, mut azar) - 0.5
+        let b = media.sigue(paso_, 2.0, 8.0, mut azar) - 0.5
+        let d = corta.sigue(paso_, 0.5, 2.0, mut azar) - 0.5
+        let e = fina.sigue(paso_, 0.12, 0.5, mut azar) - 0.5
+        out.push(en_curva(c.viento, i.to_f64() * paso_) * std.num.max(0.06, 1.0 + 2.3 * c.rafagas * (0.9 * a + 0.9 * b + 0.45 * d + 0.22 * e)))
+    }
+    out
+}
+
+/// Lo lleva a `meta` LUFS en su momento más fuerte. Lo que casi no suena se queda en silencio.
+priv fn Pista.a_volumen(mut p: Pista, meta: f64) {
+    let v = volumen(p)
+    let g = if !std.f64.is_finite(v) || v < -110.0 { 0.0 } else { std.f64.pow(10.0, (meta - v) / 20.0) }
+    for i in 0..p.largo() { p.izq[i] = p.izq[i] * g; p.der[i] = p.der[i] * g }
+}
+
+/// Lo que hay que subir un ruido blanco que pasó por una banda angosta para que quede parejo en cualquier altura.
+priv fn iguala_banda(hz: f64, q: f64) -> f64 { 1.0 / (0.577 * q * std.f64.sqrt(1.5708 * hz / q / 24000.0)) }
+
+/// El aire mismo: más rápido es más fuerte y más claro. La ráfaga cruza de un lado al otro.
+priv fn aire_de(v: Vec<f64>, segundos: f64, mut azar: Azar) -> Pista {
+    let p = Pista.de(segundos)
+    let (ri, rd, tiembla, ti, td) = (Rosa {}, Rosa {}, Vaga {}, Vaga {}, Vaga {})
+    let (ai, ad, bi, bd) = (audio.CytomicSvf.new(400.0, 0.6), audio.CytomicSvf.new(400.0, 0.6), audio.CytomicSvf.new(1500.0, 0.6), audio.CytomicSvf.new(1500.0, 0.6))
+    let (gi, gd, mi, md) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let paso_ = TRECHO.to_f64() / HZ
+    for i in 0..p.largo() {
+        if i % TRECHO == 0 {
+            let k = i / TRECHO
+            let (x, y) = (v[k], v[if k > 45 { k - 45 } else { 0u64 }])
+            let comun = tiembla.sigue(paso_, 0.05, 0.25, mut azar)
+            mi = std.f64.pow(x / 10.0, 1.6) * (0.62 + 0.45 * comun + 0.3 * ti.sigue(paso_, 0.1, 0.6, mut azar))
+            md = std.f64.pow(y / 10.0, 1.6) * (0.62 + 0.45 * comun + 0.3 * td.sigue(paso_, 0.1, 0.6, mut azar))
+            let (fi, fd) = (std.num.clamp(75.0 * std.f64.pow(x, 0.85), 80.0, 2500.0), std.num.clamp(79.0 * std.f64.pow(y, 0.85), 80.0, 2500.0))
+            ai.set_params(fi.to_f32(), 0.6)
+            ad.set_params(fd.to_f32(), 0.6)
+            bi.set_params((fi * 3.6).to_f32(), 0.5)
+            bd.set_params((fd * 3.6).to_f32(), 0.5)
+        }
+        gi += (mi - gi) / 96.0
+        gd += (md - gd) / 96.0
+        let comun = azar.lado()
+        let (x, y) = (ri.va(0.55 * comun + 0.84 * azar.lado()).to_f32(), rd.va(0.55 * comun + 0.84 * azar.lado()).to_f32())
+        p.izq[i] = gi * (ai.step(audio.SvfMode.BandPass, x).to_f64() + 0.4 * bi.step(audio.SvfMode.BandPass, x).to_f64())
+        p.der[i] = gd * (ad.step(audio.SvfMode.BandPass, y).to_f64() + 0.4 * bd.step(audio.SvfMode.BandPass, y).to_f64())
+    }
+    p
+}
+
+/// Un tono de aire en cada canto: su altura es la velocidad entre el grueso, así que sube y baja con la ráfaga. En los huecos el tono es
+/// del hueco y casi no se mueve.
+priv fn canta_de(v: Vec<f64>, segundos: f64, canto: f64, hueco: bool, mut azar: Azar) -> Pista {
+    let p = Pista.de(segundos)
+    let paso_ = TRECHO.to_f64() / HZ
+    let base = azar.entre(125.0, 165.0)
+    for k in 0..3u64 {
+        let ancho = [0.68f64, 1.0, 1.55][k]
+        let lado = if hueco { 0.2 * azar.lado() } else { [-0.6f64, 0.1, 0.65][k] }
+        let (izq, der) = reparto(lado)
+        let q = if hueco { 11.0f64 } else { 20.0f64 }
+        let (f, vaga, rosa) = (audio.CytomicSvf.new(400.0, q.to_f32()), Vaga {}, Soplo.de(60.0, 12000.0))
+        let (g, va, sigue) = (0.0f64, 0.0f64, v[0])
+        for i in 0..p.largo() {
+            if i % TRECHO == 0 {
+                let x = v[i / TRECHO] * (0.8 + 0.4 * vaga.sigue(paso_, 0.4, 2.2, mut azar))
+                // El tono tarda un poco más que la fuerza.
+                sigue += 0.02 * (x - sigue)
+                let hz = if hueco { base * [1.0f64, 2.03, 3.1][k] * (0.97 + 0.006 * sigue) } else { std.num.clamp(200.0 * sigue / (canto * ancho), 110.0, 7500.0) }
+                f.set_params(hz.to_f32(), q.to_f32())
+                let entra = suave((x - 1.5) / 5.0)
+                g = entra * std.f64.pow(x / 10.0, if hueco { 2.0 } else { 2.4 }) * iguala_banda(hz, q) * (if hueco { [1.0f64, 0.7, 0.45][k] } else { [0.6f64, 1.0, 0.7][k] })
+            }
+            va += (g - va) / 96.0
+            let y = va * f.step(audio.SvfMode.BandPass, rosa.va(azar.lado()).to_f32()).to_f64()
+            p.izq[i] += y * izq
+            p.der[i] += y * der
+        }
+    }
+    p
+}
+
+/// Hojas que se rozan: miles de toques chicos, más cuanto más sopla.
+priv fn hojas_de(v: Vec<f64>, segundos: f64, mut azar: Azar) -> Pista {
+    let p = Pista.de(segundos)
+    let (si, sd, ti) = (Soplo.de(1500.0, 8000.0), Soplo.de(1500.0, 8000.0), Vaga {})
+    let (g, va, veces) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..p.largo() {
+        if i % TRECHO == 0 {
+            let x = v[i / TRECHO] / 10.0
+            g = std.f64.pow(x, 1.7) * (0.4 + 1.2 * ti.sigue(TRECHO.to_f64() / HZ, 0.05, 0.4, mut azar))
+            veces = std.num.min(12.0 + 700.0 * g, 2200.0) / HZ
+        }
+        va += (g - va) / 96.0
+        p.izq[i] += 0.16 * va * si.va(azar.lado())
+        p.der[i] += 0.16 * va * sd.va(azar.lado())
+        if azar.uno() < veces { let f = azar.uno(); p.grano(i, azar.entre(1800.0, 6500.0), azar.entre(250.0, 1500.0), 0.3 * std.f64.sqrt(std.num.min(va, 4.0)) * (0.1 + f * f * f), 0.93, 0.9 * azar.lado(), mut azar) }
+    }
+    p.tapar(9000.0)
+    p.adelgazar(500.0)
+    p
+}
+
+/// Una gota que cae cerca: cuándo, su diámetro en mm y a cuántos m/s llega.
+@derive(Copy)
+pub struct Gota { pub en: f64, pub mm: f64, pub va: f64 }
+
+/// Las gotas chicas caen lento y las grandes llegan a 9 m/s (Atlas, 1973).
+priv fn cae_a(mm: f64) -> f64 { 9.65 - 10.3 * std.f64.exp(-0.6 * mm) }
+
+/// Qué tan rápido escasean las gotas grandes: con más lluvia hay más (Marshall y Palmer, 1948).
+priv fn escasea(mm_h: f64) -> f64 { 4.1 * std.f64.pow(std.num.max(mm_h, 0.05), -0.21) }
+
+/// Cuántas gotas de medio milímetro o más caen por segundo en un metro cuadrado.
+pub fn gotas_por_metro(mm_h: f64) -> f64 {
+    if !(mm_h > 0.0) { return 0.0 }
+    let k = escasea(mm_h)
+    8000.0 * (9.65 * std.f64.exp(-0.5 * k) / k - 10.3 * std.f64.exp(-0.5 * (k + 0.6)) / (k + 0.6))
+}
+
+/// Las que se distinguen una por una: las de una décima de metro cuadrado. Las demás son el fondo. `lluvia` va un valor cada 64 muestras.
+pub fn gotas(lluvia: Vec<f64>, mut azar: Azar) -> Vec<Gota> {
+    let out: Vec<Gota> = []
+    let paso_ = TRECHO.to_f64() / HZ
+    for i in 0..lluvia.len() {
+        if !(lluvia[i] > 0.0) { continue }
+        let k = escasea(lluvia[i])
+        // Cada una llega por su cuenta: no hay ritmo.
+        let calla = std.f64.exp(-0.1 * gotas_por_metro(lluvia[i]) * paso_)
+        let u = azar.uno()
+        while u > calla {
+            u = u * azar.uno()
+            let mm = 0.0f64
+            while mm == 0.0 {
+                let x = std.num.min(0.5 - std.f64.ln(std.num.max(azar.uno(), 0.0000001)) / k, 6.0)
+                if azar.uno() * 9.65 < cae_a(x) { mm = x }
+            }
+            out.push(Gota { en: (i.to_f64() + azar.uno()) * paso_, mm, va: cae_a(mm) })
+        }
+    }
+    out
+}
+
+/// El aire que encierra una gota al entrar al agua: canta según su tamaño y sube un poco al cerrarse.
+priv fn Pista.burbuja(mut p: Pista, en: f64, radio: f64, fuerte: f64, lado: f64) {
+    let hz = std.num.clamp(3260.0 / radio, 500.0, 12000.0)
+    let cae = 45.0 + 0.055 * hz
+    let (gi, gd) = reparto(lado)
+    let inicio = (en * HZ).to_u64()
+    let fase = 0.0f64
+    for i in 0..(6.0 / cae * HZ).to_u64() {
+        if inicio + i >= p.largo() { break }
+        let t = i.to_f64() / HZ
+        fase += std.f64.TAU * hz * (1.0 + 0.09 * suave(t * cae / 3.0)) / HZ
+        let y = fuerte * std.f64.sin(fase) * std.f64.exp(-cae * t) * suave(t / 0.0004)
+        p.izq[inicio + i] += y * gi
+        p.der[inicio + i] += y * gd
+    }
+}
+
+/// Las gotas de una superficie: cada una pega distinto por su tamaño, y una lámina entera contesta a todas las que le caen.
+priv fn caen_en(sobre: str, v: Vec<Gota>, parte: u64, partes: u64, segundos: f64, mut azar: Azar) -> Pista {
+    let p = Pista.de(segundos)
+    let suena = sobre == "metal" || sobre == "vidrio"
+    let zonas: u64 = if suena { 3 } else { 1 }
+    for z in 0..zonas {
+        let mueve: Vec<f64> = Vec.filled(if suena { p.largo() } else { 0u64 }, 0.0)
+        for i in 0..v.len() {
+            if i % partes != parte || (i / partes) % zonas != z { continue }
+            let g = v[i]
+            // Lo que empuja una gota crece con su peso y su velocidad; la que cae más cerca se oye más.
+            let fuerte = std.f64.pow(g.mm * g.mm * g.mm * g.va / 52.0, 0.6) / (0.45 + 2.4 * std.f64.sqrt(azar.uno()))
+            // Ni la más gorda y cercana tapa a las demás.
+            fuerte = fuerte / (1.0 + fuerte / 7.0)
+            let en = (g.en * HZ).to_u64()
+            if en >= p.largo() { continue }
+            let lado = 0.9 * azar.lado()
+            match sobre {
+                "metal" => {
+                    tocar(mut mueve, g.en, 0.00012 + 0.00009 * g.mm, fuerte)
+                    p.grano(en, azar.entre(2600.0, 6000.0) / std.f64.sqrt(g.mm), 1900.0, 0.05 * fuerte, 0.5, lado, mut azar)
+                },
+                "vidrio" => {
+                    tocar(mut mueve, g.en, 0.00008 + 0.00007 * g.mm, fuerte)
+                    p.grano(en, azar.entre(3500.0, 8000.0) / std.f64.sqrt(g.mm), 2300.0, 0.10 * fuerte, 0.35, lado, mut azar)
+                },
+                "tierra" => p.grano(en, azar.entre(190.0, 520.0) / std.f64.pow(g.mm, 0.35), azar.entre(110.0, 260.0), 0.4 * fuerte, 0.45, lado, mut azar),
+                "charco" => {
+                    p.grano(en, azar.entre(3500.0, 8500.0), 2600.0, 0.07 * fuerte, 0.7, lado, mut azar)
+                    if azar.uno() < 0.55 { p.burbuja(g.en + azar.entre(0.004, 0.022), g.mm * azar.entre(0.25, 0.62), 0.16 * fuerte * std.num.min(0.7 * g.mm, 1.0) * azar.entre(0.2, 1.0), lado) }
+                },
+                _ => p.grano(en, azar.entre(900.0, 2600.0) / std.f64.sqrt(g.mm), azar.entre(230.0, 700.0), 0.25 * fuerte, 0.6, lado, mut azar),
+            }
+        }
+        if !suena { continue }
+        let c = if sobre == "metal" { placa(Materia.Acero, azar.entre(1.1, 1.7), azar.entre(0.6, 0.85), 0.0009, 0.02, mut azar) } else { placa(Materia.Vidrio, azar.entre(0.7, 1.1), azar.entre(0.5, 0.7), 0.004, 0.03, mut azar) }
+        // Clavada a sus vigas o a su marco se calla pronto.
+        for k in 0..c.modos.len() { c.modos[k].calla = std.num.min(c.modos[k].calla, std.num.clamp((if sobre == "metal" { 0.26 } else { 0.12 }) * std.f64.sqrt(400.0 / c.modos[k].hz), 0.03, 0.3)) }
+        let zona = Pista.de(segundos)
+        zona.frotar(c, mueve, if sobre == "metal" { 1.0 } else { 0.7 }, mut azar)
+        zona.poner([-0.65f64, 0.05, 0.7][z])
+        p.sumar(zona, 0.0, 1.0)
+    }
+    if sobre == "tierra" { p.tapar(2400.0) }
+    // Una lámina delgada casi no empuja lo hondo: sin esto sonaría a tambor.
+    if suena { p.adelgazar(if sobre == "metal" { 380.0 } else { 600.0 }) }
+    if sobre == "hoja" { p.adelgazar(260.0); p.tapar(7000.0) }
+    p
+}
+
+/// La lluvia que ya no se cuenta: ruido del color de cada superficie, cada lado por su cuenta, en cortinas.
+priv fn fondo_de_lluvia(sobre: str, lluvia: Vec<f64>, segundos: f64, mut azar: Azar) -> Pista {
+    let p = Pista.de(segundos)
+    let (piso, techo) = match sobre { "metal" => (320.0f64, 5200.0f64), "vidrio" => (700.0f64, 7500.0f64), "tierra" => (240.0f64, 3000.0f64), "charco" => (800.0f64, 8500.0f64), _ => (600.0f64, 6500.0f64) }
+    let (si, sd, ri, rd, ci, cd) = (Soplo.de(piso, techo), Soplo.de(piso, techo), Rosa {}, Rosa {}, Vaga {}, Vaga {})
+    let (gi, gd, mi, md) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let paso_ = TRECHO.to_f64() / HZ
+    for i in 0..p.largo() {
+        if i % TRECHO == 0 {
+            let g = std.f64.pow(lluvia[i / TRECHO], 0.55)
+            mi = g * (0.72 + 0.56 * ci.sigue(paso_, 0.3, 2.4, mut azar))
+            md = g * (0.72 + 0.56 * cd.sigue(paso_, 0.3, 2.4, mut azar))
+        }
+        gi += (mi - gi) / 96.0
+        gd += (md - gd) / 96.0
+        p.izq[i] = gi * si.va(ri.va(azar.lado()))
+        p.der[i] = gd * sd.va(rd.va(azar.lado()))
+    }
+    p
+}
+
+/// Un trueno a `lejos` metros, desde que llega. El rayo es un camino torcido de kilómetros y cada tramo da un chasquido: los cercanos
+/// llegan juntos y truenan; los demás llegan después, más bajos y sin agudos, y eso es el retumbo.
+fn trueno(lejos: f64, segundos: f64, mut azar: Azar) -> Pista {
+    let p = Pista.de(segundos)
+    let n = p.largo()
+    let empuja: Vec<f64> = Vec.filled(n, 0.0)
+    let pasos: Vec<(motor.V3, motor.V3, f64)> = []
+    let ramas: Vec<(motor.V3, motor.V3, u64, f64)> = [(motor.v3(lejos, 0.0, 0.0), motor.v3(0.12 * azar.lado(), 0.35 * azar.lado(), 1.0), 330, 1.0)]
+    let r: u64 = 0
+    while r < ramas.len() {
+        let (lugar, rumbo, cuantos, fuerte) = ramas[r]
+        for k in 0..cuantos {
+            // Arriba, dentro de la nube, se acuesta.
+            let sube = if r == 0 && k > 210 { 0.12 } else { rumbo.z }
+            let va = motor.v3(rumbo.x + (if r == 0 && k > 210 { 0.9 } else { 0.0 }) + 1.1 * azar.lado(), rumbo.y + 1.1 * azar.lado(), sube + 0.8 * azar.lado()).unit()
+            pasos.push((lugar, va, fuerte))
+            lugar = lugar.add(va.mul(16.0))
+            if lugar.z < 0.0 { lugar.z = 0.0 }
+            if r == 0 && k > 12 && k < 200 && ramas.len() < 8 && azar.uno() < 0.04 { ramas.push((lugar, motor.v3(1.2 * azar.lado(), 1.2 * azar.lado(), -0.6), (azar.entre(15.0, 60.0)).to_u64(), azar.entre(0.25, 0.6))) }
+        }
+        r += 1
+    }
+    let cerca = 1.0e18
+    for (o, _, _) in pasos { cerca = std.num.min(cerca, o.len()) }
+    for (o, va, fuerte) in pasos {
+        let d = o.len()
+        let en = (d - cerca) / AIRE
+        // Un tramo se oye de lado; de punta, casi nada.
+        let punta = va.dot(o) / d
+        let g = fuerte * (0.12 + (1.0 - punta * punta)) * cerca / d * azar.entre(0.5, 1.0)
+        let dura = 0.0022 * std.f64.pow(d / 200.0, 0.22) * azar.entre(0.7, 1.5)
+        let inicio = (en * HZ).to_u64()
+        let m = (dura * HZ).to_u64()
+        for i in 0..m { if inicio + i < n { let u = i.to_f64() / m.to_f64(); empuja[inicio + i] += g * (1.0 - 2.0 * u) * suave(u * 12.0) * suave((1.0 - u) * 12.0) } }
+    }
+    // El aire quita lo agudo: más lejos, más hondo. Lo que llega tarde viene de más lejos.
+    let (a1, a2, b1, b2, k, va, ri, rd, tiembla, ola) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.5f64, 0.0f64, Rosa {}, Rosa {}, Vaga {}, 1.0f64)
+    let baja = std.f64.exp(-1.0 / (0.13 * HZ))
+    for i in 0..n {
+        if i % TRECHO == 0 {
+            let d = cerca + AIRE * i.to_f64() / HZ
+            k = 1.0 - std.f64.exp(-std.f64.TAU * std.num.clamp(15000.0 / (1.0 + d / 190.0), 130.0, 14000.0) / HZ)
+            ola = 0.35 + 1.3 * tiembla.sigue(TRECHO.to_f64() / HZ, 0.08, 0.7, mut azar)
+        }
+        let x = empuja[i]
+        va = std.num.max(x.abs(), va * baja)
+        let comun = azar.lado()
+        let relleno = 0.8 * va * ola
+        a1 += k * (x + relleno * ri.va(0.8 * comun + 0.6 * azar.lado()) - a1)
+        a2 += k * (a1 - a2)
+        b1 += k * (x + relleno * rd.va(0.8 * comun + 0.6 * azar.lado()) - b1)
+        b2 += k * (b1 - b2)
+        p.izq[i] = a2
+        p.der[i] = b2
+    }
+    // Los cerros y las casas lo devuelven.
+    p.sala(std.num.clamp(1.6 + lejos / 1500.0, 1.6, 5.0), std.num.clamp(0.14 + lejos / 20000.0, 0.14, 0.4), 1.4)
+    p.adelgazar(32.0)
+    p.calentar(1.5)
+    p
+}
+
+/// Cuándo llega cada trueno y desde cuántos metros.
+pub fn Clima.llegan(c: Clima) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for r in c.rayos { out.push((r + c.lejos / AIRE, c.lejos)) }
+    let azar = Azar.de(c.semilla.wrapping_mul(8u64) + 5)
+    let cuantos = (c.truenos * c.dura / 60.0 + 0.5).to_u64()
+    // Los sueltos caen repartidos a su aire; el primero nunca pega justo al empezar.
+    for i in 0..if c.truenos > 0.0 { std.num.max(cuantos, 1u64) } else { 0u64 } {
+        let k = std.num.max(cuantos, 1u64).to_f64()
+        out.push((c.dura * std.num.clamp((i.to_f64() + azar.entre(0.1, 0.8)) / k, 0.05, 0.92), std.num.clamp(c.lejos * std.f64.exp2(1.1 * azar.lado()), 50.0, 20000.0)))
+    }
+    out
+}
+
+/// Junta todo. Cada cosa queda al volumen que tendría afuera, y la suma nunca satura.
+pub fn Clima.hacer(c: Clima) -> Hecho {
+    let p = Pista.de(c.dura)
+    let v = c.velocidades()
+    let fuerte = mayor_de(v)
+    if fuerte > 0.3 {
+        let nivel = std.num.clamp(-48.5 + 22.0 * std.f64.log10(std.num.max(fuerte, 1.0)), -48.0, -18.0)
+        let azar = Azar.de(c.semilla.wrapping_mul(8u64) + 2)
+        let a = aire_de(v, c.dura, mut azar)
+        a.a_volumen(nivel)
+        p.sumar(a, 0.0, 1.0)
+        // Con poco viento los cantos casi no silban.
+        let calma = 1.4 * std.num.max(8.0 - fuerte, 0.0)
+        for (cuanto, hueco) in [(c.silba, false), (c.hueco, true)] {
+            if cuanto <= 0.0 { continue }
+            let s = canta_de(v, c.dura, c.canto, hueco, mut azar)
+            s.a_volumen(nivel - (if hueco { 1.0 } else { 4.0 }) - calma + 20.0 * std.f64.log10(cuanto))
+            p.sumar(s, 0.0, 1.0)
+        }
+        if c.hojas > 0.0 {
+            let h = hojas_de(v, c.dura, mut azar)
+            h.a_volumen(nivel + 1.0 + 20.0 * std.f64.log10(c.hojas))
+            p.sumar(h, 0.0, 1.0)
+        }
+    }
+    let lluvia = c.llueve(v)
+    let mas = mayor_de(lluvia)
+    if mas > 0.0 {
+        let azar = Azar.de(c.semilla.wrapping_mul(8u64) + 4)
+        let caidas = gotas(lluvia, mut azar)
+        let nivel = -36.0 + 8.5 * std.f64.log10(std.num.max(mas, 0.1)) - 10.0 * std.f64.log10(c.sobre.len().to_f64())
+        for i in 0..c.sobre.len() {
+            let s = c.sobre[i]
+            let suma = match s { "metal" => 3.0f64, "tierra" => -2.0f64, "hoja" => -1.0f64, _ => 0.0f64 }
+            let q = caen_en(s, caidas, i, c.sobre.len(), c.dura, mut azar)
+            q.a_volumen(nivel + suma)
+            // Más lluvia, menos gotas que se distingan.
+            let f = fondo_de_lluvia(s, lluvia, c.dura, mut azar)
+            f.a_volumen(nivel + suma + std.num.clamp(-11.0 + 5.5 * std.f64.log10(mas), -14.0, 0.0))
+            q.sumar(f, 0.0, 1.0)
+            p.sumar(q, 0.0, 1.0)
+        }
+    }
+    let cual: u64 = 0
+    for (en, lejos) in c.llegan() {
+        cual += 1
+        if en >= c.dura { continue }
+        let azar = Azar.de(c.semilla.wrapping_mul(8u64) + 6 + 1000003 * cual)
+        let t = trueno(lejos, std.num.min(c.dura - en, 24.0), mut azar)
+        t.a_volumen(std.num.clamp(-20.0 - 12.0 * std.f64.log10(lejos / 1000.0), -42.0, -13.0))
+        p.sumar(t, en, 1.0)
+    }
+    p.frenar(0.7)
+    for i in 0..std.num.min(7200u64, p.largo()) { let g = suave(i.to_f64() / 7200.0); p.izq[i] = p.izq[i] * g; p.der[i] = p.der[i] * g }
+    p.cerrar(0.3)
+    let meta = volumen(p)
+    Hecho { pista: move p, meta: if std.f64.is_finite(meta) { std.num.clamp(meta, -60.0, -10.0) } else { -60.0 } }
+}
+
+/// Los milímetros por hora de cada momento: la curva pedida, con las idas y vueltas de una lluvia. La ráfaga trae más agua.
+pub fn Clima.llueve(c: Clima, v: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if c.lluvia.len() == 0 { return out }
+    let azar = Azar.de(c.semilla.wrapping_mul(8u64) + 3)
+    let (larga, corta) = (Vaga {}, Vaga {})
+    let media = 0.0f64
+    for x in v { media += x / v.len().to_f64() }
+    let paso_ = TRECHO.to_f64() / HZ
+    for i in 0..v.len() {
+        let racha = if media > 0.1 { std.num.clamp(0.3 * (v[i] / media - 1.0), -0.3, 0.45) } else { 0.0 }
+        out.push(en_curva(c.lluvia, i.to_f64() * paso_) * (0.72 + 0.4 * larga.sigue(paso_, 2.5, 9.0, mut azar) + 0.16 * corta.sigue(paso_, 0.4, 1.6, mut azar) + racha))
+    }
+    out
+}
+
+/// El viento de una toma, leído de su proyecto: el de su imagen o, si no tiene, el de una tela. Sin viento falla, para no callar en silencio.
+pub fn viento_de(p: proyecto.Proyecto, toma: str) -> motor.Viento fails { Falla } {
+    let fisica = proyecto.nodo.leer(p.modulo("fisica") ?? "{}")
+    let imagen = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+    let semilla: Option<u64> = .None
+    let tela: Option<motor.Viento> = .None
+    for s in proyecto.nodo.lista(proyecto.nodo.en(fisica, ["simulaciones"]) ?? std.json.object().finish()) {
+        if proyecto.nodo.letras(proyecto.nodo.en(s, ["toma"]) ?? std.json.object().finish()) != toma { continue }
+        let apagada = proyecto.nodo.texto(proyecto.nodo.en(s, ["apagada"]) ?? std.json.object().finish()) == "true"
+        let suya = (proyecto.nodo.numero(s, ["semilla"]) ?? 1.0).to_u64()
+        let grabada = if proyecto.nodo.en(s, ["grabado"]) is .Some(g) { proyecto.nodo.texto(g) != "null" } else { false }
+        if apagada { continue }
+        if grabada { semilla = .Some(suya) }
+        for t in proyecto.nodo.lista(proyecto.nodo.en(s, ["telas"]) ?? std.json.object().finish()) { if tela is .None { if soplo_de(t, "viento", suya) is .Some(w) { tela = .Some(w) } } }
+    }
+    if proyecto.nodo.en(imagen, ["imagen", toma.clone(), "viento"]) is .Some(w) {
+        let propia = (proyecto.nodo.numero(w, ["semilla"]) ?? 0.0).to_u64()
+        if soplo_de(w, "va", semilla ?? propia) is .Some(x) { return x }
+    }
+    if tela is .Some(x) { return x }
+    fail Falla { por: "la toma «$toma» no tiene viento" }
+}
+
+priv fn soplo_de(v: std.json.Value, campo: str, semilla: u64) -> Option<motor.Viento> {
+    let va: Vec<f64> = []
+    for x in proyecto.nodo.lista(proyecto.nodo.en(v, [campo.clone()]) ?? std.json.object().finish()) { va.push(std.num.parse_f64(proyecto.nodo.texto(x)) ?? 0.0) }
+    if va.len() != 3 { return .None }
+    let w = motor.Viento { va: motor.v3(va[0], va[1], va[2]), rafagas: proyecto.nodo.numero(v, ["rafagas"]) ?? 0.3, semilla }
+    if w.va.len() > 0.0 { .Some(w) } else { .None }
+}
+
+/// Un clima que puede tomar su viento de un proyecto de la carpeta. En `toma`, un guion bajo vale por un espacio.
+fn Fuentes.clima(f: Fuentes, v: Vec<str>, d: Datos, cabe: f64) -> Hecho needs { std.sys.Fs } fails { Falla } {
+    if v.len() != 1 { fail Falla { por: "clima solo lleva campo=valor" } }
+    let c = clima_de(d, cabe)?
+    let (de, toma) = (d.texto("de", ""), d.texto("toma", ""))
+    if de.len() == 0 && toma.len() == 0 {
+        if d.texto("punto", "").len() > 0 || d.texto("desde", "").len() > 0 { fail Falla { por: "punto y desde van junto con de y toma" } }
+        return c.hacer()
+    }
+    if de.len() == 0 || toma.len() == 0 { fail Falla { por: "de y toma van juntos: de=X.formir toma=Nombre" } }
+    if !corto.ruta_sirve(de) { fail Falla { por: "$de: debe estar dentro de la carpeta del proyecto" } }
+    let ruta = "${f.base}$de"
+    let datos = try { if std.sys.Fs.stat(ruta)?.len > 16777216 { fail Falla { por: "$de es demasiado grande" } }; std.sys.Fs.read(ruta)? } catch { Falla { por } => fail Falla { por }, _ => fail Falla { por: "no se pudo leer $de" } }
+    let p = try { proyecto.historia.leer(datos)? } catch { x => fail Falla { por: "no se pudo abrir $de (${x.texto()})" } }
+    let w = try { viento_de(p, toma)? } catch { x => if toma.contains("_") { viento_de(p, std.text.replace(toma, "_", " "))? } else { fail Falla { por: x.por.clone() } } }
+    let lugar: Vec<f64> = []
+    for x in std.text.split(std.text.replace(d.texto("punto", "0,0,0"), ";", ","), ",") { lugar.push(numero(x, "punto", -100000000.0, 100000000.0)?) }
+    if lugar.len() != 3 { fail Falla { por: "punto va como x,y,z, en mm; en una capa, x;y;z" } }
+    c.presta = .Some(Prestado { viento: w, punto: motor.v3(lugar[0], lugar[1], lugar[2]), desde: d.real("desde", 0.0, 0.0, LARGO)? })
+    c.hacer()
+}
+
+/// Sin abrir archivos: el viento de una toma no se puede leer aquí.
+fn clima_solo(v: Vec<str>, d: Datos, cabe: f64) -> Hecho fails { Falla } {
+    if v.len() != 1 { fail Falla { por: "clima solo lleva campo=valor" } }
+    for x in ["de", "toma", "punto", "desde"] { if d.texto(x, "").len() > 0 { fail Falla { por: "«$x» necesita la carpeta del proyecto" } } }
+    clima_de(d, cabe)?.hacer()
+}

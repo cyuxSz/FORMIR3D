@@ -1,0 +1,112 @@
+namespace pantalla
+
+// Flujo desde las lámparas. Reparto lineal en la rejilla, sin máximos de radiancia.
+struct Causticas {
+    centro: motor.V3 = motor.v3(0.0, 0.0, 0.0)
+    h: f64 = 0.0
+    luz: Vec<motor.V3> = []
+}
+
+priv fn Causticas.local(m: Causticas, p: motor.V3) -> motor.V3 {
+    p.sub(m.centro).mul(1.0 / m.h).add(parejo(32.0))
+}
+
+priv fn dentro_mapa(p: motor.V3) -> bool {
+    p.x >= 2.0 && p.x < 61.0 && p.y >= 2.0 && p.y < 61.0 && p.z >= 2.0 && p.z < 61.0
+}
+
+priv fn vecino_foco(q: motor.V3, i: u64) -> (u64, f64) {
+    let (x, y, z) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
+    let d = q.sub(motor.v3(x.to_f64(), y.to_f64(), z.to_f64()))
+    let a = i % 2
+    let b = (i / 2) % 2
+    let c = i / 4
+    let w = (if a == 1 { d.x } else { 1.0 - d.x }) * (if b == 1 { d.y } else { 1.0 - d.y }) * (if c == 1 { d.z } else { 1.0 - d.z })
+    (x + a + 64 * (y + b + 64 * (z + c)), w)
+}
+
+fn Causticas.recibir(mut m: Causticas, p: motor.V3, flujo: motor.V3) {
+    let q = m.local(p)
+    if !dentro_mapa(q) { return }
+    for i in 0..8u64 {
+        let (j, w) = vecino_foco(q, i)
+        m.luz[j] = m.luz[j].add(flujo.mul(w / (m.h * m.h)))
+    }
+}
+
+fn Causticas.irradiancia(m: Causticas, p: motor.V3, n: motor.V3) -> motor.V3 {
+    let q = m.local(p)
+    if !dentro_mapa(q) { return parejo(0.0) }
+    // Integrar el espesor del filtro en la dirección más próxima a la normal.
+    let (x, y, z) = (std.f64.abs(n.x), std.f64.abs(n.y), std.f64.abs(n.z))
+    let paso = if z >= x && z >= y { 4096u64 } else if y >= x { 64u64 } else { 1u64 }
+    let suma = parejo(0.0)
+    for i in 0..8u64 {
+        let (j, w) = vecino_foco(q, i)
+        suma = suma.add(m.luz[j].add(m.luz[j - paso]).add(m.luz[j + paso]).mul(w))
+    }
+    suma.mul(std.f64.max(x, std.f64.max(y, z)))
+}
+
+fn Plato.enfocar(s: Plato) -> Causticas {
+    let (lo, hi) = (parejo(1.0e30), parejo(-1.0e30))
+    for b in s.efectos.vuelos {
+        if !b.piel || b.cuadro == 0 { continue }
+        let .Some(j) = b.serie else { continue }
+        for i in 0..s.efectos.agua_viva[j].cuadros[b.cuadro - 1].piel.pts.len() {
+            let p = amplio(s.solido.pts[b.punto0 + i])
+            lo = lo.low(p); hi = hi.high(p)
+        }
+    }
+    let r = hi.sub(lo).len() * 0.5
+    if hi.x < lo.x || r < 0.001 { return Causticas {} }
+    let centro = lo.add(hi).mul(0.5)
+    let m = Causticas { centro, h: r / 16.0, luz: std.Vec.filled<motor.V3>(262144, parejo(0.0)) }
+    let paso = trazo.arbol.Paso.nuevo(s.luces.len())
+    let azar = Azar { h: 385u64 }
+    let delta = 2.0 * r / 160.0
+    for l in s.luces {
+        let eje = if l.sol { l.hacia } else { l.lugar.sub(centro).unit() }
+        let (a, b) = trazo.lampara.ejes(eje)
+        // Una lámpara dentro del agua o del vidrio empieza con esos medios; si alguna cara cruza la lámpara, se ajusta por rayo.
+        let suya = if l.sol { 0u64 } else { s.pila_en(l.lugar) }
+        let roza = !l.sol && s.roza_medio(l.lugar, std.f64.max(l.radio, std.f64.sqrt(l.ancho * l.ancho + l.alto * l.alto)))
+        for i in 0..25600u64 {
+            let p = centro.add(a.mul(delta * ((i % 160).to_f64() + azar.va()) - r)).add(b.mul(delta * ((i / 160).to_f64() + azar.va()) - r))
+            let u = azar.va()
+            let (mira, t, luz) = l.desde(p, u, azar.va())
+            let o = p.add(mira.mul(if l.sol { 4.0 * r } else { t }))
+            let d = mira.mul(-1.0)
+            let flujo = luz.mul(delta * delta * std.f64.abs(eje.dot(mira)))
+            let pila = if roza { s.pila_hasta(suya, l.lugar, o, mut paso) } else { suya }
+            let caras: u64 = 0
+            let golpe: Option<(u64, f32)> = .None
+            if lugar_pila(pila, 0) != 0 {
+                let x = s.recorrer_medio(pila, o, d, margen(o), mut paso)
+                if x.roto { continue }
+                o = x.o; d = x.d; pila = x.pila; golpe = x.golpe; caras = x.caras
+                flujo = por_canal(flujo, x.pasa)
+            } else { golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: margen(o).to_f32() }, mut paso) }
+            loop {
+                let .Some((tri, largo)) = golpe else { break }
+                let q = o.add(d.mul(largo.to_f64()))
+                if s.pintadas[s.color_cara(tri).to_u64()].vidrio <= 0.0 {
+                    if caras > 0 { m.recibir(q, flujo) }
+                    break
+                }
+                if caras >= CARAS_MEDIO { break }
+                if s.cruzar_gota(tri, q, d, mut paso, false, 1.0e30, pila, caras) is .Some(g) {
+                    o = g.sale; d = g.rumbo; pila = g.pila; golpe = g.golpe; caras = g.caras
+                    flujo = por_canal(flujo, g.pasa)
+                } else {
+                    let (_, pasa) = s.atravesar(tri, o, d, largo.to_f64(), -1.0)
+                    o = q; caras += 1
+                    flujo = por_canal(flujo, pasa)
+                    golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: margen(o).to_f32() }, mut paso)
+                }
+            }
+        }
+    }
+    m
+}
+fn Causticas.cubre(m: Causticas, p: motor.V3) -> bool { dentro_mapa(m.local(p)) }

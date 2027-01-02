@@ -1,0 +1,219 @@
+/// Revisión (`--revisar`) de una hoja de sprites antes de exportar: cortes en borde, detalles subpíxel, paleta que junta piezas y tamaño de hoja.
+namespace sprites
+
+@derive(Eq, Show)
+pub struct Aviso {
+    pub regla: str
+    pub texto: str
+}
+
+pub struct InformeRevision {
+    pub ancho: u64
+    pub alto: u64
+    pub cuadros: u64
+    pub escala: f64
+    pub apoyo_x: u64
+    pub apoyo_y: u64
+    pub avisos: Vec<Aviso> = []
+}
+
+priv fn color_dominante(colores: Vec<u32>) -> Option<u32> {
+    if colores.len() == 0 { return .None }
+    let v = colores.clone()
+    v.sort_by(|a: u32, b: u32| -> Ordering { a.cmp(b) })
+    let mejor = v[0]
+    let mejor_n: u64 = 0
+    let i: u64 = 0
+    while i < v.len() {
+        let c = v[i]
+        let j = i + 1
+        while j < v.len() && v[j] == c { j += 1 }
+        if j - i > mejor_n { mejor_n = j - i; mejor = c }
+        i = j
+    }
+    .Some(mejor)
+}
+
+/// Comprueba los cuatro problemas clave de una hoja de sprites y, si se pide `--tarjeta`, las causas que mandarían la luz al procesador.
+pub fn revisar_hoja(p: proyecto.Proyecto, a: Ajustes, letra: motor.Letter = motor.Letter {}, en_tarjeta: bool = false) -> InformeRevision needs { std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let e = EscenaSprites.de(p, a, letra)?
+    let instantes = instantes_de(a, e.toma)?
+    let dirs = direcciones_de(a)
+    let enc = e.encuadrar(a, instantes.clone(), dirs.clone())
+    let (_, _, hoja_w, hoja_h) = medidas_hoja(a, instantes.len())
+
+    let info = InformeRevision {
+        ancho: hoja_w,
+        alto: hoja_h,
+        cuadros: instantes.len() * dirs.len(),
+        escala: enc.escala,
+        apoyo_x: enc.apoyo_x,
+        apoyo_y: enc.apoyo_y,
+    }
+
+    // 1. Hoja mayor de 8192 por lado.
+    if hoja_w > TOPE_LADO || hoja_h > TOPE_LADO {
+        info.avisos.push(Aviso {
+            regla: "hoja",
+            texto: "la hoja mide ${hoja_w}x${hoja_h} puntos y supera el límite de $TOPE_LADO por lado; reduce --tamano, --cps, --direcciones o --separacion",
+        })
+    }
+
+    // 2 y 3. Pieza cortada por el borde del cuadro y detalle menor de un punto.
+    let n_piezas = e.nombres.len()
+    let cortada = std.Vec.filled<bool>(n_piezas, false)
+    let min_ancho_px = std.Vec.filled<f64>(n_piezas, 1.0e30)
+    let min_alto_px = std.Vec.filled<f64>(n_piezas, 1.0e30)
+    let borde: f64 = if a.contorno.modo == "fuera" || a.contorno.modo == "ambos" { 1.0 } else { 0.0 }
+    let max_luces: u64 = 0
+
+    for c_idx in 0..instantes.len() {
+        let luces_inst = e.posar(instantes[c_idx])
+        let activas: u64 = 0
+        for l in luces_inst { if l.fuerza > 0.0 { activas += 1 } }
+        if activas > max_luces { max_luces = activas }
+
+        for d_idx in 0..dirs.len() {
+            let dir = dirs[d_idx]
+            let dir_nombre = nombre_direccion(dirs.len(), d_idx)
+            let centro = centro_camara(enc, dir, a.ancho, a.alto)
+            let p0: u64 = 0
+            for pi in 0..n_piezas {
+                let p1 = e.hasta_punto[pi]
+                let min_x: f64 = 1.0e30
+                let max_x: f64 = -1.0e30
+                let min_y: f64 = 1.0e30
+                let max_y: f64 = -1.0e30
+                for k in p0..p1 {
+                    let q = e.solido.pts[k]
+                    let rel = motor.v3(q.x.to_f64(), q.y.to_f64(), q.z.to_f64()).sub(centro)
+                    let px = rel.dot(dir.derecha) / enc.escala + a.ancho.to_f64() * 0.5
+                    let py = a.alto.to_f64() * 0.5 - rel.dot(dir.arriba) / enc.escala
+                    min_x = std.f64.min(min_x, px)
+                    max_x = std.f64.max(max_x, px)
+                    min_y = std.f64.min(min_y, py)
+                    max_y = std.f64.max(max_y, py)
+                }
+                p0 = p1
+                if !(max_x >= min_x) { continue }
+                let w_px = max_x - min_x
+                let h_px = max_y - min_y
+                if w_px < min_ancho_px[pi] { min_ancho_px[pi] = w_px }
+                if h_px < min_alto_px[pi] { min_alto_px[pi] = h_px }
+                if !cortada[pi] {
+                    let lado = if min_x < borde - 1.0e-6 { "izquierdo" }
+                        else if max_x > a.ancho.to_f64() - borde + 1.0e-6 { "derecho" }
+                        else if min_y < borde - 1.0e-6 { "superior" }
+                        else if max_y > a.alto.to_f64() - borde + 1.0e-6 { "inferior" }
+                        else { "" }
+                    if lado.len() > 0 {
+                        cortada[pi] = true
+                        info.avisos.push(Aviso {
+                            regla: "corte",
+                            texto: "la pieza «${e.nombres[pi]}» se corta por el borde $lado del cuadro (dirección $dir_nombre, cuadro $c_idx)",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    for pi in 0..n_piezas {
+        if (min_ancho_px[pi] < 1.0 || min_alto_px[pi] < 1.0) && !e.importantes[pi] {
+            let aw = proyecto.cifra(std.f64.round(min_ancho_px[pi] * 100.0) / 100.0)
+            let ah = proyecto.cifra(std.f64.round(min_alto_px[pi] * 100.0) / 100.0)
+            info.avisos.push(Aviso {
+                regla: "detalle",
+                texto: "la pieza «${e.nombres[pi]}» mide menos de un punto (${aw}x${ah} px); agranda --tamano o márcala con --importantes",
+            })
+        }
+    }
+
+    // 4. Paleta que junta dos piezas distintas.
+    if a.paleta.modo != "ninguna" && n_piezas >= 2 && hoja_w * hoja_h <= TOPE_PUNTOS {
+        // Para revisar rápido sin alterar los colores, acotamos muestras y sobremuestreo.
+        let a_rap = a.clone()
+        a_rap.muestras = std.num.min(a.muestras, 4u64)
+        a_rap.sobre = std.num.min(a.sobre, 2u64)
+        let (cuadros, enc_r, _, _, _) = renderizar_cuadros(mut e, a_rap, false)?
+
+        // Color dominante crudo de cada pieza antes de cuantizar.
+        let crudos_por_pieza: Vec<Vec<u32>> = []
+        for _ in 0..n_piezas { crudos_por_pieza.push([]) }
+        for c in cuadros {
+            for i in 0..(c.w * c.h) {
+                if c.alfa[i] == 0u8 || c.pieza[i] == NADA_PIEZA { continue }
+                let pi = c.pieza[i].to_u64()
+                if pi < n_piezas {
+                    crudos_por_pieza[pi].push(rgb_de_bytes(c.rgb[i * 3], c.rgb[i * 3 + 1], c.rgb[i * 3 + 2]))
+                }
+            }
+        }
+        let dom_crudo: Vec<Option<u32>> = []
+        for pi in 0..n_piezas { dom_crudo.push(color_dominante(crudos_por_pieza[pi])) }
+
+        let pal = construir_paleta(a_rap, cuadros)?
+        aplicar_paleta(mut cuadros, pal, a_rap.paleta.tramado, enc_r.apoyo_x, enc_r.apoyo_y)
+
+        let pal_por_pieza: Vec<Vec<u32>> = []
+        for _ in 0..n_piezas { pal_por_pieza.push([]) }
+        for c in cuadros {
+            for i in 0..(c.w * c.h) {
+                if c.alfa[i] == 0u8 || c.pieza[i] == NADA_PIEZA { continue }
+                let pi = c.pieza[i].to_u64()
+                if pi < n_piezas {
+                    pal_por_pieza[pi].push(rgb_de_bytes(c.rgb[i * 3], c.rgb[i * 3 + 1], c.rgb[i * 3 + 2]))
+                }
+            }
+        }
+        let dom_pal: Vec<Option<u32>> = []
+        for pi in 0..n_piezas { dom_pal.push(color_dominante(pal_por_pieza[pi])) }
+
+        for i in 0..n_piezas {
+            let .Some(ri) = dom_crudo[i] else { continue }
+            let .Some(qi) = dom_pal[i] else { continue }
+            for j in i + 1..n_piezas {
+                let .Some(rj) = dom_crudo[j] else { continue }
+                let .Some(qj) = dom_pal[j] else { continue }
+                if qi != qj { continue }
+                let d_crudo = distancia_color(
+                    ((ri >> 16u32) & 255u32).to_u64().to_i64(),
+                    ((ri >> 8u32) & 255u32).to_u64().to_i64(),
+                    (ri & 255u32).to_u64().to_i64(),
+                    ((rj >> 16u32) & 255u32).to_u64().to_i64(),
+                    ((rj >> 8u32) & 255u32).to_u64().to_i64(),
+                    (rj & 255u32).to_u64().to_i64(),
+                )
+                if d_crudo >= 900i64 {
+                    info.avisos.push(Aviso {
+                        regla: "paleta",
+                        texto: "la paleta junta las piezas «${e.nombres[i]}» y «${e.nombres[j]}» en el color ${motor.en_hex(qi)}",
+                    })
+                }
+            }
+        }
+    }
+
+    if en_tarjeta && max_luces > escena.tarjeta.LAMPARAS {
+        info.avisos.push(Aviso {
+            regla: "tarjeta",
+            texto: "la escena tiene $max_luces lámparas (en la tarjeta caben ${escena.tarjeta.LAMPARAS}); la luz irá al procesador",
+        })
+    }
+    if en_tarjeta && (a.ancho * a.sobre > TOPE_TARJETA || a.alto * a.sobre > TOPE_TARJETA) {
+        info.avisos.push(Aviso {
+            regla: "tarjeta",
+            texto: "el cuadro sobremuestreado mide ${a.ancho * a.sobre}x${a.alto * a.sobre} y la tarjeta admite hasta $TOPE_TARJETA por lado; la luz irá al procesador",
+        })
+    }
+
+    info
+}
+
+pub fn texto_revision(info: InformeRevision) -> str {
+    let n = info.avisos.len()
+    let resumen = if n == 0 { "sin avisos" } else if n == 1 { "1 aviso" } else { "$n avisos" }
+    let out = "Hoja ${info.ancho}x${info.alto} (${info.cuadros} cuadros, escala ${proyecto.cifra(std.f64.round(info.escala * 1000.0) / 1000.0)} mm/px, apoyo ${info.apoyo_x},${info.apoyo_y}): $resumen\n"
+    for a in info.avisos { out.push("- ${a.regla}: ${a.texto}\n") }
+    out
+}

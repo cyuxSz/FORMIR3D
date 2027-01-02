@@ -1,0 +1,494 @@
+namespace pantalla
+
+/// `limpio`: ahí no hay cara que refleje, solo se cruza.
+/// `pila` y `golpe`: los medios al salir y lo que sigue desde ahí.
+struct CruceLiquido { sale: motor.V3, rumbo: motor.V3, deja: f64, pasa: motor.V3, limpio: bool = false, pila: u64 = 0, golpe: Option<(u64, f32)> = .None, caras: u64 = 0 }
+
+/// Normal hacia el medio de partida. Sin solución hay reflexión total interna.
+fn snell(d: motor.V3, normal: motor.V3, razon: f64) -> Option<motor.V3> {
+    let c = std.f64.clamp(0.0 - d.dot(normal), 0.0, 1.0)
+    let k = 1.0 - razon * razon * (1.0 - c * c)
+    if k < 0.0 { return .None }
+    .Some(d.mul(razon).add(normal.mul(razon * c - std.f64.sqrt(k))).unit())
+}
+
+priv fn Plato.plano_gota(s: Plato, tri: u64) -> (motor.V3, motor.V3) {
+    let (a, b, c) = s.triangulo_de(tri)
+    let p = amplio(a)
+    (p, amplio(b).sub(p).cross(amplio(c).sub(p)).unit())
+}
+
+priv fn coeficiente(x: f64, mm: f64) -> f64 {
+    -1000.0 * std.f64.ln(std.f64.clamp(x, 1.0e-12, 1.0)) / mm
+}
+
+fn paso_liquido(color: motor.V3, mm: f64, distancia: f64, coseno: f64, n: f64) -> (f64, motor.V3) {
+    let a = agua.Vector { x: coeficiente(color.x, distancia), y: coeficiente(color.y, distancia), z: coeficiente(color.z, distancia) }
+    let c = std.f64.clamp(coseno, 0.0, 1.0)
+    if n == 1.333 {
+        let l = agua.luz(c, mm * 0.001, a)
+        return (l.transparencia, motor.v3(l.transmitida.x, l.transmitida.y, l.transmitida.z))
+    }
+    let t = 1.0f64
+    if n > 1.0 {
+        let b = std.f64.sqrt(1.0 - (1.0 - c * c) / (n * n))
+        let s = (c - n * b) / (c + n * b)
+        let p = (n * c - b) / (n * c + b)
+        t -= 0.5 * (s * s + p * p)
+    }
+    let z = -0.001 * mm
+    (t, motor.v3(std.f64.exp(z * a.x), std.f64.exp(z * a.y), std.f64.exp(z * a.z)).mul(t))
+}
+
+/// Reflexión sin polarizar al pasar de un medio de índice `n1` a otro `n2`. Vale 1 en la reflexión total.
+fn fresnel(coseno: f64, n1: f64, n2: f64) -> f64 {
+    let c = std.f64.clamp(coseno, 0.0, 1.0)
+    if n1 == n2 { return 0.0 }
+    let s2 = (n1 / n2) * (n1 / n2) * (1.0 - c * c)
+    if s2 >= 1.0 { return 1.0 }
+    let b = std.f64.sqrt(1.0 - s2)
+    let s = (n1 * c - n2 * b) / (n1 * c + n2 * b)
+    let p = (n1 * b - n2 * c) / (n1 * b + n2 * c)
+    0.5 * (s * s + p * p)
+}
+
+/// Normal interpolada en el punto del rayo. Las dos copias de la piel comparten normales.
+priv fn Plato.normal_piel(s: Plato, tri: u64, q: motor.V3) -> motor.V3 {
+    let (fa, fb, fc) = s.triangulo_de(tri)
+    let (a, b, c) = (amplio(fa), amplio(fb), amplio(fc))
+    let n = b.sub(a).cross(c.sub(a))
+    let area = n.dot(n)
+    if !(area > 0.0) { return n }
+    let u = c.sub(b).cross(q.sub(b)).dot(n) / area
+    let v = a.sub(c).cross(q.sub(c)).dot(n) / area
+    let na = amplio(s.solido.normals[s.solido.corners[tri * 3].n.to_u64()])
+    let nb = amplio(s.solido.normals[s.solido.corners[tri * 3 + 1].n.to_u64()])
+    let nc = amplio(s.solido.normals[s.solido.corners[tri * 3 + 2].n.to_u64()])
+    na.mul(u).add(nb.mul(v)).add(nc.mul(1.0 - u - v)).unit()
+}
+
+/// Color que queda tras `largo` mm. El usuario da el color a `mm`; 0 no absorbe.
+fn absorbe_medio(pasa: PasaLuz, largo: f64) -> motor.V3 {
+    if !(pasa.mm > 0.0) || !(largo > 0.0) { return parejo(1.0) }
+    let k = largo / pasa.mm
+    motor.v3(std.f64.pow(std.f64.clamp(pasa.color.x, 1.0e-12, 1.0), k), std.f64.pow(std.f64.clamp(pasa.color.y, 1.0e-12, 1.0), k), std.f64.pow(std.f64.clamp(pasa.color.z, 1.0e-12, 1.0), k))
+}
+
+fn lugar_pila(pila: u64, i: u64) -> u64 { (pila >> (i * 16)) & 65535 }
+
+fn con_lugar(pila: u64, i: u64, id: u64) -> u64 { (pila & (0xffffffffffffffffu64 ^ (65535u64 << (i * 16)))) | ((id & 65535u64) << (i * 16)) }
+
+/// Una pieza que se puede llenar. Su lugar en la lista, contado desde 1, es su número en la pila: cabe en 16 bits y el 0 es aire.
+@derive(Copy)
+struct MedioPieza { pieza: u32, tinta: u32, desde: u64, hasta: u64, piel: bool = false, burbuja: bool = false }
+
+/// Lo más que cabe en 16 bits sin tocar el 0. Una pieza de más se cruza como vidrio fino.
+const MEDIOS: u64 = 65535
+/// Vueltas de un tramo entre dos rebotes: caras de medios, contadas igual en la tarjeta, y choques de la turbidez. Después del tope ya no dispersa: la luz sigue derecha.
+const CARAS_MEDIO: u64 = 32
+const CHOQUES_MEDIO: u64 = 256
+
+fn Plato.con_medios(s: Plato) -> bool { s.con_volumen || s.efectos.agua_viva.len() > 0 }
+
+/// Un vidrio de fábrica se queda como siempre: una placa fina sin índice ni camino por dentro.
+fn Acabado.pide_medio(a: Acabado) -> bool { a.transparencia > 0.0 && (a.distancia > 0.0 || a.turbidez > 0.0 || a.indice != 1.5 || a.prioridad != 2.0) }
+fn Pintada.pide_medio(p: Pintada) -> bool { p.vidrio > 0.0 && (p.pasa.mm > 0.0 || p.pasa.turbidez > 0.0 || p.pasa.indice != 1.5 || p.pasa.prioridad != 2.0) }
+/// Un líquido hecho como pieza: pide lo suyo y cede ante el vidrio.
+fn Pintada.es_liquida(p: Pintada) -> bool { p.pide_medio() && p.pasa.prioridad < 2.0 }
+
+/// Si esa pieza toca un líquido en algún momento de la toma. Entonces su pared también se llena, para que no quede aire entre los dos.
+fn Plato.moja_liquido(s: Plato, pieza: u64, liquidas: Vec<bool>) -> bool {
+    for serie in s.efectos.agua_viva { if serie.moja.contains(pieza) { return true } }
+    for (vidrio, otra) in s.rozan { if vidrio.to_u64() == pieza && liquidas[otra.to_u64()] { return true } }
+    false
+}
+
+/// Numera, en el orden de las piezas, las cerradas que piden volumen y los vidrios de fábrica que tocan un líquido. Los demás siguen finos.
+fn Plato.armar_medios(mut s: Plato) {
+    s.medios = []
+    s.medio_de = []
+    if !s.con_vidrio { return }
+    s.medio_de = std.Vec.filled<u32>(s.marcos.len(), 0u32)
+    let liquidas = std.Vec.filled<bool>(s.marcos.len(), false)
+    if s.rozan.len() > 0 { for i in 0..s.tinta.len() { if s.pintadas[s.tinta[i].to_u64()].es_liquida() { liquidas[s.pieza[i].to_u64()] = true } } }
+    let i: u64 = 0
+    while i < s.tinta.len() {
+        let pieza = s.pieza[i]
+        let m = MedioPieza { pieza, tinta: 0u32, desde: i, hasta: i }
+        let hay = false
+        let pide = false
+        while i < s.tinta.len() && s.pieza[i] == pieza {
+            let t = s.tinta[i]
+            if !pide && t.to_u64() < s.pintadas.len() && s.pintadas[t.to_u64()].vidrio > 0.0 {
+                pide = s.pintadas[t.to_u64()].pide_medio()
+                if !hay || pide { m.tinta = t }
+                hay = true
+            }
+            i += 1
+        }
+        m.hasta = i
+        for b in s.efectos.vuelos {
+            if b.pieza != pieza.to_u64() { continue }
+            m.piel = b.piel
+            m.burbuja = b.espuma
+            if m.burbuja { m.tinta = b.tinta0; hay = true }
+            break
+        }
+        let cerrada = if pieza.to_u64() < s.cerradas.len() { s.cerradas[pieza.to_u64()] } else { true }
+        if hay && cerrada && s.medios.len() < MEDIOS && (pide || m.piel || m.burbuja || s.moja_liquido(pieza.to_u64(), liquidas)) {
+            s.medios.push(m)
+            s.medio_de[pieza.to_u64()] = s.medios.len().to_u32()
+        }
+    }
+}
+
+/// El número del medio de esa cara. 0 si su malla no cierra.
+fn Plato.id_medio(s: Plato, tri: u64) -> u64 {
+    let pieza = s.pieza_de(tri).to_u64()
+    if pieza < s.medio_de.len() { s.medio_de[pieza].to_u64() } else { 0 }
+}
+
+fn Plato.pasa_de(s: Plato, id: u64) -> PasaLuz {
+    if id == 0 || id > s.medios.len() { return PasaLuz {} }
+    let m = s.medios[id - 1]
+    // Una burbuja es aire dentro del líquido: manda sobre todo.
+    if m.burbuja { PasaLuz { prioridad: 1.0e9 } } else { s.pintadas[m.tinta.to_u64()].pasa }
+}
+
+/// El medio activo es el de más prioridad. Vacío es aire.
+fn Plato.pasa_activo(s: Plato, pila: u64) -> PasaLuz { s.pasa_de(lugar_pila(pila, 0)) }
+
+/// En empate manda la pieza de número más alto, entre como entre el rayo.
+fn Plato.manda_medio(s: Plato, a: u64, b: u64) -> bool {
+    if a == 0 { return false }
+    if b == 0 { return true }
+    let (pa, pb) = (s.pasa_de(a).prioridad, s.pasa_de(b).prioridad)
+    if pa != pb { pa > pb } else { a > b }
+}
+
+/// Mete el medio en la pila, de más prioridad a menos. Caben cuatro.
+fn Plato.meter_pila(s: Plato, pila: u64, id: u64) -> u64 {
+    if id == 0 || pila_tiene(pila, id) { return pila }
+    let sale = pila
+    for i in 0..4u64 {
+        let hay = lugar_pila(sale, i)
+        if hay != 0 && !s.manda_medio(id, hay) { continue }
+        for k in 0..3u64 {
+            let j = 3 - k
+            if j > i { sale = con_lugar(sale, j, lugar_pila(sale, j - 1)) }
+        }
+        return con_lugar(sale, i, id)
+    }
+    pila
+}
+
+fn sacar_pila(pila: u64, id: u64) -> u64 {
+    let sale = 0u64
+    let n = 0u64
+    for i in 0..4u64 {
+        let hay = lugar_pila(pila, i)
+        if hay == 0 || hay == id { continue }
+        sale = con_lugar(sale, n, hay)
+        n += 1
+    }
+    sale
+}
+
+fn pila_tiene(pila: u64, id: u64) -> bool {
+    for i in 0..4u64 { if lugar_pila(pila, i) == id { return true } }
+    false
+}
+
+/// Lo que se cruza dentro de un medio: el vidrio, la piel de un líquido y su espuma.
+fn Plato.es_medio(s: Plato, tri: u64) -> bool {
+    if s.pintadas[s.color_cara(tri).to_u64()].vidrio > 0.0 { return true }
+    let id = s.id_medio(tri)
+    id > 0 && s.medios[id - 1].burbuja
+}
+
+/// Los medios que ya llenan un punto. Se usa una vez por instante, con la cámara; los rayos llevan su pila de un rebote a otro.
+/// Primero la caja de cada pieza y, si cae dentro, cuánto de la esfera de la mirada tapa: más de la mitad es estar dentro.
+fn Plato.pila_en(s: Plato, p: motor.V3) -> u64 {
+    let pila = 0u64
+    for k in 0..s.medios.len() {
+        let m = s.medios[k]
+        if m.burbuja { continue }
+        if !s.cerca_medio(m, p, 0.0) { continue }
+        // La piel lleva cada cara dos veces, una por lado: cuenta solo la de afuera.
+        let salto: u64 = if m.piel { 2 } else { 1 }
+        let suma: f64 = 0.0
+        let i = m.desde
+        while i < m.hasta {
+            let (fa, fb, fc) = s.solido.triangle(i)
+            let (a, b, c) = (amplio(fa).sub(p), amplio(fb).sub(p), amplio(fc).sub(p))
+            let (x, y, z) = (a.len(), b.len(), c.len())
+            suma += 2.0 * std.f64.atan2(a.dot(b.cross(c)), x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y)
+            i += salto
+        }
+        if std.f64.abs(suma) > 2.0 * PI { pila = s.meter_pila(pila, k + 1) }
+    }
+    // Una burbuja solo cuenta dentro de un líquido. En el aire es espuma.
+    if pila != 0 { for k in 0..s.medios.len() { if s.medios[k].burbuja && s.en_burbuja(s.medios[k], p) { pila = s.meter_pila(pila, k + 1) } } }
+    pila
+}
+
+/// Si `p` cae en la caja de la pieza, agrandada `r` mm.
+fn Plato.cerca_medio(s: Plato, m: MedioPieza, p: motor.V3, r: f64) -> bool {
+    let (lo, hi) = (parejo(1.0e30), parejo(-1.0e30))
+    for i in m.desde * 3..m.hasta * 3 { let q = amplio(s.solido.pts[s.solido.corners[i].p.to_u64()]); lo = lo.low(q); hi = hi.high(q) }
+    p.x >= lo.x - r && p.y >= lo.y - r && p.z >= lo.z - r && p.x <= hi.x + r && p.y <= hi.y + r && p.z <= hi.z + r
+}
+
+/// Cada burbuja son ocho caras seguidas y es convexa: adentro, todas quedan de espaldas. Las apagadas miden cero.
+fn Plato.en_burbuja(s: Plato, m: MedioPieza, p: motor.V3) -> bool {
+    let i = m.desde
+    while i + 8 <= m.hasta {
+        let dentro = true
+        for k in 0..8u64 {
+            let (fa, fb, fc) = s.solido.triangle(i + k)
+            let a = amplio(fa)
+            if !(amplio(fb).sub(a).cross(amplio(fc).sub(a)).dot(p.sub(a)) < 0.0) { dentro = false; break }
+        }
+        if dentro { return true }
+        i += 8
+    }
+    false
+}
+
+/// Si alguna cara de un medio queda a `r` mm o menos de `p`.
+fn Plato.roza_medio(s: Plato, p: motor.V3, r: f64) -> bool {
+    for m in s.medios {
+        if !s.cerca_medio(m, p, r) { continue }
+        for i in m.desde..m.hasta {
+            let (a, b, c) = s.solido.triangle(i)
+            let t = Cara3 { a: amplio(a), b: amplio(b), c: amplio(c), lo: p, hi: p }
+            if t.cerca(p).sub(p).len() <= r { return true }
+        }
+    }
+    false
+}
+
+/// Los medios donde está la cámara. Con una lente abierta pegada a una cara, cada rayo ajusta los suyos desde ahí.
+fn Plato.poner_ojo(mut s: Plato, desde: motor.V3) {
+    if !s.con_medios() { s.pila_ojo = 0; s.ojo_roza = false; return }
+    s.ojo = desde
+    s.pila_ojo = s.pila_en(desde)
+    let boca = s.imagen.lente.apertura * 0.5
+    s.ojo_roza = boca > 0.0 && s.roza_medio(desde, boca)
+}
+
+/// La pila de `b` si se sabe la de `a`: va derecho de uno a otro y apunta cada cara que cruza. Igual que `pila_hasta` en `gpu/camino.inc`.
+fn Plato.pila_hasta(s: Plato, pila0: u64, a: motor.V3, b: motor.V3, mut paso: trazo.arbol.Paso) -> u64 {
+    let largo = b.sub(a).len()
+    if !(largo > 0.0) { return pila0 }
+    let d = b.sub(a).mul(1.0 / largo)
+    let pila = pila0
+    let cerca: f64 = 0.0
+    for _ in 0..CARAS_MEDIO {
+        let .Some((tri, t)) = s.buscar_medio(a, d, cerca, largo, pila, mut paso) else { break }
+        let q = a.add(d.mul(t.to_f64()))
+        if s.pintadas[s.color_cara(tri).to_u64()].vidrio > 0.0 || (lugar_pila(pila, 0) != 0 && s.es_medio(tri)) { pila = s.frontera_medio(pila, tri, q, d, true).pila }
+        cerca = t.to_f64() + margen(q)
+    }
+    pila
+}
+
+/// Lo primero que toca. De los sólidos de la pila también cuenta el dorso; la piel ya trae sus dos caras.
+/// Un vidrio apoyado justo sobre algo opaco no deja aire en medio: ahí manda lo opaco.
+fn Plato.buscar_medio(s: Plato, o: motor.V3, d: motor.V3, cerca: f64, lejos: f64, pila: u64, mut paso: trazo.arbol.Paso) -> Option<(u64, f32)> {
+    let ray = trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: cerca.to_f32(), far: lejos.to_f32() }
+    let golpe = s.arbol.elegir(ray, mut paso)
+    for i in 0..4u64 {
+        let id = lugar_pila(pila, i)
+        if id == 0 { break }
+        let m = s.medios[id - 1]
+        if m.piel { continue }
+        if golpe is .Some((tri, t)) { ray.far = if s.es_medio(tri) { t } else { (t.to_f64() - margen(o.add(d.mul(t.to_f64())))).to_f32() } }
+        if s.arbol.dorso(m.pieza.to_u64(), ray, s.solido, mut paso) is .Some(salida) { golpe = .Some(salida) }
+    }
+    golpe
+}
+
+/// Una cara entre dos medios: la pila que sigue, la normal contra el rayo, lo que refleja y lo que tiñe al entrar.
+struct FronteraMedio { pila: u64, n: motor.V3, razon: f64, reflejo: f64, filtro: motor.V3 }
+
+/// Es la misma cuenta de `frontera` en `gpu/camino.inc`. `recta`: una sombra que nace dentro; como sigue derecha, no cuenta la reflexión total.
+fn Plato.frontera_medio(s: Plato, pila: u64, tri: u64, p: motor.V3, d: motor.V3, recta: bool) -> FronteraMedio {
+    let tinta = s.pintadas[s.color_cara(tri).to_u64()]
+    let id = s.id_medio(tri)
+    let (_, n) = s.plano_gota(tri)
+    if id == 0 {
+        // Una malla abierta no se llena: se cruza como la placa fina de siempre.
+        let (_, pasa) = s.atravesar(tri, p, d, 0.0, -1.0)
+        let refleja = s.vidrio_refleja(tri, d)
+        return FronteraMedio { pila, n: if n.dot(d) > 0.0 { n.mul(-1.0) } else { n }, razon: 1.0, reflejo: refleja, filtro: pasa.mul(1.0 / (1.0 - refleja)) }
+    }
+    let liso = s.medios[id - 1].piel || s.medios[id - 1].burbuja
+    let suave = s.normal_piel(tri, p)
+    // Las dos copias de la piel comparten normales hacia afuera: con ellas se sabe de qué lado está cada una.
+    if liso && s.medios[id - 1].piel && n.dot(suave) < 0.0 { n = n.mul(-1.0) }
+    let entra = n.dot(d) < 0.0
+    if !liso && n.dot(suave) < 0.0 { suave = suave.mul(-1.0) }
+    // El plano de cada faceta de un cilindro produce escalones en la imagen refractada. En un sólido se respetan las aristas duras.
+    let sirve = (if entra { 0.0 - suave.dot(d) } else { suave.dot(d) }) > 0.001
+    if sirve && (liso || suave.dot(n) > 0.95) { n = suave }
+    if n.dot(d) > 0.0 { n = n.mul(-1.0) }
+    let sigue = if entra { s.meter_pila(pila, id) } else { sacar_pila(pila, id) }
+    // Entrar a un medio que no manda es un cruce falso: el rayo sigue derecho.
+    if lugar_pila(pila, 0) == lugar_pila(sigue, 0) { return FronteraMedio { pila: sigue, n, razon: 1.0, reflejo: 0.0, filtro: parejo(1.0) } }
+    let (n1, n2) = (s.pasa_activo(pila).indice, s.pasa_activo(sigue).indice)
+    let c = 0.0 - d.dot(n)
+    let reflejo = if recta && n1 > n2 { fresnel(c, n2, n1) } else { fresnel(c, n1, n2) }
+    let filtro = parejo(1.0)
+    if entra && !liso {
+        filtro = parejo(s.vidrio_deja(tri, p))
+        // Con distancia el color va por el camino. Si no, tiñe al entrar, como siempre.
+        if !(s.pasa_de(id).mm > 0.0) {
+            let color = tinta.base.color
+            if tinta.cristal.dibujo || s.num_apoyo(tri) != 0u32 { color = s.chocar(tri, p, d, 0.0, true, false, Reparto { punto: 0, muestra: 0u32 }, -1.0).t.color }
+            filtro = por_canal(filtro, sin_pasar(color))
+        }
+    }
+    FronteraMedio { pila: sigue, n, razon: n1 / n2, reflejo, filtro }
+}
+
+/// El rumbo tras la cara. En la reflexión total rebota.
+fn FronteraMedio.dobla(f: FronteraMedio, d: motor.V3) -> motor.V3 {
+    if f.razon == 1.0 { return d }
+    snell(d, f.n, f.razon) ?? d.sub(f.n.mul(2.0 * f.n.dot(d)))
+}
+
+fn dispersar_pasa(d: motor.V3, g: f64, u: f64, v: f64) -> motor.V3 {
+    let a = 1.0 - g + 2.0 * g * u
+    let c = std.f64.clamp(2.0 * u * (1.0 + g) * (1.0 + g) * (1.0 - g + g * u) / (a * a) - 1.0, -1.0, 1.0)
+    let s = std.f64.sqrt(1.0 - c * c)
+    let angulo = 2.0 * PI * v
+    let n = d.unit()
+    let (x, y) = trazo.lampara.ejes(n)
+    n.mul(c).add(x.mul(s * std.f64.cos(angulo))).add(y.mul(s * std.f64.sin(angulo))).unit()
+}
+
+/// Hasta dónde llegó un rayo dentro de sus medios y qué toca después. `roto`: la malla no cerró y salió al infinito sin absorber.
+struct AndaMedio { o: motor.V3, d: motor.V3, pasa: motor.V3, pila: u64, golpe: Option<(u64, f32)>, roto: bool = false, caras: u64 = 0 }
+
+/// Camina dentro de los medios: dobla en cada cara, absorbe y, con turbidez, choca como en la niebla. Acaba en lo primero opaco o al salir al aire.
+/// Un choque no quita luz, solo cambia el rumbo; al llegar al tope sigue derecho y tampoco se pierde.
+/// Con `sortea` el reflejo de adentro se sigue al azar, como en la tarjeta. Sin él se resta: la cuenta sale sin azar.
+fn Plato.recorrer_medio(s: Plato, pila0: u64, o: motor.V3, d: motor.V3, cerca0: f64, mut paso: trazo.arbol.Paso, sombra: bool = false, hasta: f64 = 1.0e30, van: u64 = 0, sortea: bool = false) -> AndaMedio {
+    let x = AndaMedio { o, d, pasa: parejo(1.0), pila: pila0, golpe: .None, caras: van }
+    let (cerca, queda) = (cerca0, hasta)
+    let choques: u64 = 0
+    let az = Azar { h: de_rayo(o, d, 17) }
+    for _ in 0..CARAS_MEDIO + CHOQUES_MEDIO + 1 {
+        x.golpe = s.buscar_medio(x.o, x.d, cerca, queda, x.pila, mut paso)
+        if lugar_pila(x.pila, 0) == 0 { return x }
+        let pasa = s.pasa_activo(x.pila)
+        if x.golpe is .None && queda > 1.0e29 { x.pila = 0; x.roto = true; return x }
+        let largo = if x.golpe is .Some((_, t)) { t.to_f64() } else { queda }
+        if pasa.turbidez > 0.0 {
+            let densidad = pasa.turbidez * 0.001
+            if sombra { x.pasa = x.pasa.mul(std.f64.exp(0.0 - densidad * largo)) }
+            else if choques < CHOQUES_MEDIO {
+                let t = vuelo(az.va()) / densidad
+                if t < largo {
+                    x.pasa = por_canal(x.pasa, absorbe_medio(pasa, t))
+                    x.o = x.o.add(x.d.mul(t))
+                    let u = az.va()
+                    x.d = dispersar_pasa(x.d, pasa.hacia, u, az.va())
+                    queda = std.f64.max(0.0, queda - t)
+                    cerca = 0.0
+                    choques += 1
+                    continue
+                }
+            }
+        }
+        x.pasa = por_canal(x.pasa, absorbe_medio(pasa, largo))
+        let .Some((tri, _)) = x.golpe else { return x }
+        if !s.es_medio(tri) || x.caras >= CARAS_MEDIO { return x }
+        x.caras += 1
+        x.o = x.o.add(x.d.mul(largo))
+        queda = std.f64.max(0.0, queda - largo)
+        cerca = margen(x.o)
+        let f = s.frontera_medio(x.pila, tri, x.o, x.d, false)
+        if f.reflejo >= 1.0 {
+            if sombra { x.pasa = parejo(0.0); return x }
+            x.d = f.dobla(x.d)
+            continue
+        }
+        if (sortea || choques > 0) && f.reflejo > 0.0 {
+            if az.va() < f.reflejo { x.d = x.d.sub(f.n.mul(2.0 * f.n.dot(x.d))); continue }
+        } else { x.pasa = x.pasa.mul(1.0 - f.reflejo) }
+        x.pasa = por_canal(x.pasa, f.filtro)
+        x.pila = f.pila
+        if !sombra { x.d = f.dobla(x.d) }
+    }
+    x
+}
+
+/// Cruza una cara y sigue por dentro hasta salir. Apagado, o con una malla abierta en el aire, no hace nada y queda el vidrio fino.
+fn Plato.cruzar_gota(s: Plato, tri: u64, entrada: motor.V3, d: motor.V3, mut paso: trazo.arbol.Paso, sombra: bool = false, hasta: f64 = 1.0e30, pila: u64 = 0, van: u64 = 0, sortea: bool = false) -> Option<CruceLiquido> {
+    if !s.con_medios() || (pila == 0 && s.id_medio(tri) == 0) { return .None }
+    let f = s.frontera_medio(pila, tri, entrada, d, false)
+    let deja = 1.0 - f.reflejo
+    if !(deja > 0.0) { return .Some(CruceLiquido { sale: entrada, rumbo: d, deja: 0.0, pasa: parejo(0.0), pila, caras: van + 1 }) }
+    let x = s.recorrer_medio(f.pila, entrada, if sombra { d } else { f.dobla(d) }, margen(entrada), mut paso, sombra, hasta, van + 1, sortea)
+    // Una piel que no cierra se cruza clara, como en la tarjeta: teñirla de placa fina la pintaría dos veces.
+    if x.roto && pila == 0 && !s.medios[s.id_medio(tri) - 1].piel { return .None }
+    .Some(CruceLiquido { sale: x.o, rumbo: x.d, deja, pasa: por_canal(f.filtro, x.pasa).mul(deja), limpio: f.reflejo == 0.0, pila: x.pila, golpe: x.golpe, caras: x.caras })
+}
+
+/// La sombra va derecha: en cada cara pierde su reflejo y por dentro lo que absorbe y dispersa. Igual que `llega_foco` en `gpu/camino.inc`.
+fn Plato.llega_medio(s: Plato, p: motor.V3, hacia: motor.V3, largo: f64, lampara: u64, mut paso: trazo.arbol.Paso, enfocar: bool) -> motor.V3 {
+    let pila = paso.medios
+    let dentro = lugar_pila(pila, 0) != 0
+    if !dentro && s.libre(p, hacia, largo, lampara, mut paso) { return parejo(1.0) }
+    if (s.efectos.medios.len() > 0 && !s.efectos.despeja(p, hacia, largo)) || (s.peinados.len() > 0 && s.tapa_pelo(p, hacia, largo - margen(p), mut paso)) { return parejo(0.0) }
+    let cerca = margen(p)
+    let tope = std.f64.min(largo - cerca, 1.0e30)
+    let desde: f64 = 0.0
+    let entro: f64 = 0.0
+    let queda = parejo(1.0)
+    for i in 0..CARAS_MEDIO {
+        let golpe = s.buscar_medio(p, hacia, cerca, tope, pila, mut paso)
+        let t = if golpe is .Some((_, x)) { x.to_f64() } else { tope }
+        if lugar_pila(pila, 0) != 0 && (golpe is .Some(_) || tope < 1.0e29) {
+            let pasa = s.pasa_activo(pila)
+            queda = por_canal(queda, absorbe_medio(pasa, t - desde)).mul(std.f64.exp(0.0 - pasa.turbidez * 0.001 * (t - desde)))
+        }
+        let .Some((tri, _)) = golpe else { return if enfocar && i > 0 && s.foco_agua.h > 0.0 && s.foco_agua.cubre(p) { queda.mul(0.5) } else { queda } }
+        let q = p.add(hacia.mul(t))
+        if s.pintadas[s.color_cara(tri).to_u64()].agua { queda = por_canal(queda, s.moja_luz(tri, hacia, t, mut entro)) }
+        else {
+            if s.pintadas[s.color_cara(tri).to_u64()].vidrio <= 0.0 && (lugar_pila(pila, 0) == 0 || !s.es_medio(tri)) { return parejo(0.0) }
+            let f = s.frontera_medio(pila, tri, q, hacia, dentro)
+            queda = por_canal(queda, f.filtro).mul(1.0 - f.reflejo)
+            if brillo(queda) <= 0.0 { return parejo(0.0) }
+            pila = f.pila
+        }
+        desde = t
+        cerca = t + margen(q)
+    }
+    parejo(0.0)
+}
+
+/// Lo que se ve a través: qué toca al final, desde dónde, cuánto anduvo antes y de qué color lo deja el camino.
+struct GuiaMedio { o: motor.V3, d: motor.V3, antes: f64 = 0.0, filtro: motor.V3, golpe: Option<(u64, f32)> }
+
+/// La guía del limpiador no lleva azar: cruza cada cara lisa doblando igual que la luz, sin sortear reflejos ni choques, hasta lo primero mate.
+fn Plato.guia_medio(s: Plato, o: motor.V3, d: motor.V3, mut paso: trazo.arbol.Paso, pila0: u64 = 0, visto: Option<(u64, f32)> = .None) -> GuiaMedio {
+    let pila = pila0
+    let g = GuiaMedio { o, d, filtro: parejo(1.0), golpe: visto }
+    if g.golpe is .None { g.golpe = s.buscar_medio(o, d, 0.001, 1.0e30, pila, mut paso) }
+    for _ in 0..CARAS_MEDIO {
+        let .Some((tri, t)) = g.golpe else { break }
+        g.filtro = por_canal(g.filtro, absorbe_medio(s.pasa_activo(pila), t.to_f64()))
+        if s.pintadas[s.color_cara(tri).to_u64()].vidrio <= 0.0 && (lugar_pila(pila, 0) == 0 || !s.es_medio(tri)) { break }
+        g.o = g.o.add(g.d.mul(t.to_f64()))
+        g.antes += t.to_f64()
+        let f = s.frontera_medio(pila, tri, g.o, g.d, false)
+        g.d = f.dobla(g.d)
+        if f.reflejo < 1.0 { pila = f.pila; g.filtro = por_canal(g.filtro, f.filtro) }
+        g.golpe = s.buscar_medio(g.o, g.d, margen(g.o), 1.0e30, pila, mut paso)
+    }
+    g
+}

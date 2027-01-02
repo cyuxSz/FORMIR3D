@@ -24,7 +24,7 @@ FORMIR_VULKAN=1 FORMIR_MEDIR=1 ./salida/formir-pantalla tarjeta/medir.formir --t
     --cuadro 0 --cps 10 --tamano 64x64 --muestras 64 --sin limpiar --tarjeta
 ```
 
-La línea `Vulkan: imagen trazada con ray_query` confirma la bajada. Los cuatro programas SPIR-V se leen de `tarjeta/vulkan` al preparar cada variante por primera vez. Para ejecutar desde otra carpeta, indicar la ruta absoluta en `FORMIR_VULKAN_DIR`. Se necesita una cola de cómputo, `shaderInt64`, `scalarBlockLayout`, `bufferDeviceAddress`, `VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, `VK_KHR_deferred_host_operations` y `VK_EXT_memory_budget`.
+La línea `Vulkan: imagen trazada con ray_query` confirma la bajada. Los cinco programas SPIR-V se leen de `tarjeta/vulkan` al preparar cada variante por primera vez. Para ejecutar desde otra carpeta, indicar la ruta absoluta en `FORMIR_VULKAN_DIR`. Se necesita una cola de cómputo, `shaderInt64`, `scalarBlockLayout`, `bufferDeviceAddress`, `VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, `VK_KHR_deferred_host_operations` y `VK_EXT_memory_budget`.
 
 ## Respaldo y descarte del cuadro
 
@@ -92,7 +92,7 @@ cc -std=gnu17 -O2 -Wall -Wextra -Werror tarjeta/vulkan/probar-luz.c -ldl -lm -o 
 FORMIR_MEDIR=1 FORMIR_RESIDENTE=1 /tmp/probar-luz
 ```
 
-La prueba sale con 77 si no puede iniciar Vulkan. Comprueba los cuatro programas, franjas y tandas, cambios parciales de material y geometría, crecimiento, lectura con invalidación y recuperación de la suma. Inyecta pérdida y fallos de espera. En Linux simula reservas y escrituras de wgpu para provocar fallos y comprobar el cierre y el reinicio del envío. Si falta `libwgpu_native.so`, la última comprobación verifica la suma con esa simulación. Con la biblioteca o en Windows se traza otra muestra en el respaldo real. En llvmpipe la preparación puede tardar varios minutos.
+La prueba sale con 77 si no puede iniciar Vulkan. Comprueba los cinco programas, franjas y tandas, cambios parciales de material y geometría, crecimiento, lectura con invalidación y recuperación de la suma. Inyecta pérdida y fallos de espera. En Linux simula reservas y escrituras de wgpu para provocar fallos y comprobar el cierre y el reinicio del envío. Si falta `libwgpu_native.so`, la última comprobación verifica la suma con esa simulación. Con la biblioteca o en Windows se traza otra muestra en el respaldo real. En llvmpipe la preparación puede tardar varios minutos.
 
 ## Recorrido y coste de memoria
 
@@ -114,11 +114,11 @@ El destino del llamador añade otros 52P en RAM. A 1920×1080 son 107 827 200 by
 
 ## Regenerar los programas y probar rayos aislados
 
-Para actualizar los programas, ejecuta `sh tarjeta/vulkan/compilar.sh` en Linux. Copia los cuatro archivos de luz y `huellas.inc` juntos antes de reconstruir. Con `python tarjeta/test_vulkan.py` puedes verificar el juego sin usar la tarjeta.
+Para actualizar los programas, ejecuta `sh tarjeta/vulkan/compilar.sh` en Linux. Copia los cinco archivos de luz y `huellas.inc` juntos antes de reconstruir. Con `python tarjeta/test_vulkan.py` puedes verificar el juego sin usar la tarjeta.
 
 El guion guarda el SHA-256 de las fuentes y de cada programa. La prueba de tarjeta falla si faltan huellas o cambian las entradas. Al generar DXIL se avisa y se continúa. Al construir se excluyen las huellas caducadas. Sin huellas válidas se usa el respaldo. El ejecutable comprueba el CRC32 de cada programa al cargarlo, incluso desde `FORMIR_VULKAN_DIR`.
 
-- `compilar.sh`: traduce con `tarjeta/gpu/a_hlsl.py` los programas de luz con rayos de Windows (`unidad.inc` normal y parejas, variantes `1..9`, y `contraste`), compila cada uno con `dxc` a SPIR-V (`-spirv -fspv-target-env=vulkan1.3 -fspv-extension=SPV_KHR_ray_query -fvk-use-scalar-layout`), los valida con `spirv-val --target-env vulkan1.3 --scalar-block-layout`, y compila también `probar.hlsl` a `probar.spv`. Guarda los cuatro programas de luz junto al guion si pasan las 18 validaciones. Imprime una tabla con el resultado y el error exacto de los que fallen.
+- `compilar.sh`: traduce con `tarjeta/gpu/a_hlsl.py` los programas de luz con rayos de Windows (`unidad.inc` normal y parejas, variantes `1..9`, y `contraste`), compila cada uno con `dxc` a SPIR-V (`-spirv -fspv-target-env=vulkan1.3 -fspv-extension=SPV_KHR_ray_query -fvk-use-scalar-layout`), los valida con `spirv-val --target-env vulkan1.3 --scalar-block-layout`, y compila también `probar.hlsl` a `probar.spv`. Guarda los cinco programas de luz junto al guion si pasan las 19 validaciones. Imprime una tabla con el resultado y el error exacto de los que fallen.
 - `probar.hlsl`: sombreador mínimo propio con `RayQuery` que recibe la TLAS en `(0, 0)`, los rayos en `(1, 0)` y escribe las distancias en `(2, 0)`.
 - `probar.c`: carga `libvulkan.so.1` con `dlopen`, elige una tarjeta con Vulkan 1.3 y `VK_KHR_ray_query`, construye una caja `[-1,1]×[-1,1]×[0,2]` sobre un piso `z=0` en BLAS/TLAS, lanza 64×64 rayos y compara cada distancia contra la cuenta analítica exacta (error máximo `1e-4`). Si falta `libvulkan.so.1`, Vulkan 1.3 o alguna extensión/capacidad, dice cuál falta y sale con código `77`.
 

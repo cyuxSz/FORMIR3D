@@ -17,7 +17,7 @@ static func tomar(ruta: String, arbol: SceneTree, dicho: PackedStringArray) -> S
 	var camara := Camera3D.new()
 	vista.add_child(camara)
 	EditorInterface.get_base_control().add_child(vista)
-	var suya: Camera3D = null
+	var suya: Camera3D = raiz as Camera3D
 	for c in raiz.find_children("*", "Camera3D", true, false):
 		if suya == null or c.current:
 			suya = c
@@ -39,7 +39,7 @@ static func tomar(ruta: String, arbol: SceneTree, dicho: PackedStringArray) -> S
 		aire.ambient_light_color = Color.WHITE
 		aire.ambient_light_energy = 0.12
 		camara.environment = aire
-	if raiz.find_children("*", "Light3D", true, false).is_empty():
+	if not raiz is Light3D and raiz.find_children("*", "Light3D", true, false).is_empty():
 		var luz := DirectionalLight3D.new()
 		vista.add_child(luz)
 		luz.global_basis = Basis.looking_at(Vector3(-0.5, -1.0, -0.7))
@@ -59,7 +59,10 @@ static func tomar(ruta: String, arbol: SceneTree, dicho: PackedStringArray) -> S
 static func encuadrar(camara: Camera3D, raiz: Node) -> void:
 	var caja := AABB()
 	var hay := false
-	for g in raiz.find_children("*", "GeometryInstance3D", true, false):
+	var geos := raiz.find_children("*", "GeometryInstance3D", true, false)
+	if raiz is GeometryInstance3D:
+		geos.append(raiz)
+	for g in geos:
 		var suya: AABB = g.global_transform * g.get_aabb()
 		caja = caja.merge(suya) if hay else suya
 		hay = true

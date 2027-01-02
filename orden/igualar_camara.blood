@@ -1,0 +1,234 @@
+/// Iguala la cámara a la de la foto antes de medir: ladeo, lente y encuadre, además del ángulo.
+namespace orden
+
+/// Hueco alrededor de la foto mientras se busca: lo que sobra de la pieza también cuenta.
+const HOLGURA_CAMARA: f64 = 1.3
+/// Una cámara distinta a la de siempre se acepta solo si coincide al menos esto más.
+const GANA_CAMARA: f64 = 0.005
+/// Con menos parecido, la forma es otra y de ella no se deduce una cámara.
+const PARECIDO_CAMARA: f64 = 0.8
+const LADEO_MAXIMO: f64 = 20.0
+/// Cuánto puede alejarse del ángulo que dio la persona, en grados.
+const CERCA_MAXIMO: f64 = 8.0
+const VUELTAS_CAMARA: u64 = 32
+const SALIDAS_CAMARA: u64 = 3
+
+@derive(Copy)
+priv struct Camara { giro: f64, altura: f64, lente: Lente }
+
+priv fn Camara.angulo(c: Camara) -> Angulo { Angulo { nombre: "", giro: c.giro, altura: c.altura } }
+
+/// Un píxel de orilla: dentro, con fondo junto.
+@inline
+priv fn es_filo(t: Vec<u8>, i: u64, lado: u64) -> bool {
+    if t[i] == 0u8 { return false }
+    let x = i % lado
+    if x == 0 || x + 1 == lado || i < lado || i + lado >= t.len() { return true }
+    t[i - 1] == 0u8 || t[i + 1] == 0u8 || t[i - lado] == 0u8 || t[i + lado] == 0u8
+}
+
+/// A cuántos píxeles queda el contorno de la foto, hasta `hasta`. Dos pasadas, con 3 y 4 por paso recto y diagonal.
+priv fn distancia_filo(foto: Vec<u8>, lado: u64, hasta: u64) -> Vec<u8> {
+    let tope = hasta * 3
+    let d = std.Vec.filled<u8>(foto.len(), tope.to_u8())
+    for i in 0..foto.len() { if es_filo(foto, i, lado) { d[i] = 0u8 } }
+    for i in 0..foto.len() {
+        let x = i % lado
+        let v = d[i].to_u64()
+        if x > 0 { v = std.num.min(v, d[i - 1].to_u64() + 3) }
+        if i >= lado {
+            v = std.num.min(v, d[i - lado].to_u64() + 3)
+            if x > 0 { v = std.num.min(v, d[i - lado - 1].to_u64() + 4) }
+            if x + 1 < lado { v = std.num.min(v, d[i - lado + 1].to_u64() + 4) }
+        }
+        d[i] = v.to_u8()
+    }
+    for j in 0..foto.len() {
+        let i = foto.len() - 1 - j
+        let x = i % lado
+        let v = d[i].to_u64()
+        if x + 1 < lado { v = std.num.min(v, d[i + 1].to_u64() + 3) }
+        if i + lado < d.len() {
+            v = std.num.min(v, d[i + lado].to_u64() + 3)
+            if x > 0 { v = std.num.min(v, d[i + lado - 1].to_u64() + 4) }
+            if x + 1 < lado { v = std.num.min(v, d[i + lado + 1].to_u64() + 4) }
+        }
+        d[i] = v.to_u8()
+    }
+    d
+}
+
+/// Qué tanto del contorno de la pieza cae sobre el de la foto. Lo que está lejos cuenta igual sin importar cuánto:
+/// una parte mal hecha no arrastra la cámara para repartir su error.
+priv fn filo_comun(pieza: Vec<u8>, lejos: Vec<u8>, lado: u64, hasta: u64) -> f64 {
+    let n: u64 = 0
+    let suma: u64 = 0
+    for i in 0..pieza.len() { if es_filo(pieza, i, lado) { n += 1; suma += lejos[i].to_u64() } }
+    1.0 - suma.to_f64() / (std.num.max(1u64, n) * hasta * 3).to_f64()
+}
+
+/// En píxeles: primero se ve de lejos y al final solo lo que de verdad coincide.
+const FILO_LEJOS: u64 = 16
+const FILO_CERCA: u64 = 5
+
+priv fn notas_camara(m: motor.Mesh, indices: Vec<u32>, s: trazo.dibujo.Solid, foto: Vec<u8>, lejos: Vec<u8>, hasta: u64, lado: u64, cuadro: Cuadro, todas: Vec<Camara>) -> Vec<f64> needs { std.tasks.Tasks } {
+    let notas = std.Vec.filled<f64>(todas.len(), 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut notas.view_of_mut(), 1, |i: u64, mut nota: [f64]| -> () {
+        let marco = Marco {}
+        let pieza = proyectar_en(m.pts, indices, s, todas[i].angulo(), lado, mut marco, todas[i].lente, cuadro)
+        let (valor, _) = coincidencia(foto, pieza)
+        // Una cámara rara tiene que ganarse: así no tapa un error de la pieza.
+        let l = todas[i].lente
+        nota[0] = 0.4 * valor + 0.6 * filo_comun(pieza, lejos, lado, hasta) - 0.0015 * std.f64.abs(l.ladeo) - 0.01 * std.f64.abs(l.lejos - 1.0) / std.f64.max(1.0, l.lejos)
+    })
+    notas
+}
+
+priv fn mover_camara(c: Camara, que: u64, d: f64) -> Camara {
+    let n = c
+    if que == 0 { n.giro += 4.0 * d }
+    else if que == 1 { n.altura += 4.0 * d }
+    else if que == 2 { n.lente.ladeo += 4.0 * d }
+    else if que == 3 { n.lente.lejos = n.lente.lejos * std.f64.pow(1.5, d) }
+    else if que == 4 { n.lente.zoom = n.lente.zoom * (1.0 + 0.06 * d) }
+    else if que == 5 { n.lente.dx += 0.04 * d }
+    else { n.lente.dy += 0.04 * d }
+    n
+}
+
+/// Dentro de lo que puede ser una foto, y cerca de lo que dijo la persona.
+priv fn cabe_camara(n: Camara, centro: Camara, libre: bool) -> bool {
+    if std.f64.abs(n.altura) > 90.0 || std.f64.abs(n.lente.ladeo) > LADEO_MAXIMO || n.lente.lejos < 0.5 || n.lente.lejos > 6.0 { return false }
+    let tope = if libre { CERCA_MAXIMO * 2.0 } else { CERCA_MAXIMO }
+    std.f64.abs(n.giro - centro.giro) <= tope && std.f64.abs(n.altura - centro.altura) <= tope
+}
+
+/// Los vecinos de una cámara. Giro, altura, ladeo y lente se compensan entre sí: también se mueven de dos en dos.
+priv fn vecinas(c: Camara, centro: Camara, paso: f64, libre: bool) -> Vec<Camara> {
+    let out: Vec<Camara> = [c]
+    for a in [-1.0f64, 1.0] {
+        for que in 0..7u64 {
+            let n = mover_camara(c, que, a * paso)
+            if cabe_camara(n, centro, libre) { out.push(n) }
+            if que >= 4 { continue }
+            for b in [-1.0f64, 1.0] {
+                for otra in que + 1..4u64 {
+                    let x = mover_camara(n, otra, b * paso)
+                    if cabe_camara(x, centro, libre) { out.push(x) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Cómo poner la pieza sobre la foto: si una parte está mal, la caja ya no centra, pero algún lado sí coincide.
+priv fn encuadres(puntos: Vec<motor.V3>, s: trazo.dibujo.Solid, c: Camara, fw: f64, fh: f64, mut out: Vec<Camara>) {
+    let vista: Vec<trazo.dibujo.F3> = []
+    let marco = Marco {}
+    if !en_cuadro(puntos, s, c.angulo(), LADO_SILUETA, mut marco, c.lente, Cuadro {}, mut vista) { return }
+    let lo = vista[0]
+    let hi = vista[0]
+    for q in vista { lo.x = std.f32.min(lo.x, q.x); hi.x = std.f32.max(hi.x, q.x); lo.y = std.f32.min(lo.y, q.y); hi.y = std.f32.max(hi.y, q.y) }
+    let unidad = (LADO_SILUETA - 4).to_f64()
+    let w = (hi.x - lo.x).to_f64() / unidad
+    let h = (hi.y - lo.y).to_f64() / unidad
+    let escalas: Vec<f64> = [1.0]
+    for z in [fw / w, fh / h] { if z > 0.6 && z < 1.7 && std.f64.abs(z - 1.0) > 0.01 { escalas.push(z) } }
+    for zoom in escalas {
+        for a in [0.0f64, -0.5, 0.5] { for b in [0.0f64, -0.5, 0.5] {
+            let dx = a * (fw - w * zoom)
+            let dy = b * (fh - h * zoom)
+            if (a != 0.0 && std.f64.abs(dx) < 0.004) || (b != 0.0 && std.f64.abs(dy) < 0.004) { continue }
+            out.push(Camara { lente: Lente { zoom, dx, dy, ..c.lente }, ..c })
+        } }
+    }
+}
+
+/// Parte del mejor ángulo de la cámara de siempre y la deja igual si no se gana nada.
+priv fn igualar_camara(m: motor.Mesh, indices: Vec<u32>, ligera: motor.Mesh, pocos: Vec<u32>, s: trazo.dibujo.Solid, mascara: Mascara, move simple: Comparacion, cerca: Option<Angulo>) -> Comparacion needs { std.tasks.Tasks } {
+    if simple.valor > 0.985 { return simple }
+    let libre = cerca.is_none()
+    let cuadro = Cuadro { lado: HOLGURA_CAMARA }
+    let foto = normalizar(mascara, LADO_SILUETA, cuadro)
+    let lejos = distancia_filo(foto, LADO_SILUETA, FILO_LEJOS)
+    let junto = distancia_filo(foto, LADO_SILUETA, FILO_CERCA)
+    let base = Camara { giro: simple.angulo.giro, altura: simple.angulo.altura, lente: Lente {} }
+    // El ángulo que dio la persona es el centro de la búsqueda, no el que ya se afinó.
+    let centro = if cerca is .Some(a) { Camara { giro: a.giro, altura: a.altura, ..base } } else { base }
+    let salidas: Vec<Camara> = []
+    let (fw, fh) = lados_tinta(mascara)
+    for ladeo in [0.0f64, -6.0, 6.0, -12.0, 12.0] { for giro in [0.0f64, -6.0, 6.0] { for altura in [0.0f64, -6.0, 6.0] {
+        let c = Camara { giro: centro.giro + giro, altura: centro.altura + altura, lente: Lente { ladeo, lejos: 1.5 } }
+        if cabe_camara(c, centro, libre) { encuadres(ligera.pts, s, c, fw, fh, mut salidas) }
+    } } }
+    if salidas.len() == 0 { return simple }
+    let notas = notas_camara(ligera, pocos, s, foto, lejos, FILO_LEJOS, LADO_SILUETA, cuadro, salidas)
+    let mejor = base
+    let nota = -1.0f64
+    for _ in 0..SALIDAS_CAMARA {
+        let k = la_mejor(notas)
+        let c = salidas[k]
+        // La siguiente salida sale de otra cámara.
+        for i in 0..salidas.len() { if salidas[i].giro == c.giro && salidas[i].altura == c.altura && salidas[i].lente.ladeo == c.lente.ladeo { notas[i] = -2.0 } }
+        let suya = 0.0f64
+        let paso = 1.0f64
+        for _ in 0..VUELTAS_CAMARA {
+            let todas = vecinas(c, centro, paso, libre)
+            let n = if paso > 0.3 { notas_camara(ligera, pocos, s, foto, lejos, FILO_LEJOS, LADO_SILUETA, cuadro, todas) } else { notas_camara(ligera, pocos, s, foto, junto, FILO_CERCA, LADO_SILUETA, cuadro, todas) }
+            let j = la_mejor(n)
+            suya = n[j]
+            c = todas[j]
+            if j == 0 { paso = paso * 0.5; if paso < 0.05 { break } }
+        }
+        if suya > nota { nota = suya; mejor = c }
+    }
+    // El cuadro final encierra la foto y la pieza.
+    let (ancho, alto) = lados_tinta(mascara)
+    let marco = Marco {}
+    let previa = proyectar_en(m.pts, indices, s, mejor.angulo(), LADO_SILUETA, mut marco, mejor.lente, cuadro)
+    let final_ = cuadro_de(previa, cuadro, ancho, alto)
+    let referencia = normalizar(mascara, LADO_SILUETA, final_)
+    let pieza = proyectar_en(m.pts, indices, s, mejor.angulo(), LADO_SILUETA, mut marco, mejor.lente, final_)
+    let (valor, total) = coincidencia(referencia, pieza)
+    if valor < std.f64.max(PARECIDO_CAMARA, simple.valor + GANA_CAMARA) { return simple }
+    let giro = mejor.giro
+    if giro >= 360.0 { giro -= 360.0 }
+    if libre && giro < 0.0 { giro += 360.0 }
+    Comparacion { angulo: Angulo { nombre: "", giro: std.f64.round(giro * 10.0) / 10.0, altura: std.f64.round(mejor.altura * 10.0) / 10.0 }, referencia, pieza, valor, total, marco, lente: mejor.lente, cuadro: final_ }
+}
+
+/// Ancho y alto de la foto sin fondo, contra su lado mayor.
+priv fn lados_tinta(m: Mascara) -> (f64, f64) {
+    let (izq, der, cima, pie) = caja_tinta(m)
+    let mayor = std.num.max(1u64, std.num.max(der - izq, pie - cima)).to_f64()
+    ((der - izq).to_f64() / mayor, (pie - cima).to_f64() / mayor)
+}
+
+priv fn cuadro_de(pieza: Vec<u8>, c: Cuadro, ancho: f64, alto: f64) -> Cuadro {
+    let izq = 0.0 - ancho * 0.5
+    let der = ancho * 0.5
+    let cima = 0.0 - alto * 0.5
+    let pie = alto * 0.5
+    let paso = c.lado / (LADO_SILUETA - 4).to_f64()
+    let medio = LADO_SILUETA.to_f64() * 0.5
+    for i in 0..pieza.len() {
+        if pieza[i] == 0u8 { continue }
+        let x = c.x + ((i % LADO_SILUETA).to_f64() - medio) * paso
+        let y = c.y + ((i / LADO_SILUETA).to_f64() - medio) * paso
+        izq = std.f64.min(izq, x)
+        der = std.f64.max(der, x + paso)
+        cima = std.f64.min(cima, y)
+        pie = std.f64.max(pie, y + paso)
+    }
+    Cuadro { x: (izq + der) * 0.5, y: (cima + pie) * 0.5, lado: std.f64.max(der - izq, pie - cima) }
+}
+
+/// Un renglón si la cámara de la foto no es la de siempre. El lente, como en una cámara de cuadro completo.
+priv fn decir_camara(c: Comparacion) -> str {
+    let l = c.lente
+    let v: Vec<str> = []
+    if std.f64.abs(l.ladeo) >= 0.5 { v.push("ladeada ${proyecto.cifra(std.f64.round(l.ladeo))}°") }
+    if l.lejos < 0.9 || l.lejos > 1.1 { v.push("lente de unos ${std.text.fmt_f64_fixed(38.0 * l.lejos, 0)} mm") }
+    if v.len() == 0 { "" } else { "cámara de la foto: ${std.text.join(v, ", ")}\n" }
+}

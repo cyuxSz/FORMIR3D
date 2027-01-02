@@ -1,0 +1,689 @@
+/// Reconstrucción por covarianza local (Yu y Turk, 2013).
+namespace agua
+
+/// Hasta dónde busca la pared una cara que mira hacia ella, en separaciones entre partículas.
+const ALCANCE_PEGAR: f64 = 1.0
+const PARES_ALISAR: u64 = 3
+
+pub struct Superficie {
+    pub puntos: Vec<motor.V3> = [], pub caras: Vec<u32> = []
+    pub normales: Vec<motor.V3> = [], pub velocidades: Vec<motor.V3> = []
+    /// Índice de pieza más uno, cero al aire. Resolver el contacto como una
+    /// sola interfaz agua-vidrio dando prioridad al vidrio, sin capa de aire.
+    pub contacto: Vec<u32> = []
+}
+
+struct Vecindad {
+    g: Cuadros
+    primero: Vec<u32>, otro: Vec<u32>
+}
+
+fn Vecindad.de(pos: Vec<motor.V3>, s: f64, presupuesto: f64 = 1.0e30) -> Vecindad fails { FallaLiquido } {
+    let g = Cuadros.con(pos, 2.5 * s, 2.0, motor.v3(0.0, 0.0, 0.0), presupuesto)?
+    let primero = std.Vec.filled<u32>(g.todos(), 0u32)
+    let otro: Vec<u32> = []
+    for i in 0..pos.len() {
+        let c = g.de(pos[i])
+        otro.push(primero[c]); primero[c] = (i + 1).to_u32()
+    }
+    Vecindad { g, primero, otro }
+}
+
+fn Vecindad.pesa(v: Vecindad) -> f64 { (v.g.tabla.len() + v.primero.len() + v.otro.len()).to_f64() * 4.0 }
+
+/// Las 27 casillas de alrededor. Las que quedan enteras a `radio` o más salen como la casilla vacía: ahí no hay a quién mirar.
+fn Vecindad.cerca(v: Vecindad, p: motor.V3, radio: f64 = 1.0e30) -> [u64; 27] {
+    let q = p.sub(v.g.o).mul(1.0 / v.g.h)
+    let (x, y, z) = (motor.most(1.0, q.x).to_u64() - 1, motor.most(1.0, q.y).to_u64() - 1, motor.most(1.0, q.z).to_u64() - 1)
+    let nada = v.g.len()
+    let a = [nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada, nada]
+    let (dx, dy, dz) = (hueco(q.x, x), hueco(q.y, y), hueco(q.z, z))
+    // Un pelo de más: el redondeo nunca quita a una que sí alcanza.
+    let tope = radio / v.g.h * (radio / v.g.h) * 1.000001
+    let juntas = (x & 7u64) < 6 && (y & 7u64) < 6 && (z & 7u64) < 6
+    let base = v.g.id(x, y, z)
+    for k in 0..27u64 {
+        let (i, j, l) = (k % 3, k / 3 % 3, k / 9)
+        if dx[i] + dy[j] + dz[l] >= tope { continue }
+        a[k] = if juntas { base + i + j * 8 + l * 64 } else { v.g.id(x + i, y + j, z + l) }
+    }
+    a
+}
+
+/// A qué distancia, al cuadrado y en casillas, quedan la de atrás, la suya y la de adelante.
+@inline
+priv fn hueco(q: f64, x: u64) -> [f64; 3] {
+    let a = q - (x + 1).to_f64()
+    if a < 0.0 || a > 1.0 { return [0.0, 0.0, 0.0] }
+    [a * a, 0.0, (1.0 - a) * (1.0 - a)]
+}
+
+@derive(Copy)
+struct Nucleo {
+    p: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3
+    radio: f64, peso: f64
+}
+
+/// Lo que rodea a una partícula: cuánto pesa, hacia dónde se carga y cómo se reparte, en separaciones.
+@derive(Copy)
+struct Entorno { suma: f64, media: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3 }
+
+priv fn entorno(l: Liquido, pos: Vec<motor.V3>, v: Vecindad, p: motor.V3, s: f64, radio: f64) -> Entorno {
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    let (x, y, z, media) = (cero, cero, cero, cero)
+    let suma: f64 = 0.0
+    for c in v.cerca(p, radio * s) {
+        let j = v.primero[c].to_u64()
+        while j > 0 {
+            let lleva = l.lleva(j - 1)
+            let d = pos[j - 1].sub(p).mul(1.0 / s)
+            j = v.otro[j - 1].to_u64()
+            let a = 1.0 - d.dot(d) / (radio * radio)
+            if a <= 0.0 { continue }
+            let w = a * a * lleva
+            suma += w
+            let b = d.mul(w)
+            media = media.add(b)
+            x = x.add(b.mul(d.x)); y = y.add(b.mul(d.y)); z = z.add(b.mul(d.z))
+        }
+    }
+    media = media.mul(1.0 / suma)
+    x = x.mul(1.0 / suma).sub(media.mul(media.x))
+    y = y.mul(1.0 / suma).sub(media.mul(media.y))
+    z = z.mul(1.0 / suma).sub(media.mul(media.z))
+    Entorno { suma, media, x, y, z }
+}
+
+/// Hasta dónde se mira cuando casi no hay vecinas.
+const MIRA_LEJOS: f64 = 4.5
+
+priv fn nucleo(l: Liquido, pos: Vec<motor.V3>, v: Vecindad, lejos: Option<Vecindad>, i: u64, s: f64, viscoso: f64) -> Nucleo {
+    let p = pos[i]
+    let e = entorno(l, pos, v, p, s, 2.5)
+    let centrada: f64 = 1.0
+    // Un hilo de una sola fila deja muy pocas vecinas: se mira más lejos, poco a poco, para que ninguna cambie de golpe.
+    let abre = std.f64.clamp((9.0 - e.suma) / 3.0, 0.0, 1.0)
+    if abre > 0.0 { if lejos is .Some(w) {
+        e = entorno(l, pos, w, p, s, 2.5 + (MIRA_LEJOS - 2.5) * abre)
+        // Un hilo sigue a los dos lados. Dos gotas sueltas no son un hilo.
+        centrada = 1.0 - abre * std.f64.clamp(2.0 * e.media.dot(e.media) / (e.x.x + e.y.y + e.z.z + 1.0e-6), 0.0, 1.0)
+    } }
+    let (x, y, z, media, suma) = (e.x, e.y, e.z, e.media, e.suma)
+    // Cuánto se aparta de un bulto lo que la rodea: 0 si se reparte igual a todos lados y 1 si le falta alguna dirección, sea una
+    // lámina o un hilo. Los invariantes de la covarianza no dependen de la orientación, y la covarianza ya dice hacia dónde estirar.
+    let traza = x.x + y.y + z.z
+    let tendida = std.f64.clamp(1.0 - 27.0 * x.dot(y.cross(z)) / (traza * traza * traza + 1.0e-6), 0.0, 1.0)
+        * std.f64.clamp((suma - 1.2) / 0.6, 0.0, 1.0) * (1.0 - viscoso) * centrada
+    let regular = 0.22 - 0.15 * tendida
+    x.x += regular; y.y += regular; z.z += regular
+    let det = x.dot(y.cross(z))
+    let lleno = std.f64.clamp((suma - 1.0) / 7.0, 0.0, 1.0)
+    // Una partida que anda sola es una gota más chica; acompañada, solo pesa menos.
+    let m = l.lleva(i)
+    let grande = if m < 1.0 { 1.0 - (1.0 - std.f64.pow(m, 1.0 / 3.0)) * (1.0 - lleno) * (1.0 - tendida) } else { 1.0 }
+    let r = (1.22 + (1.38 + 0.85 * viscoso) * lleno) * grande
+    let soporte = motor.most(r, 2.6 * tendida)
+    let escala = std.f64.pow(det, 1.0 / 3.0) / (soporte * soporte)
+    let a = escala / det
+    let radio = std.f64.sqrt(motor.most(x.x, motor.most(y.y, z.z)) / escala)
+    Nucleo { p: p.add(media.mul(0.32 * s)), x: y.cross(z).mul(a), y: z.cross(x).mul(a), z: x.cross(y).mul(a), radio, peso: m * std.f64.pow((1.22 + 0.88 * lleno) / r, 3.0) * (1.0 + 3.2 * (1.0 - lleno)) }
+}
+
+@inline
+priv fn inicio_piel(a: f64) -> u64 { motor.most(0.0, std.f64.ceil(a)).to_u64() }
+
+priv fn sembrar(g: Cuadros, mut f: Vec<f64>, b: Nucleo, s: f64) {
+    let p = b.p.sub(g.o).mul(1.0 / g.h)
+    let r = b.radio * s / g.h
+    let h = g.h / s
+    for k in inicio_piel(p.z - r)..inicio_piel(p.z + r) {
+        let z = (k.to_f64() - p.z) * h
+        for j in inicio_piel(p.y - r)..inicio_piel(p.y + r) {
+            let y = (j.to_f64() - p.y) * h
+            let a = 1.0 - y * y * b.y.y - z * z * b.z.z - 2.0 * y * z * b.y.z
+            let t = 2.0 * (y * b.x.y + z * b.x.z)
+            for i in inicio_piel(p.x - r)..inicio_piel(p.x + r) {
+                let x = (i.to_f64() - p.x) * h
+                let w = a - x * (t + x * b.x.x)
+                if w > 0.0 {
+                    let c = g.id(i, j, k)
+                    if c < g.len() { f[c] += b.peso * w * w * w }
+                }
+            }
+        }
+    }
+}
+
+/// Qué núcleos alcanzan cada bloque, en su orden de siempre. Nada si la lista pasa de `cabe` bytes.
+struct Siembra { inicio: Vec<u32>, quien: Vec<u32> }
+
+priv fn Siembra.de(g: Cuadros, lista: Vec<Nucleo>, s: f64, cabe: f64) -> Option<Siembra> {
+    let inicio = std.Vec.filled<u32>(g.donde.len() + 2, 0u32)
+    let total: u64 = 0
+    for b in lista {
+        let (x, y, z) = alcance_nucleo(g, b, s)
+        for k in z.0 >> 3u64..(z.1 + 7) >> 3u64 { for j in y.0 >> 3u64..(y.1 + 7) >> 3u64 { for i in x.0 >> 3u64..(x.1 + 7) >> 3u64 {
+            let c = g.id(i * 8, j * 8, k * 8) / POR_BLOQUE
+            if c < g.donde.len() { inicio[c + 2] += 1u32; total += 1 }
+        } } }
+    }
+    if (total + inicio.len()).to_f64() * 4.0 > cabe || total >= 4294967295 { return .None }
+    for c in 2..inicio.len() { inicio[c] += inicio[c - 1] }
+    let quien = std.Vec.filled<u32>(total, 0u32)
+    for n in 0..lista.len() {
+        let (x, y, z) = alcance_nucleo(g, lista[n], s)
+        for k in z.0 >> 3u64..(z.1 + 7) >> 3u64 { for j in y.0 >> 3u64..(y.1 + 7) >> 3u64 { for i in x.0 >> 3u64..(x.1 + 7) >> 3u64 {
+            let c = g.id(i * 8, j * 8, k * 8) / POR_BLOQUE
+            if c < g.donde.len() { quien[inicio[c + 1].to_u64()] = n.to_u32(); inicio[c + 1] += 1u32 }
+        } } }
+    }
+    .Some(Siembra { inicio, quien })
+}
+
+/// Los nudos que puede tocar un núcleo en cada eje: desde y hasta, sin contar el último.
+@inline
+priv fn alcance_nucleo(g: Cuadros, b: Nucleo, s: f64) -> ((u64, u64), (u64, u64), (u64, u64)) {
+    let p = b.p.sub(g.o).mul(1.0 / g.h)
+    let r = b.radio * s / g.h
+    let (x, y, z) = (inicio_piel(p.x + r), inicio_piel(p.y + r), inicio_piel(p.z + r))
+    ((std.num.min(inicio_piel(p.x - r), x), x), (std.num.min(inicio_piel(p.y - r), y), y), (std.num.min(inicio_piel(p.z - r), z), z))
+}
+
+/// Lo mismo que `sembrar`, pero un solo bloque y con todos sus núcleos: la suma no depende de los hilos.
+priv fn sembrar_bloque(g: Cuadros, lista: Vec<Nucleo>, q: Siembra, c: u64, s: f64, mut out: [f64]) {
+    if c >= g.donde.len() { return }
+    let t = g.donde[c].to_u64()
+    let (ox, oy, oz) = (t % g.nx * 8, t / g.nx % g.ny * 8, t / (g.nx * g.ny) * 8)
+    let h = g.h / s
+    for n in q.inicio[c].to_u64()..q.inicio[c + 1].to_u64() {
+        let b = lista[q.quien[n].to_u64()]
+        let p = b.p.sub(g.o).mul(1.0 / g.h)
+        let (rx, ry, rz) = alcance_nucleo(g, b, s)
+        for k in std.num.max(rz.0, oz)..std.num.min(rz.1, oz + 8) {
+            let z = (k.to_f64() - p.z) * h
+            for j in std.num.max(ry.0, oy)..std.num.min(ry.1, oy + 8) {
+                let y = (j.to_f64() - p.y) * h
+                let a = 1.0 - y * y * b.y.y - z * z * b.z.z - 2.0 * y * z * b.y.z
+                let u = 2.0 * (y * b.x.y + z * b.x.z)
+                let fila = (j - oy) * 8 + (k - oz) * 64
+                for i in std.num.max(rx.0, ox)..std.num.min(rx.1, ox + 8) {
+                    let x = (i.to_f64() - p.x) * h
+                    let w = a - x * (u + x * b.x.x)
+                    if w > 0.0 { out[fila + i - ox] += b.peso * w * w * w }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct VerticeCampo { p: motor.V3, d: f64, id: u64 }
+struct CortesPiel {
+    m: Superficie = Superficie {}
+    cabeza: Vec<u32>, claves: Vec<(u64, u64, u32)> = []
+}
+
+// De escultura/partes, con claves de arista de la rejilla dispersa.
+priv fn corte_piel(mut g: CortesPiel, a: VerticeCampo, b: VerticeCampo) -> u32 {
+    let k = (a.id * 31 + b.id) % g.cabeza.len()
+    let j = g.cabeza[k].to_u64()
+    while j > 0 {
+        let (x, y, otro) = g.claves[j - 1]
+        if x == a.id && y == b.id { return (j - 1).to_u32() }
+        j = otro.to_u64()
+    }
+    let t = std.f64.clamp(a.d / (a.d - b.d), 0.001, 0.999)
+    g.m.puntos.push(a.p.add(b.p.sub(a.p).mul(t)))
+    g.claves.push((a.id, b.id, g.cabeza[k]))
+    g.cabeza[k] = g.claves.len().to_u32()
+    (g.claves.len() - 1).to_u32()
+}
+
+/// Qué aristas del cubo une cada cara de la piel, para los 256 repartos de esquinas dentro y fuera (Lorensen y Cline, 1987).
+/// La tabla se deduce: en cada lado del cubo, cada grupo de esquinas de dentro queda separado de los demás. Eso depende solo de
+/// ese lado, así que dos cubos vecinos siempre cortan igual y la piel cierra. La arista va como esquina baja por 4 más el eje.
+struct TablaPiel { inicio: Vec<u32>, arista: Vec<u32> }
+
+priv fn arista_cubo(a: u64, b: u64) -> u64 { std.num.min(a, b) * 4 + (if a ^ b == 1 { 0u64 } else if a ^ b == 2 { 1 } else { 2 }) }
+
+/// Si las dos aristas comparten un lado del cubo.
+priv fn mismo_lado(a: u64, b: u64) -> bool {
+    for e in 0..3u64 { if a % 4 != e && b % 4 != e && (a / 4 >> e) & 1u64 == (b / 4 >> e) & 1u64 { return true } }
+    false
+}
+
+fn TablaPiel.nueva() -> TablaPiel {
+    let t = TablaPiel { inicio: [0u32], arista: [] }
+    for caso in 0..256u64 {
+        let sigue = std.Vec.filled<u64>(32, 32u64)
+        for e in 0..3u64 { for lado in 0..2u64 {
+            // Las cuatro esquinas en giro contrario al reloj, vistas desde fuera.
+            let (u, v) = if lado == 1 { (1u64 << ((e + 1) % 3), 1u64 << ((e + 2) % 3)) } else { (1u64 << ((e + 2) % 3), 1u64 << ((e + 1) % 3)) }
+            let base = lado << e
+            let q = [base, base | u, base | u | v, base | v]
+            for k in 0..4u64 {
+                // Empieza un grupo: se une por donde entra con por donde sale.
+                if (caso >> q[k]) & 1u64 == 0 || (caso >> q[(k + 3) % 4]) & 1u64 == 1 { continue }
+                let fin = k
+                while (caso >> q[(fin + 1) % 4]) & 1u64 == 1 { fin += 1 }
+                sigue[arista_cubo(q[(k + 3) % 4], q[k])] = arista_cubo(q[fin % 4], q[(fin + 1) % 4])
+            }
+        } }
+        for z in 0..32u64 {
+            if sigue[z] == 32 { continue }
+            let vuelta: Vec<u64> = []
+            let a = z
+            while sigue[a] != 32 { vuelta.push(a); let b = sigue[a]; sigue[a] = 32; a = b }
+            let n = vuelta.len()
+            // Ninguna diagonal acostada en un lado del cubo: el vecino podría poner la misma.
+            let desde: u64 = 0
+            for d in 0..n {
+                let libre = true
+                for k in 2..n - 1 { if mismo_lado(vuelta[d], vuelta[(d + k) % n]) { libre = false } }
+                if libre { desde = d; break }
+            }
+            for k in 1..n - 1 { for m in [0u64, k, k + 1] { t.arista.push(vuelta[(desde + m) % n].to_u32()) } }
+        }
+        t.inicio.push(t.arista.len().to_u32())
+    }
+    t
+}
+
+priv fn extraer_piel(g: Cuadros, f: Vec<f64>, origen: motor.V3, paralelo: bool) -> Superficie needs { std.tasks.Tasks } {
+    // Casi ningún cuadrito se corta: primero se marcan esos, a la vez, y luego se cortan en orden.
+    let corta = std.Vec.filled<bool>(g.len(), false)
+    en_partes<bool>(paralelo, mut corta.view_of_mut(), POR_BLOQUE, |b: u64, mut parte: [bool]| -> () {
+        for j in 0..parte.len() {
+            let c = b * POR_BLOQUE + j
+            let x = g.sigue(c, 0)
+            let y = g.sigue(c, 1)
+            let xy = g.sigue(x, 1)
+            let n: u64 = 0
+            for i in [c, x, y, xy, g.sigue(c, 2), g.sigue(x, 2), g.sigue(y, 2), g.sigue(xy, 2)] {
+                if i >= g.len() { n = 0; break }
+                if f[i] > 1.9 { n += 1 }
+            }
+            parte[j] = n > 0 && n < 8
+        }
+    })
+    let tabla = TablaPiel.nueva()
+    let out = CortesPiel { cabeza: std.Vec.filled<u32>(g.len(), 0u32) }
+    for c in 0..g.len() {
+        if !corta[c] { continue }
+        let x = g.sigue(c, 0)
+        let y = g.sigue(c, 1)
+        let xy = g.sigue(x, 1)
+        let ids = [c, x, y, xy, g.sigue(c, 2), g.sigue(x, 2), g.sigue(y, 2), g.sigue(xy, 2)]
+        let a = VerticeCampo { p: origen, id: c, d: 0.0 }
+        let v = [a, a, a, a, a, a, a, a]
+        let caso: u64 = 0
+        for j in 0..8u64 {
+            let id = ids[j]
+            v[j] = VerticeCampo { p: g.esquina(id).add(origen), id, d: 1.9 - f[id] }
+            if v[j].d < 0.0 { caso |= 1u64 << j }
+        }
+        for z in tabla.inicio[caso].to_u64()..tabla.inicio[caso + 1].to_u64() {
+            let e = tabla.arista[z].to_u64()
+            let (i, j) = (e / 4, e / 4 + (1u64 << (e % 4)))
+            out.m.caras.push(if v[i].d < 0.0 { corte_piel(mut out, v[i], v[j]) } else { corte_piel(mut out, v[j], v[i]) })
+        }
+    }
+    out.m
+}
+
+// Una gota aislada lleva su propio volumen. No debe pagar la corrección
+// de una lámina lejana. Se integra el poliedro después de redondearlo.
+priv fn Superficie.gotas(mut m: Superficie, l: Liquido, v: Vecindad, paralelo: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    let s = l.separa()
+    let radio = 0.6203504908994 * s
+    let indice = std.Vec.filled<u32>(m.puntos.len(), 0u32)
+    let aislada = std.Vec.filled<bool>(l.pos.len(), true)
+    en_partes<bool>(paralelo, mut aislada.view_of_mut(), 512, |b: u64, mut parte: [bool]| -> () {
+        for j in 0..parte.len() { parte[j] = v.sola(l.pos, b * 512 + j) }
+    })
+    let hay = false
+    for a in aislada { if a { hay = true; break } }
+    if !hay || m.puntos.len() == 0 { return indice }
+    let tanda = std.Vec.filled<Pegado>(std.num.min(m.puntos.len(), TANDA_PIEL), Pegado { p: m.puntos[0], de: 0u32 })
+    let inicio: u64 = 0
+    while inicio < m.puntos.len() {
+        tanda.truncate(std.num.min(tanda.len(), m.puntos.len() - inicio))
+        en_partes<Pegado>(paralelo, mut tanda.view_of_mut(), 256, |b: u64, mut parte: [Pegado]| -> () {
+            for j in 0..parte.len() { parte[j] = redondear_punto(v, l, aislada, s, radio, m.puntos[inicio + b * 256 + j]) }
+        })
+        for j in 0..tanda.len() { m.puntos[inicio + j] = tanda[j].p; indice[inicio + j] = tanda[j].de }
+        inicio += tanda.len()
+    }
+    let vol = std.Vec.filled<f64>(l.pos.len(), 0.0)
+    for i in 0..m.caras.len() / 3 {
+        let a = m.caras[i * 3].to_u64()
+        let b = m.caras[i * 3 + 1].to_u64()
+        let c = m.caras[i * 3 + 2].to_u64()
+        let k = indice[a].to_u64()
+        if k == 0 || indice[b] != indice[a] || indice[c] != indice[a] { continue }
+        let o = l.pos[k - 1]
+        vol[k - 1] += m.puntos[a].sub(o).dot(m.puntos[b].sub(o).cross(m.puntos[c].sub(o))) / 6.0
+    }
+    for i in 0..m.puntos.len() {
+        let k = indice[i].to_u64()
+        if k == 0 { continue }
+        let o = l.pos[k - 1]
+        let lleva = l.lleva(k - 1)
+        if vol[k - 1] > 0.25 * lleva * s * s * s {
+            let escala = s * std.f64.pow(lleva / vol[k - 1], 1.0 / 3.0)
+            m.puntos[i] = o.add(m.puntos[i].sub(o).mul(escala))
+        } else { indice[i] = 0u32 }
+    }
+    indice
+}
+
+/// Si no tiene a nadie a menos de una casilla.
+priv fn Vecindad.sola(v: Vecindad, pos: Vec<motor.V3>, i: u64) -> bool {
+    for c in v.cerca(pos[i], v.g.h) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            if k - 1 != i && pos[k - 1].sub(pos[i]).len() < v.g.h { return false }
+            k = v.otro[k - 1].to_u64()
+        }
+    }
+    true
+}
+
+/// El vértice sobre la esfera de su gota, si es de una partícula sola.
+priv fn redondear_punto(v: Vecindad, l: Liquido, aislada: Vec<bool>, s: f64, radio: f64, p: motor.V3) -> Pegado {
+    let out = Pegado { p, de: 0u32 }
+    for c in v.cerca(p, s) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            let o = l.pos[k - 1]
+            if aislada[k - 1] && p.sub(o).len() < s { out = Pegado { p: o.add(p.sub(o).unit().mul(radio * (if l.masa.len() > 0 { std.f64.pow(l.lleva(k - 1), 1.0 / 3.0) } else { 1.0 }))), de: k.to_u32() } }
+            k = v.otro[k - 1].to_u64()
+        }
+    }
+    out
+}
+
+pub fn Superficie.volumen(m: Superficie) -> f64 {
+    if m.puntos.len() == 0 { return 0.0 }
+    let o = m.puntos[0]
+    let total: f64 = 0.0
+    for i in 0..m.caras.len() / 3 {
+        let a = m.puntos[m.caras[i * 3].to_u64()].sub(o)
+        let b = m.puntos[m.caras[i * 3 + 1].to_u64()].sub(o)
+        let c = m.puntos[m.caras[i * 3 + 2].to_u64()].sub(o)
+        total += a.dot(b.cross(c))
+    }
+    total / 6.0
+}
+
+/// Las esquinas de cada vértice, en el orden de las caras.
+struct Esquinas { inicio: Vec<u32>, quien: Vec<u32> }
+
+fn Superficie.esquinas(m: Superficie) -> Esquinas {
+    let inicio = std.Vec.filled<u32>(m.puntos.len() + 2, 0u32)
+    for a in m.caras { inicio[a.to_u64() + 2] += 1u32 }
+    for i in 2..inicio.len() { inicio[i] += inicio[i - 1] }
+    let quien = std.Vec.filled<u32>(m.caras.len(), 0u32)
+    for i in 0..m.caras.len() {
+        let a = m.caras[i].to_u64() + 1
+        quien[inicio[a].to_u64()] = i.to_u32()
+        inicio[a] += 1u32
+    }
+    Esquinas { inicio, quien }
+}
+
+@derive(Copy)
+struct CaraPiel { n: motor.V3, v: f64 }
+@derive(Copy)
+struct PuntoPiel { n: motor.V3, area: f64 }
+
+/// Normales de la malla. Devuelve el área libre y el volumen encerrado.
+priv fn Superficie.orientar(mut m: Superficie, q: Esquinas, gotas: Vec<u32>, paralelo: bool) -> (f64, f64) needs { std.tasks.Tasks } {
+    if m.puntos.len() == 0 { return (0.0, 0.0) }
+    let cero = motor.v3(0.0, 0.0, 0.0)
+    let o = m.puntos[0]
+    let caras = std.Vec.filled<CaraPiel>(m.caras.len() / 3, CaraPiel { n: cero, v: 0.0 })
+    en_partes<CaraPiel>(paralelo, mut caras.view_of_mut(), 2048, |k: u64, mut parte: [CaraPiel]| -> () {
+        for j in 0..parte.len() {
+            let i = (k * 2048 + j) * 3
+            let a = m.puntos[m.caras[i].to_u64()]
+            let b = m.puntos[m.caras[i + 1].to_u64()]
+            let c = m.puntos[m.caras[i + 2].to_u64()]
+            parte[j] = CaraPiel { n: b.sub(a).cross(c.sub(a)), v: a.sub(o).dot(b.sub(o).cross(c.sub(o))) }
+        }
+    })
+    let puntos = std.Vec.filled<PuntoPiel>(m.puntos.len(), PuntoPiel { n: cero, area: 0.0 })
+    en_partes<PuntoPiel>(paralelo, mut puntos.view_of_mut(), 1024, |k: u64, mut parte: [PuntoPiel]| -> () {
+        for j in 0..parte.len() {
+            let i = k * 1024 + j
+            let n = cero
+            for z in q.inicio[i].to_u64()..q.inicio[i + 1].to_u64() { n = n.add(caras[q.quien[z].to_u64() / 3].n) }
+            parte[j] = PuntoPiel { n: n.unit(), area: if gotas[i] == 0u32 && m.contacto[i] == 0u32 { n.len() / 6.0 } else { 0.0 } }
+        }
+    })
+    if m.normales.len() != m.puntos.len() { m.normales = std.Vec.filled<motor.V3>(m.puntos.len(), cero) }
+    let (area, volumen) = (0.0f64, 0.0f64)
+    for i in 0..puntos.len() { area += puntos[i].area; m.normales[i] = puntos[i].n }
+    for c in caras { volumen += c.v }
+    (area, volumen / 6.0)
+}
+
+fn Superficie.filtrar_piel(mut m: Superficie, viscoso: f64, paralelo: bool = false) needs { std.tasks.Tasks } {
+    let q = m.esquinas()
+    // Taubin (1995): la segunda pasada recupera relieve de baja frecuencia.
+    // Para líquidos muy viscosos se conserva la difusión original.
+    for _ in 0..PARES_ALISAR {
+        m.alisar(q, 0.63 - 0.18 * viscoso, paralelo)
+        m.alisar(q, -0.50 + 0.95 * viscoso, paralelo)
+    }
+    for _ in 0..(viscoso * 18.0).to_u64() { m.alisar(q, 0.45, paralelo) }
+}
+
+/// La siguiente esquina de la misma cara.
+@inline
+fn otra_esquina(i: u64) -> u64 { if i % 3 == 2 { i - 2 } else { i + 1 } }
+
+priv fn Superficie.alisar(mut m: Superficie, q: Esquinas, paso: f64, paralelo: bool) needs { std.tasks.Tasks } {
+    let sale = std.Vec.filled<motor.V3>(m.puntos.len(), motor.v3(0.0, 0.0, 0.0))
+    en_partes<motor.V3>(paralelo, mut sale.view_of_mut(), 1024, |k: u64, mut parte: [motor.V3]| -> () {
+        for j in 0..parte.len() {
+            let i = k * 1024 + j
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            let (de, a) = (q.inicio[i].to_u64(), q.inicio[i + 1].to_u64())
+            for z in de..a { suma = suma.add(m.puntos[m.caras[otra_esquina(q.quien[z].to_u64())].to_u64()]) }
+            parte[j] = m.puntos[i].mul(1.0 - paso).add(suma.mul(paso / (a - de).to_f64()))
+        }
+    })
+    m.puntos = move sale
+}
+
+/// Dónde queda un vértice y con quién: pieza más uno al pegarse, partícula más uno en una gota.
+@derive(Copy)
+struct Pegado { p: motor.V3, de: u32 }
+const TANDA_PIEL: u64 = 32768
+
+// Desde el lado mojado, para no saltar a la otra cara de un vidrio fino.
+// Cada vértice se pega por su cuenta, pieza por pieza y en orden.
+priv fn Superficie.pegar(mut m: Superficie, piezas: Vec<Pieza>, s: f64, v: Vecindad, pos: Vec<motor.V3>, paralelo: bool) needs { std.tasks.Tasks } {
+    let hay = false
+    for p in piezas { if p.nx > 0 { hay = true } }
+    if !hay || m.puntos.len() == 0 { return }
+    let tanda = std.Vec.filled<Pegado>(std.num.min(m.puntos.len(), TANDA_PIEL), Pegado { p: m.puntos[0], de: 0u32 })
+    let inicio: u64 = 0
+    while inicio < m.puntos.len() {
+        tanda.truncate(std.num.min(tanda.len(), m.puntos.len() - inicio))
+        en_partes<Pegado>(paralelo, mut tanda.view_of_mut(), 256, |b: u64, mut parte: [Pegado]| -> () {
+            for j in 0..parte.len() { let i = inicio + b * 256 + j; parte[j] = pegar_punto(piezas, s, v, pos, m.puntos[i], m.normales[i], m.contacto[i]) }
+        })
+        for j in 0..tanda.len() { m.puntos[inicio + j] = tanda[j].p; m.contacto[inicio + j] = tanda[j].de }
+        inicio += tanda.len()
+    }
+}
+
+@inline
+priv fn Vecindad.mas_cerca(v: Vecindad, pos: Vec<motor.V3>, c: u64, x: motor.V3, mut mejor: f64, mut cerca: motor.V3) {
+    let k = v.primero[c].to_u64()
+    while k > 0 {
+        let d = pos[k - 1].sub(x)
+        if d.dot(d) < mejor { mejor = d.dot(d); cerca = pos[k - 1] }
+        k = v.otro[k - 1].to_u64()
+    }
+}
+
+priv fn pegar_punto(piezas: Vec<Pieza>, s: f64, v: Vecindad, pos: Vec<motor.V3>, punto: motor.V3, n: motor.V3, antes: u32) -> Pegado {
+    let x = punto
+    let de = antes
+    for j in 0..piezas.len() {
+        let p = piezas[j]
+        if p.nx == 0 { continue }
+        let q = p.ahora.vuelve(x)
+        // Los dos caminos que se prueban salen de aquí y miden dos separaciones o menos.
+        if p.fuera(q) || p.lejos(q, 2.0 * s) { continue }
+        let cerca = x.sub(n.mul(s))
+        let mejor = 4.0 * s * s
+        // Primero su propia casilla: casi siempre está ahí y las demás ya no alcanzan.
+        let suya = v.g.de(x)
+        v.mas_cerca(pos, suya, x, mut mejor, mut cerca)
+        for c in v.cerca(x, std.f64.sqrt(mejor)) { if c != suya { v.mas_cerca(pos, c, x, mut mejor, mut cerca) } }
+        let a = p.ahora.vuelve(cerca)
+        let b = p.ahora.vuelve(x.add(n.mul(ALCANCE_PEGAR * s)))
+        if p.cruza(a, q.sub(a)) is .Some((t, normal)) {
+            let plano = a.add(q.sub(a).mul(t))
+            x = p.ahora.va(q.add(normal.mul(plano.sub(q).dot(normal))))
+            de = (j + 1).to_u32()
+        } else if p.cruza(q, b.sub(q)) is .Some((t, normal)) {
+            if p.ahora.gira(normal).dot(n) < -0.25 {
+                x = p.ahora.va(q.add(normal.mul(b.sub(q).dot(normal) * t)))
+                de = (j + 1).to_u32()
+            }
+        }
+    }
+    Pegado { p: x, de }
+}
+
+priv fn velocidad_piel(l: Liquido, v: Vecindad, p: motor.V3) -> motor.V3 {
+    let u = motor.v3(0.0, 0.0, 0.0)
+    let suma: f64 = 0.0
+    for c in v.cerca(p, v.g.h) {
+        let j = v.primero[c].to_u64()
+        while j > 0 {
+            let i = j - 1
+            let d = p.sub(l.pos[i])
+            let a = 1.0 - d.dot(d) / (v.g.h * v.g.h)
+            if a > 0.0 {
+                let vel = l.vel[i]
+                if i < l.cx.len() { vel = vel.add(motor.v3(l.cx[i].vector().dot(d), l.cy[i].vector().dot(d), l.cz[i].vector().dot(d))) }
+                u = u.add(vel.mul(a * a)); suma += a * a
+            }
+            j = v.otro[i].to_u64()
+        }
+    }
+    u.mul(1.0 / motor.most(suma, 1.0e-20))
+}
+
+/// Divisiones por lado de física. Se usan al menos cuatro para resolver gotas.
+pub fn Liquido.piel(l: Liquido, piezas: Vec<Pieza>, divisiones: u64, paralelo: bool = true) -> Superficie needs { std.tasks.Tasks } fails { FallaLiquido } {
+    if l.pos.len() == 0 { return Superficie {} }
+    let s = l.separa()
+    if divisiones < 2 || !(s > 0.0) || l.vel.len() != l.pos.len() { fail FallaLiquido { por: "la piel necesita velocidades y al menos dos divisiones por lado" } }
+    let todas = Vecindad.de(l.pos, s, l.a.memoria * 0.5)?
+    if l.rellenado(todas, paralelo) is .Some(m) {
+        // Las muy abiertas piden otra vuelta: entre puntos intermedios todavía queda el centro.
+        if m.rellenado(Vecindad.de(m.pos, s, l.a.memoria * 0.5)?, paralelo) is .Some(x) { m = move x }
+        return m.sacar_piel(piezas, divisiones, l.volumen(), paralelo)?
+    }
+    l.sacar_piel(piezas, divisiones, l.volumen(), paralelo)?
+}
+
+fn Liquido.sacar_piel(l: Liquido, piezas: Vec<Pieza>, divisiones: u64, meta: f64, paralelo: bool) -> Superficie needs { std.tasks.Tasks } fails { FallaLiquido } {
+    let s = l.separa()
+    let h = l.a.lado / std.num.max(4u64, divisiones).to_f64()
+    let lo = l.pos[0]
+    for p in l.pos { lo = lo.low(p) }
+    // La rejilla viaja con el líquido. No cambia de fase al trasladar todo.
+    let origen = lo.sub(motor.v3(0.25, 0.25, 0.25).mul(s))
+    let pos: Vec<motor.V3> = []
+    for p in l.pos { pos.push(p.sub(origen)) }
+    // Dos vecindades iguales, la de la rejilla y la del mundo, y las tablas cuentan: con gotas muy lejos pesan más que la piel.
+    let cabe = l.a.memoria - pos.len().to_f64() * 160.0
+    let v = Vecindad.de(pos, s, cabe * 0.5)?
+    cabe -= 2.0 * v.pesa()
+    let banda: Vec<motor.V3> = []
+    let indices: Vec<u64> = []
+    let orilla = std.Vec.filled<bool>(pos.len(), false)
+    en_partes<bool>(paralelo, mut orilla.view_of_mut(), 1024, |b: u64, mut parte: [bool]| -> () {
+        for j in 0..parte.len() { for c in v.cerca(pos[b * 1024 + j]) { if v.primero[c] == 0u32 { parte[j] = true; break } } }
+    })
+    for i in 0..pos.len() { indices.push(i); if orilla[i] { banda.push(pos[i]) } }
+    // Difusión del impulso en el tiempo de caída de una celda.
+    let viscoso = std.f64.clamp(l.a.viscosidad / (l.a.densidad * l.a.lado * std.f64.sqrt(9.81 * l.a.lado)), 0.0, 1.0)
+    let g = Cuadros.con(banda, h, (3.5 + viscoso) * s / h + 1.0, motor.v3(0.0, 0.0, 0.0), cabe)?
+    if g.todos().to_f64() * 12.0 + g.tabla.len().to_f64() * 4.0 > cabe { fail FallaLiquido { por: "la piel no cabe, baja las divisiones" } }
+    let f = std.Vec.filled<f64>(g.todos(), 0.0)
+    // Si no cabe, los hilos salen como antes.
+    let lejos: Option<Vecindad> = try { .Some(Vecindad.de(pos, s * MIRA_LEJOS / 2.5, cabe * 0.1)?) } catch { _ => .None }
+    if paralelo {
+        let lista = std.tasks.par_map_dynamic<u64, Nucleo>(indices.view_of(), 512, |i: u64| -> Nucleo { nucleo(l, pos, v, lejos, i, s, viscoso) })
+        let libre = cabe - g.todos().to_f64() * 12.0 - g.tabla.len().to_f64() * 4.0
+        if Siembra.de(g, lista, s, libre) is .Some(q) {
+            std.tasks.par_for_chunks_mut<f64>(mut f.view_of_mut(), POR_BLOQUE, |c: u64, mut out: [f64]| -> () { sembrar_bloque(g, lista, q, c, s, mut out) })
+        } else { for b in lista { sembrar(g, mut f, b, s) } }
+    } else {
+        for i in indices { sembrar(g, mut f, nucleo(l, pos, v, lejos, i, s, viscoso), s) }
+    }
+    let m = extraer_piel(g, f, origen, paralelo)
+    m.contacto = std.Vec.filled<u32>(m.puntos.len(), 0u32)
+    m.filtrar_piel(viscoso, paralelo)
+    let q = m.esquinas()
+    let mundo = Vecindad.de(l.pos, s)?
+    let gotas = m.gotas(l, mundo, paralelo)
+    let _ = m.orientar(q, gotas, paralelo)
+    m.pegar(piezas, s, mundo, l.pos, paralelo)
+    // Una gota apoyada pierde la forma esférica. Dejar libre la cara
+    // que mira al aire para recuperar lo recortado por el vidrio.
+    if piezas.len() > 0 {
+        let apoyada = std.Vec.filled<bool>(l.pos.len() + 1, false)
+        for i in 0..gotas.len() {
+            if m.contacto[i] != 0u32 { apoyada[gotas[i].to_u64()] = true }
+        }
+        for i in 0..gotas.len() {
+            if apoyada[gotas[i].to_u64()] { gotas[i] = 0u32 }
+        }
+    }
+    for _ in 0..8u64 {
+        let (area, volumen) = m.orientar(q, gotas, paralelo)
+        let falta = meta - volumen
+        if std.f64.abs(falta) < meta * 0.001 || area <= 0.0 { break }
+        let d = std.f64.clamp(falta / area, -0.15 * s, 0.15 * s)
+        for i in 0..m.puntos.len() {
+            if gotas[i] == 0u32 && m.contacto[i] == 0u32 { m.puntos[i] = m.puntos[i].add(m.normales[i].mul(d)) }
+        }
+        m.pegar(piezas, s, mundo, l.pos, paralelo)
+    }
+    let _ = m.orientar(q, gotas, paralelo)
+    // Filtrar normales en la propia malla, sin mover el contorno ni
+    // mezclar las normales del menisco con las que miran a la pared.
+    for _ in 0..(3u64 + (viscoso * 16.0).to_u64()) {
+        let sale = std.Vec.filled<motor.V3>(m.puntos.len(), motor.v3(0.0, 0.0, 0.0))
+        en_partes<motor.V3>(paralelo, mut sale.view_of_mut(), 1024, |k: u64, mut parte: [motor.V3]| -> () {
+            for j in 0..parte.len() {
+                let a = k * 1024 + j
+                let suma = m.normales[a]
+                if gotas[a] == 0u32 { for z in q.inicio[a].to_u64()..q.inicio[a + 1].to_u64() {
+                    let b = m.caras[otra_esquina(q.quien[z].to_u64())].to_u64()
+                    if m.contacto[a] != m.contacto[b] { continue }
+                    let w = std.f64.max(0.0, m.normales[a].dot(m.normales[b]))
+                    suma = suma.add(m.normales[b].mul(w * w * w * w))
+                } }
+                parte[j] = suma.unit()
+            }
+        })
+        m.normales = move sale
+    }
+    let vel = std.Vec.filled<motor.V3>(m.puntos.len(), motor.v3(0.0, 0.0, 0.0))
+    en_partes<motor.V3>(paralelo, mut vel.view_of_mut(), 256, |b: u64, mut parte: [motor.V3]| -> () {
+        for j in 0..parte.len() { parte[j] = velocidad_piel(l, mundo, m.puntos[b * 256 + j]) }
+    })
+    m.velocidades = move vel
+    m
+}

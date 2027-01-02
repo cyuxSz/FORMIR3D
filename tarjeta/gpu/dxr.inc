@@ -6,32 +6,39 @@ enum { SIN_NIVEL = 1, SIN_MODELO, SIN_MEMORIA, SIN_PROGRAMA, SIN_MALLA, SOLO_MAN
 static struct {
     ID3D12Device5 *disp;
     ID3D12GraphicsCommandList4 *lista;
-    Paso paso, dibujo, completo, rapida, amplio, humo;
+    Paso paso, dibujo, agua, completo, rapida, amplio, humo, con_imagen;
     Caja malla, mundo;
     Vertices *vertices;
     size_t n;
     bool pendiente, uso_unidad;
+    // Con la malla armada y todo quieto, de los vértices solo queda su huella. `cambiante`: alguna pieza cambió sola y se conservan.
+    bool cambiante, sin_huella;
+    uint64_t huella[2];
     uint64_t armar_us, veces, temporal;
     unsigned nota;
 } R;
 
 static void piezas_soltar(void);
+static void ligas_soltar(void);
 static void dxr_soltar(void) {
     piezas_soltar();
+    ligas_soltar();
     g_soltar(&R.malla);
     g_soltar(&R.mundo);
     g_soltar_paso(&R.paso);
     g_soltar_paso(&R.dibujo);
+    g_soltar_paso(&R.agua);
     g_soltar_paso(&R.completo);
     g_soltar_paso(&R.rapida);
     g_soltar_paso(&R.amplio);
     g_soltar_paso(&R.humo);
+    g_soltar_paso(&R.con_imagen);
     SUELTA(R.lista);
     SUELTA(R.disp);
     free(R.vertices);
     R.vertices = NULL;
     R.n = 0;
-    R.pendiente = false;
+    R.pendiente = R.cambiante = false;
     R.temporal = 0;
 }
 static bool dxr_mano(unsigned causa) {
@@ -69,10 +76,56 @@ static bool dxr_abrir(void) {
     return true;
 }
 
+static Vertices dxr_vertices(const void *plano) {
+    TrianguloPlano g;
+    memcpy(&g, plano, sizeof g);
+    Vertices t;
+    for (int j = 0; j < 3; j++) {
+        t.p[j] = g.p[j];
+        t.b[j] = g.p[j] + g.u[j];
+        t.c[j] = g.p[j] + g.v[j];
+    }
+    return t;
+}
+static void dxr_huella(uint64_t h[2], const Vertices *t) {
+    uint32_t x[9];
+    memcpy(x, t, sizeof x);
+    for (int i = 0; i < 9; i++) {
+        h[0] = (h[0] ^ x[i]) * UINT64_C(0x100000001b3);
+        h[1] = (h[1] + x[i] + 1) * UINT64_C(0x9e3779b97f4a7c15);
+        h[1] ^= h[1] >> 29;
+    }
+}
+static void dxr_soltar_vertices(void) {
+    // La piel se entrega completa. No recorrer nueve componentes por cara para reconocerla.
+    R.sin_huella = G.liquido;
+    if (!R.sin_huella) {
+        R.huella[0] = R.huella[1] = UINT64_C(0xcbf29ce484222325);
+        for (size_t i = 0; i < R.n; i++) dxr_huella(R.huella, &R.vertices[i]);
+    }
+    free(R.vertices);
+    R.vertices = NULL;
+}
+// Antes de cambiar una pieza suelta: los vértices que ya se soltaron salen de la lista que está en la tarjeta.
+static bool dxr_reponer(Caja *lista) {
+    if (!R.disp || !R.n) return true;
+    R.cambiante = true;
+    if (R.vertices) return true;
+    uint8_t *planos = malloc(R.n * sizeof(TrianguloPlano));
+    R.vertices = malloc(R.n * sizeof(Vertices));
+    bool bien = planos && R.vertices && g_leer(lista, planos, R.n * sizeof(TrianguloPlano));
+    for (size_t i = 0; bien && i < R.n; i++) R.vertices[i] = dxr_vertices(planos + i * sizeof(TrianguloPlano));
+    free(planos);
+    if (bien) return true;
+    free(R.vertices);
+    R.vertices = NULL;
+    return dxr_memoria();
+}
+
 // Se conserva la geometría, sin id ni material. Una subida idéntica no invalida la malla.
 static bool dxr_recibir(size_t desde, const void *datos, size_t n, bool completa) {
     if (!R.disp) return true;
-    if (completa && n != R.n) {
+    if (completa && (n != R.n || (!R.vertices && R.sin_huella))) {
         if (!n || n > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE) return dxr_mano(SIN_MALLA);
         free(R.vertices);
         R.vertices = malloc(n * sizeof(Vertices));
@@ -81,15 +134,21 @@ static bool dxr_recibir(size_t desde, const void *datos, size_t n, bool completa
         R.pendiente = true;
     }
     if (desde > R.n || n > R.n - desde) return dxr_mano(SIN_MALLA);
-    for (size_t i = 0; i < n; i++) {
-        TrianguloPlano g;
-        memcpy(&g, (const uint8_t *)datos + i * sizeof g, sizeof g);
-        Vertices t;
-        for (int j = 0; j < 3; j++) {
-            t.p[j] = g.p[j];
-            t.b[j] = g.p[j] + g.u[j];
-            t.c[j] = g.p[j] + g.v[j];
+    if (!R.vertices) {
+        // Un cambio suelto pasa antes por dxr_reponer.
+        if (!completa) return dxr_mano(SIN_MALLA);
+        uint64_t h[2] = {UINT64_C(0xcbf29ce484222325), UINT64_C(0xcbf29ce484222325)};
+        for (size_t i = 0; i < n; i++) {
+            Vertices t = dxr_vertices((const uint8_t *)datos + i * sizeof(TrianguloPlano));
+            dxr_huella(h, &t);
         }
+        if (!R.pendiente && !memcmp(h, R.huella, sizeof h)) return true;
+        R.vertices = malloc(R.n * sizeof(Vertices));
+        if (!R.vertices) return dxr_memoria();
+        R.pendiente = true;
+    }
+    for (size_t i = 0; i < n; i++) {
+        Vertices t = dxr_vertices((const uint8_t *)datos + i * sizeof(TrianguloPlano));
         if (!R.pendiente && memcmp(&R.vertices[desde + i], &t, sizeof t)) R.pendiente = true;
         R.vertices[desde + i] = t;
     }
@@ -149,7 +208,14 @@ static bool dxr_armar(void) {
         .Transform = {{1,0,0,0},{0,1,0,0},{0,0,1,0}}, .InstanceMask = 255,
         .AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)R.malla.r)
     };
-    ID3D12Resource *sube = reservar(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    // La piel ya subió sus triángulos. Reutilizar la subida tras su valla evita
+    // reservar y liberar otros 36 MB por millón de triángulos en cada cuadro.
+    ID3D12Resource *sube;
+    if (G.liquido) {
+        if (!g_subida(bytes)) return dxr_memoria();
+        sube = G.sube;
+        ID3D12Resource_AddRef(sube);
+    } else sube = reservar(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *temporal = R.temporal ? reservar(R.temporal, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : NULL;
     void *p = NULL;
     D3D12_RANGE nada = {0, 0};
@@ -160,13 +226,29 @@ static bool dxr_armar(void) {
     memcpy(p, &instancia, sizeof instancia);
     memcpy((uint8_t *)p + sizeof instancia, R.vertices, bytes - sizeof instancia);
     ID3D12Resource_Unmap(sube, 0, NULL);
-    mundo.InstanceDescs = ID3D12Resource_GetGPUVirtualAddress(sube);
+    // El constructor vuelve a leer vértices dispersos. En mallas grandes
+    // conviene cruzar PCIe una vez, en orden, y construir desde memoria local.
+    ID3D12Resource *local = NULL;
+    if (G.liquido && bytes >= (1u << 20)) {
+        uint64_t concedida, libre;
+        if (g_memoria(&concedida, &libre) && libre >= bytes + 500000000 + 65536)
+            local = intentar_reserva(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (local) {
+            ID3D12GraphicsCommandList_CopyBufferRegion(G.lista, local, 0, sube, 0, bytes);
+            D3D12_RESOURCE_BARRIER cambio = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                .Transition = {local, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+            ID3D12GraphicsCommandList_ResourceBarrier(G.lista, 1, &cambio);
+        }
+    }
+    mundo.InstanceDescs = ID3D12Resource_GetGPUVirtualAddress((local ? local : sube));
     geometria.Triangles.VertexBuffer.StartAddress = mundo.InstanceDescs + sizeof instancia;
     dxr_construir(malla, R.malla, temporal);
     dxr_construir(mundo, R.mundo, temporal);
     bool bien = g_envia();
+    SUELTA(local);
     SUELTA(sube); SUELTA(temporal);
     if (!bien) return dxr_reintentar();
+    if (!R.cambiante) dxr_soltar_vertices();
     R.pendiente = false;
     R.veces++;
     return true;
@@ -177,6 +259,7 @@ static bool dxr_preparar(void) {
     if (!R.disp) return true;
     if (!R.n) return dxr_mano(SIN_MALLA);
     if (!R.pendiente) return true;
+    if (!R.vertices) return dxr_memoria();
     uint64_t inicio = ahora();
     bool bien = P.n ? piezas_armar() : dxr_armar();
     R.armar_us += ahora() - inicio;

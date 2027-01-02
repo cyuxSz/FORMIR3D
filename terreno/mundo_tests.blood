@@ -1,0 +1,322 @@
+namespace terreno
+
+priv const MAPA: u64 = 160
+
+/// Un valle inclinado y una isla: dos mapas distintos con las mismas operaciones.
+priv fn mapa(isla: bool) -> (Terreno, Marco, f64) fails { ErrorTerreno } {
+    let t = nuevo(0.0, 1000.0, 200000000)?
+    let m = marco(t, 0.0, 0.0, MAPA.to_f64() * 1000.0, MAPA.to_f64() * 1000.0)?
+    let p = if isla { Relieve { alto: 14000.0, escala: 50000.0, semilla: 4, borde: [-30000.0, -30000.0] } } else { Relieve { alto: 9000.0, escala: 50000.0, semilla: 7, inclina: [0.0, 0.12], borde: [30000.0, 0.0] } }
+    assert relieve(mut t, m, p)?
+    (t, m, if isla { -22000.0 } else { SIN_MAR })
+}
+
+priv fn suma(v: Vec<f64>) -> f64 { let s: f64 = 0.0; for x in v { s += x }; s }
+
+priv fn hoyos(r: Rejilla) -> u64 {
+    let n: u64 = 0
+    for y in 1..r.alto - 1 { for x in 1..r.ancho - 1 {
+        let i = y * r.ancho + x
+        if r.h[i] <= r.mar { continue }
+        let sale = false
+        for j in [i - 1, i + 1, i - r.ancho, i + r.ancho, i - r.ancho - 1, i - r.ancho + 1, i + r.ancho - 1, i + r.ancho + 1] { if r.h[j] < r.h[i] { sale = true } }
+        if !sale { n += 1 }
+    } }
+    n
+}
+
+test "un hoyo se llena hasta donde se derrama y el agua suma todo el mapa" {
+    let r = Rejilla { ancho: 7, alto: 5, celda: 1.0, h: std.Vec.filled<f64>(35, 9.0), fijo: std.Vec.filled<f64>(35, 0.0) }
+    // Un cuarto con piso en 2 y una puerta en 5 hacia la orilla.
+    for y in 1..4u64 { for x in 1..6u64 { r.h[y * 7 + x] = 2.0 } }
+    r.h[2 * 7 + 6] = 5.0
+    let f = r.flujo()
+    for y in 1..4u64 { for x in 1..6u64 {
+        let i = y * 7 + x
+        assert f.lleno[i] > 5.0 && f.lleno[i] < 5.01
+        assert f.lleno[f.baja[i].to_u64()] < f.lleno[i]
+    } }
+    assert f.area[2 * 7 + 6] == 16.0
+    let total: f64 = 0.0
+    for i in 0..35u64 { if f.baja[i] == NADA { total += f.area[i] } }
+    assert total == 35.0
+    r.fijo[2 * 7 + 1] = 1.0
+    assert r.llenar() == 14 && r.h[2 * 7 + 1] == 2.0 && hoyos(r) == 1
+}
+
+test "llenar deja valle e isla sin hoyos también después de guardar" {
+    for isla in [false, true] {
+        let (t, m, mar) = mapa(isla)?
+        assert hoyos(rejilla(t, m, mar)) > 0
+        assert llenar(mut t, m, mar)?
+        assert hoyos(rejilla(t, m, mar)) == 0
+        assert !llenar(mut t, m, mar)?
+    }
+}
+
+test "la lluvia no pierde tierra, no mueve lo bloqueado y se deshace exacta" {
+    for isla in [false, true] {
+        let (t, m, mar) = mapa(isla)?
+        let candado = Pincel { modo: .Pintar, material: 1, radio: 24000.0, fuerza: 1.0 }
+        assert trazar(mut t, BLOQUEO, candado, [Punto { x: 80000.0, y: 80000.0 }])
+        let r = rejilla(t, m, mar)
+        let antes = r.h.clone()
+        let sale = r.erosionar(Lluvia {})
+        assert sale > 0.0 && std.f64.abs(suma(antes) - suma(r.h) - sale) < 0.000001 * std.f64.abs(suma(antes)) + 0.01
+        let quietas: u64 = 0
+        let sube: u64 = 0
+        let baja: u64 = 0
+        for i in 0..antes.len() {
+            if r.fijo[i] == 1.0 { quietas += 1; assert r.h[i] == antes[i] }
+            if r.h[i] > antes[i] + 100.0 { sube += 1 }
+            if r.h[i] < antes[i] - 1000.0 { baja += 1 }
+        }
+        assert quietas > 300 && sube > 100 && baja > 1000
+        let previo = guardar(t)
+        assert erosionar(mut t, m, mar, Lluvia {})?
+        let hecho = guardar(t)
+        assert deshacer(mut t) && guardar(t) == previo && rehacer(mut t) && guardar(t) == hecho
+        assert guardar(abrir(hecho, 1024, 0)?) == hecho
+    }
+}
+
+priv fn todo(isla: bool) -> Terreno fails { ErrorTerreno } {
+    let (t, m, mar) = mapa(isla)?
+    let _ = erosionar(mut t, m, mar, Lluvia {})?
+    let _ = rios(mut t, m, mar, Cauces { desde: 0.01, ancho: 6000.0, hondo: 1200.0 })?
+    let _ = zona(mut t, m, mar, Regla { material: 2, pendiente: [25.0, 90.0] })?
+    t
+}
+
+test "los ríos de un valle y de una isla bajan siempre, sin cortes y con su agua a la vista" {
+    for isla in [false, true] {
+        let t = todo(isla)?
+        let q = medir_rios(t)
+        assert q.rios >= 3 && q.muestras > 300 && q.baja > 5000.0
+        assert q.suben == 0 && q.tapadas == 0 && q.huecos == 0 && q.sueltos == 0
+        // El ancho crece con el agua que se junta.
+        let a = t.agua[0].rios[0].puntos
+        assert a[a.len() - 1].ancho > a[0].ancho && a[a.len() - 1].hondo > a[0].hondo
+        let z = Zona { x: 0.0, y: 0.0, ancho: MAPA, alto: MAPA, paso: 1000.0 }
+        let agua = malla_agua(t, z, SIN_MAR)
+        assert agua.indices.len() > 1000
+        for v in agua.puntos { assert v.x >= 0.0 && v.y >= 0.0 && v.x <= 160000.0 && v.y <= 160000.0 }
+        assert malla_agua(t, z, 0.0).puntos.len() == agua.puntos.len() + 4
+    }
+}
+
+test "deshacer quita también el agua y un río nuevo cambia al anterior" {
+    let (t, m, mar) = mapa(false)?
+    assert llenar(mut t, m, mar)?
+    let seco = guardar(t)
+    assert rios(mut t, m, mar, Cauces { desde: 0.02, ancho: 5000.0, hondo: 900.0 })?
+    let pocos = t.agua[0].rios.len()
+    assert deshacer(mut t) && t.agua.len() == 0 && guardar(t) == seco
+    assert rehacer(mut t) && t.agua[0].rios.len() == pocos
+    assert deshacer(mut t) && rios(mut t, m, mar, Cauces { desde: 0.004, ancho: 5000.0, hondo: 900.0 })?
+    assert t.agua[0].rios.len() > pocos
+}
+
+test "un río rodea o cruza lo bloqueado sin moverlo y la medida nota si alguien lo tapa" {
+    let (t, m, mar) = mapa(false)?
+    let _ = erosionar(mut t, m, mar, Lluvia {})?
+    let u = t.clone()
+    let q = Cauces { desde: 0.01, ancho: 6000.0, hondo: 1200.0 }
+    let _ = rios(mut u, m, mar, q)?
+    let camino = u.agua[0].rios[0].puntos
+    let medio = camino[camino.len() / 2]
+    let aqui: Vec<Punto> = [Punto { x: medio.x, y: medio.y }]
+    assert trazar(mut t, FORMA, Pincel { modo: .Subir, radio: 20000.0, fuerza: 9000.0 }, aqui)
+    assert trazar(mut t, BLOQUEO, Pincel { modo: .Pintar, material: 1, radio: 30000.0, fuerza: 1.0 }, aqui)
+    let antes = rejilla(t, m, mar)
+    let _ = rios(mut t, m, mar, q)?
+    let despues = rejilla(t, m, mar)
+    for i in 0..antes.h.len() { if antes.fijo[i] == 1.0 { assert antes.h[i] == despues.h[i] } }
+    let bien = medir_rios(t)
+    assert bien.suben == 0 && bien.sueltos == 0
+    // Tierra encima del cauce después de trazarlo.
+    assert medir_rios(u).bien()
+    assert trazar(mut u, FORMA, Pincel { modo: .Subir, radio: 8000.0, fuerza: 9000.0 }, aqui)
+    assert medir_rios(u).tapadas > 0
+}
+
+test "ocho hilos a la vez dan lo mismo que uno" {
+    provide { std.tasks.PoolTasks } {
+        let solo = guardar(todo(false)?)
+        let turnos: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        let juntos = std.tasks.par_map_dynamic<u64, str>(turnos.view_of(), 1, |_: u64| -> str { try { guardar(todo(false)?) } catch { _ => "" } })
+        assert juntos.len() == 8
+        for x in juntos { assert x == solo }
+    }
+}
+
+test "las zonas siguen pendiente, altura y humedad, y lo pintado después manda" {
+    for isla in [false, true] {
+        let (t, m, mar) = mapa(isla)?
+        let _ = erosionar(mut t, m, mar, Lluvia {})?
+        let r = rejilla(t, m, mar)
+        let alto = r.h[0]
+        for h in r.h { alto = std.f64.max(alto, h) }
+        let corte = alto - 9000.0
+        assert zona(mut t, m, mar, Regla { material: 2, pendiente: [25.0, 90.0], borde: 0.0, rompe: 0.0 })?
+        assert zona(mut t, m, mar, Regla { material: 4, altura: [corte, 1.0e300], borde: 0.0, rompe: 0.0 })?
+        let mojado = r.humedad()
+        let (roca, nieve, pasto) = (0u64, 0u64, 0u64)
+        for i in 0..r.h.len() {
+            let (x, y) = m.lugar(i)
+            let p = pesos(t, x * 1000.0, y * 1000.0)
+            assert mojado[i] >= 0.0 && mojado[i] <= 1.0
+            if r.h[i] >= corte { nieve += 1; assert p[0] + p[1] + p[2] + p[3] == 0.0 }
+            else if r.pendiente(i) >= 25.0 { roca += 1; assert p[2] == 1.0 }
+            else { pasto += 1; assert p[0] == 1.0 }
+        }
+        assert roca > 50 && nieve > 50 && pasto > 1000
+        let cima: u64 = 0
+        for i in 0..r.h.len() { if r.h[i] == alto { cima = i } }
+        let (x, y) = m.lugar(cima)
+        let tierra = Pincel { modo: .Pintar, material: 1, radio: 3000.0, fuerza: 1.0 }
+        assert trazar(mut t, PINTURA, tierra, [Punto { x: x * 1000.0, y: y * 1000.0 }])
+        assert pesos(t, x * 1000.0, y * 1000.0)[1] == 1.0
+        let hecho = guardar(t)
+        assert guardar(abrir(hecho, 1024, 0)?) == hecho
+    }
+}
+
+test "la humedad separa el fondo del valle de la loma" {
+    let (t, m, mar) = mapa(false)?
+    let _ = erosionar(mut t, m, mar, Lluvia {})?
+    let r = rejilla(t, m, mar)
+    let f = r.flujo()
+    let w = r.humedad()
+    let (fondo, n, loma, k) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..w.len() {
+        if f.area[i] > 0.01 * w.len().to_f64() { fondo += w[i]; n += 1.0 } else if f.area[i] == 1.0 { loma += w[i]; k += 1.0 }
+    }
+    assert fondo / n > loma / k + 0.3
+}
+
+test "la malla junta sus cuadros cerca sin cambiar cuántos son ni salirse" {
+    let t = nuevo(0.0, 2000.0, 0)?
+    t.fino = Fino { alto: 40.0, escala: 300.0, x: 700000.0, y: 400000.0, radio: 3000.0 }
+    let z = Zona { x: 0.0, y: 0.0, ancho: 500, alto: 300, paso: 4000.0 }
+    let m = malla_cerca(t, z, 700000.0, 400000.0, 50.0)?
+    let igual = malla(t, z)?
+    assert m.puntos.len() == igual.puntos.len() && m.indices == igual.indices
+    assert m.puntos[0].x == 0.0 && m.puntos[500].x == 2000000.0 && m.puntos[m.puntos.len() - 1].y == 1200000.0
+    let menor: f64 = 1.0e300
+    let suben = true
+    for i in 1..501u64 {
+        let d = m.puntos[i].x - m.puntos[i - 1].x
+        if !(d > 0.0) { suben = false }
+        menor = std.f64.min(menor, d)
+    }
+    assert suben && menor > 45.0 && menor < 60.0
+    // El detalle se ve cerca y se apaga lejos.
+    let cerca: f64 = 0.0
+    for v in m.puntos {
+        let d = std.f64.hypot(v.x - 700000.0, v.y - 400000.0)
+        if d < 2000.0 { cerca = std.f64.max(cerca, std.f64.abs(v.z)) }
+        if d > 6000.0 { assert v.z == 0.0 }
+    }
+    assert cerca > 5.0 && cerca <= 40.0
+    assert std.f64.abs(cuadro_a(z, 700000.0, 400000.0, 50.0, 0.0) - 50.0) < 0.001
+}
+
+test "un mapa que no cabe o valores malos avisan sin cambiar nada" {
+    let t = nuevo(0.0, 1.0, 0)?
+    assert (try { let _ = marco(t, 0.0, 0.0, 5000.0, 5000.0)?; false } catch { _ => true })
+    let m = marco(t, 0.0, 0.0, 64.0, 64.0)?
+    assert (try { let _ = relieve(mut t, m, Relieve { alto: 1.0, escala: 0.0 })?; false } catch { _ => true })
+    assert (try { let _ = zona(mut t, m, SIN_MAR, Regla { material: 5 })?; false } catch { _ => true })
+    assert bloques(t) == 0
+}
+
+test "junto a lo bloqueado la ladera libre baja sola y lo bloqueado no se mueve" {
+    let r = Rejilla { ancho: 40, alto: 20, celda: 1000.0, h: [], fijo: [] }
+    for i in 0..800u64 { let x = i % 40; r.h.push(if x < 20 { 0.0 } else { 20000.0 }); r.fijo.push(if x < 20 { 1.0 } else { 0.0 }) }
+    let antes = suma(r.h)
+    let sale: f64 = 0.0
+    for _ in 0..3000u64 { sale += r.derrumbar(40.0) }
+    for i in 0..800u64 { if i % 40 < 20 { assert r.h[i] == 0.0 } }
+    // Con el lado libre quieto quedaría la pared entera.
+    for y in 0..20u64 { for x in 19..39u64 { assert r.h[y * 40 + x + 1] - r.h[y * 40 + x] < 1000.0 } }
+    assert std.f64.abs(antes - suma(r.h) - sale) < 1.0e-6 * antes
+    let c = r.collar()
+    assert c[19] == 1.0 && c[20] < 1.0 && c[21] < c[20] && c[23] < c[22] && c[26] == 0.0
+}
+
+/// Cuánto cambia según el ángulo lo que debería ser igual en todo un cono, contra su promedio.
+priv fn rayas(r: Rejilla, v: Vec<f64>) -> f64 {
+    let s = std.Vec.filled<f64>(9, 0.0)
+    let n = std.Vec.filled<f64>(9, 0.0)
+    let c = (r.ancho / 2).to_f64()
+    for i in 0..v.len() {
+        let x = std.f64.abs((i % r.ancho).to_f64() - c)
+        let y = std.f64.abs((i / r.ancho).to_f64() - c)
+        let d = std.f64.hypot(x, y)
+        if d < 0.5 * c || d > 0.9 * c { continue }
+        let k = std.num.min((std.f64.atan2(std.f64.min(x, y), std.f64.max(x, y)) * 57.29577951308232 / 5.0).to_u64(), 8)
+        s[k] += v[i] / d
+        n[k] += 1.0
+    }
+    let medio: f64 = 0.0
+    for k in 0..9u64 { s[k] /= n[k]; medio += s[k] / 9.0 }
+    let e: f64 = 0.0
+    for x in s { e += (x - medio) * (x - medio) / 9.0 }
+    std.f64.sqrt(e) / medio
+}
+
+test "en una ladera el agua repartida no prefiere las diagonales y el cauce sigue en uno" {
+    let r = Rejilla { ancho: 161, alto: 161, celda: 1000.0, h: [], fijo: std.Vec.filled<f64>(25921, 0.0) }
+    for i in 0..25921u64 { r.h.push(60000.0 - 400.0 * std.f64.hypot((i % 161).to_f64() - 80.0, (i / 161).to_f64() - 80.0)) }
+    let uno = r.flujo()
+    let varios = r.flujo(1.0e300)
+    let a = rayas(r, uno.area)
+    let b = rayas(r, varios.area)
+    assert b < 0.25 * a
+    let total: f64 = 0.0
+    for i in 0..25921u64 { if varios.baja[i] == NADA { total += varios.area[i] } }
+    assert std.f64.abs(total - 25921.0) < 0.001
+    // Con toda el agua por un solo vecino daba 0.24.
+    assert rayas(r, r.humedad()) < 0.02
+}
+
+test "una barrera chica se abre, una grande se llena y la bloqueada no se corta" {
+    for (alto, fijo, abre) in [(100.0f64, 0.0f64, true), (900.0, 0.0, false), (100.0, 1.0, false)] {
+        let r = Rejilla { ancho: 30, alto: 9, celda: 1000.0, h: [], fijo: [] }
+        // Un canal que baja hacia x = 0 con una barrera en x = 10.
+        for i in 0..270u64 {
+            let x = i % 30
+            let fuera = i / 30 != 4
+            r.h.push(10.0 * x.to_f64() + (if fuera { 5000.0 } else if x == 10 { alto } else { 0.0 }))
+            r.fijo.push(if x == 10 && !fuera { fijo } else { 0.0 })
+        }
+        let antes = r.h.clone()
+        assert r.cortar(250.0) == (if abre { 1 } else { 0 })
+        if !abre { assert r.h == antes; continue }
+        for x in 1..29u64 { assert r.h[4 * 30 + x] > r.h[4 * 30 + x - 1] }
+        for i in 0..270u64 { assert i == 130 || r.h[i] == antes[i] }
+    }
+}
+
+test "curvatura y sol escogen lomo, hondo y la cara que mira al sol" {
+    let t = nuevo(0.0, 1000.0, 200000000)?
+    let m = marco(t, 0.0, 0.0, 60000.0, 60000.0)?
+    let r = rejilla(t, m, SIN_MAR)
+    // Un techo a lo largo de y: lomo en medio, cara hacia +X y cara hacia -X.
+    for i in 0..r.h.len() { r.h[i] = -500.0 * std.f64.abs((i % r.ancho).to_f64() - (r.ancho / 2).to_f64()) }
+    let medio = r.alto / 2 * r.ancho + r.ancho / 2
+    assert r.curvatura(medio) > 0.7 && std.f64.abs(r.curvatura(medio + 10)) < 1.0e-9
+    assert r.sol(medio + 10, [90.0, 30.0]) > 0.7 && r.sol(medio - 10, [90.0, 30.0]) < 0.1
+    for i in 0..r.h.len() { r.h[i] = -r.h[i] }
+    assert r.curvatura(medio) < -0.7
+    assert zona(mut t, m, SIN_MAR, Regla { material: 2, curvatura: [0.5, 1.0], rompe: 0.0 })? == false
+}
+
+test "un terreno ampliado recibe con pincel más bloques que uno suelto" {
+    let t = nuevo(0.0, 1.0, 0)?
+    let p = Pincel { modo: .Subir, radio: 1500.0, fuerza: 1.0 }
+    assert !trazar(mut t, FORMA, p, [Punto { x: 0.0, y: 0.0 }])
+    ampliar(mut t)
+    assert trazar(mut t, FORMA, p, [Punto { x: 0.0, y: 0.0 }]) && bloques(t) > CABEN
+}

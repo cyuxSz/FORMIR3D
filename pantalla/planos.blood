@@ -1,0 +1,166 @@
+/// Lo que se sabe de cada punto de una toma, en números y sin terminar: con eso un estilo decide cómo se dibuja.
+namespace pantalla
+
+/// El color de un paso sin su textura, cuánto es metal y si brilla solo.
+@derive(Copy)
+pub struct Tinte { pub color: motor.V3, pub metal: f64, pub propia: bool }
+
+pub struct Campo {
+    pub ancho: u64, pub alto: u64
+    /// La luz ya limpia, tres números por punto.
+    pub luz: Vec<f32>
+    pub camara: escena.Camara
+    pub luces: Vec<escena.Luz>
+    pub tintes: Vec<Tinte>
+    datos: Vec<f32>
+    marcos: Vec<Marco>
+}
+
+/// Color, dirección de la luz y de la cara, distancia, pieza y tinta. Las dos últimas empiezan en 1; el fondo lleva 0.
+priv const DATOS: u64 = 12
+
+@inline
+priv fn Campo.trio(p: Campo, i: u64, k: u64) -> motor.V3 { motor.v3(p.datos[i * DATOS + k].to_f64(), p.datos[i * DATOS + k + 1].to_f64(), p.datos[i * DATOS + k + 2].to_f64()) }
+@inline
+pub fn Campo.color(p: Campo, i: u64) -> motor.V3 { p.trio(i, 0) }
+@inline
+pub fn Campo.mira(p: Campo, i: u64) -> motor.V3 { p.trio(i, 3) }
+@inline
+pub fn Campo.cara(p: Campo, i: u64) -> motor.V3 { p.trio(i, 6) }
+@inline
+pub fn Campo.lejos(p: Campo, i: u64) -> f64 { p.datos[i * DATOS + 9].to_f64() }
+@inline
+pub fn Campo.pieza(p: Campo, i: u64) -> u64 { p.datos[i * DATOS + 10].to_u64() }
+@inline
+pub fn Campo.tinta(p: Campo, i: u64) -> u64 { p.datos[i * DATOS + 11].to_u64() }
+
+/// Hacia dónde mira el centro de un punto.
+pub fn Campo.rayo(p: Campo, i: u64) -> motor.V3 { rayo_de(p.camara, p.ancho, p.alto, (i % p.ancho).to_f64() + 0.5, (i / p.ancho).to_f64() + 0.5) }
+priv fn rayo_de(c: escena.Camara, ancho: u64, alto: u64, x: f64, y: f64) -> motor.V3 {
+    let alza = c.pendiente()
+    let px = (x / ancho.to_f64() * 2.0 - 1.0) * alza * ancho.to_f64() / alto.to_f64()
+    c.frente().add(c.derecha.mul(px)).add(c.arriba().mul((1.0 - y / alto.to_f64() * 2.0) * alza)).unit()
+}
+/// Dónde está en la escena.
+pub fn Campo.lugar(p: Campo, i: u64) -> motor.V3 { p.camara.desde.add(p.rayo(i).mul(p.lejos(i))) }
+/// Dónde está visto desde su pieza: no cambia aunque se muevan la pieza o la cámara.
+pub fn Campo.propio(p: Campo, i: u64) -> motor.V3 {
+    let k = p.pieza(i)
+    let q = p.lugar(i)
+    if k == 0 || k > p.marcos.len() { return q }
+    p.marcos[k - 1].vuelve(q.sub(p.marcos[k - 1].o))
+}
+/// De la pieza a la escena, para un punto y para una dirección.
+pub fn Campo.sale(p: Campo, pieza: u64, q: motor.V3) -> motor.V3 { if pieza == 0 || pieza > p.marcos.len() { q } else { p.marcos[pieza - 1].gira(q).add(p.marcos[pieza - 1].o) } }
+pub fn Campo.entra(p: Campo, pieza: u64, d: motor.V3) -> motor.V3 { if pieza == 0 || pieza > p.marcos.len() { d } else { p.marcos[pieza - 1].vuelve(d) } }
+/// En qué punto de la imagen cae, contado desde la esquina, y a qué distancia hacia el frente.
+pub fn Campo.cae(p: Campo, q: motor.V3) -> (f64, f64, f64) {
+    let v = q.sub(p.camara.desde)
+    let z = v.dot(p.camara.frente())
+    let k = p.alto.to_f64() * 0.5 / (std.f64.max(z, 0.001) * p.camara.pendiente())
+    (p.ancho.to_f64() * 0.5 + v.dot(p.camara.derecha) * k, p.alto.to_f64() * 0.5 - v.dot(p.camara.arriba()) * k, z)
+}
+
+pub fn Rodaje.usar_tarjeta(mut r: Rodaje, si: bool) { r.en_tarjeta = si }
+pub fn Rodaje.avisos_tarjeta(r: Rodaje) -> Vec<str> { r.notas.clone() }
+pub fn Rodaje.limpiar_avisos(mut r: Rodaje) { r.notas = [] }
+pub fn Filmacion.usar_tarjeta(mut f: Filmacion, si: bool) { f.en_tarjeta = si }
+pub fn Filmacion.avisos_tarjeta(f: Filmacion) -> Vec<str> { f.notas.clone() }
+
+/// El cuadro normal de la toma, igual byte por byte que `formir-pantalla`.
+pub fn Rodaje.cuadro_normal(mut r: Rodaje, k: u64, cps: u64, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks, tarjeta.Luz } {
+    let capas = Capas {}
+    r.elegir_video(k, cps, ancho, alto, mut capas)
+}
+
+/// La foto normal de un segundo cualquiera, respetando `--tarjeta`.
+pub fn Rodaje.foto_normal(mut r: Rodaje, segundo: f64, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks, tarjeta.Luz } {
+    if r.en_tarjeta && r.plato.len() > 0 {
+        let capas = Capas {}
+        if r.plato[0].foto_en_tarjeta(r.toma.clone(), segundo, ancho, alto, capas, mut r.notas) is .Some(im) { return im.clone() }
+    }
+    r.cuadro(segundo, ancho, alto)
+}
+
+/// La luz limpia de un instante cualquiera (también con piezas sostenidas o cámara sacudida), en procesador o en tarjeta.
+pub fn Rodaje.luz_en(mut r: Rodaje, camara: escena.Camara, piezas: Vec<escena.Lugar>, luces: Vec<escena.Luz>, segundo: f64, ancho: u64, alto: u64) -> Vec<f32> needs { std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    r.con_imagen()?
+    if r.en_tarjeta {
+        if r.plato[0].luz_en_tarjeta(camara, piezas.clone(), luces.clone(), segundo, ancho, alto, r.toma, mut r.notas) is .Some(luz) { return luz }
+    }
+    let apertura = r.plato[0].imagen.lente.apertura
+    r.montar_en(camara, piezas, luces, segundo, alto)
+    let m = r.plato[0].imagen.clone()
+    let suma = std.Vec.filled<f32>(ancho * alto * CAMPOS, 0.0f32)
+    let sin_capas: Vec<u64> = []
+    let todos: Vec<bool> = []
+    r.plato[0].exponer(camara, ancho, alto, 0, m.muestras, r.plato[0].semilla_de_rayos(segundo.to_bits()), mut suma, sin_capas, todos, 0, false)
+    r.plato[0].imagen.lente.apertura = apertura
+    limpiar_propia(move suma, ancho, alto, m.muestras.to_f64(), m.limpiar, 0.0)
+}
+
+/// La luz de un segundo de la toma, limpia y sin efectos de cámara. Es lo que tarda.
+pub fn Rodaje.luz_limpia(mut r: Rodaje, segundo: f64, ancho: u64, alto: u64) -> Vec<f32> needs { std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    let i = r.toma.en(segundo)
+    r.luz_en(i.camara, i.piezas, i.luces, segundo, ancho, alto)?
+}
+
+priv fn Rodaje.con_imagen(r: Rodaje) fails { Falla } {
+    if r.plato.len() == 0 { fail Falla { por: "la toma «${r.toma.nombre}» no está en imagen; dale un ambiente con «ambiente ${r.toma.nombre} exterior»" } }
+}
+
+fn Rodaje.montar_en(mut r: Rodaje, camara: escena.Camara, piezas: Vec<escena.Lugar>, luces: Vec<escena.Luz>, segundo: f64, alto: u64) needs { std.tasks.Tasks } {
+    r.plato[0].imagen.lente.apertura = 0.0
+    r.plato[0].cuadro_en = segundo
+    r.plato[0].andar_pistas(r.toma, segundo)
+    let lugares = r.plato[0].lugares(r.plato[0].lugares_con_pistas(r.toma, piezas, segundo), segundo)
+    r.plato[0].poner(lugares, segundo)
+    r.plato[0].alumbrar(luces_con_pistas(r.toma, luces, segundo))
+    r.plato[0].animar_pose(r.toma, segundo, 0.0)
+    r.plato[0].punto = 2.0 * camara.pendiente() / alto.to_f64()
+}
+
+/// Cada plano se mide justo en el centro del punto: así un borde no baila de un cuadro a otro.
+priv fn Plato.medir(s: Plato, c: escena.Camara, ancho: u64, alto: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let datos = std.Vec.filled<f32>(ancho * alto * DATOS, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut datos.view_of_mut(), ancho * DATOS, |fila: u64, mut out: [f32]| -> () {
+        let paso = trazo.arbol.Paso.nuevo(s.luces.len())
+        let r0 = Reparto { punto: 0, muestra: 0u32 }
+        for x in 0..ancho {
+            let d = rayo_de(c, ancho, alto, x.to_f64() + 0.5, fila.to_f64() + 0.5)
+            let en = x * DATOS
+            let golpe = s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(c.desde), d: trazo.dibujo.narrow(d), near: 0.001f32 }, mut paso)
+            let .Some((tri, t)) = golpe else {
+                out[en + 9] = 1.0e6f32
+                continue
+            }
+            let ch = s.chocar(tri, c.desde, d, t.to_f64(), true, true, r0)
+            let q = ch.t.color
+            let suyos = [q.x, q.y, q.z, ch.n.x, ch.n.y, ch.n.z, ch.cara.x, ch.cara.y, ch.cara.z, t.to_f64(), s.pieza_de(tri).to_u64().to_f64() + 1.0, s.color_cara(tri).to_u64().to_f64() + 1.0]
+            for k in 0..DATOS { out[en + k] = suyos[k].to_f32() }
+        }
+    })
+    datos
+}
+
+/// Los planos de un instante cualquiera, junto con la luz que ya se calculó.
+pub fn Rodaje.planos_en(mut r: Rodaje, camara: escena.Camara, piezas: Vec<escena.Lugar>, luces: Vec<escena.Luz>, segundo: f64, ancho: u64, alto: u64, move luz: Vec<f32>) -> Campo needs { std.tasks.Tasks } fails { Falla } {
+    r.con_imagen()?
+    if luz.len() != ancho * alto * 3 { fail Falla { por: "la luz guardada no es de este tamaño" } }
+    let apertura = r.plato[0].imagen.lente.apertura
+    r.montar_en(camara, piezas, luces, segundo, alto)
+    let datos = r.plato[0].medir(camara, ancho, alto)
+    r.plato[0].imagen.lente.apertura = apertura
+    let tintes: Vec<Tinte> = []
+    for p in r.plato[0].pintadas { tintes.push(Tinte { color: p.base.color, metal: p.base.metal, propia: p.luz.x + p.luz.y + p.luz.z > 0.0 }) }
+    // Solo las que alumbran, como en `alumbrar`.
+    let vivas: Vec<escena.Luz> = []
+    for i in 0..luces.len() { if luces[i].fuerza > 0.0 && !r.plato[0].sobran.contains(i) { vivas.push(luces[i]) } }
+    Campo { ancho, alto, luz, camara, luces: vivas, tintes, datos, marcos: r.plato[0].marcos.clone() }
+}
+
+/// Los planos de ese segundo, junto con la luz que ya se calculó.
+pub fn Rodaje.planos(mut r: Rodaje, segundo: f64, ancho: u64, alto: u64, move luz: Vec<f32>) -> Campo needs { std.tasks.Tasks } fails { Falla } {
+    let i = r.toma.en(segundo)
+    r.planos_en(i.camara, i.piezas, i.luces, segundo, ancho, alto, move luz)?
+}

@@ -23,7 +23,7 @@ static uint64_t vk_consumo(bool informar) {
     }
     if (informar) {
         for (unsigned i = 0; i < LISTAS; i++)
-            if (!K.cajas[i].mapa) ram += L.lista[i].bytes;
+            if (L.lista[i].r && !K.cajas[i].mapa) ram += L.lista[i].bytes;
         fprintf(stderr, "Vulkan: programa=%s tandas=%u franjas=%u\n", vk_nombres[K.modo], K.tandas, K.franjas);
         fprintf(stderr, "Vulkan: reservas en bytes local=%" PRIu64 " ram=%" PRIu64
                 " subida=%" PRIu64 " bajada=%" PRIu64 "\n",
@@ -51,6 +51,8 @@ static bool vk_descartar(void) {
 // Reutilizar las listas de RAM. Solo se copian los mapas que van a desaparecer.
 static bool vk_guardar(Caja *ram, bool con_suma) {
     if (con_suma && !vk_bajar()) return false;
+    // Las imágenes no tienen copia en la RAM: quien traza las vuelve a subir o sigue en el procesador.
+    if (L.imagen) { L.imagen = false; L.entorno = 0; vk_soltar_lista(6); vk_soltar(&K.cajas[6]); }
     for (unsigned i = 0; i < LISTAS + (unsigned)con_suma; i++) {
         Caja *c = i == LISTAS ? &L.suma : &L.lista[i];
         if (!c->bytes) continue;
@@ -69,15 +71,27 @@ static bool vk_guardar(Caja *ram, bool con_suma) {
 
 static bool vk_respaldo(bool con_suma) {
     if (K.perdido) return vk_descartar();
+    vk_cayo = true;
     fprintf(stderr, "Vulkan: %s. Se intenta " RESPALDO ".\n", motivo);
 #ifdef _WIN32
     size_t triangulos = K.triangulos;
 #endif
     Caja ram[LISTAS+1] = {0};
     bool bien = vk_guardar(ram, con_suma);
+#ifdef NORMALES_SUELTAS
+    if (bien && !L.hay_agua && ram[2].r && N.lugar) {
+        uint32_t *t = calloc(N.n, 48);
+        for (uint32_t g = 0; t && g < N.grupos; g++) n_abrir((uint32_t *)ram[2].r + N.lugar[g], n_del_grupo(g), t + (size_t)g * N_GRUPO * 12);
+        free(ram[2].r);
+        ram[2] = (Caja){t, t ? N.n * 48 : 0};
+        bien = t != NULL;
+    }
+#endif
     if (bien) {
         vk_olvidar();
         bien = abrir_normal();
+        // Lo que sigue ya no se mide: lo sumado hasta aquí no es todo.
+        if (reloj.medidos && !reloj.pedir) reloj.parcial = true;
     }
 #ifdef _WIN32
     if (bien && triangulos) bien = dxr_recibir(0, ram[1].r, triangulos, true);
@@ -99,6 +113,7 @@ static bool vk_respaldo(bool con_suma) {
 
 static bool vk_suma(size_t bytes) {
     VkCaja *s = &K.cajas[LISTAS];
+    K.al_dia = false;
     if (bytes == s->bytes) return vk_borrar(s);
     L.suma = (Caja){0};
     vk_soltar(s);
@@ -133,6 +148,22 @@ static bool vk_reservar(unsigned i, size_t bytes) {
     return !i || vk_borrar(v);
 }
 
+// El banco de imágenes, sin copia en la RAM.
+static bool vk_banco(size_t bytes) {
+    vk_soltar_lista(6);
+    vk_soltar(&K.cajas[6]);
+    if (bytes > K.propiedades.limits.maxStorageBufferRange) return vk_error("imágenes mayores que maxStorageBufferRange");
+    if (!vk_caja(&K.cajas[6], bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_DATOS)) return false;
+    L.lista[6] = (Caja){K.cajas[6].mapa, bytes};
+    return true;
+}
+static bool vk_poner(unsigned i, size_t lugar, const void *datos, size_t bytes) {
+    void *p = vk_destino(&K.cajas[i], lugar, bytes);
+    if (!p) return false;
+    memcpy(p, datos, bytes);
+    return vk_subir(&K.cajas[i], lugar, bytes);
+}
+
 static bool vk_escribir(unsigned i, size_t desde, const void *datos, size_t n, bool completa) {
     Caja *c = &L.lista[i];
     if (!n && !completa) return true;
@@ -161,19 +192,23 @@ static bool vk_escribir(unsigned i, size_t desde, const void *datos, size_t n, b
     return true;
 }
 
+static bool vk_programa_listo(unsigned modo) {
+    if (K.programas[modo]) return true;
+    uint64_t inicio = ahora();
+    bool bien = vk_programa(modo);
+    contar_programa(inicio);
+    return bien;
+}
+
 static bool vk_paso_luz(unsigned modo, uint32_t opciones) {
     if (L.pide_humo) return vk_error("el humo requiere " RESPALDO);
     if (!modo && L.pide_dibujo) return vk_error("el programa de dibujo requiere " RESPALDO);
     // El programa amplio no lleva parejas: ahí `trazar_en` las quita después.
     if ((opciones & (192u << 8)) && !L.pide_amplio) return vk_error("el muestreo por parejas requiere " RESPALDO);
-    if (!K.programas[modo]) {
-        uint64_t inicio = ahora();
-        bool bien = vk_programa(modo);
-        contar_programa(inicio);
-        if (!bien) return false;
-    }
+    if (!vk_programa_listo(modo)) return false;
     if (!vk_preparar()) return false;
     K.modo = modo;
     K.tandas++;
+    K.reloj.sigue = false;
     return true;
 }

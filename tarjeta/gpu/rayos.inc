@@ -9,6 +9,7 @@ struct Golpe { id: u32, t: f32, k: u32 }
 
 const LEJOS: f32 = 3.0e38;
 const NADA: u32 = 0xffffffffu;
+var<private> reverso_agua: bool;
 var<private> pila: array<vec2u, 64>;
 var<private> lejos: array<f32, 64>;
 
@@ -32,13 +33,13 @@ fn toca(r: Rayo, k: u32) -> f32 {
   let g = triangulos[k];
   let p = cross(r.d, g.v);
   let det = dot(g.u, p);
-  if (!(det > 0.0)) { return LEJOS; }
+  if (!(det > 0.0 || (reverso_agua && det < 0.0))) { return LEJOS; }
   let s = r.o - g.p;
   let x = dot(s, p);
-  if (x < 0.0 || x > det) { return LEJOS; }
+  if (x < min(0.0,det) || x > max(0.0,det)) { return LEJOS; }
   let q = cross(s, g.u);
   let y = dot(r.d, q);
-  if (y < 0.0 || x + y > det) { return LEJOS; }
+  if ((det > 0.0 && (y < 0.0 || x+y > det)) || (det < 0.0 && (y > 0.0 || x+y < det))) { return LEJOS; }
   let t = dot(g.v, q) / det;
   return select(t, LEJOS, t < r.near || t > r.far);
 }

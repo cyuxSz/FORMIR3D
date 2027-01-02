@@ -14,7 +14,7 @@ def tablas():
         lisa = base(f)
         if blanco:
             lisa.color = lisa.color * f(0) + f(1)
-        t = gpu.tabla_nueva(m, lisa, f(u), f(v), f(w), f(axial), f(ancho), lejano, False)
+        t = gpu.tabla_nueva(m, lisa, f(u), f(v), f(w), f(axial), f(0), f(ancho), lejano, False)
         a = np.array([*t.color, t.aspereza, t.alto])
         assert np.isfinite(a).all()
         return a

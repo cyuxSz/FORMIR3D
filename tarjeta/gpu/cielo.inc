@@ -105,7 +105,7 @@ fn cosmos_en(d: vec3f, c: Boveda, pixel: f32) -> vec4f {
   let s = c.semilla + 7000u; let cerca = dot(d, c.hacia);
   if (c.tipo == 3u) {
     // La franja: `hacia` es su centro, ancho y cálido, y el polvo la parte en ramas.
-    let q = fluir(d, s, 3.0, 0.05, 4u, 0.0, pixel); let alto = dot(q, normalize(cross(c.hacia, vec3f(0.52, -0.43, 0.74))));
+    let q = fluir(d, s, 3.0, 0.05, 4u, 0.0, pixel); let eje = cross(c.hacia, vec3f(0.52, -0.43, 0.74)); let n = select(normalize(cross(c.hacia, select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(c.hacia.z) > 0.9))), normalize(eje), length(eje) > 0.000001); let alto = dot(q, n);
     let bulbo = exp(-(1.0 - cerca) * 16.0); let ancho = 0.055 * c.abre * (1.0 + 1.2 * bulbo); let x = alto * alto / (ancho * ancho);
     let nube = monton(q * 6.0, 6.0, s + 20u, 9u, 0.62, pixel);
     let franja = (exp(-x) + 0.25 * exp(-x * 0.2)) * (0.45 + 1.1 * escalar(-0.3, 0.4, nube));

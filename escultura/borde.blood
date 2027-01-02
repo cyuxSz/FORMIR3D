@@ -1,0 +1,642 @@
+/// Redondeo y chaflán de cantos sobre cualquier malla cerrada. Afina junto al canto, marca dónde empieza y lleva los puntos a la curva.
+/// Los puntos lejos del canto no se mueven y las caras conservan su zona.
+namespace escultura
+
+const GRADOS: f64 = 57.29577951308232
+const MIN_CANTO: f64 = 8.0
+const LIBRE: u8 = 0u8
+const ELEGIDO: u8 = 1u8
+const RASGO: u8 = 2u8
+/// Elegido, pero le toca en la otra pasada.
+const ESPERA: u8 = 3u8
+
+/// Un tramo recto del canto. `l` y `r` son las normales de sus dos lados en cada extremo.
+@derive(Copy)
+priv struct Tramo {
+    a: motor.V3, b: motor.V3
+    l0: motor.V3, l1: motor.V3, r0: motor.V3, r1: motor.V3
+    u0: motor.V3, u1: motor.V3
+    s: f64, tira: u64, hueco: bool
+}
+
+/// Tramos seguidos sin esquina. `afina` dice que el canto sigue vivo después de esa punta.
+@derive(Copy)
+priv struct Tira { desde: u64, hasta: u64, cerrada: bool, va: u32, vb: u32, afina0: bool, afina1: bool, largo: f64, elegida: bool }
+
+priv struct Cantos { ts: Vec<Tramo> = [], tiras: Vec<Tira> = [], g: RejillaBase = RejillaBase {} }
+
+/// Esquina donde se juntan tres cantos o más. `ns` va del centro hacia cada pared.
+priv struct Nudo { c: motor.V3, ns: Vec<motor.V3>, dirs: Vec<motor.V3>, pares: Vec<motor.V3>, r: f64 }
+
+/// Corte del canto frente a un punto.
+@derive(Copy)
+priv struct Seccion { c: motor.V3, n1: motor.V3, n2: motor.V3, u: motor.V3, r: f64, pie: motor.V3, d: f64, s: f64, sobra: f64 }
+
+priv fn mm_txt(v: f64) -> str { std.text.fmt_f64_fixed(v, 3) }
+
+fn volumen_piel(m: Malla) -> f64 {
+    if m.p.len() == 0 { return 0.0 }
+    let o = pos(m, 0)
+    let sum = 0.0f64
+    for i in 0..m.zona.len() {
+        let e = i * 3
+        sum += en(m, e).sub(o).dot(en(m, e + 1).sub(o).cross(en(m, e + 2).sub(o)))
+    }
+    sum / 6.0
+}
+
+priv fn grados_entre(a: motor.V3, b: motor.V3) -> f64 { std.f64.atan2(a.cross(b).len(), a.dot(b)) * GRADOS }
+priv fn angulo_caras(m: Malla, e: u64) -> f64 { grados_entre(cara(m, e), cara(m, otro(m, e))) }
+priv fn media_tan(ang: f64) -> f64 { std.f64.tan(std.f64.clamp(ang, 0.01, 178.0) / GRADOS * 0.5) }
+priv fn alcance_canto(ang: f64, radio: f64, recto: bool) -> f64 { if recto { radio } else { radio * media_tan(ang) } }
+
+priv fn es_hueco(m: Malla, e: u64) -> bool { en(m, ant(otro(m, e))).sub(en(m, e)).dot(cara(m, e)) > 0.0 }
+
+/// Marca por arista: elegida por el trazo, rasgo vivo que no se toca, o lisa.
+priv fn marcar_cantos(m: Malla, vivas: Vivas, e: Escrita, t: Trazo, tol: f64) -> Vec<u8> fails { Falla } {
+    let linea: Vec<motor.V3> = []
+    if t.por.len > 0 {
+        let .Some(li) = linea_viva(vivas, t.por) else { fail Falla { por: "no hay una línea «${t.por}»" } }
+        for q in vivas.lineas[li].pts { linea.push(q) }
+        if linea.len() < 2 { fail Falla { por: "la línea «${t.por}» no tiene recorrido" } }
+    }
+    let minimo = if t.grados() > 0.0 { t.grados() } else { MIN_CANTO }
+    let out = std.Vec.filled<u8>(m.v.len(), LIBRE)
+    let n: u64 = 0
+    for i in 0..m.v.len() {
+        let f = otro(m, i)
+        if i > f { continue }
+        let ang = angulo_caras(m, i)
+        if !(ang > std.f64.min(minimo, MIN_CANTO)) { continue }
+        let va = ang > minimo
+        if va && t.dentro.len > 0 {
+            va = en_zona_nombre(m, vivas, e, i / 3, t.dentro) || en_zona_nombre(m, vivas, e, f / 3, t.dentro)
+        }
+        if va && linea.len() > 0 { va = sigue_linea(linea, en(m, i), en(m, sig(i)), tol) }
+        out[i] = if va { ELEGIDO } else { RASGO }
+        out[f] = out[i]
+        if va { n += 1 }
+    }
+    if n == 0 { fail Falla { por: "no hay cantos que redondear" } }
+    out
+}
+
+/// La arista va pegada a la línea y en su misma dirección.
+priv fn sigue_linea(linea: Vec<motor.V3>, a: motor.V3, b: motor.V3, tol: f64) -> bool {
+    if dist_a_linea(linea, a) > tol || dist_a_linea(linea, b) > tol { return false }
+    let q = a.add(b).mul(0.5)
+    let d = 1.0e300
+    let dir = cero()
+    for i in 1..linea.len() {
+        let x = pie_tramo(q, linea[i - 1], linea[i]).sub(q).len()
+        if x < d { d = x; dir = linea[i].sub(linea[i - 1]).unit() }
+    }
+    d <= tol && std.f64.abs(dir.dot(b.sub(a).unit())) > 0.7
+}
+
+priv fn entra(x: u8, todo: bool) -> bool { x == ELEGIDO || (todo && x != LIBRE) }
+
+/// Junta las aristas marcadas en tiras. Con `todo` entran también los rasgos que no se eligieron, en tiras aparte.
+priv fn juntar_tiras(m: Malla, cls: Vec<u8>, todo: bool) -> Cantos {
+    let out = Cantos {}
+    let ini = std.Vec.filled<u32>(m.p.len() + 1, 0u32)
+    for e in 0..m.v.len() { if entra(cls[e], todo) { ini[vert(m, e) + 1] = ini[vert(m, e) + 1] + 1u32 } }
+    for i in 0..m.p.len() { ini[i + 1] = ini[i + 1] + ini[i] }
+    let sale = std.Vec.filled<u32>(ini[m.p.len()].to_u64(), 0u32)
+    let lleno = ini.clone()
+    // Cada arista marcada sale de sus dos puntas: una media arista por punta.
+    for e in 0..m.v.len() {
+        if !entra(cls[e], todo) { continue }
+        let v = vert(m, e)
+        sale[lleno[v].to_u64()] = e.to_u32()
+        lleno[v] = lleno[v] + 1u32
+    }
+    let pasa = std.Vec.filled<bool>(m.p.len(), false)
+    for v in 0..m.p.len() {
+        let i = ini[v].to_u64()
+        if ini[v + 1].to_u64() != i + 2 { continue }
+        let x = sale[i].to_u64()
+        let y = sale[i + 1].to_u64()
+        if cls[x] != cls[y] || es_hueco(m, x) != es_hueco(m, y) { continue }
+        let dx = en(m, sig(x)).sub(en(m, x)).unit()
+        let dy = en(m, sig(y)).sub(en(m, y)).unit()
+        pasa[v] = dx.dot(dy) < -0.6 && cara(m, x).unit().dot(cara(m, otro(m, y)).unit()) > 0.6 && cara(m, y).unit().dot(cara(m, otro(m, x)).unit()) > 0.6
+    }
+    let usada = std.Vec.filled<bool>(m.v.len(), false)
+    for vuelta_n in 0..2u64 {
+        for e0 in 0..m.v.len() {
+            if usada[e0] || !entra(cls[e0], todo) { continue }
+            if vuelta_n == 0 && pasa[vert(m, e0)] { continue }
+            let desde = out.ts.len()
+            let k = out.tiras.len()
+            let e = e0
+            let largo_t = 0.0f64
+            loop {
+                usada[e] = true
+                usada[otro(m, e)] = true
+                let a = en(m, e)
+                let b = en(m, sig(e))
+                let u = b.sub(a).unit()
+                let l = cara(m, e).unit()
+                let r = cara(m, otro(m, e)).unit()
+                out.ts.push(Tramo { a, b, l0: l, l1: l, r0: r, r1: r, u0: u, u1: u, s: largo_t, tira: k, hueco: es_hueco(m, e) })
+                largo_t += b.sub(a).len()
+                let w = vert(m, sig(e))
+                if !pasa[w] { break }
+                let i = ini[w].to_u64()
+                let otra = sale[i].to_u64()
+                if otra == otro(m, e) { otra = sale[i + 1].to_u64() }
+                if usada[otra] { break }
+                e = otra
+            }
+            let hasta = out.ts.len()
+            let va = m.v[e0]
+            let vb = m.v[sig(e)]
+            let cerrada = va == vb && pasa[va.to_u64()]
+            for i in desde + 1..hasta { unir_marcos(mut out.ts, i - 1, i) }
+            if cerrada && hasta > desde + 1 { unir_marcos(mut out.ts, hasta - 1, desde) }
+            let afina0 = !cerrada && ini[va.to_u64() + 1] == ini[va.to_u64()] + 1u32 && sigue_vivo(m, va, out.ts[desde].u0.mul(-1.0))
+            let afina1 = !cerrada && ini[vb.to_u64() + 1] == ini[vb.to_u64()] + 1u32 && sigue_vivo(m, vb, out.ts[hasta - 1].u1)
+            out.tiras.push(Tira { desde, hasta, cerrada, va, vb, afina0, afina1, largo: largo_t, elegida: cls[e0] == ELEGIDO })
+        }
+    }
+    out
+}
+
+priv fn unir_marcos(mut ts: Vec<Tramo>, i: u64, j: u64) {
+    let l = ts[i].l1.add(ts[j].l0).unit()
+    let r = ts[i].r1.add(ts[j].r0).unit()
+    let u = ts[i].u1.add(ts[j].u0).unit()
+    ts[i].l1 = l
+    ts[j].l0 = l
+    ts[i].r1 = r
+    ts[j].r0 = r
+    ts[i].u1 = u
+    ts[j].u0 = u
+}
+
+/// Después de esta punta el canto sigue en la misma dirección aunque no se haya elegido.
+priv fn sigue_vivo(m: Malla, v: u32, dir: motor.V3) -> bool {
+    let e0 = m.inicio[v.to_u64()].to_u64()
+    let e = e0
+    loop {
+        if en(m, sig(e)).sub(en(m, e)).unit().dot(dir) > 0.8 && angulo_caras(m, e) > MIN_CANTO { return true }
+        e = vuelta(m, e)
+        if e == e0 { return false }
+    }
+}
+
+priv fn caja_puntos(ps: Vec<motor.V3>, r: f64) -> Caja {
+    let c = vacia()
+    for p in ps { c.lo = c.lo.low(p); c.hi = c.hi.high(p) }
+    caja_amplia(c, r)
+}
+
+priv fn indexar(mut c: Cantos, extra: f64, radio: f64, recto: bool) {
+    let cajas: Vec<Caja> = []
+    for t in c.ts {
+        let ang = grados_entre(t.l0, t.r0)
+        cajas.push(caja_puntos([t.a, t.b], alcance_canto(ang, radio, recto) * extra + 1.0e-6))
+    }
+    c.g = RejillaBase {}
+    if cajas.len() > 0 { armar_rejilla(mut c.g, cajas) }
+}
+
+/// Fuerza del canto en `s`: 1 en el cuerpo y baja a 0 donde el canto sigue vivo sin elegir.
+priv fn afinado(c: Cantos, k: u64, s: f64, radio: f64) -> f64 {
+    let t = c.tiras[k]
+    let ancho = std.f64.max(std.f64.min(radio * 2.0, t.largo * 0.45), 1.0e-9)
+    let f = 1.0f64
+    if t.afina0 { f = std.f64.min(f, s / ancho) }
+    if t.afina1 { f = std.f64.min(f, (t.largo - s) / ancho) }
+    std.f64.clamp(f, 0.0, 1.0)
+}
+
+priv fn seccion(c: Cantos, i: u64, p: motor.V3, radio: f64, recto: bool) -> Seccion {
+    let t = c.ts[i]
+    let ab = t.b.sub(t.a)
+    let l = ab.len()
+    let x = if l > 0.0 { p.sub(t.a).dot(ab) / (l * l) } else { 0.0 }
+    let q = std.f64.clamp(x, 0.0, 1.0)
+    let pie = t.a.add(ab.mul(q))
+    let u = mezcla(t.u0, t.u1, q).unit()
+    let n1 = mezcla(t.l0, t.l1, q).unit()
+    let n2 = mezcla(t.r0, t.r1, q).unit()
+    if t.hueco { n1 = n1.mul(-1.0); n2 = n2.mul(-1.0) }
+    let s = t.s + l * q
+    let f = afinado(c, t.tira, s, radio)
+    let ang = grados_entre(n1, n2)
+    let r = std.f64.max(if recto { radio / media_tan(ang) } else { radio }, 0.0) * f
+    let bis = n1.add(n2)
+    let cc = bis.dot(n1)
+    let centro = if cc > 1.0e-9 { pie.sub(bis.mul(r / cc)) } else { pie }
+    Seccion { c: centro, n1, n2, u, r, pie, d: p.sub(pie).len(), s, sobra: (x - q) * l }
+}
+
+/// Punta de tira: el punto queda más allá y le toca a la esquina o a otro canto.
+priv fn fuera_de_punta(c: Cantos, i: u64, k: Seccion) -> bool {
+    let t = c.tiras[c.ts[i].tira]
+    if t.cerrada || std.f64.abs(k.sobra) < 1.0e-5 { return false }
+    (i == t.desde && k.sobra < 0.0) || (i + 1 == t.hasta && k.sobra > 0.0)
+}
+
+priv fn llevar_canto(x: motor.V3, ns: Vec<motor.V3>, pares: Vec<motor.V3>, r: f64, recto: bool) -> motor.V3 {
+    let g = 0.0f64
+    for n in ns { g = std.f64.max(g, x.dot(n) / r) }
+    let h = x.len() / r
+    if recto {
+        h = g
+        // Cada par guarda la normal del chaflán entre la distancia a su plano con radio 1.
+        for b in pares { h = std.f64.max(h, x.dot(b) / r) }
+    }
+    if h > 1.0e-9 { x.mul(g / h) } else { x }
+}
+
+priv fn par_recto(n1: motor.V3, n2: motor.V3) -> motor.V3 {
+    let b = n1.add(n2).unit()
+    let c = b.dot(n1)
+    if c > 1.0e-9 { b.mul(1.0 / c) } else { b }
+}
+
+priv fn armar_nudos(m: Malla, c: Cantos, radio: f64, recto: bool) -> Vec<Nudo> {
+    let puntas: Vec<motor.Ranked> = []
+    for k in 0..c.tiras.len() {
+        if c.tiras[k].cerrada { continue }
+        puntas.push(motor.Ranked { key: c.tiras[k].va.to_u64(), id: (k * 2).to_u32() })
+        puntas.push(motor.Ranked { key: c.tiras[k].vb.to_u64(), id: (k * 2 + 1).to_u32() })
+    }
+    puntas.sort_unstable_by({ a, b => a.key.cmp(b.key).then(a.id.cmp(b.id)) })
+    let out: Vec<Nudo> = []
+    let i: u64 = 0
+    while i < puntas.len() {
+        let j = i
+        let ns: Vec<motor.V3> = []
+        let dirs: Vec<motor.V3> = []
+        let pares: Vec<motor.V3> = []
+        let r = 1.0e300
+        while j < puntas.len() && puntas[j].key == puntas[i].key {
+            let id = puntas[j].id.to_u64()
+            let t = c.tiras[id / 2]
+            let x = if id % 2 == 0 { c.ts[t.desde] } else { c.ts[t.hasta - 1] }
+            let signo = if x.hueco { -1.0 } else { 1.0 }
+            let n1 = (if id % 2 == 0 { x.l0 } else { x.l1 }).mul(signo)
+            let n2 = (if id % 2 == 0 { x.r0 } else { x.r1 }).mul(signo)
+            dirs.push(if id % 2 == 0 { x.u0 } else { x.u1.mul(-1.0) })
+            r = std.f64.min(r, if recto { radio / media_tan(grados_entre(n1, n2)) } else { radio })
+            pares.push(par_recto(n1, n2))
+            for n in [n1, n2] {
+                let ya = false
+                for o in ns { if o.dot(n) > 0.95 { ya = true } }
+                if !ya { ns.push(n) }
+            }
+            j += 1
+        }
+        if j - i >= 3 && ns.len() >= 3 {
+            let v = pos(m, puntas[i].key)
+            out.push(Nudo { c: centro_planos(v, ns, -r), ns: move ns, dirs: move dirs, pares: move pares, r })
+        }
+        i = j
+    }
+    out
+}
+
+/// El punto a distancia `g` de cada plano que pasa por `p`. Con tres planos es exacto.
+fn centro_planos(p: motor.V3, ns: Vec<motor.V3>, g: f64) -> motor.V3 {
+    if ns.len() == 0 { return p }
+    if ns.len() == 1 { return p.add(ns[0].mul(g)) }
+    if ns.len() == 2 {
+        let b = ns[0].add(ns[1])
+        let k = b.dot(ns[0])
+        return if k > 1.0e-6 { p.add(b.mul(g / k)) } else { p.add(ns[0].mul(g)) }
+    }
+    if ns.len() == 3 {
+        let det = ns[0].dot(ns[1].cross(ns[2]))
+        if std.f64.abs(det) > 1.0e-3 {
+            return p.add(ns[1].cross(ns[2]).add(ns[2].cross(ns[0])).add(ns[0].cross(ns[1])).mul(g / det))
+        }
+    }
+    let x = cero()
+    for _ in 0..200u64 {
+        let paso = cero()
+        for n in ns { paso = paso.add(n.mul(g - n.dot(x))) }
+        x = x.add(paso.mul(1.5 / ns.len().to_f64()))
+    }
+    p.add(x)
+}
+
+priv fn en_nudo(n: Nudo, p: motor.V3) -> bool {
+    let x = p.sub(n.c)
+    for d in n.dirs { if x.dot(d) > 1.0e-7 { return false } }
+    let g = 0.0f64
+    for k in n.ns { g = std.f64.max(g, x.dot(k) / n.r) }
+    g < 1.2 && x.len() < n.r * 4.0
+}
+
+/// Dónde queda `p` después de redondear. `ids` y `ns` son los cantos y esquinas cercanos.
+priv fn destino(c: Cantos, nudos: Vec<Nudo>, p0: motor.V3, ids: Vec<u64>, cerca_n: Vec<u64>, radio: f64, recto: bool) -> motor.V3 {
+    for k in cerca_n { if en_nudo(nudos[k], p0) { return nudos[k].c.add(llevar_canto(p0.sub(nudos[k].c), nudos[k].ns, nudos[k].pares, nudos[k].r, recto)) } }
+    let p = p0
+    let i: u64 = 0
+    while i < ids.len() {
+        let k = c.ts[ids[i]].tira
+        let mejor = ids[i]
+        let d = 1.0e300
+        while i < ids.len() && c.ts[ids[i]].tira == k {
+            let t = c.ts[ids[i]]
+            let x = pie_tramo(p, t.a, t.b).sub(p).len()
+            if x < d - 1.0e-12 { d = x; mejor = ids[i] }
+            i += 1
+        }
+        let s = seccion(c, mejor, p, radio, recto)
+        if !(s.r > 1.0e-9) || fuera_de_punta(c, mejor, s) { continue }
+        let v = p.sub(s.c)
+        let x = v.sub(s.u.mul(v.dot(s.u)))
+        let cs = s.n1.dot(s.n2)
+        if !(x.dot(s.n2.sub(s.n1.mul(cs))) > 0.0) || !(x.dot(s.n1.sub(s.n2.mul(cs))) > 0.0) { continue }
+        let g = std.f64.max(x.dot(s.n1), x.dot(s.n2)) / s.r
+        if g > 1.15 { continue }
+        p = p.add(llevar_canto(x, [s.n1, s.n2], [par_recto(s.n1, s.n2)], s.r, recto).sub(x))
+    }
+    p
+}
+
+priv fn cerca_de(c: Cantos, p: motor.V3, mut ids: Vec<u64>) {
+    buscar_cajas(c.g, Caja { lo: p, hi: p }, mut ids)
+    ids.sort_unstable_by({ a, b => a.cmp(b) })
+}
+
+priv fn rejilla_nudos(nudos: Vec<Nudo>) -> RejillaBase {
+    let cajas: Vec<Caja> = []
+    for n in nudos { cajas.push(caja_puntos([n.c], n.r * 4.0)) }
+    let g = RejillaBase {}
+    if cajas.len() > 0 { armar_rejilla(mut g, cajas) }
+    g
+}
+
+/// Valor con signo que vale 0 justo donde la cara se vuelve curva. `None` si la arista no va por ese lado.
+priv fn cruce_orilla(c: Cantos, i: u64, a: motor.V3, b: motor.V3, lado: u64, radio: f64, recto: bool) -> Option<f64> {
+    let x = seccion(c, i, a, radio, recto)
+    let y = seccion(c, i, b, radio, recto)
+    if !(x.r > 1.0e-9) || !(y.r > 1.0e-9) || fuera_de_punta(c, i, x) || fuera_de_punta(c, i, y) { return .None }
+    let nx = if lado == 0 { x.n1 } else { x.n2 }
+    let ox = if lado == 0 { x.n2 } else { x.n1 }
+    let ny = if lado == 0 { y.n1 } else { y.n2 }
+    let oy = if lado == 0 { y.n2 } else { y.n1 }
+    let va = a.sub(x.c)
+    let vb = b.sub(y.c)
+    if std.f64.abs(va.dot(nx) / x.r - 1.0) > 0.1 || std.f64.abs(vb.dot(ny) / y.r - 1.0) > 0.1 { return .None }
+    let sa = va.dot(ox.sub(nx.mul(nx.dot(ox))).unit())
+    let sb = vb.dot(oy.sub(ny.mul(ny.dot(oy))).unit())
+    // Lo que ya está sobre la orilla no se vuelve a partir por el redondeo de los puntos.
+    let nada = x.r * 1.0e-4 + (std.f64.abs(a.x) + std.f64.abs(a.y) + std.f64.abs(a.z)) * 1.0e-6
+    if (sa > 0.0) == (sb > 0.0) || std.f64.abs(sa) < nada || std.f64.abs(sb) < nada { return .None }
+    .Some(sa / (sa - sb))
+}
+
+/// Parte las aristas justo en la orilla del canto, para que la curva empiece en una línea limpia.
+priv fn marcar_orillas(mut m: Malla, mut cls: Vec<u8>, c: Cantos, nudos: Vec<Nudo>, gn: RejillaBase, radio: f64, recto: bool, tope: u64) -> bool {
+    let h = Cambio {}
+    let ids: Vec<u64> = []
+    let filo = std.Vec.filled<bool>(m.p.len(), false)
+    for e in 0..m.v.len() { if cls[e] != LIBRE { filo[vert(m, e)] = true } }
+    let limite = m.v.len() * 4
+    let e: u64 = 0
+    while e < m.v.len() && e < limite {
+        let a = en(m, e)
+        let b = en(m, sig(e))
+        let corte: Option<f64> = .None
+        cerca_de(c, a.add(b).mul(0.5), mut ids)
+        if ids.len() > 0 {
+            let i: u64 = 0
+            while i < ids.len() && corte.is_none() {
+                let k = c.ts[ids[i]].tira
+                let mejor = ids[i]
+                let d = 1.0e300
+                while i < ids.len() && c.ts[ids[i]].tira == k {
+                    let t = c.ts[ids[i]]
+                    let x = pie_tramo(a.add(b).mul(0.5), t.a, t.b).sub(a.add(b).mul(0.5)).len()
+                    if x < d - 1.0e-12 { d = x; mejor = ids[i] }
+                    i += 1
+                }
+                for lado in 0..2u64 { if corte.is_none() { corte = cruce_orilla(c, mejor, a, b, lado, radio, recto) } }
+            }
+        }
+        if corte.is_none() && recto && nudos.len() > 0 {
+            buscar_cajas(gn, Caja { lo: a, hi: a }, mut ids)
+            for k in ids { if corte.is_none() { corte = cruce_esquina(nudos[k], a, b) } }
+        }
+        if corte is .Some(t) {
+            if t > 0.12 && t < 0.88 {
+                if m.zona.len() + 2 > tope { return false }
+                let f = otro(m, e)
+                let (ce, se, sf) = (cls[e], cls[sig(e)], cls[sig(f)])
+                if partir_en(mut m, mut h, e, a.add(b.sub(a).mul(t))) {
+                    // Las hijas heredan la marca; las dos aristas nuevas son lisas.
+                    for x in [ce, se, LIBRE, ce, sf, LIBRE] { cls.push(x) }
+                    cls[sig(e)] = LIBRE
+                    cls[sig(f)] = LIBRE
+                    filo.push(ce != LIBRE)
+                }
+            } else {
+                let v = if t <= 0.12 { vert(m, e) } else { vert(m, sig(e)) }
+                if !filo[v] || cls[e] != LIBRE {
+                    let vieja = m.p[v]
+                    let antes = vuelta_normal(m, v)
+                    m.p[v] = corto(a.add(b.sub(a).mul(t)))
+                    if !gira_bien(m, v, antes) { m.p[v] = vieja }
+                }
+            }
+        }
+        e += 1
+    }
+    true
+}
+
+/// Donde se juntan dos chaflanes de una esquina también hay una línea limpia.
+priv fn cruce_esquina(n: Nudo, a: motor.V3, b: motor.V3) -> Option<f64> {
+    if !en_nudo(n, a) || !en_nudo(n, b) || n.ns.len() != 3 { return .None }
+    for i in 0..3u64 {
+        let x = a.sub(n.c)
+        let y = b.sub(n.c)
+        if std.f64.abs(x.dot(n.ns[i]) / n.r - 1.0) > 0.05 || std.f64.abs(y.dot(n.ns[i]) / n.r - 1.0) > 0.05 { continue }
+        let d = n.ns[(i + 1) % 3].sub(n.ns[(i + 2) % 3])
+        let sa = x.dot(d) / n.r
+        let sb = y.dot(d) / n.r
+        if std.f64.abs(sa) > 1.0e-4 && std.f64.abs(sb) > 1.0e-4 && (sa > 0.0) != (sb > 0.0) { return .Some(sa / (sa - sb)) }
+    }
+    .None
+}
+
+priv fn vuelta_normal(m: Malla, v: u64) -> Vec<motor.V3> {
+    let out: Vec<motor.V3> = []
+    let e0 = m.inicio[v].to_u64()
+    let e = e0
+    loop { out.push(cara(m, e)); e = vuelta(m, e); if e == e0 { return out } }
+}
+
+priv fn gira_bien(m: Malla, v: u64, antes: Vec<motor.V3>) -> bool {
+    let ahora = vuelta_normal(m, v)
+    for i in 0..ahora.len() { if !(ahora[i].dot(antes[i]) > 0.1 * antes[i].dot(antes[i])) { return false } }
+    true
+}
+
+/// Lo más lejos que cabe el canto en cada tira, contra lo que tiene enfrente. 1e300 si nada estorba.
+priv fn huecos_tiras(c: Cantos, busca: f64, radio: f64, recto: bool) -> (Vec<f64>, Vec<motor.V3>) {
+    let out = std.Vec.filled<f64>(c.tiras.len(), 1.0e300)
+    let donde = std.Vec.filled<motor.V3>(c.tiras.len(), cero())
+    let cajas: Vec<Caja> = []
+    for t in c.ts { cajas.push(caja_puntos([t.a, t.b], 0.0)) }
+    let g = RejillaBase {}
+    if cajas.len() == 0 { return (out, donde) }
+    armar_rejilla(mut g, cajas)
+    let ids: Vec<u64> = []
+    for i in 0..c.ts.len() {
+        let t = c.ts[i]
+        let ti = c.tiras[t.tira]
+        if !ti.elegida { continue }
+        let q = t.a.add(t.b).mul(0.5)
+        let s = seccion(c, i, q, radio, recto)
+        let d = alcance_canto(grados_entre(t.l0, t.r0), radio, recto) * afinado(c, t.tira, s.s, radio)
+        let hl = t.l0.cross(t.b.sub(t.a)).unit()
+        let hr = t.b.sub(t.a).cross(t.r0).unit()
+        buscar_cajas(g, caja_puntos([t.a, t.b], d * busca), mut ids)
+        for j in ids {
+            let o = c.ts[j]
+            let tj = c.tiras[o.tira]
+            let p = pie_tramo(q, o.a, o.b)
+            let x = p.sub(q)
+            let l = x.len()
+            if !(l > 1.0e-9) || !(std.f64.max(x.dot(hl), x.dot(hr)) > 0.7 * l) { continue }
+            if o.tira == t.tira {
+                let arco = std.f64.abs(o.s - t.s)
+                if ti.cerrada { arco = std.f64.min(arco, ti.largo - arco) }
+                if arco < 1.45 * l { continue }
+            } else if ti.va == tj.va || ti.va == tj.vb || ti.vb == tj.va || ti.vb == tj.vb { continue }
+            let cabe = l * if tj.elegida { 0.49 } else { 0.92 }
+            if d > cabe * (1.0 - 1.0e-9) || busca > 2.5 {
+                // Se compara a fuerza plena para que el afinado no engañe.
+                if cabe < out[t.tira] { out[t.tira] = cabe; donde[t.tira] = q }
+            }
+        }
+    }
+    (out, donde)
+}
+
+priv fn cabe_radio(c: Cantos, radio: f64, recto: bool) -> str {
+    let (cabe, donde) = huecos_tiras(c, 2.1, radio, recto)
+    let peor = 1.0e300
+    let lugar = cero()
+    for k in 0..c.tiras.len() {
+        if !(cabe[k] < 1.0e299) { continue }
+        let t = c.ts[c.tiras[k].desde]
+        let r = if recto { cabe[k] } else { cabe[k] / media_tan(grados_entre(t.l0, t.r0)) }
+        if r < peor { peor = r; lugar = donde[k] }
+    }
+    if peor < radio { "el radio ${mm_txt(radio)} no cabe en ${lugar_v3(lugar)}; cabe hasta ${mm_txt(std.f64.floor(peor * 1000.0) / 1000.0)}" } else { "" }
+}
+
+priv fn caras_junto_canto(m: Malla, c: Cantos) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ids: Vec<u64> = []
+    for f in 0..m.zona.len() {
+        buscar_cajas(c.g, caja_puntos([en(m, f * 3), en(m, f * 3 + 1), en(m, f * 3 + 2)], 0.0), mut ids)
+        if ids.len() > 0 { out.push(f) }
+    }
+    out
+}
+
+/// Acerca las líneas con nombre a la piel nueva.
+fn pasar_vivas(m: Malla, mut h: Cambio, mut vivas: Vivas) {
+    if h.caras > 0 { h.lineas = vivas.lineas.clone() }
+    for i in 0..vivas.lineas.len() {
+        for j in 0..vivas.lineas[i].pts.len() { vivas.lineas[i].pts[j] = pegar_malla(m, vivas.lineas[i].pts[j]) }
+    }
+}
+
+fn revisar_salida(m: Malla, que: str, tope: u64) -> str {
+    if m.zona.len() > tope { return "$que pide ${m.zona.len()} triángulos, tope $tope; sube tope o detalle" }
+    for f in 0..m.zona.len() { if !(cara(m, f * 3).len() > 0.0) { return "$que deja un triángulo sin área en ${lugar_v3(en(m, f * 3))}; prueba otro radio o detalle" } }
+    let tris: Vec<u64> = []
+    let (cruces, donde) = cruces_de(m, mut tris)
+    if cruces > 0 { return "$que se cruza en ${lugar_v3(donde)}; usa una medida menor" }
+    if !(volumen_piel(m) > 0.0) { return "$que deja la malla del revés" }
+    ""
+}
+
+/// Redondea los cantos elegidos de una clase: los que salen o los que entran.
+priv fn pasada(mut m: Malla, mut cls: Vec<u8>, hueco: bool, radio: f64, recto: bool, tope: u64) -> bool {
+    let mia = cls.clone()
+    let hay = false
+    for e in 0..m.v.len() { if mia[e] == ELEGIDO { if es_hueco(m, e) == hueco { hay = true } else { mia[e] = ESPERA } } }
+    if !hay { return true }
+    let c = juntar_tiras(m, mia, false)
+    indexar(mut c, 1.6, radio, recto)
+    let nudos = armar_nudos(m, c, radio, recto)
+    let gn = rejilla_nudos(nudos)
+    if !marcar_orillas(mut m, mut mia, c, nudos, gn, radio, recto, tope) { return false }
+    // Lo que falta redondear viaja con las aristas partidas.
+    let falta: Vec<u8> = []
+    for x in mia { falta.push(if x == ESPERA { ELEGIDO } else if x == LIBRE { LIBRE } else { RASGO }) }
+    let ids: Vec<u64> = []
+    let cn: Vec<u64> = []
+    let nuevos: Vec<Sitio> = []
+    for i in 0..m.p.len() {
+        let p = pos(m, i)
+        cerca_de(c, p, mut ids)
+        cn.clear()
+        if nudos.len() > 0 { buscar_cajas(gn, Caja { lo: p, hi: p }, mut cn) }
+        if ids.len() == 0 && cn.len() == 0 { nuevos.push(m.p[i]); continue }
+        let q = destino(c, nudos, p, ids, cn, radio, recto)
+        nuevos.push(if q == p { m.p[i] } else { corto(q) })
+    }
+    m.p = move nuevos
+    cls = move falta
+    true
+}
+
+/// En una esquina mezclada va primero la clase que tiene un solo canto, para que la otra pase lisa por la curva.
+priv fn hueco_primero(m: Malla, cls: Vec<u8>) -> bool {
+    let salen = std.Vec.filled<u32>(m.p.len(), 0u32)
+    let entran = std.Vec.filled<u32>(m.p.len(), 0u32)
+    for e in 0..m.v.len() {
+        if cls[e] != ELEGIDO { continue }
+        let v = vert(m, e)
+        if es_hueco(m, e) { entran[v] = entran[v] + 1u32 } else { salen[v] = salen[v] + 1u32 }
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    for v in 0..m.p.len() { if salen[v] > 0u32 && entran[v] > 0u32 { if entran[v] <= salen[v] { a += 1 } else { b += 1 } } }
+    a >= b
+}
+
+/// Aplica un trazo de borde ya revisado. Trabaja aparte: si falla, `m` no cambia.
+fn aplicar_borde(mut m: Malla, mut h: Cambio, e: Escrita, t: Trazo, tope: u64, mut vivas: Vivas) -> Huella fails { Falla } {
+    let recto = t.corte == "recto"
+    let tol = std.f64.max(lado_medio(m) * 1.2, 0.25)
+    let cls = marcar_cantos(m, vivas, e, t, tol)?
+    let c = juntar_tiras(m, cls, true)
+    let mal = cabe_radio(c, t.radio, recto)
+    if mal.len > 0 { fail Falla { por: mal } }
+    let solo = juntar_tiras(m, cls, false)
+    indexar(mut solo, 1.1, t.radio, recto)
+    let n = copia_malla(m)
+    let nada = Cambio {}
+    let lado = if t.detalle > 0.0 { t.detalle } else if recto { t.radio * 0.5 } else { t.radio * 0.25 }
+    let caras = caras_junto_canto(n, solo)
+    if !refinar(mut n, mut nada, caras, cero(), 0.0, lado, tope) {
+        fail Falla { por: "el borde pide más de $tope triángulos; sube tope o usa detalle mayor que ${mm_txt(lado)}" }
+    }
+    let marcas = marcar_cantos(n, vivas, e, t, tol)?
+    let primero = hueco_primero(n, marcas)
+    for hueco in [primero, !primero] {
+        if !pasada(mut n, mut marcas, hueco, t.radio, recto, tope) { fail Falla { por: "el borde pide más de $tope triángulos; sube tope o detalle" } }
+    }
+    let aviso = revisar_salida(n, "el borde", tope)
+    if aviso.len > 0 { fail Falla { por: aviso } }
+    let movidos: u64 = 0
+    for i in 0..n.p.len() { if i >= m.p.len() || n.p[i] != m.p[i] { movidos += 1 } }
+    let nuevos = n.zona.len() - m.zona.len()
+    cambiar_malla(mut m, mut h, move n)
+    pasar_vivas(m, mut h, mut vivas)
+    Huella { movidos, nuevos }
+}

@@ -19,6 +19,7 @@ fn Escena.tender(mut e: Escena, f: fisica.Fisica, toma: str) fails { Falla } {
     for p in puestas {
         for i in 0..e.cosas.len() {
             if e.cosas[i].nombre != p.pieza { continue }
+            e.soltar_de([i])
             let entera = e.cosas[i].malla.clone_flat()
             entera.move_by(e.cosas[i].lugar)
             let malla = try { f.envolver(toma, p, entera)? } catch { x => fail Falla { por: x.por } }
@@ -27,13 +28,30 @@ fn Escena.tender(mut e: Escena, f: fisica.Fisica, toma: str) fails { Falla } {
             let caras = if t.malla is .Some(w) { w.esquinas.clone() } else { p.caras() }
             let luces = if t.malla is .Some(w) { w.luces.clone() } else { caras.clone() }
             let de: Vec<u32> = if t.malla is .Some(w) { w.de.clone() } else { [] }
-            let suyas = Ligera.de(entera, e.cosas[i].tintas, 0u32).tintas
+            let original = Ligera.de(entera, e.cosas[i].tintas, 0u32)
+            let suyas = original.tintas
             let tinta = e.cosas[i].tintas[0]
             let m = motor.Mesh { pts: puntos.clone(), idx: caras.clone() }
             let tintas: Vec<u32> = []
             for n in 0..caras.len() / 3 { m.ends.push((n * 3 + 3).to_u32()); m.tags.push(motor.Tag { kind: .Round }); tintas.push(if n < de.len() && de[n].to_u64() < suyas.len() { suyas[de[n].to_u64()] } else { tinta }) }
             let lista = Ligera { puntos, normales, esquinas: caras, luces, tintas: tintas.clone(), piezas: std.Vec.filled<u32>(tintas.len(), 0u32) }
-            e.cosas[i] = Cosa { nombre: p.pieza.clone(), malla: move m, lugar: motor.v3(0.0, 0.0, 0.0), tintas, lista: .Some(move lista) }
+            let nueva = Cosa { nombre: p.pieza.clone(), malla: move m, lugar: motor.v3(0.0, 0.0, 0.0), tintas, lista: .Some(move lista) }
+            let con_textura = false
+            if e.fotos.len() > 0 {
+                for id in nueva.tintas { if e.tintas[id.to_u64()].textura.is_some() { con_textura = true; break } }
+            }
+            if con_textura && (p.forma == "tela" || p.forma == "blando") {
+                for tela in f.simulaciones[k].telas {
+                    if tela.pieza != p.pieza || tela.apagada { continue }
+                    let r = try { tela.armar(entera)? } catch { x => fail Falla { por: x.por } }
+                    if r.ancho != p.ancho || r.alto != p.alto { fail Falla { por: "«${p.pieza}» cambió de tamaño. Vuelve a simular la toma." } }
+                    let quieta = if t.malla is .Some(w) { w.pone(r.puntos).0 } else { plana_en_reposo(r) }
+                    let uv = e.uv_en_reposo(e.cosas[i], original, nueva, quieta, de)
+                    nueva.reposo = move uv
+                    break
+                }
+            }
+            e.cosas[i] = move nueva
             e.telas.push(move t)
         }
     }
@@ -42,14 +60,74 @@ fn Escena.tender(mut e: Escena, f: fisica.Fisica, toma: str) fails { Falla } {
 /// Pone los puntos de cada tela como van en ese segundo y dice cuáles cambiaron.
 fn Plato.ondear(mut s: Plato, segundo: f64) -> Vec<u64> {
     let out: Vec<u64> = []
-    if s.telas.len() == 0 || s.ondeada == segundo { return out }
+    if (s.telas.len() == 0 && s.pieles.len() == 0 && s.aguas.len() == 0) || s.ondeada == segundo { return out }
     s.ondeada = segundo
     for t in s.telas {
         let (puntos, normales) = t.en(segundo)
         let p = if t.cosa > 0 { s.hasta_punto[t.cosa - 1] } else { 0u64 }
+        if t.puesta.humedad.len() > 0 {
+            if s.mojada.len() < s.puntos.len() { s.mojada = std.Vec.filled<f64>(s.puntos.len(), 0.0) }
+            for k in 0..puntos.len() { s.mojada[p + k] = t.puesta.saturacion(k, t.reloj.reloj(segundo)) }
+        }
         let n = if t.cosa > 0 { s.hasta_normal[t.cosa - 1] } else { 0u64 }
-        for k in 0..puntos.len() { s.puntos[p + k] = trazo.dibujo.narrow(puntos[k]); s.normales[n + k] = trazo.dibujo.narrow(normales[k]) }
+        for k in 0..puntos.len() { s.puntos[p + k] = trazo.dibujo.narrow(puntos[k]) }
+        // En un blando las normales y los puntos pueden llevar índices distintos.
+        // Solo la tela con pliegues actualiza las normales de más: otra pieza no cambia.
+        let suyas = false
+        for x in s.pliegues { if x.tri < s.pieza.len() && s.pieza[x.tri].to_u64() == t.cosa { suyas = true; break } }
+        let luces = if suyas { normales.len() } else { std.num.min(puntos.len(), normales.len()) }
+        for k in 0..luces { s.normales[n + k] = trazo.dibujo.narrow(normales[k]) }
         out.push(t.cosa)
     }
+    for i in s.doblar(segundo) { out.push(i) }
+    s.marejar(segundo, mut out)
+    // Al final: también una piel con textura cambia de lugar.
+    if s.pliegues.len() > 0 { s.replegar() }
     out
+}
+
+/// Los dos lados de la rejilla antes de simular, en el orden de TelaPuesta.gruesa.
+priv fn plana_en_reposo(r: fisica.Rejilla) -> Vec<motor.V3> {
+    let p = r.puntos[0]
+    let h = r.puntos[1].sub(p).cross(r.puntos[r.ancho].sub(p)).unit().mul(r.grueso * 0.5)
+    let out: Vec<motor.V3> = []
+    for q in r.puntos { out.push(q.add(h)) }
+    for q in r.puntos { out.push(q.sub(h)) }
+    out
+}
+
+/// El blando conserva la cara original. Para la rejilla buscamos una vez
+/// la cara de la pieza que corresponde a cada lado del paño y a sus cantos.
+priv fn Escena.uv_en_reposo(e: Escena, c: Cosa, original: Ligera, nueva: Cosa, quieta: Vec<motor.V3>, de: Vec<u32>) -> Vec<Coordenadas> {
+    let uv: Vec<Coordenadas> = []
+    let lados: Vec<(motor.V3, u64)> = []
+    for j in 0..nueva.tintas.len() {
+        let .Some(x) = e.tintas[nueva.tintas[j].to_u64()].textura else {
+            uv.push(Coordenadas { u: parejo(0.0), v: parejo(0.0), signo: 1.0 })
+            continue
+        }
+        let a = quieta[nueva.malla.idx[j * 3].to_u64()]
+        let b = quieta[nueva.malla.idx[j * 3 + 1].to_u64()]
+        let d = quieta[nueva.malla.idx[j * 3 + 2].to_u64()]
+        let cara: u64 = 0
+        if j < de.len() {
+            cara = original.caras[de[j].to_u64()].to_u64()
+        } else {
+            let n = b.sub(a).cross(d.sub(a)).unit()
+            let i: u64 = 0
+            while i < lados.len() && lados[i].0.dot(n) < 0.999999 { i += 1 }
+            if i == lados.len() {
+                let mejor: f64 = -2.0
+                for z in 0..c.malla.faces() {
+                    let afin = n.dot(c.malla.normal(z))
+                    if afin > mejor { cara = z; mejor = afin }
+                    if afin > 0.999999 { break }
+                }
+                lados.push((n, cara))
+            }
+            cara = lados[i].1
+        }
+        uv.push(e.uv(c, cara, [a.sub(c.lugar), b.sub(c.lugar), d.sub(c.lugar)], x))
+    }
+    uv
 }

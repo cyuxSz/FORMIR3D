@@ -21,6 +21,8 @@ El guion traduce con `a_hlsl.py` y compila las siguientes fuentes en `tarjeta/gp
 - `programas.inc` y `unidad.inc` usan `rayos.inc`, `vuelta.inc`, `materia.inc` y `camino.inc`.
   Las variantes completas añaden `modo.inc`, `brillos.inc`, `procesos.inc`, `cielo.inc`
   y `planeta.inc`. Las rápidas, que solo se usan con `FORMIR_MATERIA_DERIVADA=1`, suman `materia_rapida.inc`. La unidad de rayos añade `consulta.hlsl`.
+- `programas-imagen.inc` lleva el programa con imágenes, recetas y capas de material. Es el amplio con `imagen.inc`, `receta.inc` y `capas.inc`.
+  `sh tarjeta/gpu/generar.sh imagen` genera solo ese archivo. Si cambia algo que comparte con los demás, hay que regenerarlos todos con `luz`.
 - `programas-video.inc` usa `video.inc`.
 - El guion también reconstruye `contraste.inc` desde `rayos.inc` y `consulta.hlsl`,
   y `materiales/programas-materia.inc` desde `modo.inc`, `materia.inc`, `materia_rapida.inc` y la sección

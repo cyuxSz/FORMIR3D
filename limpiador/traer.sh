@@ -11,7 +11,14 @@ case "$SISTEMA" in
   *) echo "Uso: limpiador/traer.sh [windows|linux]" >&2; exit 2 ;;
 esac
 mkdir -p salida/baja
-[ -f "salida/baja/$ARCHIVO" ] || curl -fsSL -o "salida/baja/$ARCHIVO" "https://github.com/RenderKit/oidn/releases/download/v2.5.1/$ARCHIVO"
+if [ -f "salida/baja/$ARCHIVO" ] && ! echo "$HUELLA  salida/baja/$ARCHIVO" | sha256sum -c > /dev/null 2>&1; then
+  rm -f "salida/baja/$ARCHIVO"
+fi
+if [ ! -f "salida/baja/$ARCHIVO" ]; then
+  curl -fsSL -o "salida/baja/$ARCHIVO.parcial" "https://github.com/RenderKit/oidn/releases/download/v2.5.1/$ARCHIVO"
+  echo "$HUELLA  salida/baja/$ARCHIVO.parcial" | sha256sum -c
+  mv "salida/baja/$ARCHIVO.parcial" "salida/baja/$ARCHIVO"
+fi
 echo "$HUELLA  salida/baja/$ARCHIVO" | sha256sum -c
 rm -rf "salida/limpiador-$SISTEMA"
 "$(command -v python3 || command -v python)" limpiador/sacar.py "salida/baja/$ARCHIVO" "salida/limpiador-$SISTEMA"

@@ -1,0 +1,314 @@
+/// `etapas`: una guía de siete pasos para modelar cualquier cosa. Mide, guarda una foto y un punto de regreso; no construye nada.
+namespace orden
+
+const GUIA_ETAPAS: str = "formir etapas mi.formir [orden], o en hacer \"etapas ORDEN\"\n  empezar ['objetivo'] [imagen=ref.png] [pieza=A] [angulo=30/20] [tope=TRIANGULOS]\n  cambiar campo=valor   (imagen=no la quita)\n  cerrar [espera=Pieza.ancho=80 ...]   mide y pasa a la siguiente\n  falla 'qué no quedó'   cuenta como intento\n  volver ETAPA, y luego confirmar o cancelar\n  quitar   deja de usarlas\nEtapas: base, silueta, volumenes, piezas, detalle, desgaste, revision.\nSin orden dice qué falta. Con ETAPA, lo que midió; --imagen f.png saca su foto. La silueta avisa y nunca detiene. A la segunda falla queda la mejor versión.\nCódigo 0 si se anotó, 1 si no se pudo, 2 si está mal escrita.\nEjemplo: formir etapas mi.formir empezar 'una silla' imagen=silla.png"
+const FOTO_ANCHO: u64 = 160
+const FOTO_ALTO: u64 = 120
+/// Desde esta se miran choques y piezas sueltas; desde detalle la foto lleva colores.
+const ETAPA_PIEZAS: u64 = 3
+const ETAPA_DETALLE: u64 = 4
+const ETAPA_REVISION: u64 = 6
+
+/// Lo que se midió de todo el proyecto, con lo que hay que decir y lo que no cumple.
+priv struct Medicion { registro: proyecto.etapas.Registro, avisos: str, fallas: Vec<str> }
+
+priv fn etapas_de(p: proyecto.Proyecto) -> proyecto.etapas.Estado fails { Sintaxis, proyecto.Falla } {
+    let .Some(e) = proyecto.etapas.de(p)? else { fail Sintaxis { por: "aún no hay etapas; escribe etapas empezar 'objetivo'" } }
+    e
+}
+
+priv fn poner_en_etapas(mut e: proyecto.etapas.Estado, datos: Vec<(str, str)>) fails { Sintaxis } {
+    for (k, x) in datos {
+        if k == "objetivo" { e.objetivo = x.clone() }
+        else if k == "imagen" { e.imagen = if x == "no" { "" } else { x.clone() } }
+        else if k == "pieza" { e.pieza = if x == "todo" { "" } else { x.clone() } }
+        else if k == "angulo" {
+            if angulo_de(x)?.de_toma { fail Sintaxis { por: "angulo va como 30/20" } }
+            e.angulo = x.clone()
+        } else if k == "tope" { e.tope = entero(x)? }
+        else { fail Sintaxis { por: "no conozco «$k»; hay objetivo, imagen, pieza, angulo y tope" } }
+    }
+    if e.objetivo.len > 200 { fail Sintaxis { por: "el objetivo pasa de 200 letras" } }
+}
+
+priv fn orden_etapas(mut p: proyecto.Proyecto, ruta: str, letra: motor.Letter, v: Vec<str>, mut notas: str, mut puntos: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    let que = v[1]
+    if que == "empezar" {
+        if proyecto.etapas.de(p)?.is_some() { fail Sintaxis { por: "ya hay etapas; usa etapas cambiar" } }
+        let e = proyecto.etapas.Estado {}
+        let desde: u64 = 2
+        if v.len() > 2 && !v[2].contains("=") { e.objetivo = v[2].clone(); desde = 3 }
+        poner_en_etapas(mut e, campos(v, desde)?)?
+        e.en(mut p)?
+        notas.push(que_sigue(p, e))
+        return
+    }
+    let e = etapas_de(p)?
+    if que == "cambiar" {
+        if v.len() < 3 { fail Sintaxis { por: "escribe etapas cambiar campo=valor" } }
+        poner_en_etapas(mut e, campos(v, 2)?)?
+        e.en(mut p)?
+        return
+    }
+    if que == "cerrar" { cerrar_etapa(mut p, e, ruta, letra, campos(v, 2, ["espera"])?, "", mut notas, mut puntos)?; return }
+    if que == "falla" {
+        if v.len() != 3 { fail Sintaxis { por: "escribe etapas falla 'qué no quedó'" } }
+        cerrar_etapa(mut p, e, ruta, letra, [], v[2], mut notas, mut puntos)?
+        return
+    }
+    if que == "volver" {
+        if v.len() != 3 { fail Sintaxis { por: "escribe etapas volver ETAPA" } }
+        volver_a_etapa(mut p, e, ruta, v[2], mut notas, mut puntos)?
+        return
+    }
+    if v.len() != 2 { fail Sintaxis { por: "sobra «${v[2]}»" } }
+    if que == "confirmar" || que == "cancelar" {
+        if e.vuelta.len == 0 { fail Sintaxis { por: "no se ha vuelto a ninguna etapa" } }
+        if que == "confirmar" {
+            e.cerradas.truncate(e.hasta)
+            e.vuelta = ""
+            e.hasta = 0
+            e.en(mut p)?
+            notas.push(que_sigue(p, e))
+            return
+        }
+        let q = punto_de(ruta, e.vuelta, puntos)?
+        p = traer_punto(p, q)?
+        notas.push("regresó lo posterior a ${proyecto.etapas.nombre(e.hasta)}\n${que_sigue(p, etapas_de(p)?)}")
+        return
+    }
+    if que == "quitar" { proyecto.etapas.quitar(mut p); return }
+    fail Sintaxis { por: "no conozco «$que»; hay empezar, cambiar, cerrar, falla, volver, confirmar, cancelar y quitar" }
+}
+
+/// El estado guardado con esa huella: en este mismo grupo o en el historial.
+priv fn punto_de(ruta: str, huella: str, puntos: Vec<(str, str)>) -> proyecto.Proyecto needs { std.sys.Fs } fails { proyecto.Falla } {
+    for (_, x) in puntos { if versiones.huella(std.bytes.of_str(x).view_of()) == huella { return proyecto.de_texto(x)? } }
+    let hay = try { proyecto.historia.por_huella(ruta, huella)? } catch { std.sys.IoError { kind, .. } => fail proyecto.Falla.NoSale { por: "el historial: ${proyecto.reason(kind)}" } }
+    let .Some(q) = hay else { fail proyecto.Falla.NoEsta { por: "el historial de este proyecto ya no tiene ese punto; no se cambió nada" } }
+    q
+}
+
+/// Lo modelado en `q`, con las notas de ahora y sin reusar ids.
+priv fn traer_punto(p: proyecto.Proyecto, q: proyecto.Proyecto) -> proyecto.Proyecto fails { proyecto.Falla } {
+    if proyecto.manos.de(p) != proyecto.manos.de(q) { fail proyecto.Falla.NoSale { por: "desde entonces la persona cambió algo a mano; solo se vuelve desde la ventana" } }
+    let fijo = estilo_pisado(p, q)
+    if fijo.len > 0 { fail proyecto.Falla.NoSale { por: fijo } }
+    let out = q.clone()
+    out.siguiente = std.num.max(p.siguiente, q.siguiente)
+    if p.modulo(proyecto.notas.MODULO) is .Some(n) { out.poner(proyecto.notas.MODULO, n)? }
+    out
+}
+
+priv fn volver_a_etapa(mut p: proyecto.Proyecto, e: proyecto.etapas.Estado, ruta: str, nombre: str, mut notas: str, mut puntos: Vec<(str, str)>) needs { std.sys.Fs } fails { Sintaxis, proyecto.Falla } {
+    if e.vuelta.len > 0 { fail Sintaxis { por: "ya se volvió a ${proyecto.etapas.nombre(e.hasta)}; antes escribe etapas confirmar o etapas cancelar" } }
+    let .Some(k) = proyecto.etapas.numero(nombre) else { fail Sintaxis { por: "no hay una etapa «$nombre»" } }
+    if k >= e.cerradas.len() { fail Sintaxis { por: "$nombre no se ha cerrado" } }
+    let q = punto_de(ruta, e.cerradas[k].huella, puntos)?
+    let despues = proyecto.etapas.huella(p)
+    let texto = p.a_texto()
+    let r = traer_punto(p, q)?
+    let ya = e.clone()
+    ya.vuelta = despues
+    ya.hasta = k
+    ya.intentos = []
+    ya.en(mut r)?
+    puntos.push(("Antes de volver a $nombre", texto))
+    p = r
+    notas.push("así quedó $nombre. etapas confirmar sigue desde aquí; etapas cancelar regresa lo posterior, que está guardado\n")
+}
+
+/// Mide todo el proyecto. La silueta y el contacto solo avisan.
+priv fn medir_etapa(p: proyecto.Proyecto, e: proyecto.etapas.Estado, k: u64, ruta: str, letra: motor.Letter, datos: Vec<(str, str)>) -> Medicion needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    let avisos = ""
+    let fallas: Vec<str> = []
+    let r = proyecto.etapas.Medidas {}
+    let todo = motor.Mesh.new()
+    let medidos: Vec<proyecto.espera.Medido> = []
+    let comparada: Option<motor.Mesh> = .None
+    for a in p.piezas {
+        if a.pasos.len() == 0 { continue }
+        let m = a.malla(letra)?
+        let x = proyecto.espera.medir(a.nombre, m, 1)
+        r.huecos += std.f64.max(0.0, x.valores[5]).to_u64()
+        medidos.push(x)
+        if a.nombre == e.pieza { comparada = .Some(m.clone()) }
+        m.move_by(motor.v3(a.x, a.y, a.z))
+        todo.append(m)
+    }
+    r.piezas = medidos.len()
+    if r.piezas == 0 { fail Sintaxis { por: "aún no hay piezas que medir" } }
+    let total = proyecto.espera.medir("", todo, r.piezas)
+    r.lado = std.f64.max(total.valores[0], std.f64.max(total.valores[1], total.valores[2]))
+    r.volumen = total.valores[3]
+    medidos.push(total)
+    let indices: Vec<u32> = []
+    todo.triangles(mut indices)
+    r.triangulos = indices.len() / 3
+    r.costo = (todo.pts.len() * 24 + indices.len() * 4 + 1023) / 1024
+    if e.tope > 0 && r.triangulos > e.tope { fallas.push("${r.triangulos} triángulos y el tope es ${e.tope}") }
+
+    let esperas: Vec<proyecto.espera.Espera> = []
+    for (n, x) in datos {
+        if n != "espera" { fail Sintaxis { por: "cerrar solo lleva espera=Pieza.ancho=80" } }
+        let .Some(y) = proyecto.espera.leer(x) else { fail Sintaxis { por: "«$x» no se entiende; escribe espera=Pieza.ancho=80" } }
+        esperas.push(y)
+    }
+    if esperas.len() > 0 {
+        let pega = proyecto.espera.revisar(esperas, medidos)
+        if pega.len > 0 { fallas.push(std.text.replace(pega, "\n", "; ")) }
+    }
+
+    if k >= ETAPA_PIEZAS {
+        try {
+            let x = revisar_montaje(p, letra)?
+            r.choques = x.choques.len().to_f64()
+            r.sueltas = (x.sueltas.len() + x.flotan.len()).to_f64()
+            avisos.push(texto_montaje(x))
+        } catch { f => avisos.push("aviso: no se midió el contacto: ${f.texto()}\n") }
+    }
+
+    if k > 0 && e.imagen.len > 0 {
+        // El ángulo que se encontró desde silueta ya no se busca otra vez.
+        let desde = e.angulo.clone()
+        if desde.len == 0 { for i in 1..e.cerradas.len() { if i < k && e.cerradas[i].medidas.angulo.len > 0 { desde = e.cerradas[i].medidas.angulo.clone() } } }
+        try {
+            let cerca: Option<Angulo> = if desde.len > 0 { .Some(angulo_de(desde)?) } else { .None }
+            if e.pieza.len > 0 && comparada.is_none() { fail Sintaxis { por: "no hay una pieza «${e.pieza}»" } }
+            let im = try { image.decode(leer_vecino(ruta, e.imagen)?.view_of(), image.Caps { max_pixels: 16777216 })? } catch {
+                Sintaxis { por } => fail Sintaxis { por },
+                _ => fail Sintaxis { por: "${e.imagen} no es un PNG o JPEG de hasta 16 megapíxeles" },
+            }
+            let .Some(mascara) = separar_fondo(im) else { fail Sintaxis { por: "no se pudo separar el fondo" } }
+            let .Some(c) = comparar_silueta(comparada ?? todo, mascara, cerca) else { fail Sintaxis { por: "no hay contorno que comparar" } }
+            r.silueta = std.f64.round(c.valor * 1000.0) / 1000.0
+            r.angulo = "${proyecto.cifra(c.angulo.giro)}/${proyecto.cifra(c.angulo.altura)}"
+            let mayor = if comparada is .Some(m) { mayor_falla(c, m, nombradas_de(p, m, false)) } else { mayor_falla(c, todo, nombradas_de(p, todo, r.piezas > 1)) }
+            avisos.push(informe_silueta(c, mayor))
+        } catch { Sintaxis { por } => avisos.push("aviso: no se midió la silueta: $por\n") }
+    } else if proyecto.etapas.nombre(k) == "silueta" { avisos.push("aviso: sin imagen=ref.png la silueta no se mide; júzgala en la foto\n") }
+
+    if k == ETAPA_REVISION {
+        let quedan = proyecto.notas.aviso(p)
+        if quedan.len > 0 { fallas.push(quedan) }
+    }
+    let vista = angulo_de(if r.angulo.len > 0 { r.angulo.clone() } else { "esquina" })?
+    let (png, _) = lamina_talla(todo, Lamina { angulos: [vista], colores: k >= ETAPA_DETALLE, ancho: FOTO_ANCHO, alto: FOTO_ALTO }, p)?
+    let registro = proyecto.etapas.Registro { medidas: r, huella: proyecto.etapas.huella(p), obra: proyecto.etapas.obra(p), foto: std.enc.base64_str(png.view_of(), .Standard) }
+    Medicion { registro, avisos, fallas }
+}
+
+/// Con `queja`, la etapa no quedó aunque los números estén bien.
+priv fn cerrar_etapa(mut p: proyecto.Proyecto, antes: proyecto.etapas.Estado, ruta: str, letra: motor.Letter, datos: Vec<(str, str)>, queja: str, mut notas: str, mut puntos: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Sintaxis, proyecto.Falla } {
+    let e = antes.clone()
+    if e.vuelta.len > 0 { fail Sintaxis { por: "se está mirando ${proyecto.etapas.nombre(e.hasta)}; antes escribe etapas confirmar o etapas cancelar" } }
+    let k = e.actual()
+    if k >= proyecto.etapas.ETAPAS.len { fail Sintaxis { por: "ya se cerraron todas; etapas volver ETAPA abre una" } }
+    let nombre = proyecto.etapas.nombre(k)
+    let m = medir_etapa(p, e, k, ruta, letra, datos)?
+    let r = m.registro.clone()
+    let fallas = m.fallas.clone()
+    if queja.len > 0 { fallas.push(queja.clone()) }
+    let texto = p.a_texto()
+    if fallas.len() == 0 {
+        notas.push("$nombre lista: ${numeros_de(r.medidas)}\n${m.avisos}")
+        if k > 0 { if e.cerradas[k - 1].obra == r.obra { notas.push("aviso: nada cambió desde ${proyecto.etapas.nombre(k - 1)}\n") } }
+        e.cerradas.push(r)
+        puntos.push(("Etapa $nombre", texto))
+    } else {
+        r.fallas = fallas.len()
+        r.motivo = std.text.join(fallas, "; ")
+        for x in e.intentos { if x.obra == r.obra { fail Sintaxis { por: "nada cambió desde el último intento de $nombre: ${r.motivo}" } } }
+        e.intentos.push(r.clone())
+        let n = e.intentos.len()
+        puntos.push(("Intento $n de $nombre", texto))
+        notas.push("$nombre no quedó, intento $n de ${proyecto.etapas.INTENTOS}: ${r.motivo}\n${numeros_de(r.medidas)}\n${m.avisos}")
+        if n < proyecto.etapas.INTENTOS { e.en(mut p)?; return }
+        let mejor: u64 = 0
+        for i in 1..n { if e.gana_nueva(e.intentos[mejor], e.intentos[i]) { mejor = i } }
+        let queda = e.intentos[mejor].clone()
+        if mejor + 1 < n { p = traer_punto(p, punto_de(ruta, queda.huella, puntos)?)? }
+        queda.estado = "a medias"
+        e.cerradas.push(queda)
+        notas.push("aviso: falló dos veces; se conservó el intento ${mejor + 1} y $nombre quedó a medias. etapas volver $nombre la abre otra vez\n")
+    }
+    e.intentos = []
+    e.en(mut p)?
+    notas.push(que_sigue(p, e))
+}
+
+/// Los números en un renglón, solo los que se midieron.
+priv fn numeros_de(m: proyecto.etapas.Medidas) -> str {
+    let v: Vec<str> = []
+    if m.silueta >= 0.0 { v.push("silueta ${fmt(m.silueta)}") }
+    v.push("lado ${corta(m.lado)} mm")
+    v.push("${m.piezas} ${if m.piezas == 1 { "pieza" } else { "piezas" }}")
+    v.push("${m.triangulos} triángulos")
+    if m.huecos > 0 { v.push("${m.huecos} huecos") }
+    if m.choques > 0.0 { v.push("${proyecto.cifra(m.choques)} choques") }
+    if m.sueltas > 0.0 { v.push("${proyecto.cifra(m.sueltas)} sueltas") }
+    v.push("${m.costo} KB")
+    std.text.join(v, ", ")
+}
+
+/// La etapa abierta y qué falta, sin construir nada.
+priv fn que_sigue(p: proyecto.Proyecto, e: proyecto.etapas.Estado) -> str {
+    let k = e.actual()
+    let n = proyecto.etapas.ETAPAS.len
+    if e.vuelta.len > 0 { return "mirando ${proyecto.etapas.nombre(k)}: etapas confirmar o etapas cancelar\n" }
+    if k >= n {
+        let medias: Vec<str> = []
+        for i in 0..e.cerradas.len() { if e.cerradas[i].estado != "lista" { medias.push(proyecto.etapas.nombre(i)) } }
+        return if medias.len() == 0 { "todas las etapas listas\n" } else { "terminado; quedaron a medias: ${std.text.join(medias, ", ")}\n" }
+    }
+    let out = "sigue ${proyecto.etapas.nombre(k)} (${k + 1} de $n): ${proyecto.etapas.ETAPAS[k].1}\n"
+    let falta: Vec<str> = []
+    if p.piezas.len() == 0 { falta.push("crear piezas") }
+    if k == 1 && e.imagen.len == 0 { falta.push("una imagen de referencia, si la hay") }
+    if e.intentos.len() > 0 { falta.push("${e.intentos[e.intentos.len() - 1].motivo} (intento ${e.intentos.len()} de ${proyecto.etapas.INTENTOS})") }
+    if k == ETAPA_REVISION { let quedan = proyecto.notas.aviso(p); if quedan.len > 0 { falta.push(quedan) } }
+    if falta.len() > 0 { out.push("falta: ${std.text.join(falta, "; ")}\n") }
+    out
+}
+
+/// `ver etapas` y `ver etapas silueta`, con la foto guardada si se pide.
+priv fn ver_etapas(p: proyecto.Proyecto, que: Vec<str>, foto: bool) -> (str, Vec<u8>) fails { Sintaxis, proyecto.Falla } {
+    let e = etapas_de(p)?
+    if que.len() > 2 { fail Sintaxis { por: "escribe etapas o etapas ETAPA" } }
+    let out = ""
+    let cual = e.cerradas.len()
+    if que.len() == 2 {
+        let .Some(k) = proyecto.etapas.numero(que[1]) else { fail Sintaxis { por: "no hay una etapa «${que[1]}»" } }
+        if k >= e.cerradas.len() { fail Sintaxis { por: "${que[1]} no se ha cerrado" } }
+        cual = k + 1
+    } else if e.objetivo.len > 0 { out.push("«${e.objetivo}»\n") }
+    for i in 0..e.cerradas.len() {
+        if que.len() == 2 && i + 1 != cual { continue }
+        let r = e.cerradas[i]
+        out.push("${proyecto.etapas.nombre(i)} ${r.estado}: ${numeros_de(r.medidas)}\n")
+        if r.motivo.len > 0 { out.push("no quedó: ${r.motivo}\n") }
+    }
+    if que.len() == 1 { out.push(que_sigue(p, e)) }
+    if !foto { return (out, []) }
+    if cual == 0 { fail Sintaxis { por: "aún no hay fotos; sale una al cerrar cada etapa" } }
+    let png = try { std.enc.base64_decode_vec(std.bytes.of_str(e.cerradas[cual - 1].foto).view_of(), .Standard)? } catch { _ => fail proyecto.Falla.NoSale { por: "la foto de esa etapa se dañó" } }
+    (out, png)
+}
+
+priv fn hay_pieza(p: proyecto.Proyecto, nombre: str) -> bool { for a in p.piezas { if a.nombre == nombre { return true } }; false }
+
+/// `formir etapas mi.formir …`: lo mismo que en `ver` y `hacer`, sin comillas de más.
+priv fn etapas_en_linea(args: Vec<str>, letras: str, ahora: i64) -> Salida needs { std.sys.Fs, std.tasks.Tasks } {
+    if args.len() < 2 { return Salida { codigo: 2, texto: "Di en qué proyecto .formir. formir funcion etapas dice cómo." } }
+    if args.len() == 2 || args[2].starts_with("--") || proyecto.etapas.numero(args[2]).is_some() {
+        let mira: Vec<str> = ["ver", args[1].clone(), "etapas"]
+        for i in 2..args.len() { mira.push(args[i].clone()) }
+        return ver_con(mira, letras)
+    }
+    let orden = "etapas"
+    for i in 2..args.len() {
+        if args[i].contains("'") { return Salida { codigo: 2, texto: "escribe «${args[i]}» sin comillas simples" } }
+        orden.push(" '${args[i]}'")
+    }
+    mandar(["hacer", args[1].clone(), orden], letras, ahora)
+}

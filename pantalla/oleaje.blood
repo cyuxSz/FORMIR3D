@@ -1,0 +1,444 @@
+/// Agua de verdad en una pieza: su cara de arriba se vuelve mar, lago o alberca y lo de adentro se ve a través, con su color y su orilla.
+/// El oleaje sale del paquete `agua`; aquí se vuelve malla y se decide qué refleja, qué cruza y qué moja. Medidas de la escena en mm.
+namespace pantalla
+
+/// El agua de una pieza. Va dentro de su acabado. Con `activa` apagada la pieza se ve como si no la llevara.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Agua {
+    pub activa: bool = true
+    /// Viento en m/s y hacia dónde van las olas, en grados desde +X.
+    pub viento: f64 = 7.0, pub rumbo: f64 = 0.0
+    /// Kilómetros de agua que lleva soplando el viento: poco es un lago, mucho es mar abierto.
+    pub alcance: f64 = 50.0
+    /// Metros hasta el fondo, para las olas. En 0 es lo alto de la pieza.
+    pub hondo: f64 = 0.0
+    /// Veces la altura natural, y qué tan afiladas van las crestas.
+    pub olas: f64 = 1.0, pub filo: f64 = 1.0
+    /// Veces la espuma que hace ese viento.
+    pub espuma: f64 = 1.0
+    /// 0 es mar abierto y 1, río revuelto.
+    pub turbia: f64 = 0.12
+    /// Cuánto se moja y se llena de espuma lo que toca el agua.
+    pub orilla: f64 = 1.0
+    /// Cuadros por lado de la malla. Se juntan cerca de la cámara.
+    pub detalle: u64 = 256
+    /// Segundos y metros en que se repite. En 0 no se repite.
+    pub ciclo: f64 = 0.0, pub mosaico: f64 = 0.0
+    pub semilla: u64 = 0
+}
+
+pub fn Agua.revisar(a: Agua, donde: str) fails { Falla } {
+    dentro_de(a.viento, 0.0, 40.0, "$donde: viento")?
+    dentro_de(a.rumbo, -360.0, 360.0, "$donde: rumbo")?
+    dentro_de(a.alcance, 0.01, 20000.0, "$donde: alcance")?
+    dentro_de(a.hondo, 0.0, 11000.0, "$donde: hondo")?
+    dentro_de(a.olas, 0.0, 4.0, "$donde: olas")?
+    dentro_de(a.filo, 0.0, 1.0, "$donde: filo")?
+    dentro_de(a.espuma, 0.0, 20.0, "$donde: espuma")?
+    dentro_de(a.turbia, 0.0, 1.0, "$donde: turbia")?
+    dentro_de(a.orilla, 0.0, 4.0, "$donde: orilla")?
+    dentro_de(a.ciclo, 0.0, 3600.0, "$donde: ciclo")?
+    dentro_de(a.mosaico, 0.0, 100000.0, "$donde: mosaico")?
+    if a.detalle < 8 || a.detalle > 1024 { fail Falla { por: "$donde: detalle va de 8 a 1024" } }
+}
+
+pub fn campos_agua() -> Vec<proyecto.Campo> {
+    [
+        c("activa", "", "si o no", "si", false, "con no, la pieza vuelve a su acabado"),
+        c("viento", "m/s", "de 0 a 40", "7", false, "levanta las olas y la espuma"),
+        c("rumbo", "grados", "de -360 a 360", "0", false, "hacia dónde van, desde +X"),
+        c("alcance", "km", "de 0.01 a 20000", "50", false, "agua que recorre el viento; poco es un lago"),
+        c("hondo", "m", "de 0 a 11000", "0", false, "fondo para las olas; 0 usa lo alto de la pieza"),
+        c("olas", "", "de 0 a 4", "1", false, "veces la altura natural"),
+        c("filo", "", "de 0 a 1", "1", false, "qué tan afiladas van las crestas"),
+        c("espuma", "", "de 0 a 20", "1", false, "veces la espuma de ese viento"),
+        c("turbia", "", "de 0 a 1", "0.12", false, "0 es mar abierto y 1, río revuelto"),
+        c("orilla", "", "de 0 a 4", "1", false, "cuánto moja y espuma donde toca"),
+        c("detalle", "", "entero de 8 a 1024", "256", false, "cuadros por lado de la malla"),
+        c("ciclo", "s", "de 0 a 3600", "0", false, "se repite cada tanto; 0 no se repite"),
+        c("mosaico", "m", "de 0 a 100000", "0", false, "se repite sin costura; 0 no se repite"),
+        c("semilla", "", "entero desde 0", "0", false, "cambia las olas"),
+    ]
+}
+
+/// El agua de una pieza en la escena.
+struct AguaViva {
+    cosa: u64, mar: agua.Mar, bajo: motor.V3, alto: motor.V3
+    /// Dónde va cada raya de la malla en reposo. Vacías si la pieza no es una caja: ahí solo se mueve la luz.
+    xs: Vec<f64> = [], ys: Vec<f64> = []
+    espumas: Vec<f32> = []
+    /// Hacia dónde van las olas, en radianes, y el viento en m/s.
+    rumbo: f64 = 0.0, viento: f64 = 0.0
+    /// Desde qué compresión rompe y en qué tramo se llena de espuma.
+    rompe: f64 = 0.0, llena: f64 = 1.0
+    /// Lo que se pierde por mm y el color de lo muy hondo.
+    pierde: motor.V3, cuerpo: motor.V3
+    /// Altura de las olas en mm y el borde donde ya no se mueven de lado.
+    olas: f64, borde: f64, orilla: f64, holgura: f64 = 0.0
+    /// Su forma sale de una simulación: la malla ya trae las olas y `mar` solo los rizos.
+    simulada: bool = false
+}
+
+/// Lo que ve un rayo al llegar al agua, ya sin lo que cruza.
+@derive(Copy)
+struct Mojada { n: motor.V3, difusa: motor.V3, aspereza: f64, guia: motor.V3, lejos: f64 }
+
+@derive(Copy)
+struct CruceAgua { cruce: motor.V3, velo: motor.V3, mojada: Option<Mojada> = .None, sigue: bool = true }
+
+@derive(Copy)
+struct Onda { n: motor.V3, aspereza: f64 = 0.0, espuma: f64 = 0.0, arriba: bool = false }
+
+const AGUA_INDICE: f64 = 1.333
+/// Lo que refleja de frente.
+const AGUA_DE_FRENTE: f64 = 0.02037
+/// Reflectancia de la espuma fresca. Whitlock y otros, 1982.
+const ESPUMA: f64 = 0.62
+const AGUA_FINA: f64 = 0.025
+/// Lo que se mete la malla en su caja, en mm: así no empata con el piso ni con la pared que la guarda.
+const HOLGURA: f64 = 0.5
+
+/// Las rayas de un eje, más juntas donde pasa la cámara.
+priv fn rayas(lo: f64, hi: f64, n: u64, van: Vec<f64>, altos: Vec<f64>) -> Vec<f64> {
+    let casillas: u64 = 4096
+    let suma: Vec<f64> = std.Vec.with_capacity<f64>(casillas + 1)
+    suma.push(0.0)
+    let paso = (hi - lo) / casillas.to_f64()
+    for i in 0..casillas {
+        let x = lo + (i.to_f64() + 0.5) * paso
+        let peso: f64 = 0.0
+        for k in 0..van.len() { peso = std.f64.max(peso, 1.0 / (std.f64.abs(x - van[k]) + altos[k])) }
+        suma.push(suma[i] + peso)
+    }
+    let out: Vec<f64> = std.Vec.with_capacity<f64>(n + 1)
+    let j: u64 = 0
+    for i in 0..n + 1 {
+        let meta = suma[casillas] * i.to_f64() / n.to_f64()
+        while j + 1 < casillas && suma[j + 1] < meta { j += 1 }
+        out.push(lo + (j.to_f64() + std.f64.clamp((meta - suma[j]) / (suma[j + 1] - suma[j]), 0.0, 1.0)) * paso)
+    }
+    out[0] = lo
+    out[n] = hi
+    out
+}
+
+/// Si la pieza es una caja derecha: lo que miden sus caras es lo de su caja.
+priv fn es_caja(l: Ligera, d: motor.V3) -> bool {
+    let suma: f64 = 0.0
+    for t in 0..l.triangulos() {
+        let a = l.puntos[l.esquinas[t * 3].to_u64()]
+        suma += l.puntos[l.esquinas[t * 3 + 1].to_u64()].sub(a).cross(l.puntos[l.esquinas[t * 3 + 2].to_u64()].sub(a)).len() * 0.5
+    }
+    let caja = 2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
+    caja > 0.0 && std.f64.abs(suma - caja) < 0.001 * caja
+}
+
+/// Su oleaje. `hondo` y la ola más chica que cuenta van en metros.
+fn Agua.mar(a: Agua, hondo: f64, minima: f64 = 0.03) -> agua.Mar {
+    agua.mar(agua.Clima { viento: a.viento, direccion: a.rumbo * PI / 180.0, distancia: a.alcance * 1000.0, profundidad: hondo, veces: a.olas, filo: a.filo, semilla: a.semilla, ciclo: a.ciclo, mosaico: a.mosaico, minima })
+}
+
+/// Cómo se ve esa agua entre esas dos esquinas, en mm.
+fn Agua.viva(a: Agua, move mar: agua.Mar, bajo: motor.V3, alto: motor.V3, pedido: u32) -> AguaViva {
+    let (rompe, llena) = agua.rompiente(mar, std.f64.min(agua.blanca(a.viento) * a.espuma, 0.5))
+    let tono = agua.cuerpo(a.turbia)
+    AguaViva { cosa: 0, bajo, alto, rumbo: a.rumbo * PI / 180.0, viento: a.viento, rompe, llena,
+        pierde: motor.v3(tono.pierde.x, tono.pierde.y, tono.pierde.z).mul(0.001),
+        // Sin color propio, el de su turbidez.
+        cuerpo: if pedido == 0u32 { motor.v3(tono.fondo.x, tono.fondo.y, tono.fondo.z) } else { sin_pasar(rgb(pedido)) },
+        olas: agua.altura(mar) * 1000.0, borde: std.f64.max(12000.0 * agua.vaiven(mar), 0.001), orilla: a.orilla, mar }
+}
+
+/// Pone el agua en la pieza `i` y regresa la malla que le toca.
+fn Plato.llenar(mut s: Plato, e: Escena, i: u64, move l: Ligera, toma: escena.Toma) -> Ligera {
+    let c = e.cosas[i]
+    let elegida: Option<(u32, Agua)> = .None
+    for t in c.tintas { if e.tintas[t.to_u64()].acabado.agua is .Some(a) { if a.activa { elegida = .Some((t, a)); break } } }
+    let .Some((tinta, a)) = elegida else { return l }
+    let (lo, hi) = c.malla.bounds()
+    let d = hi.sub(lo)
+    let hondo = if a.hondo > 0.0 { a.hondo } else { std.f64.max(d.z * 0.001, 0.001) }
+    let mar = a.mar(hondo)
+    let w = a.viva(move mar, lo.add(c.lugar), hi.add(c.lugar), e.tintas[tinta.to_u64()].color)
+    w.cosa = i
+    if !es_caja(l, d) { s.aguas.push(move w); return l }
+    let n = a.detalle
+    let vx: Vec<f64> = []
+    let vy: Vec<f64> = []
+    let altos: Vec<f64> = []
+    let lado = std.f64.max(d.x, d.y)
+    for v in vistas(toma) {
+        vx.push(v.desde.x)
+        vy.push(v.desde.y)
+        altos.push(std.f64.max(std.f64.abs(v.desde.z - w.alto.z), lado * 0.004))
+    }
+    let holgura = std.f64.min(HOLGURA + 4.0 * std.f64.max(margen(w.bajo), margen(w.alto)), 0.05 * std.f64.min(d.z, std.f64.min(d.x, d.y)))
+    w.holgura = holgura
+    w.xs = rayas(w.bajo.x + holgura, w.alto.x - holgura, n, vx, altos)
+    w.ys = rayas(w.bajo.y + holgura, w.alto.y - holgura, n, vy, altos)
+    let m = Ligera {}
+    let fila = n + 1
+    let arriba = motor.v3(0.0, 0.0, 1.0)
+    for j in 0..fila { for k in 0..fila { m.puntos.push(motor.v3(w.xs[k], w.ys[j], w.alto.z).sub(c.lugar)); m.normales.push(arriba) } }
+    w.espumas = std.Vec.filled<f32>(fila * fila, 0.0f32)
+    for j in 0..n {
+        for k in 0..n {
+            let p = (j * fila + k).to_u32()
+            let q = p + fila.to_u32()
+            m.cara_agua(p, p + 1u32, q + 1u32, p, p + 1u32, q + 1u32, tinta, arriba)
+            m.cara_agua(p, q + 1u32, q, p, q + 1u32, q, tinta, arriba)
+        }
+    }
+    // Los lados bajan desde la orilla de la malla: así no queda rendija aunque suba la ola.
+    let vuelta: Vec<u64> = []
+    for k in 0..n { vuelta.push(k) }
+    for j in 0..n { vuelta.push(j * fila + n) }
+    for k in 0..n { vuelta.push(n * fila + n - k) }
+    for j in 0..n { vuelta.push((n - j) * fila) }
+    let base = m.puntos.len()
+    for v in vuelta { let q = m.puntos[v]; m.puntos.push(motor.v3(q.x, q.y, lo.z + holgura)) }
+    let centro = m.puntos.len().to_u32()
+    m.puntos.push(motor.v3((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z + holgura))
+    let luz = m.normales.len().to_u32()
+    for q in [motor.v3(0.0, -1.0, 0.0), motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0), motor.v3(-1.0, 0.0, 0.0), motor.v3(0.0, 0.0, -1.0)] { m.normales.push(q) }
+    for k in 0..vuelta.len() {
+        let sigue = (k + 1) % vuelta.len()
+        let a0 = vuelta[k].to_u32()
+        let a1 = vuelta[sigue].to_u32()
+        let b0 = (base + k).to_u32()
+        let b1 = (base + sigue).to_u32()
+        let z = luz + (k / n).to_u32()
+        let mira = m.normales[z.to_u64()]
+        m.cara_agua(b0, b1, a1, z, z, z, tinta, mira)
+        m.cara_agua(b0, a1, a0, z, z, z, tinta, mira)
+        m.cara_agua(b1, b0, centro, luz + 4u32, luz + 4u32, luz + 4u32, tinta, motor.v3(0.0, 0.0, -1.0))
+    }
+    s.aguas.push(move w)
+    m
+}
+
+priv fn Ligera.cara_agua(mut m: Ligera, a: u32, b: u32, c: u32, na: u32, nb: u32, nc: u32, tinta: u32, mira: motor.V3) {
+    for x in [a, b, c] { m.esquinas.push(x) }
+    for x in [na, nb, nc] { m.luces.push(x) }
+    m.tintas.push(tinta)
+    m.piezas.push(0u32)
+    m.caras.push(0u32)
+    m.zonas.push(0u32)
+    m.miras.push(mira)
+}
+
+/// Lleva las olas a ese segundo. Lo que no cabe en un cuadro de la malla queda para la luz.
+fn Plato.marejar(mut s: Plato, segundo: f64, mut movidas: Vec<u64>) {
+    for i in 0..s.aguas.len() {
+        let w = s.aguas[i]
+        let fila = w.xs.len()
+        if fila == 0 { continue }
+        let n = fila - 1
+        let p0 = if w.cosa > 0 { s.hasta_punto[w.cosa - 1] } else { 0u64 }
+        let n0 = if w.cosa > 0 { s.hasta_normal[w.cosa - 1] } else { 0u64 }
+        let fondo = 0.95 * (w.alto.z - w.bajo.z)
+        let espumas: Vec<f32> = std.Vec.with_capacity<f32>(fila * fila)
+        for j in 0..fila {
+            let y = w.ys[j]
+            let dy = w.ys[std.num.min(j + 1, n)] - w.ys[if j > 0 { j - 1 } else { 0 }]
+            let ry = escalar(0.0, w.borde, std.f64.min(y - w.ys[0], w.ys[n] - y))
+            for k in 0..fila {
+                let x = w.xs[k]
+                let dx = w.xs[std.num.min(k + 1, n)] - w.xs[if k > 0 { k - 1 } else { 0 }]
+                let pixel = std.f64.max(dx, dy) * 0.001
+                let v = agua.muestra(w.mar, x * 0.001, y * 0.001, segundo, pixel)
+                // De lado no se mueve en la orilla de la pieza: ahí el agua toca su pared.
+                let suelta = 1000.0 * ry * escalar(0.0, w.borde, std.f64.min(x - w.xs[0], w.xs[n] - x))
+                let p = j * fila + k
+                s.puntos[p0 + p] = trazo.dibujo.narrow(motor.v3(x + v.desplazamiento.x * suelta, y + v.desplazamiento.y * suelta, w.alto.z + std.f64.max(v.desplazamiento.z * 1000.0, 0.0 - fondo)))
+                s.normales[n0 + p] = trazo.dibujo.narrow(motor.v3(v.normal.x, v.normal.y, v.normal.z))
+                espumas.push(agua.espuma(w.mar, x * 0.001, y * 0.001, segundo, pixel, w.rompe, w.llena).to_f32())
+            }
+        }
+        movidas.push(w.cosa)
+        s.aguas[i].espumas = move espumas
+    }
+}
+
+fn Plato.agua_en(s: Plato, tri: u64) -> u64 {
+    let quien = s.pieza_de(tri).to_u64()
+    for i in 0..s.aguas.len() { if s.aguas[i].cosa == quien { return i } }
+    0
+}
+
+priv fn Plato.cara_de(s: Plato, tri: u64) -> motor.V3 {
+    let (a, b, c) = s.triangulo_de(tri)
+    let de = amplio(a)
+    amplio(b).sub(de).cross(amplio(c).sub(de)).unit()
+}
+
+/// Lo mismo sobre la piel de un líquido: su normal suave y encima los rizos, que se apagan donde la cara se pone de pie.
+priv fn Plato.onda_simulada(s: Plato, w: AguaViva, tri: u64, p: motor.V3, cara: motor.V3, d: motor.V3, ancho: f64) -> Onda {
+    let (fa, fb, fc) = s.solido.triangle(tri)
+    let a = amplio(fa)
+    let ab = amplio(fb).sub(a)
+    let ac = amplio(fc).sub(a)
+    let g = ab.cross(ac)
+    let gg = g.dot(g)
+    if gg <= 0.0 { return Onda { n: cara } }
+    let wb = std.f64.clamp(p.sub(a).cross(ac).dot(g) / gg, 0.0, 1.0)
+    let wc = std.f64.clamp(ab.cross(p.sub(a)).dot(g) / gg, 0.0, 1.0 - wb)
+    let n = amplio(s.solido.normal(tri * 3)).mul(1.0 - wb - wc).add(amplio(s.solido.normal(tri * 3 + 1)).mul(wb)).add(amplio(s.solido.normal(tri * 3 + 2)).mul(wc))
+    if n.dot(cara) <= 0.0 { n = cara }
+    n = n.unit()
+    let cuanto = escalar(0.1, 0.5, n.z)
+    if cuanto <= 0.0 { return Onda { n } }
+    let baja = std.f64.max(std.f64.abs(d.z), 0.02)
+    let v = agua.muestra(w.mar, p.x * 0.001, p.y * 0.001, s.segundo, ancho * 0.001, d.x / baja, d.y / baja)
+    let z = std.f64.max(v.normal.z, 0.1)
+    Onda { n: n.add(motor.v3(v.normal.x / z, v.normal.y / z, 0.0).mul(cuanto * n.z)).unit(), aspereza: v.aspereza * cuanto, arriba: true }
+}
+
+/// Cómo está la superficie justo ahí, con las ondas que caben en `ancho`; las demás ya van en la aspereza.
+priv fn Plato.onda(s: Plato, w: AguaViva, tri: u64, p: motor.V3, cara: motor.V3, d: motor.V3, ancho: f64) -> Onda {
+    if w.simulada { return s.onda_simulada(w, tri, p, cara, d, ancho) }
+    let marco = s.marcos[w.cosa]
+    if marco.vuelve(cara).z < 0.1 { return Onda { n: cara } }
+    let q = marco.vuelve(p.sub(marco.o))
+    let (x, y) = (q.x, q.y)
+    let blanca: f64 = 0.0
+    let fila = w.xs.len()
+    if fila > 0 {
+        let p0 = if w.cosa > 0 { s.hasta_punto[w.cosa - 1] } else { 0u64 }
+        let v: [u64; 3] = [0, 0, 0]
+        for k in 0..3u64 { v[k] = s.solido.corners[tri * 3 + k].p.to_u64() - p0 }
+        let (fa, fb, fc) = s.triangulo_de(tri)
+        let a = amplio(fa)
+        let ab = amplio(fb).sub(a)
+        let ac = amplio(fc).sub(a)
+        let g = ab.cross(ac)
+        let gg = g.dot(g)
+        let wb = if gg > 0.0 { std.f64.clamp(p.sub(a).cross(ac).dot(g) / gg, 0.0, 1.0) } else { 0.0f64 }
+        let wc = if gg > 0.0 { std.f64.clamp(ab.cross(p.sub(a)).dot(g) / gg, 0.0, 1.0 - wb) } else { 0.0f64 }
+        let pesos: [f64; 3] = [1.0 - wb - wc, wb, wc]
+        x = 0.0
+        y = 0.0
+        for k in 0..3u64 {
+            x += pesos[k] * w.xs[v[k] % fila]
+            y += pesos[k] * w.ys[v[k] / fila]
+            blanca += pesos[k] * w.espumas[v[k]].to_f64()
+        }
+    }
+    let l = marco.vuelve(d)
+    let baja = std.f64.max(std.f64.abs(l.z), 0.02)
+    let v = agua.muestra(w.mar, x * 0.001, y * 0.001, s.segundo, ancho * 0.001, l.x / baja, l.y / baja)
+    Onda { n: marco.gira(motor.v3(v.normal.x, v.normal.y, v.normal.z)), aspereza: v.aspereza, espuma: w.burbujas(blanca, x, y, ancho, s.segundo), arriba: true }
+}
+
+/// Fresnel de aire a agua. Con las ondas que no se ven refleja menos de lado: ajuste de Bruneton y otros, 2010.
+priv fn refleja_agua(coseno: f64, aspereza: f64) -> f64 {
+    let lado = 1.0 - std.f64.clamp(coseno, 0.0, 1.0)
+    let sigma = aspereza * 0.7071067811865476
+    let f = std.f64.pow(lado, 5.0 * std.f64.exp(-2.69 * sigma)) / (1.0 + 22.7 * std.f64.pow(sigma, 1.5))
+    AGUA_DE_FRENTE + (1.0 - AGUA_DE_FRENTE) * f
+}
+
+priv fn AguaViva.deja(w: AguaViva, largo: f64) -> motor.V3 {
+    let l = std.f64.max(largo, 0.0)
+    motor.v3(std.f64.exp(0.0 - w.pierde.x * l), std.f64.exp(0.0 - w.pierde.y * l), std.f64.exp(0.0 - w.pierde.z * l))
+}
+
+priv fn Plato.sigue_en(s: Plato, o: motor.V3, d: motor.V3, mut paso: trazo.arbol.Paso) -> Option<(u64, f32)> {
+    s.arbol.elegir(trazo.arbol.Rayo { o: trazo.dibujo.narrow(o), d: trazo.dibujo.narrow(d), near: margen(o).to_f32() }, mut paso)
+}
+
+/// El rayo `o`, `d` llegó al agua en `golpe`. Se queda en la superficie o la cruza doblándose, al azar y según lo que pesa cada cosa.
+/// Si cruza, `o`, `d` y `golpe` ya son los de adentro o los de afuera. `contada` dice si ese tramo ya perdió su luz.
+fn Plato.cruzar_agua(s: Plato, tri: u64, t: f64, mut o: motor.V3, mut d: motor.V3, mut golpe: Option<(u64, f32)>, toca: f64, primera: bool, ancho: f64, mut contada: bool, r0: Reparto, mut paso: trazo.arbol.Paso) -> CruceAgua {
+    let w = s.aguas[s.agua_en(tri)]
+    let p = o.add(d.mul(t))
+    let cara = s.cara_de(tri)
+    let piso = s.marcos[w.cosa].vuelve(cara).z < -0.5
+    if cara.dot(d) > 0.0 {
+        let pasa = if contada { parejo(1.0) } else { w.deja(t) }
+        contada = false
+        o = p
+        let sigue = s.sigue_en(o, d, mut paso)
+        // Una pared pegada al agua se ve sin aire de por medio.
+        let pegada = false
+        if w.holgura > 0.0 { if sigue is .Some((_, t2)) { pegada = t2.to_f64() * cara.dot(d) < 2.0 * w.holgura } }
+        if piso || pegada {
+            golpe = sigue
+            return CruceAgua { cruce: pasa, velo: pasa }
+        }
+        {
+            let n = s.onda(w, tri, p, cara, d, ancho).n
+            if n.dot(d) <= 0.01 { n = cara }
+            let adentro = d.dot(n)
+            if toca < fresnel(adentro, AGUA_INDICE, 1.0) {
+                d = d.sub(n.mul(2.0 * adentro)).unit()
+                if d.dot(cara) >= 0.0 { d = d.sub(cara.mul(d.dot(cara) + 0.01)).unit() }
+            } else if snell(d, n.mul(-1.0), AGUA_INDICE) is .Some(sale) {
+                if sale.dot(cara) > 0.0 { d = sale }
+            }
+        }
+        golpe = s.sigue_en(o, d, mut paso)
+        return CruceAgua { cruce: pasa, velo: pasa }
+    }
+    if piso {
+        o = p
+        golpe = s.sigue_en(o, d, mut paso)
+        return CruceAgua { cruce: parejo(1.0), velo: parejo(1.0) }
+    }
+    let x = s.onda(w, tri, p, cara, d, ancho)
+    let n = x.n
+    let frente = 0.0 - n.dot(d)
+    if frente < 0.02 { n = n.sub(d.mul(0.02 - frente)).unit(); frente = 0.0 - n.dot(d) }
+    let dentro = snell(d, n, 1.0 / AGUA_INDICE) ?? cara.mul(-1.0)
+    if dentro.dot(cara) > -0.01 { dentro = cara.mul(-1.0) }
+    let otro = s.sigue_en(p, dentro, mut paso)
+    let largo: f64 = if otro is .Some((_, t2)) { t2.to_f64() } else { 1.0e30 }
+    let blanca = x.espuma
+    if x.arriba && w.orilla > 0.0 && blanca < 1.0 {
+        if otro is .Some((k, _)) {
+            // Donde ya casi no hay agua la ola se deshace. El otro lado de la misma agua no cuenta.
+            if !s.pintadas[s.color_cara(k).to_u64()].agua {
+                let hondo = largo * std.f64.abs(dentro.z)
+                let q = s.marcos[w.cosa].vuelve(p)
+                blanca = std.f64.max(blanca, w.orla(hondo, q.x, q.y, ancho, s.segundo))
+            }
+        }
+    }
+    let deja = w.deja(largo)
+    let cruza = (1.0 - refleja_agua(frente, x.aspereza)) * (1.0 - blanca)
+    let pasa = deja.mul(cruza)
+    let difusa = por_canal(w.cuerpo, parejo(1.0).sub(deja)).mul(1.0 - blanca).add(parejo(ESPUMA * blanca))
+    let guia = difusa.add(parejo(0.02))
+    if primera {
+        // Al limpiador lo guía lo mismo se refleje o se cruce: la superficie y lo que se alcanza a ver del fondo.
+        if otro is .Some((k, t2)) {
+            if !s.pintadas[s.color_cara(k).to_u64()].agua { guia = guia.add(por_canal(pasa, s.chocar(k, p, dentro, t2.to_f64(), true, false, r0).t.color)) }
+        }
+    }
+    let deja_ver = brillo(pasa)
+    let queda = if deja_ver < 0.002 { 1.0 } else { std.f64.clamp(1.0 - deja_ver, 0.15, 0.9) }
+    // La raíz de la pendiente es la aspereza del reflejo; la espuma es mate.
+    let aspereza = mezclado(std.f64.max(AGUA_FINA, std.f64.sqrt(x.aspereza)), 0.95, blanca)
+    let mojada = Mojada { n, difusa, aspereza: std.f64.min(aspereza, 1.0), guia, lejos: t }
+    if toca < queda {
+        return CruceAgua { cruce: parejo(1.0 / queda), velo: parejo(1.0).sub(pasa).mul(1.0 / queda), mojada: .Some(mojada), sigue: false }
+    }
+    o = p
+    d = dentro
+    golpe = otro
+    contada = true
+    let peso = pasa.mul(1.0 / (1.0 - queda))
+    CruceAgua { cruce: peso, velo: peso, mojada: .Some(mojada) }
+}
+
+/// Lo que pierde la luz de una lámpara al cruzar esa cara, derecho y sin doblarse. `entro` es dónde empezó el tramo de agua.
+fn Plato.moja_luz(s: Plato, tri: u64, hacia: motor.V3, t: f64, mut entro: f64) -> motor.V3 {
+    let w = s.aguas[s.agua_en(tri)]
+    let cara = s.cara_de(tri)
+    let c = cara.dot(hacia)
+    let r = if s.marcos[w.cosa].vuelve(cara).z < -0.5 { 0.0 } else { refleja_agua(std.f64.abs(c), 0.0) }
+    if c > 0.0 { return w.deja(t - entro).mul(1.0 - r) }
+    entro = t
+    parejo(1.0 - r)
+}

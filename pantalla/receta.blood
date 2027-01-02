@@ -1,0 +1,437 @@
+/// Una receta es un material escrito como pasos con nombre: ruido, celdas, trama, rampa, mezcla y deformar. Aquí se calcula en un punto.
+/// Las mismas cuentas que `tarjeta/gpu/receta.inc`. El texto se vuelve lista en `receta_texto.blood`; ninguna de las dos conoce un material.
+namespace pantalla
+
+const R_RUIDO: u32 = 1u32
+const R_CELDAS: u32 = 2u32
+const R_TRAMA: u32 = 3u32
+const R_RAMPA: u32 = 4u32
+const R_MEZCLA: u32 = 5u32
+const R_DEFORMAR: u32 = 6u32
+const R_SALIDA: u32 = 7u32
+
+/// Lugares para guardar lo que deja cada paso. Los primeros cinco ya vienen puestos: lugar, cara, color, otro y hacia dónde mira.
+const R_LUGARES: u64 = 24
+const R_PUESTOS: u64 = 5
+/// Pasos que caben en una receta.
+const R_TOPE: u64 = 64
+
+@derive(Copy)
+struct Vale4 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, w: f64 = 0.0 }
+@inline
+priv fn iguales(v: f64) -> Vale4 { Vale4 { x: v, y: v, z: v, w: v } }
+@inline
+fn Vale4.por(a: Vale4, k: f64) -> Vale4 { Vale4 { x: a.x * k, y: a.y * k, z: a.z * k, w: a.w * k } }
+@inline
+fn Vale4.mas(a: Vale4, b: Vale4) -> Vale4 { Vale4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+@inline
+fn Vale4.veces(a: Vale4, b: Vale4) -> Vale4 { Vale4 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w } }
+/// El mismo tope que `numero`: lo que sale de cada cuenta no pasa de aquí.
+@inline
+priv fn acotar_receta(v: f64) -> f64 { std.f64.clamp(v, -1.0e12, 1.0e12) }
+@inline
+priv fn acotar4_receta(a: Vale4) -> Vale4 { Vale4 { x: acotar_receta(a.x), y: acotar_receta(a.y), z: acotar_receta(a.z), w: acotar_receta(a.w) } }
+
+priv fn toma_canal(r: [Vale4; 24], ref: u32) -> Vale4 {
+    let v = r[(ref & 31u32).to_u64()]
+    let c = ref >> 5u32
+    if c == 0u32 { v } else if c == 1u32 { iguales(v.x) } else if c == 2u32 { iguales(v.y) } else if c == 3u32 { iguales(v.z) } else { iguales(v.w) }
+}
+@inline
+priv fn entrada(r: [Vale4; 24], o: procesos.Operacion, i: u64) -> Vale4 {
+    if o.gana[i] == 0.0 { return iguales(o.base[i]) }
+    toma_canal(r, o.refs[i]).por(o.gana[i]).mas(iguales(o.base[i]))
+}
+
+/// Lo que varía una entrada dentro del punto de la imagen, y lo que dos entradas varían juntas si vienen del mismo paso.
+@inline
+priv fn varia_de(s: [f64; 24], o: procesos.Operacion, i: u64) -> f64 { o.gana[i] * o.gana[i] * s[(o.refs[i] & 31u32).to_u64()] }
+@inline
+priv fn varia_junta(s: [f64; 24], o: procesos.Operacion, i: u64, j: u64) -> f64 { if o.refs[i] == o.refs[j] { o.gana[i] * o.gana[j] * s[(o.refs[i] & 31u32).to_u64()] } else { 0.0 } }
+@inline
+fn Vale4.punto(a: Vale4, b: Vale4) -> f64 { (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w) * 0.25 }
+@inline
+priv fn gana_lado(a: f64, b: f64) -> f64 { if a == b { 1.0 } else { 0.0 } }
+/// Lo que sobra de dividir, siempre desde 0 aunque `a` sea negativo.
+/// De lejos `mod` baja el dibujo a la media; es una aproximación aceptada.
+@inline
+fn residuo(a: f64, b: f64) -> f64 { if b == 0.0 { 0.0 } else { a - b * std.f64.floor(a / b) } }
+@inline
+fn Vale4.cuadrado(a: Vale4) -> f64 { (a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w) * 0.25 }
+
+/// Lo que cambia una entrada en una dirección: lo mismo que `entrada`, sin su parte fija.
+@inline
+priv fn cambio(d: [Vale4; 24], o: procesos.Operacion, i: u64) -> Vale4 { if o.gana[i] == 0.0 { Vale4 {} } else { toma_canal(d, o.refs[i]).por(o.gana[i]) } }
+
+/// Cuánto cambia lo que deja un paso en una dirección. `pesa` es lo que aporta cada entrada y `g`, la cuesta del dibujo donde se mira.
+priv fn cambio_paso(d: [Vale4; 24], o: procesos.Operacion, pesa: [Vale4; 3], g: motor.V3, peso: f64, out: Vale4) -> Vale4 {
+    let p = if o.op == R_MEZCLA || o.op == R_RAMPA { Vale4 {} } else { d[(o.en & 31u32).to_u64()] }
+    let c = if o.op == R_RUIDO || o.op == R_TRAMA { iguales(p.x * g.x + p.y * g.y + p.z * g.z) }
+        else if o.op == R_CELDAS { Vale4 { x: p.x * g.x + p.y * g.y, y: p.x / o.k[0], z: p.y / o.k[1], w: 0.0 } }
+        else if o.op == R_RAMPA { pesa[0].por(cambio(d, o, 0).x).mas(cambio(d, o, 1).veces(pesa[1])).mas(cambio(d, o, 2).veces(pesa[2])) }
+        else if o.op == R_MEZCLA { cambio(d, o, 0).veces(pesa[0]).mas(cambio(d, o, 1).veces(pesa[1])).mas(cambio(d, o, 2).veces(pesa[2])) }
+        else { Vale4 { x: (p.x * o.k[3] - p.y * o.k[4]) * o.k[0] + cambio(d, o, 0).x, y: (p.x * o.k[4] + p.y * o.k[3]) * o.k[1] + cambio(d, o, 1).x, z: p.z * o.k[2] + cambio(d, o, 2).x, w: 0.0 } }
+    if o.gana[3] == 0.0 { return if peso == 1.0 { c } else { c.por(peso) } }
+    c.por(peso).mas(out.por(cambio(d, o, 3).x))
+}
+
+/// `ruido32` con su cuesta, compartiendo las ocho esquinas.
+priv fn ruido32_cuesta(p: motor.V3, s: u32) -> Cuesta {
+    if !cabe_en_rejilla(p, 1048575.0) { return ruido_d(p, s.to_u64(), true) }
+    let (x, y, z) = (std.f64.floor(p.x), std.f64.floor(p.y), std.f64.floor(p.z))
+    let (gx, gy, gz) = (p.x - x, p.y - y, p.z - z)
+    let (fx, fy, fz) = (suave01(gx), suave01(gy), suave01(gz))
+    let x0 = (x + ORIGEN).to_u32()
+    let y0 = (y + ORIGEN).to_u32()
+    let z0 = (z + ORIGEN).to_u32()
+    let x1 = x0.wrapping_add(1u32)
+    let y1 = y0.wrapping_add(1u32)
+    let ss = pcg32(s)
+    let hz0 = pcg32(z0 ^ ss)
+    let hz1 = pcg32(z0.wrapping_add(1u32) ^ ss)
+    let (h00, h10, h01, h11) = (pcg32(y0 ^ hz0), pcg32(y1 ^ hz0), pcg32(y0 ^ hz1), pcg32(y1 ^ hz1))
+    let (a0, b0, a1, b1) = (fraccion32(pcg32(x0 ^ h00)), fraccion32(pcg32(x1 ^ h00)), fraccion32(pcg32(x0 ^ h10)), fraccion32(pcg32(x1 ^ h10)))
+    let (a2, b2, a3, b3) = (fraccion32(pcg32(x0 ^ h01)), fraccion32(pcg32(x1 ^ h01)), fraccion32(pcg32(x0 ^ h11)), fraccion32(pcg32(x1 ^ h11)))
+    let (c0, c1, c2, c3) = (mezclado(a0, b0, fx), mezclado(a1, b1, fx), mezclado(a2, b2, fx), mezclado(a3, b3, fx))
+    let (m0, m1) = (mezclado(c0, c1, fy), mezclado(c2, c3, fy))
+    let hx = mezclado(mezclado(b0 - a0, b1 - a1, fy), mezclado(b2 - a2, b3 - a3, fy), fz)
+    Cuesta { v: mezclado(m0, m1, fz) * 2.0 - 1.0, g: motor.v3(12.0 * gx * (1.0 - gx) * hx, 12.0 * gy * (1.0 - gy) * mezclado(c1 - c0, c3 - c2, fz), 12.0 * gz * (1.0 - gz) * (m1 - m0)) }
+}
+
+/// Alto de la campana en `x` y cuánto de ella queda antes (Abramowitz y Stegun 26.2.17).
+priv fn campana(x: f64) -> (f64, f64) {
+    let f = 0.3989422804014327 * std.f64.exp(-0.5 * x * x)
+    let t = 1.0 / (1.0 + 0.2316419 * std.f64.abs(x))
+    let cola = f * t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))))
+    (f, if x > 0.0 { 1.0 - cola } else { cola })
+}
+
+/// Media, varianza y cuesta de una rampa de 0 a 1 cuando lo que mide es una campana en `m` con desvío `s`, ya en anchos de la rampa.
+priv fn rampa_media(m: f64, s: f64, suave: bool) -> (f64, f64, f64) {
+    if m + 5.0 * s < 0.0 { return (0.0, 0.0, 0.0) }
+    if m - 5.0 * s > 1.0 { return (1.0, 0.0, 0.0) }
+    let (fa, pa) = campana((0.0 - m) / s)
+    let (fb, pb) = campana((1.0 - m) / s)
+    let m0 = pb - pa
+    // Con mucho desvío la rampa es casi un escalón.
+    if s > 6.0 { return (1.0 - pb + 0.5 * m0, std.f64.max((1.0 - pb + m0 / 3.0) - (1.0 - pb + 0.5 * m0) * (1.0 - pb + 0.5 * m0), 0.0), m0) }
+    let m1 = m * m0 - s * (fb - fa)
+    let m2 = m * m1 + s * s * m0 - s * fb
+    let m3 = m * m2 + 2.0 * s * s * m1 - s * fb
+    let recta = 1.0 - pb + m1
+    (std.f64.clamp(if suave { 1.0 - pb + 3.0 * m2 - 2.0 * m3 } else { recta }, 0.0, 1.0), std.f64.max(1.0 - pb + m2 - recta * recta, 0.0), if suave { 6.0 * (m1 - m2) } else { m0 })
+}
+
+/// Media y varianza del mayor de dos campanas, y qué parte gana la primera; `t` es el desvío de su diferencia (Clark, 1961).
+priv fn mayor_medio(a: f64, b: f64, va: f64, vb: f64, t: f64) -> (f64, f64, f64) {
+    let (f, p) = campana((a - b) / t)
+    let media = a * p + b * (1.0 - p) + t * f
+    (media, std.f64.max((a * a + va) * p + (b * b + vb) * (1.0 - p) + (a + b) * t * f - media * media, 0.0), p)
+}
+
+/// El centro de una celda suelta, en milímetros. `varia` lo corre de su lugar.
+priv fn centro_suelto(i: f64, j: f64, o: procesos.Operacion, corre: f64) -> (f64, f64, u32) {
+    let h = clave_tabla(i, j, 3.0, o.sal.to_u64())
+    let paso = if std.f64.floor(j * 0.5) * 2.0 == j { 0.0 } else { o.k[2] }
+    ((i + 0.5 - paso + (parte_tabla(h, 0u32) - 0.5) * corre) * o.k[0], (j + 0.5 + (parte_tabla(h, 8u32) - 0.5) * corre) * o.k[1], h)
+}
+
+/// Celdas: distancia al borde en milímetros, lugar dentro de la celda (de -0.5 a 0.5 en cada eje) y un número de 0 a 1 propio de cada una.
+/// Aparte van su clave entera, para sacar de ella más suertes, y hacia dónde crece esa distancia.
+priv fn celdas_en(o: procesos.Operacion, a: f64, b: f64) -> (Vale4, u32, motor.V3) {
+    let e = o.k[0]
+    let alto = o.k[1]
+    let varia = o.k[3]
+    let s = o.sal.to_u64()
+    if o.modo == 0u32 {
+        // Hiladas: cada junta se corre un poco y cada esquina se gasta distinto.
+        let kb = entera(b / alto + 0.5)
+        let jb = (kb + (dado32(kb, 1.0, 1.0, s + 1) - 0.5) * 0.17 * varia) * alto
+        let fila = if b > jb { kb } else { kb - 1.0 }
+        let dy = std.f64.abs(b - jb)
+        let x = a + (if std.f64.floor(fila * 0.5) * 2.0 == fila { 0.0 } else { e * o.k[2] })
+        let ka = entera(x / e + 0.5)
+        let hv = clave_tabla(ka, fila, 2.0, s + 2)
+        let ladea = (parte_tabla(hv, 8u32) - 0.5) * 0.3 * varia
+        let ja = (ka + (parte_tabla(hv, 0u32) - 0.5) * 0.26 * varia) * e + ladea * (b - (fila + 0.5) * alto)
+        let cual = if x > ja { ka } else { ka - 1.0 }
+        let dx = std.f64.abs(x - ja)
+        let h = clave_tabla(cual, fila, 3.0, s)
+        let u = x / e - cual - 0.5
+        let v = b / alto - fila - 0.5
+        let gasta = parte_tabla(pcg32(h), (if u > 0.0 { 8u32 } else { 0u32 }) + (if v > 0.0 { 16u32 } else { 0u32 }))
+        let vuelta = e * std.f64.min(o.k[6], o.k[4] + o.k[5] * gasta * gasta)
+        let cerca = std.f64.min(dx, dy)
+        let (gx, gy) = if dx < dy { (1.0f64, 0.0f64) } else { (0.0f64, 1.0f64) }
+        if dx < vuelta && dy < vuelta {
+            let largo = std.f64.sqrt((vuelta - dx) * (vuelta - dx) + (vuelta - dy) * (vuelta - dy))
+            cerca = vuelta - largo
+            gx = (vuelta - dx) / largo
+            gy = (vuelta - dy) / largo
+        }
+        if x < ja { gx = 0.0 - gx }
+        if b < jb { gy = 0.0 - gy }
+        return (Vale4 { x: cerca, y: u, z: v, w: parte_tabla(h, 24u32) }, h, motor.v3(gx, gy - gx * ladea, 0.0))
+    }
+    let j0 = entera(b / alto)
+    let corre = if o.modo == 2u32 { varia * 0.5 } else { varia }
+    let mejor = 1.0e30
+    let hondo = -1.0e30
+    let (mx, my) = (0.0f64, 0.0f64)
+    let (mi, mj) = (0.0f64, 0.0f64)
+    let suyo = 0u32
+    let g = motor.v3(0.0, 0.0, 0.0)
+    for n in 0..9u64 {
+        let j = j0 + (n / 3).to_f64() - 1.0
+        let i = entera(a / e + (if std.f64.floor(j * 0.5) * 2.0 == j { 0.0 } else { o.k[2] })) + (n % 3).to_f64() - 1.0
+        let (cx, cy, h) = centro_suelto(i, j, o, corre)
+        let d = (cx - a) * (cx - a) + (cy - b) * (cy - b)
+        if o.modo == 2u32 {
+            // Bolas: positivo por dentro. Cada una con su tamaño.
+            let r = std.f64.min(e, alto) * o.k[4] * (1.0 - varia * parte_tabla(h, 16u32)) - std.f64.sqrt(d)
+            if r > hondo { hondo = r; mx = cx; my = cy; suyo = h; let l = std.f64.max(std.f64.sqrt(d), 1.0e-12); g = motor.v3((cx - a) / l, (cy - b) / l, 0.0) }
+        } else if d < mejor { mejor = d; mx = cx; my = cy; mi = i; mj = j; suyo = h }
+    }
+    if o.modo == 1u32 {
+        // Lo que falta para la mitad entre su centro y el de cada vecina.
+        hondo = 1.0e30
+        for n in 0..25u64 {
+            let j = mj + (n / 5).to_f64() - 2.0
+            let i = mi + (n % 5).to_f64() - 2.0
+            if i == mi && j == mj { continue }
+            let (cx, cy, _) = centro_suelto(i, j, o, corre)
+            let (lx, ly) = (cx - mx, cy - my)
+            let largo = std.f64.sqrt(lx * lx + ly * ly)
+            if largo > 0.0 {
+                let falta = ((mx + cx) * 0.5 - a) * lx / largo + ((my + cy) * 0.5 - b) * ly / largo
+                if falta < hondo { hondo = falta; g = motor.v3(0.0 - lx / largo, 0.0 - ly / largo, 0.0) }
+            }
+        }
+    }
+    (Vale4 { x: hondo, y: (a - mx) / e, z: (b - my) / alto, w: parte_tabla(suyo, 24u32) }, suyo, g)
+}
+
+/// Con `solo` basta la altura: corren los primeros pasos y se lee la salida. `material` es la pieza sin dibujo.
+/// Lo que un paso ya no alcanza a dibujar en un punto de `ancho` milímetros pasa a la aspereza.
+fn Hecha.receta_en(m: Hecha, r0: procesos.Receta, q: motor.V3, mira: motor.V3, sube: f64, canto: f64, ancho: f64, lejano: bool, solo: bool) -> Toque {
+    m.receta_junta(r0, q, mira, sube, canto, ancho, lejano, solo, false, mira, mira).0
+}
+/// Si la pendiente de esta receta sale junto con ella, en la misma pasada.
+fn Hecha.cuesta_junta(m: Hecha) -> bool { m.clase == .Receta && m.derivada }
+
+/// Con `lleva`, además da cuánto sube la altura por milímetro hacia `ea` y hacia `eb`. Solo cargan con eso los pasos de la altura.
+/// En un salto (`mod`, el número de una celda) la pendiente es 0: para un filo que se vea hace falta una rampa.
+fn Hecha.receta_junta(m: Hecha, r0: procesos.Receta, q: motor.V3, mira: motor.V3, sube: f64, canto: f64, ancho: f64, lejano: bool, solo: bool, lleva: bool, ea: motor.V3, eb: motor.V3) -> (Toque, f64, f64) {
+    let t = Toque { color: r0.material.color, metal: r0.material.metal, aspereza: r0.material.aspereza }
+    let n = r0.grafo.len()
+    if n == 0 { return (t, 0.0, 0.0) }
+    let r: [Vale4; 24] = [Vale4 {}; 24]
+    let (a, b) = m.plano_ladrillo(q, mira)
+    r[0] = Vale4 { x: q.dot(m.u), y: q.dot(m.v), z: q.dot(m.w), w: 0.0 }
+    r[1] = Vale4 { x: a, y: b, z: 0.0, w: canto }
+    r[2] = Vale4 { x: t.color.x, y: t.color.y, z: t.color.z, w: t.aspereza }
+    r[3] = Vale4 { x: m.otro.x, y: m.otro.y, z: m.otro.z, w: t.metal }
+    r[4] = Vale4 { x: mira.dot(m.u), y: mira.dot(m.v), z: mira.dot(m.w), w: sube }
+    let da: [Vale4; 24] = [Vale4 {}; 24]
+    let db: [Vale4; 24] = [Vale4 {}; 24]
+    if lleva {
+        let (aa, ab) = m.plano_ladrillo(ea, mira)
+        let (ba, bb) = m.plano_ladrillo(eb, mira)
+        da[0] = Vale4 { x: ea.dot(m.u), y: ea.dot(m.v), z: ea.dot(m.w), w: 0.0 }
+        db[0] = Vale4 { x: eb.dot(m.u), y: eb.dot(m.v), z: eb.dot(m.w), w: 0.0 }
+        da[1] = Vale4 { x: aa, y: ab, z: 0.0, w: 0.0 }
+        db[1] = Vale4 { x: ba, y: bb, z: 0.0, w: 0.0 }
+    }
+    let claves: [u32; 24] = [0u32; 24]
+    let perdida = 0.0
+    // Lo que se borró de cada paso por no caber en el punto. Sin esto, lo que pasa por una rampa cambiaría de tono al alejarse.
+    let varia: [f64; 24] = [0.0; 24]
+    let hay = false
+    let fin = if solo { r0.altos } else { n - 1 }
+    for i in 0..fin {
+        let o = r0.grafo[i]
+        let peso = entrada(r, o, 3).x
+        let out = Vale4 {}
+        let suya_varia = 0.0
+        let sigue = lleva && i < r0.altos
+        let pesa: [Vale4; 3] = [Vale4 {}; 3]
+        let g = motor.v3(0.0, 0.0, 0.0)
+        if peso > 0.0 {
+            let p = r[(o.en & 31u32).to_u64()]
+            if o.op == R_RUIDO {
+                if o.modo == 1u32 {
+                    // Vale4 suertes de 0 a 1 que valen lo mismo en toda la celda.
+                    let h = claves[(o.en & 31u32).to_u64()]
+                    for _ in 0..o.sal.to_u64() { h = pcg32(h) }
+                    out = Vale4 { x: parte_tabla(h, 0u32), y: parte_tabla(h, 8u32), z: parte_tabla(h, 16u32), w: parte_tabla(h, 24u32) }
+                } else {
+                    let c = motor.v3(p.x * o.k[0] + o.k[3], p.y * o.k[1] + o.k[4], p.z * o.k[2] + o.k[5])
+                    let ciclos = ancho * o.k[6]
+                    let cuesta = if solo || lejano { 0.0 } else { entrada(r, o, 0).x * peso * o.k[6] }
+                    let suma = 0.0
+                    let parte = 1.0
+                    // Lo que se ha girado y agrandado el lugar hasta esta capa.
+                    let (ga, gb, gz) = (1.0f64, 0.0f64, 1.0f64)
+                    for j in 0..o.capas.to_u64() {
+                        let v = cabe_tabla(ciclos)
+                        perdida += perdida_tabla(v, cuesta)
+                        if v > 0.0 && sigue {
+                            let x = ruido32_cuesta(c, o.sal.wrapping_add(j.to_u32()))
+                            suma += x.v * parte * v
+                            g = g.add(motor.v3(ga * x.g.x - gb * x.g.y, gb * x.g.x + ga * x.g.y, gz * x.g.z).mul(parte * v))
+                        } else if v > 0.0 { suma += ruido32(c, (o.sal.wrapping_add(j.to_u32())).to_u64()) * parte * v }
+                        if sigue { let x = ga * 1.62 - gb * 1.18; gb = gb * 1.62 + ga * 1.18; ga = x; gz *= 2.03 }
+                        if v < 1.0 && r0.promedia {
+                            // Un ruido de -1 a 1 con sus ocho esquinas parejas; en una cara plana el tercer eje no varía.
+                            let fz = suave01(c.z - std.f64.floor(c.z))
+                            suya_varia += parte * parte * (1.0 - v * v) * 0.18394558 * (if o.en == 1u32 { fz * fz + (1.0 - fz) * (1.0 - fz) } else { 0.74285714 })
+                        }
+                        parte *= 0.5
+                        ciclos *= 2.0
+                        c = motor.v3(c.x * 1.62 + c.y * 1.18 + 7.3, c.y * 1.62 - c.x * 1.18 + 3.1, c.z * 2.03 + 1.7)
+                    }
+                    out = iguales(suma)
+                    g = motor.v3(g.x * o.k[0], g.y * o.k[1], g.z * o.k[2])
+                }
+            } else if o.op == R_CELDAS {
+                let (suya, clave, cae) = celdas_en(o, p.x, p.y)
+                g = cae
+                out = suya
+                claves[o.destino.to_u64()] = clave
+            } else if o.op == R_TRAMA {
+                if o.modo == 2u32 {
+                    out = iguales(orilla(p.x, o.k[0]))
+                    g = motor.v3(if (p.x / o.k[0] - std.f64.floor(p.x / o.k[0])) < 0.5 { 1.0 } else { -1.0 }, 0.0, 0.0)
+                } else {
+                    let (fx, fy) = (1.0 / o.k[0], if o.modo == 1u32 { 1.0 / o.k[1] } else { 0.0 })
+                    let v = cabe_tabla(ancho * std.f64.max(fx, fy))
+                    if !solo && !lejano {
+                        let cuesta = entrada(r, o, 0).x * peso * 2.0 * PI
+                        // La pendiente de una onda, repartida entre los dos ejes.
+                        perdida += (1.0 - v * v) * cuesta * cuesta * (if o.modo == 1u32 { 0.125 * (fx * fx + fy * fy) } else { 0.25 * fx * fx })
+                    }
+                    if v < 1.0 && r0.promedia { suya_varia = (1.0 - v * v) * (if o.modo == 1u32 { 0.25 } else { 0.5 }) }
+                    if v > 0.0 { out = iguales(v * std.f64.sin(p.x * 2.0 * PI * fx) * (if o.modo == 1u32 { std.f64.sin(p.y * 2.0 * PI * fy) } else { 1.0 })) }
+                    if v > 0.0 && sigue {
+                        let (x, y) = (p.x * 2.0 * PI * fx, p.y * 2.0 * PI * fy)
+                        g = if o.modo == 1u32 { motor.v3(v * 2.0 * PI * fx * std.f64.cos(x) * std.f64.sin(y), v * 2.0 * PI * fy * std.f64.sin(x) * std.f64.cos(y), 0.0) } else { motor.v3(v * 2.0 * PI * fx * std.f64.cos(x), 0.0, 0.0) }
+                    }
+                }
+            } else if o.op == R_RAMPA {
+                let (desde, hasta) = (o.k[0], o.k[1])
+                // Un corte más fino que el punto se ensancha hasta él.
+                let medio = std.f64.max(std.f64.abs(hasta - desde), ancho * o.k[2]) * 0.5
+                let x = std.f64.clamp((entrada(r, o, 0).x - (desde + hasta) * 0.5) / (if hasta < desde { 0.0 - 2.0 * medio } else { 2.0 * medio }) + 0.5, 0.0, 1.0)
+                let abajo = entrada(r, o, 1)
+                let sube_ = entrada(r, o, 2).mas(abajo.por(-1.0))
+                let s = if hay { std.f64.sqrt(varia_de(varia, o, 0)) / (2.0 * medio) } else { 0.0 }
+                let empina = if x > 0.0 && x < 1.0 { if o.modo == 0u32 { 6.0 * x * (1.0 - x) } else { 1.0 } } else { 0.0 }
+                if s > 0.005 {
+                    let (media, v, d) = rampa_media((entrada(r, o, 0).x - (desde + hasta) * 0.5) / (if hasta < desde { 0.0 - 2.0 * medio } else { 2.0 * medio }) + 0.5, s, o.modo == 0u32)
+                    x = media
+                    empina = d
+                    suya_varia = v * sube_.cuadrado()
+                } else if o.modo == 0u32 { x = suave01(x) }
+                if hay { suya_varia += (1.0 - x) * (1.0 - x) * varia_de(varia, o, 1) + x * x * varia_de(varia, o, 2) }
+                out = abajo.mas(sube_.por(x))
+                if sigue { pesa = [sube_.por(empina / (if hasta < desde { 0.0 - 2.0 * medio } else { 2.0 * medio })), iguales(1.0 - x), iguales(x)] }
+            } else if o.op == R_MEZCLA {
+                let x = entrada(r, o, 0)
+                let y = entrada(r, o, 1)
+                let z = entrada(r, o, 2)
+                if o.modo == 0u32 { out = x.mas(y.mas(x.por(-1.0)).veces(z)) }
+                else if o.modo == 1u32 { out = x.mas(y).mas(z) }
+                else if o.modo == 2u32 { out = x.veces(y).veces(z) }
+                else if o.modo == 3u32 { out = Vale4 { x: std.f64.min(x.x, y.x), y: std.f64.min(x.y, y.y), z: std.f64.min(x.z, y.z), w: std.f64.min(x.w, y.w) } }
+                else if o.modo == 4u32 { out = Vale4 { x: std.f64.max(x.x, y.x), y: std.f64.max(x.y, y.y), z: std.f64.max(x.z, y.z), w: std.f64.max(x.w, y.w) } }
+                else if o.modo == 5u32 { out = Vale4 { x: residuo(x.x, y.x), y: residuo(x.y, y.y), z: residuo(x.z, y.z), w: residuo(x.w, y.w) } }
+                else {
+                    let c = x.veces(x).mas(y.veces(y)).mas(z.veces(z))
+                    out = Vale4 { x: std.f64.sqrt(c.x), y: std.f64.sqrt(c.y), z: std.f64.sqrt(c.z), w: std.f64.sqrt(c.w) }
+                }
+                if sigue {
+                    if o.modo == 0u32 { pesa = [iguales(1.0).mas(z.por(-1.0)), z, y.mas(x.por(-1.0))] }
+                    else if o.modo == 1u32 { pesa = [iguales(1.0), iguales(1.0), iguales(1.0)] }
+                    else if o.modo == 2u32 { pesa = [y.veces(z), x.veces(z), x.veces(y)] }
+                    else if o.modo < 5u32 { pesa[0] = Vale4 { x: gana_lado(out.x, x.x), y: gana_lado(out.y, x.y), z: gana_lado(out.z, x.z), w: gana_lado(out.w, x.w) }; pesa[1] = iguales(1.0).mas(pesa[0].por(-1.0)) }
+                    else if o.modo == 5u32 { pesa[0] = iguales(1.0) }
+                    else { let l = Vale4 { x: 1.0 / std.f64.max(out.x, 1.0e-12), y: 1.0 / std.f64.max(out.y, 1.0e-12), z: 1.0 / std.f64.max(out.z, 1.0e-12), w: 1.0 / std.f64.max(out.w, 1.0e-12) }; pesa = [x.veces(l), y.veces(l), z.veces(l)] }
+                }
+                if hay {
+                    let (v0, v1, v2) = (varia_de(varia, o, 0), varia_de(varia, o, 1), varia_de(varia, o, 2))
+                    let (c01, c02, c12) = (varia_junta(varia, o, 0, 1), varia_junta(varia, o, 0, 2), varia_junta(varia, o, 1, 2))
+                    if v0 + v1 + v2 > 0.0 {
+                        if o.modo == 0u32 {
+                            out = out.mas(iguales(c12 - c02))
+                            suya_varia = iguales(1.0).mas(z.por(-1.0)).cuadrado() * v0 + z.cuadrado() * v1 + (y.mas(x.por(-1.0)).cuadrado() + v0 + v1) * v2
+                        } else if o.modo == 1u32 { suya_varia = std.f64.max(v0 + v1 + v2 + 2.0 * (c01 + c02 + c12), 0.0) }
+                        else if o.modo == 2u32 {
+                            out = out.mas(z.por(c01)).mas(y.por(c02)).mas(x.por(c12))
+                            suya_varia = y.veces(z).cuadrado() * v0 + x.veces(z).cuadrado() * v1 + x.veces(y).cuadrado() * v2
+                            suya_varia = std.f64.max(suya_varia + 2.0 * (c01 * x.veces(z).punto(y.veces(z)) + c02 * x.veces(y).punto(z.veces(y)) + c12 * y.veces(x).punto(z.veces(x))), 0.0)
+                        } else if o.modo < 5u32 {
+                            let t = std.f64.sqrt(std.f64.max(v0 + v1 - 2.0 * c01, 0.0))
+                            if t > 0.0 {
+                                let g = if o.modo == 3u32 { -1.0 } else { 1.0 }
+                                let (ax, v, px) = mayor_medio(g * x.x, g * y.x, v0, v1, t)
+                                let (ay, _, py) = mayor_medio(g * x.y, g * y.y, v0, v1, t)
+                                let (az, _, pz) = mayor_medio(g * x.z, g * y.z, v0, v1, t)
+                                let (aw, _, pw) = mayor_medio(g * x.w, g * y.w, v0, v1, t)
+                                out = Vale4 { x: ax, y: ay, z: az, w: aw }.por(g)
+                                suya_varia = v
+                                pesa[0] = Vale4 { x: px, y: py, z: pz, w: pw }
+                                pesa[1] = iguales(1.0).mas(pesa[0].por(-1.0))
+                            } else { suya_varia = v0 }
+                        } else if o.modo == 5u32 {
+                            // Una onda promediada baja como exp(-k²σ²/2), con k = 2π/b.
+                            let b = std.f64.max(std.f64.abs(y.x), 1.0e-9)
+                            let e = std.f64.exp(-19.739208802178716 * v0 / (b * b))
+                            out = out.por(e).mas(y.por(0.5 * (1.0 - e)))
+                            suya_varia = std.f64.min(v0, b * b / 12.0)
+                            pesa[0] = iguales(e)
+                        } else {
+                            let l = std.f64.max(out.x * out.x, 1.0e-12)
+                            // Lo que varía el cuadrado del largo, con las colas cortas de un ruido.
+                            suya_varia = std.f64.min((x.x * x.x * v0 + y.x * y.x * v1 + z.x * z.x * v2 + 0.375 * (v0 * v0 + v1 * v1 + v2 * v2)) / (l + v0 + v1 + v2), v0 + v1 + v2)
+                            let falta = v0 + v1 + v2 - suya_varia
+                            let c = out.veces(out)
+                            let antes = out
+                            out = Vale4 { x: std.f64.sqrt(c.x + falta), y: std.f64.sqrt(c.y + falta), z: std.f64.sqrt(c.z + falta), w: std.f64.sqrt(c.w + falta) }
+                            let baja = antes.x / std.f64.max(out.x, 1.0e-12)
+                            pesa = [pesa[0].por(baja), pesa[1].por(baja), pesa[2].por(baja)]
+                        }
+                    }
+                }
+            } else {
+                out = Vale4 { x: (p.x * o.k[3] - p.y * o.k[4]) * o.k[0] + entrada(r, o, 0).x, y: (p.x * o.k[4] + p.y * o.k[3]) * o.k[1] + entrada(r, o, 1).x, z: p.z * o.k[2] + entrada(r, o, 2).x }
+                if hay { suya_varia = (varia_de(varia, o, 0) + varia_de(varia, o, 1) + varia_de(varia, o, 2) + varia[(o.en & 31u32).to_u64()] * (o.k[0] * o.k[0] + o.k[1] * o.k[1] + o.k[2] * o.k[2])) / 3.0 }
+            }
+            if hay { suya_varia = suya_varia * peso * peso + varia_de(varia, o, 3) * out.cuadrado() } else { suya_varia *= peso * peso }
+            if sigue {
+                da[o.destino.to_u64()] = cambio_paso(da, o, pesa, g, peso, out)
+                db[o.destino.to_u64()] = cambio_paso(db, o, pesa, g, peso, out)
+            }
+            out = acotar4_receta(out)
+            if peso != 1.0 { out = out.por(peso) }
+        } else if sigue {
+            da[o.destino.to_u64()] = Vale4 {}
+            db[o.destino.to_u64()] = Vale4 {}
+        }
+        if suya_varia > 0.0 { hay = true }
+        varia[o.destino.to_u64()] = suya_varia
+        r[o.destino.to_u64()] = out
+    }
+    let o = r0.grafo[n - 1]
+    t.alto = acotar_receta(entrada(r, o, 3).x)
+    let (su, sv) = if lleva { (cambio(da, o, 3).x, cambio(db, o, 3).x) } else { (0.0f64, 0.0f64) }
+    if solo { return (t, su, sv) }
+    let c = entrada(r, o, 0)
+    t.color = motor.v3(std.f64.clamp(c.x, 0.0, 1.0), std.f64.clamp(c.y, 0.0, 1.0), std.f64.clamp(c.z, 0.0, 1.0))
+    t.aspereza = std.f64.clamp(entrada(r, o, 1).x, 0.045, 1.0)
+    t.metal = std.f64.clamp(entrada(r, o, 2).x, 0.0, 1.0)
+    if perdida > 0.0 && m.relieve > 0.0 {
+        let alfa = t.aspereza * t.aspereza
+        t.aspereza = std.f64.sqrt(std.f64.sqrt(std.f64.min(1.0, alfa * alfa + 2.0 * std.f64.min(0.0225, perdida * m.relieve * m.relieve))))
+    }
+    (t, su, sv)
+}

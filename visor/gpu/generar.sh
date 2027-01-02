@@ -11,6 +11,7 @@ done
 wait
 {
   echo "// Generado por generar.sh a partir de vista.hlsl. No editar."
+  echo "#define VISTA_TAMANOS 1 // La luz de una copia no depende de su tamaño."
   echo "// SHA-256 de vista.hlsl: $(tr -d '\r' < vista.hlsl | sha256sum | cut -d' ' -f1)"
   for f in cara_vs cara_ps linea_vs linea_ps suelo_vs suelo_ps tapa_ps vidrio_ps hilo_ps capas_ps; do
     [ -s "$obra/$f" ]

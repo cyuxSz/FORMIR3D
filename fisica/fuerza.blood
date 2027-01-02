@@ -1,0 +1,141 @@
+/// Viento, remolino, atracción y corriente: un lugar, un alcance y una fuerza. Sólidos, telas, partículas y el agua leen lo mismo.
+namespace fisica
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Empuje {
+    pub id: u64 = 0
+    /// `viento`, `remolino`, `atraccion` o `corriente`.
+    pub tipo: str = "viento"
+    pub apagada: bool = false
+    /// Dónde está, en mm.
+    pub lugar: Vec<f64> = [0.0, 0.0, 0.0]
+    /// Hasta dónde llega, en mm. Fuera no empuja.
+    pub alcance: f64 = 1000.0
+    /// Viento y corriente: mm/s. Remolino: mm/s en la orilla. Atracción: mm/s² hacia el lugar.
+    pub fuerza: Vec<f64> = [0.0, 0.0, 0.0]
+}
+
+pub const EMPUJES: [str; 4] = ["viento", "remolino", "atraccion", "corriente"]
+
+fn Empuje.revisar(e: Empuje, aqui: str) fails { Falla } {
+    let hay = false
+    for t in EMPUJES { if e.tipo == t { hay = true } }
+    if !hay { fail Falla { por: "$aqui: tipo es ${std.text.join(EMPUJES.to_vec(), ", ")}" } }
+    let _ = punto(e.lugar, "$aqui: lugar")?
+    let _ = punto(e.fuerza, "$aqui: fuerza")?
+    dentro(e.alcance, 0.1, 10000000.0, "$aqui: alcance")?
+}
+
+pub fn revisar_empujes(v: Vec<Empuje>, donde: str) fails { Falla } {
+    if v.len() > 256 { fail Falla { por: "$donde supera los 256 empujes" } }
+    for i in 0..v.len() {
+        v[i].revisar("$donde, empuje #${v[i].id}")?
+        for j in 0..i { if v[j].id == v[i].id { fail Falla { por: "$donde: el empuje #${v[i].id} está dos veces" } } }
+    }
+}
+
+fn peso(e: Empuje, lugar: motor.V3) -> f64 {
+    if e.apagada { return 0.0 }
+    let d = lugar.sub(motor.v3(e.lugar[0], e.lugar[1], e.lugar[2])).len()
+    if !(d < e.alcance) { return 0.0 }
+    let u = 1.0 - d / e.alcance
+    u * u
+}
+
+/// Velocidad del medio en ese lugar, en mm/s. El agua llamará a esta misma función.
+pub fn medio(empujes: Vec<Empuje>, lugar: motor.V3, t: f64) -> motor.V3 {
+    let _ = t
+    let out = motor.v3(0.0, 0.0, 0.0)
+    for e in empujes {
+        let w = peso(e, lugar)
+        if !(w > 0.0) { continue }
+        if e.tipo == "atraccion" { continue }
+        if e.tipo == "remolino" {
+            let c = motor.v3(e.lugar[0], e.lugar[1], e.lugar[2])
+            let r = lugar.sub(c)
+            let eje = motor.v3(0.0, 0.0, 1.0)
+            let lado = eje.cross(r)
+            let rap = motor.v3(e.fuerza[0], e.fuerza[1], e.fuerza[2]).len()
+            if lado.len() > 0.000001 { out = out.add(lado.unit().mul(rap * w)) }
+            continue
+        }
+        out = out.add(motor.v3(e.fuerza[0], e.fuerza[1], e.fuerza[2]).mul(w))
+    }
+    out
+}
+
+/// Aceleración de atracción, en mm/s². Positiva jala hacia el lugar.
+pub fn tiron(empujes: Vec<Empuje>, lugar: motor.V3) -> motor.V3 {
+    let out = motor.v3(0.0, 0.0, 0.0)
+    for e in empujes {
+        if e.tipo != "atraccion" { continue }
+        let w = peso(e, lugar)
+        if !(w > 0.0) { continue }
+        let hacia = motor.v3(e.lugar[0], e.lugar[1], e.lugar[2]).sub(lugar)
+        if hacia.len() < 0.000001 { continue }
+        let a = motor.v3(e.fuerza[0], e.fuerza[1], e.fuerza[2]).len()
+        out = out.add(hacia.unit().mul(a * w))
+    }
+    out
+}
+
+/// Nueva velocidad de un sólido, en m/s. Sin empujes no cambia nada.
+pub fn empujar_solido(empujes: Vec<Empuje>, p_mm: motor.V3, v_ms: motor.V3, kg: f64, tamano_mm: f64, dt: f64, t: f64) -> motor.V3 {
+    if empujes.len() == 0 { return v_ms }
+    let aire = medio(empujes, p_mm, t).mul(0.001)
+    let tira = tiron(empujes, p_mm).mul(0.001)
+    let lado = std.f64.max(tamano_mm * 0.001, 0.001)
+    let area = lado * lado
+    let masa = std.f64.max(kg, 0.000001)
+    // Arrastre del aire: lo ligero y lo ancho se van antes.
+    let k = 0.5 * 1.2 * 0.8 * area / masa
+    let rel = aire.sub(v_ms)
+    let dv = rel.mul(std.f64.min(1.0, k * rel.len() * dt)).add(tira.mul(dt))
+    v_ms.add(dv)
+}
+
+/// Si hay algún empuje encendido.
+pub fn hay_empuje(empujes: Vec<Empuje>) -> bool {
+    for e in empujes { if !e.apagada { return true } }
+    false
+}
+
+/// `empuje TOMA TIPO ...` y `sinempuje TOMA #id`.
+pub fn Fisica.ordenar_empuje(mut f: Fisica, v: Vec<str>) -> bool fails { Falla } {
+    let op = v[0]
+    let n = v.len()
+    if op == "sinempuje" && n == 3 {
+        let .Some(i) = f.de_toma(v[1]) else { fail Falla { por: "la toma «${v[1]}» no tiene física" } }
+        let quedan: Vec<Empuje> = []
+        for x in f.simulaciones[i].empujes { if "#${x.id}" != v[2] { quedan.push(x.clone()) } }
+        if quedan.len() == f.simulaciones[i].empujes.len() { fail Falla { por: "no hay un empuje ${v[2]}" } }
+        f.simulaciones[i].empujes = quedan
+        return true
+    }
+    if op != "empuje" || n < 3 { return false }
+    let hay = false
+    for t in EMPUJES { if v[2] == t { hay = true } }
+    if !hay { fail Falla { por: "empuje es ${std.text.join(EMPUJES.to_vec(), ", ")}" } }
+    let i = f.abrir(v[1])
+    let e = Empuje { tipo: v[2].clone() }
+    let k: Option<u64> = .None
+    // Sin #id, se cambia el último del mismo tipo o se crea uno.
+    if n >= 4 && v[3].starts_with("#") {
+        for j in 0..f.simulaciones[i].empujes.len() { if "#${f.simulaciones[i].empujes[j].id}" == v[3] { k = .Some(j); e = f.simulaciones[i].empujes[j].clone() } }
+        if k.is_none() { fail Falla { por: "no hay un empuje ${v[3]}" } }
+    } else {
+        for j in 0..f.simulaciones[i].empujes.len() { if f.simulaciones[i].empujes[j].tipo == v[2] { k = .Some(j); e = f.simulaciones[i].empujes[j].clone() } }
+    }
+    let desde: u64 = if n >= 4 && v[3].starts_with("#") { 4 } else { 3 }
+    for x in desde..n {
+        let (que, valor) = campo(v[x])?
+        if que == "lugar" { e.lugar = trio(valor)? } else if que == "alcance" { e.alcance = numero(valor)? } else if que == "fuerza" { e.fuerza = trio(valor)? } else if que == "apagada" && (valor == "si" || valor == "no") { e.apagada = valor == "si" } else { fail Falla { por: "un empuje no lleva «$que»" } }
+    }
+    if k is .Some(j) { f.simulaciones[i].empujes[j] = move e } else {
+        e.id = std.num.max(f.siguiente, 1u64)
+        f.siguiente = e.id + 1
+        f.simulaciones[i].empujes.push(move e)
+    }
+    true
+}

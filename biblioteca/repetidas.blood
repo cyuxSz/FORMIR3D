@@ -1,0 +1,183 @@
+/// Encuentra lo que ya está hecho: lo igual por su contenido y lo parecido por su nombre o su receta.
+namespace biblioteca
+
+/// `igual` cambia con cualquier cosa que se vea; `receta` solo con los pasos, no con sus medidas. Ni el nombre, ni los ids, ni el lugar cuentan.
+pub struct Huellas { pub igual: str = "", pub receta: str = "", pub pasos: u64 = 0 }
+
+pub const PINTA: [str; 7] = ["colores", "acabados", "texturas", "materiales", "brillos", "capas", "fibras"]
+/// Una receta de menos pasos la tiene cualquier caja.
+pub const RECETA_MINIMA: u64 = 3
+
+fn firma(s: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s).view_of()))[0..32].clone() }
+
+/// El mismo JSON con sus campos en orden.
+fn en_orden(v: std.json.Value) -> str { let out = ""; escribir_orden(v, "", mut out); out }
+
+fn valor_str(s: str) -> std.json.Value { proyecto.nodo.leer(std.json.encode<str>(s)) }
+
+/// Cambia cada ruta de imagen por lo que lleva adentro: la misma foto con otro nombre es la misma.
+priv fn con_fotos(t: std.json.Value, fotos: Vec<(str, str)>) -> std.json.Value {
+    let out = t.clone()
+    for campo in ["imagen", "relieve"] {
+        let ruta = proyecto.nodo.letras(proyecto.nodo.en(t, [campo.clone()]) ?? valor_str(""))
+        for (r, f) in fotos { if r == ruta { out = proyecto.nodo.con(out, [campo.clone()], .Some(valor_str(f))) } }
+    }
+    out
+}
+
+/// Todos los números en cero: queda la receta.
+priv fn sin_medidas(v: std.json.Value) -> str {
+    if v is .Object { .. } {
+        let out: Vec<str> = []
+        for (k, x) in proyecto.nodo.miembros(v) { out.push("$k:${sin_medidas(x)}") }
+        out.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+        return "{${std.text.join(out, ",")}}"
+    }
+    if v is .List { .. } {
+        let out: Vec<str> = []
+        for x in proyecto.nodo.lista(v) { out.push(sin_medidas(x)) }
+        return "[${std.text.join(out, ",")}]"
+    }
+    let t = proyecto.nodo.texto(v)
+    if (try { let _ = std.json.decode<f64>(t)?; true } catch { _ => false }) { "0" } else { t }
+}
+
+priv fn fino(x: f64) -> f64 { let r = std.f64.round(x * 1.0e6) / 1.0e6; if r == 0.0 { 0.0 } else { r } }
+
+/// Las huellas de unas piezas de un proyecto. Una sola no cuenta su giro ni su escala; varias cuentan cómo van entre ellas.
+pub fn huellas(p: proyecto.Proyecto, ids: Vec<u64>, fotos: Vec<(str, str)>) -> Huellas fails { Falla } {
+    let q = proyecto.Proyecto { formato: p.formato, siguiente: p.siguiente }
+    for a in p.piezas { if ids.contains(a.id) { q.piezas.push(a.clone()) } }
+    if q.piezas.len() == 0 { fail Falla { por: "no hay nada que comparar" } }
+    let (x, y, z) = (q.piezas[0].x, q.piezas[0].y, q.piezas[0].z)
+    if q.piezas.len() == 1 {
+        q.piezas[0].giro = motor.v3(0.0, 0.0, 0.0)
+        q.piezas[0].escala = 1.0
+        q.piezas[0].reflejada = false
+    }
+    for m in p.modulos { if m.nombre == "pantalla" { q.modulos.push(m.clone()) } }
+    let m = proyecto.Proyecto.nuevo()
+    let nombres = try { m.sumar(q, motor.v3(0.0, 0.0, 0.0))? } catch { f => fail Falla { por: f.texto() } }
+    let pasos: u64 = 0
+    for i in 0..m.piezas.len() {
+        m.piezas[i].x = fino(m.piezas[i].x - x)
+        m.piezas[i].y = fino(m.piezas[i].y - y)
+        m.piezas[i].z = fino(m.piezas[i].z - z)
+        m.piezas[i].nombre = "P$i"
+        pasos += m.piezas[i].pasos.len()
+    }
+    let pinta = proyecto.nodo.leer(m.modulo("pantalla") ?? "{}")
+    m.modulos = []
+    let hecho = proyecto.nodo.en(proyecto.nodo.leer(m.a_texto()), ["piezas"]) ?? valor_str("")
+    let ve: Vec<str> = []
+    for cual in PINTA {
+        let .Some(v) = proyecto.nodo.en(pinta, [cual.clone()]) else { continue }
+        for (quien, x) in proyecto.nodo.miembros(v) {
+            for i in 0..nombres.len() {
+                if quien != nombres[i] && !quien.starts_with("${nombres[i]}/") { continue }
+                ve.push("$cual/P$i${quien[nombres[i].len..quien.len]}=${en_orden(if cual == "texturas" { con_fotos(x, fotos) } else { x.clone() })}")
+                break
+            }
+        }
+    }
+    ve.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    Huellas { igual: firma("${en_orden(hecho)}\n${std.text.join(ve, "\n")}"), receta: firma(sin_medidas(hecho)), pasos }
+}
+
+pub fn huella_material(m: Material, fotos: Vec<(str, str)>) -> str {
+    let c = m.clone()
+    c.color = std.text.ascii_lower_str(m.color)
+    if m.texturas is .Some(t) { c.texturas = .Some(con_fotos(t, fotos)) }
+    firma(en_orden(proyecto.nodo.leer(std.json.encode<Material>(c))))
+}
+
+priv fn acabado_en(d: std.json.Value, quien: str, campo: str, de: f64) -> f64 { proyecto.nodo.numero(d, ["acabados", quien.clone(), campo.clone()]) ?? de }
+
+/// El material que lleva puesto una pieza o un paso, como se guardaría. Nada si no tiene uno propio.
+pub fn material_puesto(p: proyecto.Proyecto, quien: str) -> Option<Material> {
+    let (color, v) = p.aspecto(quien)
+    let d = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+    let texturas = proyecto.nodo.en(d, ["texturas", quien.clone()])
+    if color.len == 0 && texturas.is_none() { return .None }
+    let acabado = Acabado { metal: v[0], aspereza: v[1], transparencia: v[2], reflejo: acabado_en(d, quien, "reflejo", 1.0), capa: acabado_en(d, quien, "capa", 0.0), suciedad: acabado_en(d, quien, "suciedad", 0.0), luz: v[3] }
+    .Some(Material { color: if color.len > 0 { color } else { "#ffffff" }, acabado, materiales: proyecto.nodo.en(d, ["materiales", quien.clone()]), brillos: proyecto.nodo.en(d, ["brillos", quien.clone()]), texturas })
+}
+
+/// La huella de lo que no es pieza ni material: su contenido, sin el nombre.
+pub fn huella_contenido(v: std.json.Value) -> str { firma(en_orden(proyecto.nodo.con(v, ["nombre"], .None))) }
+
+/// Qué lleva cada imagen del proyecto. La que no se pueda leer cuenta por su nombre.
+pub fn fotos_en(p: proyecto.Proyecto, hogar: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let .Some(t) = proyecto.nodo.en(proyecto.nodo.leer(p.modulo("pantalla") ?? "{}"), ["texturas"]) else { return out }
+    for (_, x) in proyecto.nodo.miembros(t) {
+        for campo in ["imagen", "relieve"] {
+            let ruta = proyecto.nodo.letras(proyecto.nodo.en(x, [campo.clone()]) ?? valor_str(""))
+            if ruta.len == 0 { continue }
+            let ya = false
+            for (r, _) in out { if r == ruta { ya = true } }
+            if ya { continue }
+            try {
+                let _ = dentro(hogar, ruta)?
+                let b = std.sys.Fs.read(en_lado(hogar, ruta))?
+                out.push((ruta.clone(), std.enc.hex_32(std.crypto.sha256(b.view_of()))))
+            } catch { _ => {} }
+        }
+    }
+    out
+}
+
+/// Abre una pieza, un material o una serie que salió en la lista.
+pub fn abrir_cosa(c: Cosa) -> Entrada needs { std.sys.Fs } fails { Falla } {
+    if c.vieja { abrir(c.carpeta, if c.tipo == "material" { .Material } else { .Pieza }, c.clave)? } else { entrada_de(abrir_sobre(c.carpeta, c.clave, c.tipo)?, c.clave, c.carpeta)? }
+}
+
+pub fn Entrada.huellas(e: Entrada) -> Huellas needs { std.sys.Fs } fails { Falla } {
+    if e.ordenes.len() > 0 { return Huellas { igual: firma(std.text.join(e.ordenes, "\n")) } }
+    let fotos: Vec<(str, str)> = []
+    for im in e.ficha.imagenes { fotos.push((im.archivo.clone(), std.enc.hex_32(std.crypto.sha256(e.bytes_de(im.archivo)?.view_of())))) }
+    if e.material is .Some(m) { return Huellas { igual: huella_material(m, fotos) } }
+    let ids: Vec<u64> = []
+    for a in e.datos.piezas { ids.push(a.id) }
+    huellas(e.datos, ids, fotos)?
+}
+
+/// Las de cualquier cosa de la lista. Un estilo suelto no lleva.
+pub fn Cosa.huellas(c: Cosa) -> Huellas needs { std.sys.Fs } fails { Falla } {
+    if c.tipo == "pieza" || c.tipo == "material" || c.tipo == "serie" { return abrir_cosa(c)?.huellas()? }
+    if c.vieja { return Huellas {} }
+    Huellas { igual: huella_contenido(abrir_sobre(c.carpeta, c.clave, c.tipo)?.contenido) }
+}
+
+/// `tornillos` y `tornillo` son la misma palabra.
+priv fn raiz_de(w: str) -> str {
+    if w.len > 5 && w.ends_with("es") { return w[0..w.len - 2].clone() }
+    if w.len > 3 && w.ends_with("s") { w[0..w.len - 1].clone() } else { w.clone() }
+}
+
+/// Las que no dicen de qué se trata.
+const VACIAS: [str; 10] = ["una", "uno", "con", "del", "los", "las", "para", "por", "que", "sin"]
+
+priv fn voces(s: str) -> Vec<str> {
+    let limpio = ""
+    for x in std.text.split(clave_de(s), "-") {
+        let numero = true
+        for i in 0..x.len { if x.byte(i) < 48u8 || x.byte(i) > 57u8 { numero = false } }
+        if !numero && x.len > 2 && !VACIAS.to_vec().contains(x) { limpio.push("${raiz_de(x)} ") }
+    }
+    let out: Vec<str> = []
+    for x in std.text.split(limpio, " ") { if x.len > 0 && !out.contains(x.clone()) { out.push(x.clone()) } }
+    out
+}
+
+/// Cuánto se parece lo que se busca a una cosa, de 0 a 100: el nombre vale más que las etiquetas y que para qué sirve. Un número suelto no cuenta.
+pub fn Cosa.parecido(c: Cosa, texto: str) -> u64 {
+    let busca = voces(texto)
+    if busca.len() == 0 || c.por.len > 0 { return 0 }
+    let nombre = voces("${c.nombre} ${c.clave}")
+    let etiquetas = voces(std.text.join(c.etiquetas, " "))
+    let para = voces(c.para)
+    let suma: u64 = 0
+    for w in busca { suma += if nombre.contains(w) { 100 } else if etiquetas.contains(w) { 80 } else if para.contains(w) { 40 } else { 0 } }
+    suma / busca.len()
+}

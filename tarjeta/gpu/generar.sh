@@ -1,6 +1,6 @@
 #!/bin/sh
 # Traduce los programas de la tarjeta a HLSL y los compila para Windows. Solo hace falta al cambiarlos; usa dxc 1.9 del SDK de Windows 26100.
-# Uso: [DXC=/ruta/dxc.exe] sh tarjeta/gpu/generar.sh [blood|luz|variantes|ser]
+# Uso: [DXC=/ruta/dxc.exe] sh tarjeta/gpu/generar.sh [blood|luz|imagen|variantes|ser]
 # Con `blood` solo pasa los mundos y el cielo a `pantalla/orbes.blood`: hace falta al cambiar `planeta.inc` o `cielo.inc`.
 set -e
 cd "$(dirname "$0")"
@@ -54,8 +54,16 @@ seis() { # salida modelo entrada
     [ "$1" != unidad.inc ] || echo "#define FORMIR_PAREJA_DXR 1"
     [ "$1" != programas.inc ] || echo "#define FORMIR_DIBUJO_GPU 1"
     [ "$1" != unidad.inc ] || echo "#define FORMIR_PESO_DXR 1"
+    [ "$1" != programas.inc ] || echo "#define FORMIR_ENTORNO_GPU 1"
+    [ "$1" != unidad.inc ] || echo "#define FORMIR_ENTORNO_DXR 1"
+    # `chocar` ya lee las normales juntas de `normales.inc`.
+    [ "$1" != programas.inc ] || echo "#define FORMIR_NORMALES_GPU 1"
+    [ "$1" != unidad.inc ] || echo "#define FORMIR_NORMALES_DXR 1"
     # `consulta.hlsl` ya suma el inicio de cada instancia: con esto `luz.inc` admite FORMIR_PIEZAS.
     [ "$1" != unidad.inc ] || echo "#define DXR_INDICE_POR_INSTANCIA 1"
+    # Las lámparas ya pueden ser un panel.
+    [ "$1" != programas.inc ] || echo "#define FORMIR_PANEL_GPU 1"
+    [ "$1" != unidad.inc ] || echo "#define FORMIR_PANEL_DXR 1"
     sed 1d "$obra/b.inc"
     sed 1d "$obra/c.inc"
     sed 1d "$obra/d.inc"
@@ -65,6 +73,18 @@ seis() { # salida modelo entrada
     echo "#define HAY_${3}_humo 1"
   } > "$1"
 }
+# El de imágenes y capas va en su archivo: se regenera sin repetir los demás.
+con_imagen() {
+  "$PY" a_hlsl.py --sin-parejas "$obra/imagen.hlsl" rayos.inc:RAYOS modo.inc:AMPLIO vuelta.inc materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:12
+  sed -i 's/\bvoid exponer(/void exponer_imagen(/' "$obra/imagen.hlsl"
+  hacer "$obra/g.inc" imagen.hlsl cs_6_0 exponer_imagen
+  "$PY" a_hlsl.py --sin-parejas "$obra/imagen.hlsl" --rayquery rayos.inc:RAYOS modo.inc:AMPLIO vuelta.inc materia.inc materia_rapida.inc brillos.inc procesos.inc cine.inc planeta.inc cielo.inc camino.inc:12
+  sed -i 's/#define exponer exponer_tarjeta$/#define exponer exponer_tarjeta_imagen/' "$obra/imagen.hlsl"
+  hacer "$obra/h.inc" imagen.hlsl cs_6_5 exponer_tarjeta_imagen
+  { cat "$obra/g.inc"; sed 1d "$obra/h.inc"; echo "#define HAY_exponer_imagen 1"; echo "#define HAY_exponer_tarjeta_imagen 1"; } > "$obra/programas-imagen.inc"
+  mv "$obra/programas-imagen.inc" programas-imagen.inc
+}
+if [ "$1" = imagen ]; then con_imagen; exit 0; fi
 # La biblioteca 6.9 exige DXC de distribución 1.9.2602.16 o posterior.
 if [ "$1" = ser ]; then
   for v in 0 1 2 3 4 5 6 7; do
@@ -85,6 +105,7 @@ if [ "$1" = ser ]; then
   exit 0
 fi
 if [ "$1" != variantes ]; then
+  con_imagen
   # El programa habitual conserva su código. Solo se carga el otro si se piden parejas.
   for grupo in normal pareja; do
     opcion=--sin-parejas
@@ -141,6 +162,8 @@ hacer programas-video.inc video.hlsl cs_6_0 limpiar_video
 echo '#define ESPACIAL_VIDEO 1' >> programas-video.inc
 "$PY" a_hlsl.py "$obra/revelar.hlsl" revelar_gpu.inc
 juntos hacer programas-revelar.inc revelar.hlsl cs_6_0 revelar_imagen
+"$PY" a_hlsl.py "$obra/curvas.hlsl" curvas_gpu.inc
+juntos hacer programas-curvas.inc curvas.hlsl cs_6_0 tapar_curvas
 esperar
 [ "$1" != luz ] || exit 0
 "$PY" a_hlsl.py "$obra/materia.hlsl" modo.inc:COMPLETO vuelta.inc materia.inc materia_rapida.inc ../../materiales/gpu.c:PRUEBA

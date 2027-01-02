@@ -1,0 +1,136 @@
+namespace orden_poblar_tests
+
+priv fn va(args: Vec<str>) -> orden.Salida needs { std.sys.Fs, std.tasks.Tasks } { orden.correr(args, "") }
+
+/// El rectángulo de una copia visto desde arriba.
+priv fn planta(p: proyecto.Proyecto, q: proyecto.Puesta) -> [motor.V3; 4] fails { proyecto.Falla } {
+    let (lo, hi) = p.piezas[q.i].malla(motor.Letter {})?.bounds()
+    let o = motor.v3(p.piezas[q.i].x, p.piezas[q.i].y, p.piezas[q.i].z)
+    [q.marco.punto(o.add(lo)), q.marco.punto(o.add(motor.v3(hi.x, lo.y, lo.z))), q.marco.punto(o.add(motor.v3(hi.x, hi.y, lo.z))), q.marco.punto(o.add(motor.v3(lo.x, hi.y, lo.z)))]
+}
+
+priv fn separadas(a: [motor.V3; 4], b: [motor.V3; 4]) -> bool {
+    for (p, q) in [(a, b), (b, a)] { for i in 0..4u64 {
+        let d = p[(i + 1) % 4].sub(p[i])
+        let fuera = true
+        for v in q { let w = v.sub(p[i]); if d.x * w.y - d.y * w.x > 0.01 * (std.f64.abs(d.x) + std.f64.abs(d.y)) { fuera = false } }
+        if fuera { return true }
+    } }
+    false
+}
+
+test "árboles y casas cumplen su regla sobre el terreno, sin encimarse ni flotar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (f, regla, n, lo, hi) in [("bosque.formir", "pendiente=5,35 zona=pasto distancia=1", 120u64, 5.0f64, 35.0f64), ("pueblo.formir", "pendiente=0,18 calle=6 cuadra=40,30,20 distancia=0.5", 60, 0.0, 18.0)] {
+            let s = va(["hacer", f.clone(), "terreno crear Valle tamano=300,300 celda=2", "terreno relieve Valle alto=25 escala=120 semilla=4", "terreno rios Valle desde=0.03 ancho=8", "terreno zona Valle roca pendiente=40,90",
+                "pieza Casa", "poner Casa caja ancho=5 fondo=7 alto=4", "pieza Torre", "poner Torre caja ancho=6 fondo=6 alto=20", "repartir Casa sobre=Valle cantidad=$n semilla=3 catalogo=Casa:3,Torre:1 minimo=0.8 tamano=1.2 colores=#aa3322,#dddddd $regla"])
+            assert s.codigo == 0u8
+            let p = proyecto.historia.abrir(f)?
+            let v = p.puestas()
+            assert v.len() == n + 2 && v == p.puestas()
+            let (suelo, _) = escena.terreno_de(p, "Valle")?.abrir()?
+            let torres: u64 = 0
+            let rojas: u64 = 0
+            let plantas: Vec<[motor.V3; 4]> = []
+            for q in v {
+                if q.copia == 0 { continue }
+                if q.i == 1 { torres += 1 }
+                if q.color == "#aa3322" { rojas += 1 }
+                let c = planta(p, q)?
+                let medio = c[0].add(c[2]).mul(0.5)
+                let u = terreno.normal(suelo, medio.x, medio.y)
+                let grados = std.f64.acos(u.z) * 57.29577951308232
+                assert grados > lo - 1.0 && grados < hi + 1.0
+                // Ninguna esquina queda en el aire, y la más baja toca.
+                let toca: f64 = 1.0e9
+                for e in c { let d = terreno.altura(suelo, e.x, e.y) - e.z; assert d > -0.1; toca = std.f64.min(toca, d); assert suelo.agua[0].en(e.x, e.y) == terreno.SECO }
+                assert toca < 2.0
+                for w in plantas { assert separadas(c, w) }
+                plantas.push(c)
+            }
+            assert torres > n / 10 && torres < n / 2 && rojas > n / 5 && rojas < n * 4 / 5
+        }
+    }
+}
+
+test "las fachadas miran a su calle y la gente va encima" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = "calle.formir"
+        assert va(["hacer", f.clone(), "terreno crear Llano tamano=200,200 celda=4", "linea Real puntos=10,100,0;190,100,0", "pieza Casa", "poner Casa caja ancho=6 fondo=9 alto=5", "pieza Persona", "poner Persona cilindro diametro=0.5 alto=1.7",
+            "repartir Casa sobre=Llano cantidad=16 calles=Real calle=10 centro=100,100,0 radio=30", "repartir Persona sobre=Llano cantidad=80 calles=Real calle=10 camina=si"]).codigo == 0u8
+        let p = proyecto.historia.abrir(f)?
+        let alineadas: u64 = 0
+        for q in p.puestas() {
+            if q.copia == 0 { continue }
+            let y = q.marco.hasta.y - 100.0
+            if q.i == 1 { assert std.f64.abs(y) < 5.0; continue }
+            let frente = q.marco.rumbo(motor.v3(0.0, -1.0, 0.0))
+            assert frente.y * y < 0.0 && std.f64.abs(frente.x) < 0.001 && std.f64.abs(y) > 5.0
+            assert std.f64.hypot(q.marco.hasta.x - 100.0, y) < 45.0
+            let (lo, _) = p.piezas[0].malla(motor.Letter {})?.bounds()
+            if std.f64.abs(std.f64.abs(y) - 5.0 + lo.y * q.marco.veces) < 0.11 { alineadas += 1 }
+        }
+        assert alineadas >= 8
+    }
+}
+
+test "lo alto va a su punto, el descanso deja huecos y las copias siguen al terreno" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = "altas.formir"
+        assert va(["hacer", f.clone(), "terreno crear Llano tamano=1000,1000 celda=10", "pieza Baja", "poner Baja caja ancho=8 fondo=8 alto=5", "pieza Alta", "poner Alta caja ancho=8 fondo=8 alto=40",
+            "repartir Baja sobre=Llano cantidad=900 catalogo=Baja:4,Alta:1 altas=500,1000,700 descanso=0.4 hueco=200"]).codigo == 0u8
+        let p = proyecto.historia.abrir(f)?
+        let (cerca, lejos) = (0u64, 0u64)
+        let casillas = std.Vec.filled<u64>(100, 0)
+        for q in p.puestas() {
+            if q.copia == 0 { continue }
+            if q.i == 1 { if q.marco.hasta.y > 600.0 { cerca += 1 } else { lejos += 1 } }
+            casillas[std.num.min((q.marco.hasta.y / 100.0).to_u64(), 9) * 10 + std.num.min((q.marco.hasta.x / 100.0).to_u64(), 9)] += 1
+        }
+        assert cerca > 30 && cerca > 2 * lejos
+        let vacias: u64 = 0
+        for n in casillas { if n == 0 { vacias += 1 } }
+        // Al azar parejo, con nueve por casilla, casi nunca sale una vacía.
+        assert vacias >= 8
+        // Un golpe de pincel sube las que están encima, sin moverlas de lado ni repetir la orden.
+        assert va(["hacer", f.clone(), "terreno subir Llano radio=300 fuerza=30 puntos=500,500", "repartir 'Baja 2' colores=#112233"]).codigo == 0u8
+        let w = proyecto.historia.abrir(f)?
+        let subieron: u64 = 0
+        let (suelo, _) = escena.terreno_de(w, "Llano")?.abrir()?
+        for q in w.puestas() {
+            if q.copia == 0 { continue }
+            let baja = terreno.altura(suelo, q.marco.hasta.x, q.marco.hasta.y) - q.marco.hasta.z
+            assert q.color == "#112233" && baja > -0.1 && baja < 2.0
+            if q.marco.hasta.z > 1.0 { subieron += 1 }
+        }
+        assert subieron > 20 && w.copias.len() == 1
+        assert proyecto.de_texto(w.a_texto())?.puestas() == w.puestas()
+    }
+}
+
+test "una regla imposible o mal escrita no guarda nada" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = "mal.formir"
+        assert va(["hacer", f.clone(), "terreno crear Llano tamano=100,100 celda=5", "pieza Casa", "poner Casa caja ancho=5 fondo=5 alto=5", "repartir Casa sobre=Llano cantidad=5"]).codigo == 0u8
+        let antes = std.sys.Fs.read(f)?
+        for mala in ["repartir Casa sobre=Llano cantidad=5000", "repartir Casa sobre=Llano cantidad=3 pendiente=50,90", "repartir Casa sobre=Llano cantidad=3 pendiente=9,1", "repartir Casa sobre=Llano cantidad=3 zona=sal", "repartir Casa sobre=Llano cantidad=3 calle=4", "repartir Casa sobre=Llano cantidad=3 calle=4 calles=Nada", "repartir Casa pendiente=0,3 sobre=Llano cantidad=3", "repartir Casa sobre=Llano cantidad=3 campo=altura", "repartir Casa sobre=Llano cantidad=3 colores=rojo", "terreno quitar Llano"] {
+            assert va(["hacer", f.clone(), mala.clone()]).codigo != 0u8
+        }
+        assert std.sys.Fs.read(f)? == antes
+    }
+}
+
+test "una ciudad de treinta mil copias cabe en una toma, con aves que sí vuelan" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = "ciudad.formir"
+        let s = va(["hacer", f.clone(), "terreno crear Meseta tamano=2000000,2000000 celda=20000", "pieza Casa", "poner Casa caja ancho=7000 fondo=6000 alto=9000", "pieza Ave", "poner Ave caja ancho=1700 fondo=260 alto=120",
+            "repartir Casa sobre=Meseta cantidad=30000 cuadra=62000,44000,12 calle=7000 distancia=300", "repartir Ave sobre=Meseta cantidad=64 alza=60000,190000 distancia=8000", "nueva vista 1"])
+        assert s.codigo == 0u8
+        let p = proyecto.historia.abrir(f)?
+        let aves: u64 = 0
+        let v = p.puestas()
+        for q in v { if q.copia != 0 && q.marco.hasta.z > 59000.0 { assert q.marco.hasta.z < 191000.0; aves += 1 } }
+        assert aves == 64 && v.len() == 30066
+        assert va(["hacer", f.clone(), "camara vista 0 desde=0,0,300000 hacia=1000000,1000000,0 abertura=45"]).codigo == 0u8
+    }
+}

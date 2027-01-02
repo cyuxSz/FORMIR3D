@@ -88,7 +88,11 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
 #endif
     if ((L.abierta && !V.listo) || (V.listo && (V.a.w != w || V.a.h != h ||
         V.a.piezas != piezas || V.a.directo != directo))) ft_luz_cerrar();
-    if (directo && !abrir_luz(0, false)) return 0;
+    bool iniciar_vulkan = false;
+#if defined(HAY_VULKAN) && defined(_WIN32)
+    iniciar_vulkan = directo == 2 && !V.listo;
+#endif
+    if (directo && !abrir_luz(0, iniciar_vulkan)) return 0;
     if (!directo && !V.listo) atomic_store(&parada, 0);
     nuevo_revelado(w, h, true);
     if (bytes_revelado()) g_limitar_lectura(12u*w*h);
@@ -115,7 +119,7 @@ uint32_t ft_video_iniciar(uint32_t w, uint32_t h, uint32_t piezas, float fuerza,
     uint64_t poses = 8*a.pose, trabajo = 4*(a.filas + 2*h), rgb = 16*w*h;
     // wgpu puede encolar las dos escrituras y el uniforme juntos. En
     // Direct3D comparten la misma subida. Reservamos el mayor de los dos casos.
-    uint64_t subida = (directo ? 0 : 4*a.b) + 4*a.pose + 256;
+    uint64_t subida = (directo && !EN_VULKAN ? 0 : 4*a.b) + 4*a.pose + 256;
     V.bytes = poses + trabajo + rgb + 12*w*h + subida + 256;
     if (V.bytes > (directo ? tope_video() : 140000000)) return error_video("memoria de vídeo insuficiente");
     L.reserva_video = directo ? V.bytes : 0;
@@ -145,7 +149,23 @@ static bool fase_video(uint32_t fase, uint32_t w, uint32_t h) {
         if (detenido()) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
         if (L.calor.activo && !enfriar((Lote){.fase=(int)fase})) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
         uint64_t antes = ahora();
-        if (!g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (filas+7)/8)) return false;
+        if (costo.activo) { reloj.n = 0; envios.medir = reloj.pedir; }
+        bool bien = g_correr(&V.paso, cajas, &V.a, 0, (w+7)/8, (filas+7)/8);
+        if (costo.activo) {
+            envios.medir = false;
+            bool traza = fase == 12 || fase == 13;
+            if (traza) costo.trazar += ahora() - antes;
+            else costo.limpiar += ahora() - antes;
+            if (bien && reloj.n) {
+                double previo = reloj.activo;
+                g_tiempos();
+                if (!traza) {
+                    costo.limpieza_gpu += (uint64_t)(reloj.activo - previo);
+                    reloj.activo = previo;
+                }
+            }
+        }
+        if (!bien) return false;
         if (!enfriar((Lote){(int)fase, filas, ahora() - antes})) { snprintf(motivo, sizeof motivo, "trazado interrumpido"); return false; }
     }
     return true;
@@ -190,7 +210,17 @@ uint32_t ft_video_trazar(const void *ajustes, size_t n) {
         return error_video("tanda de vídeo incompleta");
     // Desde la primera muestra lo que había se pierde. Solo vuelve a valer si `ft_video_cuadro` termina.
     V.quien[V.a.alto != 0] = 0;
-    if (!trazar_en(a, n, &V.trabajo, V.a.alto ? 2 : 1)) {
+    Caja *destino = &V.trabajo;
+    uint32_t zona = V.a.alto ? 2 : 1;
+#ifdef HAY_VULKAN
+    // Vulkan traza una sola vista. El filtro de Windows conserva el centro y las vecinas.
+    if (K.d) {
+        if (!V.van && !vk_suma(4ull * V.a.b)) return error_video(NULL);
+        destino = &L.suma;
+        zona = 1;
+    }
+#endif
+    if (!trazar_en(a, n, destino, zona)) {
         olvidar_listas();
         // Falta el árbol: la suma sigue arriba y la misma tanda se repite cuando lo suban.
         return L.faltan_ramas ? 0 : error_video(NULL);
@@ -198,15 +228,35 @@ uint32_t ft_video_trazar(const void *ajustes, size_t n) {
     V.van += a[19];
     return 1;
 }
+static bool copiar_guias_video(void) {
+#ifdef HAY_VULKAN
+    if (K.d) {
+        size_t bytes = 4ull * V.a.b;
+        return vk_bajar() && g_poner(&V.trabajo, V.a.alto ? bytes : 0, L.suma.r, bytes);
+    }
+#endif
+    return true;
+}
 uint32_t ft_video_zonas(float ruido) {
     if (!V.a.directo || !V.van || !(ruido > 0)) return error_video("faltan muestras para las zonas");
+    if (!copiar_guias_video()) return error_video(NULL);
     V.a.ruido = ruido;
     if (!fase_video(12, V.a.w, V.a.h) || !fase_video(13, V.a.w, V.a.h)) return error_video(NULL);
+#ifdef HAY_VULKAN
+    if (K.d) {
+        size_t bytes = 4ull * V.a.b;
+        VkCaja *c = &K.cajas[LISTAS];
+        void *mapa = vk_destino(c, 0, bytes);
+        if (!mapa || !g_leer_desde(&V.trabajo, V.a.alto ? bytes : 0, mapa, bytes) ||
+            !vk_subir(c, 0, bytes)) return error_video(NULL);
+    }
+#endif
     return 1;
 }
 // `clave` nombra el cuadro para reutilizarlo después; con 0 no se guarda.
 uint32_t ft_video_cuadro(const float *pose, size_t p, float borroso, uint64_t clave) {
     if (!V.a.directo || !V.van) return error_video("faltan muestras de vídeo");
+    if (!copiar_guias_video()) return error_video(NULL);
     uint32_t van = V.van, central = !V.a.alto;
     V.van = 0;
     if (!recibir_franja(NULL, V.a.b, pose, p, (float)van, borroso, 0, V.a.h, 0, central, false)) return 0;

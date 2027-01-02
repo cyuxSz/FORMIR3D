@@ -1,0 +1,457 @@
+namespace esqueleto
+
+// Pesos que caminan por la piel: un hueso solo llega en línea recta a los puntos que ve por dentro de su pieza.
+// A los demás llega sumando las aristas desde los que sí ve, así no salta por el aire del brazo a la cadera.
+
+/// Más allá de tantas veces la distancia del hueso propio, el que llega caminando pesa menos de 0.4 %.
+priv const ALCANCE: f64 = 4.0
+priv const SIN_DUENO: u64 = 18446744073709551615
+
+@derive(Copy)
+priv struct Llega { d: f64, i: u64 }
+
+/// El menor sale primero; a igual distancia, el de menor índice.
+priv struct Monton { v: Vec<Llega> = [] }
+
+priv fn llega_antes(a: Llega, b: Llega) -> bool { a.d < b.d || (a.d == b.d && a.i < b.i) }
+
+priv fn Monton.mete(mut m: Monton, p: Llega) {
+    m.v.push(p)
+    let i = m.v.len() - 1
+    loop {
+        if i == 0 { break }
+        let j = (i - 1) / 2
+        if !llega_antes(p, m.v[j]) { break }
+        let q = m.v[j]
+        m.v[i] = q
+        i = j
+    }
+    m.v[i] = p
+}
+
+priv fn Monton.saca(mut m: Monton) -> Option<Llega> {
+    let n = m.v.len()
+    if n == 0 { return .None }
+    let sale = m.v[0]
+    let p = m.v[n - 1]
+    m.v.truncate(n - 1)
+    n -= 1
+    if n == 0 { return .Some(sale) }
+    let i: u64 = 0
+    loop {
+        let j = i * 2 + 1
+        if j >= n { break }
+        if j + 1 < n && llega_antes(m.v[j + 1], m.v[j]) { j += 1 }
+        if !llega_antes(m.v[j], p) { break }
+        let q = m.v[j]
+        m.v[i] = q
+        i = j
+    }
+    m.v[i] = p
+    .Some(sale)
+}
+
+/// Caras repartidas en celdas, para saber pronto si algo se atraviesa.
+priv struct Rejilla { lo: motor.V3, lado: f64, n: [u64; 3], inicio: Vec<u32>, caras: Vec<u32>, toca: f64 }
+
+priv fn eje_de(v: motor.V3, e: u64) -> f64 { if e == 0 { v.x } else if e == 1 { v.y } else { v.z } }
+
+priv fn Rejilla.celda(r: Rejilla, p: motor.V3) -> [u64; 3] {
+    let c: [u64; 3] = [0, 0, 0]
+    for e in 0..3u64 {
+        let x = std.f64.floor((eje_de(p, e) - eje_de(r.lo, e)) / r.lado)
+        c[e] = std.f64.clamp(x, 0.0, (r.n[e] - 1).to_f64()).to_u64()
+    }
+    c
+}
+
+priv fn rejilla_de(puntos: Vec<motor.V3>, esquinas: Vec<u64>) -> Rejilla {
+    let caras = esquinas.len() / 3
+    let (lo, hi) = (puntos[esquinas[0]], puntos[esquinas[0]])
+    for i in esquinas { lo = lo.low(puntos[i]); hi = hi.high(puntos[i]) }
+    let d = hi.sub(lo)
+    let mayor = motor.most(motor.most(d.x, motor.most(d.y, d.z)), 1.0e-9)
+    let justo = std.f64.cbrt(motor.most(d.x, mayor / 128.0) * motor.most(d.y, mayor / 128.0) * motor.most(d.z, mayor / 128.0) / caras.to_f64())
+    let lado = motor.most(justo, mayor / 126.0)
+    // El corrimiento evita que las caras rectas caigan justo entre dos celdas.
+    let r = Rejilla { lo: lo.sub(motor.v3(0.37, 0.37, 0.37).mul(lado)), lado, n: [1, 1, 1], inicio: [], caras: [], toca: mayor * 1.0e-7 }
+    for e in 0..3u64 { r.n[e] = std.f64.floor(eje_de(d, e) / lado + 0.37).to_u64() + 1 }
+    let total = r.n[0] * r.n[1] * r.n[2]
+    let cuenta = std.Vec.filled<u32>(total + 1, 0u32)
+    for vuelta in 0..2u64 {
+        for t in 0..caras {
+            let (a, b, c) = (puntos[esquinas[t * 3]], puntos[esquinas[t * 3 + 1]], puntos[esquinas[t * 3 + 2]])
+            let (u, v) = (r.celda(a.low(b).low(c)), r.celda(a.high(b).high(c)))
+            for z in u[2]..v[2] + 1 { for y in u[1]..v[1] + 1 { for x in u[0]..v[0] + 1 {
+                let k = (z * r.n[1] + y) * r.n[0] + x
+                if vuelta == 0 { cuenta[k + 1] += 1u32 }
+                else { r.caras[cuenta[k].to_u64()] = t.to_u32(); cuenta[k] += 1u32 }
+            } } }
+        }
+        if vuelta == 0 {
+            for k in 0..total { cuenta[k + 1] += cuenta[k] }
+            r.inicio = cuenta.clone()
+            r.caras = std.Vec.filled<u32>(cuenta[total].to_u64(), 0u32)
+        }
+    }
+    r
+}
+
+/// Si alguna cara de esa pieza se atraviesa entre los dos puntos, sin contar los extremos.
+priv fn Rejilla.tapa(r: Rejilla, puntos: Vec<motor.V3>, esquinas: Vec<u64>, de: Vec<u64>, pieza: u64, p: motor.V3, q: motor.V3) -> bool {
+    let d = q.sub(p)
+    let largo = d.len()
+    if largo <= r.toca * 2.0 { return false }
+    let margen = r.toca / largo
+    let c = r.celda(p)
+    let sigue: [f64; 3] = [1.0e300, 1.0e300, 1.0e300]
+    let salto: [f64; 3] = [0.0, 0.0, 0.0]
+    for e in 0..3u64 {
+        let x = eje_de(d, e)
+        if x == 0.0 { continue }
+        let borde = eje_de(r.lo, e) + (if x > 0.0 { c[e] + 1 } else { c[e] }).to_f64() * r.lado
+        sigue[e] = (borde - eje_de(p, e)) / x
+        salto[e] = r.lado / std.f64.abs(x)
+    }
+    loop {
+        let k = (c[2] * r.n[1] + c[1]) * r.n[0] + c[0]
+        for m in r.inicio[k].to_u64()..r.inicio[k + 1].to_u64() {
+            let t = r.caras[m].to_u64()
+            if de[t] != pieza { continue }
+            let a = puntos[esquinas[t * 3]]
+            let (u, v) = (puntos[esquinas[t * 3 + 1]].sub(a), puntos[esquinas[t * 3 + 2]].sub(a))
+            let h = d.cross(v)
+            let det = u.dot(h)
+            if std.f64.abs(det) <= 1.0e-10 * largo * u.len() * v.len() { continue }
+            let s = p.sub(a)
+            let bu = s.dot(h) / det
+            if bu < -1.0e-9 || bu > 1.000000001 { continue }
+            let w = s.cross(u)
+            let bv = d.dot(w) / det
+            if bv < -1.0e-9 || bu + bv > 1.000000001 { continue }
+            let golpe = v.dot(w) / det
+            if golpe > margen && golpe < 1.0 - margen { return true }
+        }
+        let e: u64 = if sigue[0] <= sigue[1] && sigue[0] <= sigue[2] { 0 } else if sigue[1] <= sigue[2] { 1 } else { 2 }
+        if sigue[e] > 1.0 { return false }
+        if eje_de(d, e) > 0.0 { if c[e] + 1 >= r.n[e] { return false }; c[e] += 1 }
+        else { if c[e] == 0 { return false }; c[e] -= 1 }
+        sigue[e] += salto[e]
+    }
+    false
+}
+
+priv fn raiz(mut r: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    loop { if r[k] == k { break }; let s = r[r[k]]; r[k] = s; k = s }
+    k
+}
+
+/// Puntos sin repetir, sus vecinos y de qué pieza suelta es cada uno.
+priv struct Tejido { lugar: Vec<u64>, puntos: Vec<motor.V3>, vecinos: Vec<Vec<u32>>, pieza: Vec<u64>, fuera: Vec<motor.V3>, cerrada: Vec<bool>, caras: Vec<Vec<(u32, u32)>> }
+
+priv fn tejer(puntos: Vec<motor.V3>, esquinas: Vec<u64>) -> Tejido {
+    let (lugar, primero) = soldar(puntos)
+    let unicos: Vec<motor.V3> = []
+    let padre: Vec<u64> = []
+    let vecinos: Vec<Vec<u32>> = []
+    let caras: Vec<Vec<(u32, u32)>> = []
+    for i in 0..primero.len() { unicos.push(puntos[primero[i]]); padre.push(i); vecinos.push([]); caras.push([]) }
+    let fuera = std.Vec.filled<motor.V3>(unicos.len(), O)
+    let volumen = std.Vec.filled<f64>(unicos.len(), 0.0)
+    let lados = std.Map.new<u64, i64>()
+    for t in 0..esquinas.len() / 3 {
+        let e: [u64; 3] = [lugar[esquinas[t * 3]], lugar[esquinas[t * 3 + 1]], lugar[esquinas[t * 3 + 2]]]
+        let n = cruz_cara(unicos[e[0]], unicos[e[1]], unicos[e[2]])
+        // Contra un punto de la misma malla, para no perder cifras lejos del origen.
+        volumen[e[0]] += n.dot(unicos[e[0]].sub(unicos[0]))
+        for k in 0..3u64 {
+            let (a, b) = (e[k], e[(k + 1) % 3])
+            fuera[a] = fuera[a].add(n)
+            caras[a].push((b.to_u32(), e[(k + 2) % 3].to_u32()))
+            if a == b { continue }
+            let (ra, rb) = (raiz(mut padre, a), raiz(mut padre, b))
+            if ra < rb { padre[rb] = ra } else { padre[ra] = rb }
+            let c = clave_par(a, b)
+            let va = lados.lookup(c)
+            if va is .None { vecinos[a].push(b.to_u32()); vecinos[b].push(a.to_u32()) }
+            lados.insert(c, (va ?? 0i64) + (if a < b { 1i64 } else { -1i64 }))
+        }
+    }
+    let pieza: Vec<u64> = []
+    for i in 0..unicos.len() { pieza.push(raiz(mut padre, i)) }
+    for i in 0..unicos.len() { if pieza[i] != i { let v = volumen[i]; volumen[pieza[i]] += v } }
+    // Cerrada: cada arista se recorre tantas veces de ida como de vuelta.
+    let cerrada = std.Vec.filled<bool>(unicos.len(), true)
+    for i in 0..unicos.len() { for v in vecinos[i] {
+        let j = v.to_u64()
+        if i < j && (lados.lookup(clave_par(i, j)) ?? 0i64) != 0i64 { cerrada[pieza[i]] = false }
+    } }
+    for i in 0..unicos.len() {
+        if volumen[pieza[i]] == 0.0 { cerrada[pieza[i]] = false }
+        // Con las caras al revés, también se invierte el orden de cada una.
+        if volumen[pieza[i]] < 0.0 {
+            fuera[i] = fuera[i].mul(-1.0)
+            for k in 0..caras[i].len() { let (a, b) = caras[i][k]; caras[i][k] = (b, a) }
+        }
+    }
+    Tejido { lugar, puntos: unicos, vecinos, pieza, fuera, cerrada, caras }
+}
+
+/// Si al salir de ese punto hacia allá se entra a la pieza. Decide la cara de ese punto que queda más cerca del rumbo; si es una arista, las dos.
+priv fn Tejido.entra(t: Tejido, i: u64, d: motor.V3) -> bool {
+    let largo = d.len()
+    if largo == 0.0 { return true }
+    let rumbo = d.mul(1.0 / largo)
+    let p = t.puntos[i]
+    let mejor: f64 = 0.0
+    let n = t.fuera[i]
+    for (a, b) in t.caras[i] {
+        let (u, v) = (t.puntos[a.to_u64()].sub(p), t.puntos[b.to_u64()].sub(p))
+        let c = u.cross(v)
+        let (lu, lv, lc) = (u.len(), v.len(), c.len())
+        if !(lu > 0.0) || !(lv > 0.0) || !(lc > lu * lv * 1.0e-12) { continue }
+        c = c.mul(1.0 / lc)
+        let plano = rumbo.sub(c.mul(rumbo.dot(c)))
+        let cerca = if u.cross(plano).dot(c) >= 0.0 && plano.cross(v).dot(c) >= 0.0 { plano.len() } else { motor.most(rumbo.dot(u) / lu, rumbo.dot(v) / lv) }
+        if cerca > mejor + 1.0e-9 { mejor = cerca; n = c }
+        else if mejor > 0.0 && cerca >= mejor - 1.0e-9 { n = n.add(c) }
+    }
+    rumbo.dot(n) <= 1.0e-7 * n.len()
+}
+
+priv struct Vista { rejilla: Rejilla, de: Vec<u64> }
+
+/// Si desde ese punto se llega derecho al hueso por dentro de su pieza. En una malla abierta basta con que nada se atraviese.
+priv fn Tejido.ve(t: Tejido, v: Vista, puntos: Vec<motor.V3>, esquinas: Vec<u64>, i: u64, hueso: motor.V3) -> bool {
+    let p = t.puntos[i]
+    let d = hueso.sub(p)
+    if t.cerrada[t.pieza[i]] && !t.entra(i, d) { return false }
+    !v.rejilla.tapa(puntos, esquinas, v.de, t.pieza[i], p, hueso)
+}
+
+priv fn TramoCub.cerca(t: TramoCub, p: motor.V3) -> motor.V3 { t.inicio.add(t.v.mul(std.f64.clamp(p.sub(t.inicio).dot(t.v) / t.l2, 0.0, 1.0))) }
+
+fn misma_rama(padres: Vec<u64>, j: u64, k: u64) -> bool {
+    k == j || k == padres[j] || k == padres[padres[j]] || j == padres[k] || j == padres[padres[k]]
+}
+
+/// A cada punto que quedó sin hueso le da los pesos del punto con hueso más cercano.
+priv fn Tejido.pegar(t: Tejido, r: Rejilla, dueno: Vec<u64>, mut pesos: Vec<Pesos>) {
+    let hay = false
+    let falta = false
+    for d in dueno { if d == SIN_DUENO { falta = true } else { hay = true } }
+    if !hay || !falta { return }
+    let celdas: Vec<Vec<u32>> = []
+    for _ in 0..r.n[0] * r.n[1] * r.n[2] { celdas.push([]) }
+    for i in 0..dueno.len() {
+        if dueno[i] == SIN_DUENO { continue }
+        let c = r.celda(t.puntos[i])
+        celdas[(c[2] * r.n[1] + c[1]) * r.n[0] + c[0]].push(i.to_u32())
+    }
+    let vueltas = std.num.max(r.n[0], std.num.max(r.n[1], r.n[2]))
+    for i in 0..dueno.len() {
+        if dueno[i] != SIN_DUENO { continue }
+        let p = t.puntos[i]
+        let c = r.celda(p)
+        let (cual, mejor) = (SIN_DUENO, 0.0f64)
+        for g in 0..vueltas {
+            // Lo que falta mirar está al menos a g - 1 celdas.
+            if cual != SIN_DUENO && g > 0 && mejor <= (g - 1).to_f64() * r.lado { break }
+            let lo: [u64; 3] = [0, 0, 0]
+            let hi: [u64; 3] = [0, 0, 0]
+            for e in 0..3u64 { lo[e] = if c[e] > g { c[e] - g } else { 0 }; hi[e] = std.num.min(c[e] + g, r.n[e] - 1) }
+            for z in lo[2]..hi[2] + 1 { for y in lo[1]..hi[1] + 1 { for x in lo[0]..hi[0] + 1 {
+                // Solo la cáscara nueva.
+                if x + g != c[0] && x != c[0] + g && y + g != c[1] && y != c[1] + g && z + g != c[2] && z != c[2] + g { continue }
+                for k in celdas[(z * r.n[1] + y) * r.n[0] + x] {
+                    let j = k.to_u64()
+                    let d = t.puntos[j].sub(p).len()
+                    if cual == SIN_DUENO || d < mejor || (d == mejor && j < cual) { cual = j; mejor = d }
+                }
+            } } }
+        }
+        if cual != SIN_DUENO { let w = pesos[cual]; pesos[i] = w }
+    }
+}
+
+/// Suaviza a lo ancho pedido aunque la malla sea muy fina: junta puntos vecinos en grupos, suaviza los grupos y lo reparte de vuelta.
+priv fn suavizar_ancho(puntos: Vec<motor.V3>, vecinos: Vec<Vec<u32>>, mut pesos: Vec<Pesos>, suave: f64, ancho: f64) {
+    let n = puntos.len()
+    let con: Vec<Vec<(u64, f64)>> = []
+    let suma: Vec<f64> = []
+    let largo: f64 = 0.0
+    let cuenta: u64 = 0
+    for i in 0..n {
+        let suyos: Vec<(u64, f64)> = []
+        let total: f64 = 0.0
+        for v in vecinos[i] {
+            let l = puntos[v.to_u64()].sub(puntos[i]).len()
+            if !(l > 0.0) { continue }
+            suyos.push((v.to_u64(), 1.0 / l))
+            total += 1.0 / l
+            largo += l
+            cuenta += 1
+        }
+        con.push(suyos)
+        suma.push(total)
+    }
+    if cuenta == 0 { return }
+    let paso = largo / cuenta.to_f64()
+    let faltan = std.f64.round(8.0 * suave * (ancho / paso) * (ancho / paso))
+    if faltan <= 64.0 { difundir(mut pesos, con, suma, motor.most(faltan, 1.0).to_u64()); return }
+    // Cada centro se queda lo que tiene a menos de ese largo por la piel, y luego cada punto va con el centro más cercano.
+    let alcance = motor.most(motor.least(ancho / 4.0, paso * 4.0), paso * 2.0)
+    let grupo = std.Vec.filled<u64>(n, SIN_DUENO)
+    let lejos = std.Vec.filled<f64>(n, 1.0e300)
+    let centros: Vec<motor.V3> = []
+    let m = Monton {}
+    for i in 0..n {
+        if grupo[i] != SIN_DUENO { continue }
+        let g = centros.len()
+        centros.push(puntos[i])
+        grupo[i] = g
+        lejos[i] = 0.0
+        m.mete(Llega { d: 0.0, i })
+        loop {
+            let .Some(x) = m.saca() else { break }
+            if grupo[x.i] != g || x.d > lejos[x.i] { continue }
+            for w in vecinos[x.i] {
+                let k = w.to_u64()
+                let d = x.d + puntos[k].sub(puntos[x.i]).len()
+                if d > alcance || d >= lejos[k] { continue }
+                grupo[k] = g
+                lejos[k] = d
+                m.mete(Llega { d, i: k })
+            }
+        }
+    }
+    let juntos: Vec<Vec<u32>> = []
+    let ids: Vec<Vec<u64>> = []
+    let vals: Vec<Vec<f64>> = []
+    for _ in 0..centros.len() { juntos.push([]); ids.push([]); vals.push([]) }
+    let ya = std.Map.new<u64, u64>()
+    for i in 0..n {
+        let g = grupo[i]
+        let w = pesos[i]
+        for k in 0..4u64 { suma_peso(mut ids[g], mut vals[g], w.ids[k], w.valores[k]) }
+        for v in vecinos[i] {
+            let h = grupo[v.to_u64()]
+            if h == g { continue }
+            let c = clave_par(g, h)
+            if ya.lookup(c) is .Some(_) { continue }
+            ya.insert(c, 1u64)
+            juntos[g].push(h.to_u32())
+            juntos[h].push(g.to_u32())
+        }
+    }
+    let gruesos: Vec<Pesos> = []
+    for g in 0..centros.len() { gruesos.push(cuatro(ids[g], vals[g])) }
+    suavizar_ancho(centros, juntos, mut gruesos, suave, ancho)
+    for i in 0..n { pesos[i] = gruesos[grupo[i]] }
+    let borra = std.f64.clamp(std.f64.round(2.0 * (alcance / paso) * (alcance / paso)), 1.0, 64.0)
+    difundir(mut pesos, con, suma, borra.to_u64())
+}
+
+/// Cambia los pesos medidos por el aire por los que caminan. `quietas` son las caras de antes de afinar: la misma superficie con menos caras.
+/// Una pieza suelta que no ve ningún hueso (un botón, una placa) sigue a la piel que tiene más cerca; si no hay ninguna, conserva los suyos. No usa hilos: siempre da los mismos bits.
+fn caminar(puntos: Vec<motor.V3>, esquinas: Vec<u64>, quietas: Vec<u64>, padres: Vec<u64>, tramos: Vec<TramoCub>, mut pesos: Vec<Pesos>, suave: f64, detalle: f64) -> Vec<u64> {
+    let t = tejer(puntos, esquinas)
+    let n = t.puntos.len()
+    let v = Vista { rejilla: rejilla_de(puntos, quietas), de: [] }
+    for c in 0..quietas.len() / 3 { v.de.push(t.pieza[t.lugar[quietas[c * 3]]]) }
+    // El hueso más cercano de los que se ven.
+    let dueno = std.Vec.filled<u64>(n, SIN_DUENO)
+    let radio = std.Vec.filled<f64>(n, 0.0)
+    let d2 = std.Vec.filled<f64>(tramos.len(), 0.0)
+    for i in 0..n {
+        let p = t.puntos[i]
+        for k in 0..tramos.len() { let r = p.sub(tramos[k].cerca(p)); d2[k] = r.dot(r) }
+        for _ in 0..tramos.len() {
+            let m = SIN_DUENO
+            for k in 0..tramos.len() {
+                if d2[k] < 0.0 { continue }
+                if m == SIN_DUENO || d2[k] < d2[m] || (d2[k] == d2[m] && tramos[k].j < tramos[m].j) { m = k }
+            }
+            if t.ve(v, puntos, quietas, i, tramos[m].cerca(p)) { dueno[i] = tramos[m].j; radio[i] = std.f64.sqrt(d2[m]); break }
+            d2[m] = -1.0
+        }
+    }
+    // A los que no ven ninguno les toca el que llega primero por la piel.
+    let m = Monton {}
+    let puesto: Vec<bool> = []
+    for i in 0..n { puesto.push(dueno[i] != SIN_DUENO); if puesto[i] { m.mete(Llega { d: radio[i], i }) } }
+    loop {
+        let .Some(x) = m.saca() else { break }
+        if x.d > radio[x.i] { continue }
+        for w in t.vecinos[x.i] {
+            let j = w.to_u64()
+            if puesto[j] { continue }
+            let d = x.d + t.puntos[j].sub(t.puntos[x.i]).len()
+            if dueno[j] == SIN_DUENO || d < radio[j] { dueno[j] = dueno[x.i]; radio[j] = d; m.mete(Llega { d, i: j }) }
+        }
+    }
+    let nuevos = std.Vec.filled<Pesos>(n, Pesos {})
+    let lejos = std.Vec.filled<f64>(n, -1.0)
+    let recto = std.Vec.filled<bool>(n, false)
+    let tocados: Vec<u64> = []
+    for j in 0..padres.len() {
+        let suyos: Vec<TramoCub> = []
+        for s in tramos { if s.j == j { suyos.push(s) } }
+        if suyos.len() == 0 { continue }
+        for i in 0..n {
+            if dueno[i] == SIN_DUENO || !misma_rama(padres, dueno[i], j) { continue }
+            let p = t.puntos[i]
+            let mejor: f64 = -1.0
+            for s in suyos {
+                let q = s.cerca(p)
+                let r = p.sub(q)
+                let l = r.dot(r)
+                if (mejor < 0.0 || l < mejor) && t.ve(v, puntos, quietas, i, q) { mejor = l }
+            }
+            if mejor < 0.0 { continue }
+            tocados.push(i)
+            recto[i] = true
+            nuevos[i].mete(j, 1.0f64 / (BASE_PESO_CUB + mejor * mejor))
+            lejos[i] = std.f64.sqrt(mejor)
+            m.mete(Llega { d: lejos[i], i })
+        }
+        loop {
+            let .Some(x) = m.saca() else { break }
+            if x.d > lejos[x.i] || x.d > ALCANCE * radio[x.i] { continue }
+            for w in t.vecinos[x.i] {
+                let k = w.to_u64()
+                if recto[k] || dueno[k] == SIN_DUENO || !misma_rama(padres, dueno[k], j) { continue }
+                let d = x.d + t.puntos[k].sub(t.puntos[x.i]).len()
+                if lejos[k] < 0.0 { tocados.push(k) }
+                if lejos[k] < 0.0 || d < lejos[k] { lejos[k] = d; m.mete(Llega { d, i: k }) }
+            }
+        }
+        for i in tocados {
+            if !recto[i] { let l = lejos[i] * lejos[i]; nuevos[i].mete(j, 1.0f64 / (BASE_PESO_CUB + l * l)) }
+            recto[i] = false
+            lejos[i] = -1.0
+        }
+        tocados.clear()
+    }
+    for i in 0..n { nuevos[i].cierra() }
+    t.pegar(v.rejilla, dueno, mut nuevos)
+    // Si ninguna pieza ve un hueso, quedan los de antes.
+    for i in 0..pesos.len() { let w = nuevos[t.lugar[i]]; if w.valores[0] == 0.0 { nuevos[t.lugar[i]] = pesos[i] } }
+    // Lo que camina ya no salta a otro miembro: se puede suavizar a lo ancho del cuerpo, la mediana de lo que dista el hueso propio.
+    let gruesos: Vec<f64> = []
+    for i in 0..n { if puesto[i] { gruesos.push(radio[i]) } }
+    gruesos.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let ancho = if gruesos.len() > 0 { motor.most(detalle, gruesos[gruesos.len() / 2]) } else { detalle }
+    if suave > 0.0 { suavizar_ancho(t.puntos, t.vecinos, mut nuevos, suave, ancho) }
+    // Atenúa las influencias residuales que la difusión deja lejos del pliegue.
+    if suave > 0.0 { for i in 0..n {
+        for k in 0..4u64 {
+            let w = nuevos[i].valores[k]
+            nuevos[i].valores[k] = w * std.f64.min(1.0, w * 8.0)
+        }
+        nuevos[i].cierra()
+    } }
+    for i in 0..pesos.len() { pesos[i] = nuevos[t.lugar[i]] }
+    t.lugar
+}

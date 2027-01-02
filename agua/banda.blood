@@ -1,0 +1,229 @@
+namespace agua
+
+/// Coordenadas de la rejilla linealizada. La capa cero es la de arriba.
+fn Abierto.casilla_mar(b: Abierto, p: motor.V3) -> u64 {
+    let q = p.sub(b.origen).mul(1.0 / b.lado)
+    if q.x < 0.0 || q.y < 0.0 || q.x >= b.nx.to_f64() || q.y >= b.ny.to_f64() || q.z <= 0.0 - b.nz.to_f64() { return b.red.len() }
+    q.x.to_u64() + b.nx * (q.y.to_u64() + b.ny * motor.most(0.0, 0.0 - q.z).to_u64())
+}
+
+/// Conserva las muestras del solape en coordenadas del mundo.
+pub fn Abierto.seguir(mut b: Abierto, centro: motor.V3) {
+    let h = b.lado
+    let o = motor.v3(std.f64.round((centro.x - b.origen.x) / h - b.nx.to_f64() * 0.5),
+        std.f64.round((centro.y - b.origen.y) / h - b.ny.to_f64() * 0.5), 0.0).mul(h)
+    if o.len() == 0.0 { return }
+    let u = std.Vec.filled<motor.V3>(b.red.len(), motor.v3(0.0, 0.0, 0.0))
+    let z = std.Vec.filled<f64>(b.nivel.len(), 0.0)
+    for i in 0..u.len() {
+        let j = b.casilla_mar(b.centro(i).add(o))
+        if j >= u.len() { continue }
+        u[i] = b.red[j]
+        if i < z.len() { z[i] = b.nivel[j] }
+    }
+    b.origen = b.origen.add(o); b.red = move u; b.nivel = move z
+    b.repoblar()
+}
+
+/// Dos muestras por eje. Se retiran las que cruzaron el fondo de la banda.
+fn Abierto.repoblar(mut b: Abierto, solido: Vec<bool> = []) {
+    let n = b.nivel.len() * b.capas
+    let cuenta = std.Vec.filled<u64>(n, 0)
+    let k: u64 = 0
+    for i in 0..b.puntos.len() {
+        let j = b.casilla_mar(b.puntos[i])
+        if j >= n || (j < solido.len() && solido[j]) || cuenta[j] >= 12 { b.salidas += 1; continue }
+        cuenta[j] += 1
+        b.puntos[k] = b.puntos[i]; b.impulso[k] = b.impulso[i]; k += 1
+    }
+    b.puntos.truncate(k); b.impulso.truncate(k)
+    for j in 0..n {
+        if (j < solido.len() && solido[j]) || cuenta[j] >= 5 { continue }
+        for r in cuenta[j]..8u64 {
+            let d = motor.v3((r & 1u64).to_f64() - 0.5, ((r >> 1u64) & 1u64).to_f64() - 0.5, (r >> 2u64).to_f64() - 0.5)
+            b.puntos.push(b.centro(j).add(d.mul(b.lado * 0.5)))
+            b.impulso.push(b.red[j]); b.entradas += 1
+        }
+    }
+}
+
+/// Ferstl y otros (2016). Transporte en rejilla abajo y FLIP arriba,
+/// con una capa de transición en el límite inferior.
+priv fn Abierto.transportar(mut b: Abierto, dt: f64) {
+    let n = b.nivel.len() * b.capas
+    let suma = std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0))
+    let peso = std.Vec.filled<f64>(n, 0.0)
+    for i in 0..b.puntos.len() {
+        let j = b.casilla_mar(b.puntos[i])
+        if j < n { suma[j] = suma[j].add(b.impulso[i]); peso[j] += 1.0 }
+    }
+    let u = b.red.clone()
+    for i in 0..u.len() {
+        let v = b.red[i]
+        let a = v
+        for e in 0..3u64 {
+            let s = if e == 0 { 1u64 } else if e == 1 { b.nx } else { b.nivel.len() }
+            let l = if e == 0 { b.nx } else if e == 1 { b.ny } else { b.nz }
+            let f = eje_de(v, e) * (if e == 2 { -1.0f64 } else { 1.0f64 })
+            let j = i / s % l
+            if f > 0.0 && j > 0 { a = a.add(b.red[i-s].sub(v).mul(f * dt / b.lado)) }
+            if f < 0.0 && j+1 < l { a = a.sub(b.red[i+s].sub(v).mul(f * dt / b.lado)) }
+        }
+        if i < n && peso[i] > 0.0 {
+            let r = if i + b.nivel.len() >= n && n < u.len() { 0.5f64 } else { 1.0f64 }
+            a = a.mul(1.0 - r).add(suma[i].mul(r / peso[i]))
+        }
+        u[i] = a
+    }
+    b.red = move u
+}
+
+/// Proyección MAC. Incógnita p dt / (rho dx), con p = rho g eta arriba
+/// y derivada normal nula en el fondo. Z en la cara superior.
+priv fn Abierto.proyectar_mar(mut b: Abierto, dt: f64, solido: Vec<bool>) {
+    let n = b.nivel.len()
+    let (h, x) = (b.lado, b.nx)
+    let p = std.Vec.filled<f64>(b.red.len(), 0.0)
+    let rhs = std.Vec.filled<f64>(p.len(), 0.0)
+    let maximo: f64 = 0.0
+    for i in 0..p.len() {
+        if solido[i] { continue }
+        let v = b.red[i]
+        let d = v.x + v.y - v.z
+        if i % x + 1 < x { d -= b.red[i+1].x }
+        if i % n + x < n { d -= b.red[i+x].y }
+        if i+n < p.len() { d += b.red[i+n].z }
+        p[i] = 9.81 * b.nivel[i % n] * dt / h
+        rhs[i] = d + (if i < n { 2.0 * p[i] } else { 0.0 })
+        maximo = motor.most(maximo, std.f64.abs(d) + std.f64.abs(p[i]))
+    }
+    if maximo == 0.0 { return }
+    for _ in 0..80u64 {
+        let error: f64 = 0.0
+        for i in 0..p.len() {
+            if solido[i] { continue }
+            let a = rhs[i]
+            let d: f64 = 0.0
+            if i % x > 0 { if !solido[i-1] { a += p[i-1]; d += 1.0 } }
+            if i % x + 1 < x { if !solido[i+1] { a += p[i+1]; d += 1.0 } }
+            if i % n >= x { if !solido[i-x] { a += p[i-x]; d += 1.0 } }
+            if i % n + x < n { if !solido[i+x] { a += p[i+x]; d += 1.0 } }
+            if i >= n { if !solido[i-n] { a += p[i-n]; d += 1.0 } } else { d += 2.0 }
+            if i+n < p.len() { if !solido[i+n] { a += p[i+n]; d += 1.0 } }
+            if d == 0.0 { continue }
+            let r = a / d - p[i]
+            p[i] += 1.45 * r
+            error = motor.most(error, std.f64.abs(r))
+        }
+        if error < maximo * 1.0e-7 { break }
+    }
+    for i in 0..p.len() {
+        let v = b.red[i]
+        let u = if i % x > 0 && !solido[i] && !solido[i-1] { v.x + p[i-1] - p[i] } else { v.x }
+        let w = if i % n >= x && !solido[i] && !solido[i-x] { v.y + p[i-x] - p[i] } else { v.y }
+        let z = if solido[i] || (i >= n && solido[i-n]) { v.z } else if i >= n { v.z + p[i] - p[i-n] } else { v.z + 2.0 * (p[i] - 9.81 * b.nivel[i] * dt / h) }
+        b.red[i] = motor.v3(u, w, z)
+    }
+}
+
+/// Relajación de altura y velocidad (Jacobsen, Fuhrman y Fredsøe, 2012).
+/// La tasa por segundo evita depender del número de subpasos.
+pub fn Abierto.avanzar_mar(mut b: Abierto, m: Mar, dura: f64, piezas: Vec<Pieza> = []) {
+    let falta = dura
+    let fondo = b.lado * b.nz.to_f64()
+    let c = std.f64.sqrt(9.81 * fondo)
+    let n = b.nivel.len()
+    while falta > 1.0e-12 {
+        let vmax = c
+        for v in b.red { vmax = motor.most(vmax, v.len()) }
+        let dt = motor.least(falta, 0.45 * b.lado / vmax)
+        let solido = b.obstaculos_mar(m, piezas, 1.0 - (falta - 0.5 * dt) / dura, dura)
+        b.repoblar(solido)
+        let pared = b.red.clone()
+        b.transportar(dt)
+        let antes = b.red.clone()
+        for i in 0..b.red.len() {
+            if solido[i] { b.red[i] = pared[i]; continue }
+            if i % b.nx == 0 || solido[i-1] { b.red[i].x = pared[i].x }
+            if i % n < b.nx || solido[i-b.nx] { b.red[i].y = pared[i].y }
+            if i >= n && solido[i-n] { b.red[i].z = pared[i].z }
+        }
+        b.proyectar_mar(dt, solido)
+        for j in 0..n {
+            let r = 1.0 - b.peso_mar(b.centro(j))
+            let f = std.f64.exp(-10.0 * c * dt * r * r / b.ancho)
+            if solido[j] { b.nivel[j] = 0.0 } else { b.nivel[j] = (b.nivel[j] + dt * b.red[j].z) * f }
+            for k in 0..b.nz {
+                let i = j + k*n
+                b.red[i] = b.red[i].mul(f)
+            }
+        }
+        for i in 0..b.puntos.len() {
+            let p = b.puntos[i]
+            let j = b.casilla_mar(p)
+            if solido[j] { b.impulso[i] = b.red[j]; continue }
+            let v = b.red[j]
+            b.impulso[i] = v.add(b.impulso[i].sub(antes[j]).mul(0.95))
+            // Interpolar entre caras para no cruzar el lecho. El movimiento
+            // vertical de la columna ya está incluido en particula_mar.
+            let a = b.centro(j)
+            let r = p.sub(a).mul(1.0 / b.lado)
+            let u = if j % b.nx + 1 < b.nx { b.red[j+1].x } else { 0.0 }
+            let w = if j % n + b.nx < n { b.red[j+b.nx].y } else { 0.0 }
+            let z = if j+n < b.red.len() { b.red[j+n].z } else { 0.0 }
+            let f = 1.0 + p.z / fondo
+            let q = material_mar(m, p.x, p.y, b.t)
+            let ola = perfil_mar(m, q, p.z + f * (q.z + b.desnivel_mar(p.x, p.y)), b.t, fondo)
+            let cima = muestra(m, q.x, q.y, b.t, 0.0).velocidad
+            let dz = ola.z + z + (v.z - z) * (0.5 + r.z) - f * (cima.z + b.red[j%n].z)
+            let x = p.x + dt * (ola.x + v.x + (u - v.x) * (0.5 + r.x))
+            let y = p.y + dt * (ola.y + v.y + (w - v.y) * (0.5 + r.y))
+            b.puntos[i] = motor.v3(x, y, motor.least(0.0, p.z + dt * dz))
+        }
+        b.t += dt; falta -= dt
+        if falta <= 1.0e-12 { b.repoblar(solido) }
+    }
+}
+
+/// En la cara de una pieza se impone la velocidad normal de la pieza
+/// menos la del mar incidente. La presión propaga la onda dispersada.
+priv fn Abierto.obstaculos_mar(mut b: Abierto, m: Mar, piezas: Vec<Pieza>, fase: f64, dura: f64) -> Vec<bool> {
+    let n = b.nivel.len()
+    let solido = std.Vec.filled<bool>(b.red.len(), false)
+    let pared = std.Vec.filled<motor.V3>(b.red.len(), motor.v3(0.0, 0.0, 0.0))
+    // Las piezas están en el mundo y la rejilla en la columna en reposo: cada centro sube con su ola.
+    let alto: Vec<f64> = []
+    if piezas.len() > 0 { for i in 0..n { let p = b.centro(i); alto.push(b.altura_mar(m, p.x, p.y)) } }
+    for pieza in piezas {
+        if pieza.nx == 0 { continue }
+        let marco = pieza.marco(fase)
+        for i in 0..b.red.len() {
+            let p = b.centro(i)
+            let q = marco.vuelve(b.sube_mar(p, alto[i % n]))
+            if pieza.distancia(q) < 0.0 {
+                solido[i] = true
+                pared[i] = pieza.corre(q, dura)
+            }
+        }
+    }
+    let h = b.lado
+    for i in 0..b.red.len() {
+        let v = b.red[i]
+        if i % b.nx == 0 { v.x = 0.0 }
+        else if solido[i] || solido[i-1] {
+            let j = if solido[i] { i } else { i-1 }
+            v.x = pared[j].x - b.incidente_mar(m, b.centro(i).sub(motor.v3(h*0.5, 0.0, 0.0))).x
+        }
+        if i % n < b.nx { v.y = 0.0 }
+        else if solido[i] || solido[i-b.nx] {
+            let j = if solido[i] { i } else { i-b.nx }
+            v.y = pared[j].y - b.incidente_mar(m, b.centro(i).sub(motor.v3(0.0, h*0.5, 0.0))).y
+        }
+        if solido[i] || (i >= n && solido[i-n]) {
+            let j = if solido[i] { i } else { i-n }
+            v.z = pared[j].z - b.incidente_mar(m, b.centro(i).add(motor.v3(0.0, 0.0, h*0.5))).z
+        }
+        b.red[i] = v
+    }
+    solido
+}

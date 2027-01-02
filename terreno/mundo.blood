@@ -1,0 +1,341 @@
+/// Pasos que cubren todo el mapa: relieve de base, lluvia, ríos y zonas. Escriben en las mismas capas que los pinceles.
+namespace terreno
+
+/// Lo que se calcula, en celdas, con un margen que no se ve. Así la orilla del mapa no queda a la vista.
+@derive(Copy)
+pub struct Marco { pub x: u64, pub y: u64, pub ancho: u64, pub alto: u64 }
+
+/// Lo más que acepta cualquier máquina. Antes, `escena.cabe_terrenos` mira si hay memoria.
+pub const CELDAS: u64 = 16777216
+pub const CABEN_MUNDO: u64 = 65536
+
+/// Un bloque con su clave. Mientras se cambia una capa, está repetida.
+priv const BLOQUE: u64 = 4096 * 4 + 32
+/// Lo que ocupa cada celda mientras llueve: medidos 80 bytes con 13 millones de celdas.
+priv const CELDA: u64 = 96
+
+/// Los bytes que pide calcular un terreno.
+pub fn memoria(bloques: u64, celdas: u64) -> u64 { 2 * bloques * BLOQUE + celdas * CELDA }
+
+/// Los bloques que pisa un pincel, sin calcularlos.
+pub fn toca(capa: u64, celda: f64, radio: f64, puntos: Vec<Punto>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let r = radio / celda
+    for q in puntos {
+        let a = q.x / celda
+        let b = q.y / celda
+        // Lo que no cabe ni aquí lo rechaza el pincel.
+        if !(std.f64.max(std.f64.abs(a), std.f64.abs(b)) + r < CENTRO - 2.0) || r > 8192.0 { continue }
+        for j in indice(b - r) / 64..indice(b + r) / 64 + 1 { for i in indice(a - r) / 64..indice(a + r) / 64 + 1 { out.push(capa * PLANO + j * FILA + i) } }
+    }
+    out
+}
+
+/// Deja que el terreno crezca hasta lo que ocupa un paso de todo el mapa. Nunca lo achica.
+pub fn ampliar(mut t: Terreno) { t.tope = std.num.max(t.tope, CABEN_MUNDO) }
+
+pub fn marco(t: Terreno, x0: f64, y0: f64, x1: f64, y1: f64) -> Marco fails { ErrorTerreno } {
+    let a = std.f64.floor(x0 / t.celda)
+    let b = std.f64.floor(y0 / t.celda)
+    let c = std.f64.ceil(x1 / t.celda)
+    let d = std.f64.ceil(y1 / t.celda)
+    for v in [a, b, c, d] { if !(std.f64.abs(v) < 1000000000.0) { fail ErrorTerreno { por: "la zona queda demasiado lejos para esa celda" } } }
+    let margen = std.f64.max(4.0, std.f64.ceil(std.f64.max(c - a, d - b) / 16.0))
+    let ancho = c - a + 1.0 + 2.0 * margen
+    let alto = d - b + 1.0 + 2.0 * margen
+    if ancho * alto > CELDAS.to_f64() { fail ErrorTerreno { por: "serían ${(ancho * alto).to_u64()} celdas con su margen y caben $CELDAS; aumenta celda" } }
+    Marco { x: indice(a - margen), y: indice(b - margen), ancho: ancho.to_u64(), alto: alto.to_u64() }
+}
+
+fn Marco.lugar(m: Marco, i: u64) -> (f64, f64) { ((m.x + i % m.ancho).to_f64() - CENTRO, (m.y + i / m.ancho).to_f64() - CENTRO) }
+
+pub fn rejilla(t: Terreno, m: Marco, mar: f64) -> Rejilla {
+    let c = consulta(m.ancho / 64 + 3)
+    let r = Rejilla { ancho: m.ancho, alto: m.alto, celda: t.celda, h: [], fijo: [], mar }
+    let fijos = hay_plano(t, BLOQUEO)
+    for j in 0..m.alto {
+        for i in 0..m.ancho {
+            let x = m.x + i
+            let y = m.y + j
+            r.h.push(leer(t, c, resolver(t, mut c, x, y), x, y))
+            r.fijo.push(if fijos { valor_de(t, BLOQUEO, x, y) } else { 0.0 })
+        }
+    }
+    r
+}
+
+/// Cambia una capa celda por celda; los bloques salen en orden.
+fn cambiar(t: Terreno, m: Marco, capa: u64, valores: Vec<f32>, mut cambio: Cambio) {
+    for by in m.y / 64..(m.y + m.alto - 1) / 64 + 1 {
+        for bx in m.x / 64..(m.x + m.ancho - 1) / 64 + 1 {
+            let clave = capa * PLANO + by * FILA + bx
+            let pos = buscar(t.bloques, clave, t.bloques.len())
+            let habia = pos < t.bloques.len()
+            let datos: Vec<f32> = if habia { t.bloques[pos].datos.clone() } else { std.Vec.filled<f32>(4096, 0.0f32) }
+            let distinto = false
+            let queda = capa < PINTURA
+            for k in 0..4096u64 {
+                let x = bx * 64 + k % 64
+                let y = by * 64 + k / 64
+                if x >= m.x && y >= m.y && x < m.x + m.ancho && y < m.y + m.alto {
+                    let v = valores[(y - m.y) * m.ancho + x - m.x]
+                    if v != datos[k] { datos[k] = v; distinto = true }
+                }
+                if datos[k] != 0.0f32 { queda = true }
+            }
+            if !distinto { continue }
+            cambio.antes.push(if habia { t.bloques[pos].clone() } else { Bloque { clave } })
+            cambio.despues.push(Bloque { clave, datos: if queda { move datos } else { [] } })
+        }
+    }
+}
+
+fn capa_de(t: Terreno, m: Marco, capa: u64) -> Vec<f32> {
+    let out = std.Vec.filled<f32>(m.ancho * m.alto, 0.0f32)
+    for by in m.y / 64..(m.y + m.alto - 1) / 64 + 1 {
+        for bx in m.x / 64..(m.x + m.ancho - 1) / 64 + 1 {
+            let pos = buscar(t.bloques, capa * PLANO + by * FILA + bx, t.bloques.len())
+            if pos == t.bloques.len() { continue }
+            for k in 0..4096u64 {
+                let x = bx * 64 + k % 64
+                let y = by * 64 + k / 64
+                if x >= m.x && y >= m.y && x < m.x + m.ancho && y < m.y + m.alto { out[(y - m.y) * m.ancho + x - m.x] = t.bloques[pos].datos[k] }
+            }
+        }
+    }
+    out
+}
+
+fn cerrar(mut t: Terreno, move cambio: Cambio) -> bool fails { ErrorTerreno } {
+    if cambio.despues.len() == 0 && !cambio.moja { return false }
+    let total = t.bloques.len()
+    for b in cambio.antes { if b.datos.len() == 0 { total += 1 } }
+    ampliar(mut t)
+    if total > t.tope { fail ErrorTerreno { por: "serían $total bloques y caben ${t.tope}; aumenta celda" } }
+    registrar(mut t, move cambio)
+    true
+}
+
+/// Lleva el terreno a las alturas de la rejilla: la diferencia se suma en la capa `forma`.
+priv fn asentar(t: Terreno, m: Marco, antes: Vec<f64>, r: Rejilla) -> Cambio fails { ErrorTerreno } {
+    let capa = t.capas[FORMA]
+    if !capa.activa || capa.fuerza == 0.0 { fail ErrorTerreno { por: "la capa forma está apagada" } }
+    let v = capa_de(t, m, FORMA)
+    for i in 0..v.len() {
+        if r.h[i] == antes[i] { continue }
+        v[i] = (v[i].to_f64() + (r.h[i] - antes[i]) / capa.fuerza).to_f32()
+        if !std.f32.is_finite(v[i]) { fail ErrorTerreno { por: "una altura se sale de lo que se puede guardar" } }
+    }
+    let cambio = Cambio {}
+    cambiar(t, m, FORMA, v, mut cambio)
+    cambio
+}
+
+pub struct Relieve {
+    pub alto: f64, pub escala: f64
+    pub octavas: u64 = 6, pub persistencia: f64 = 0.5, pub semilla: u64 = 1
+    /// 0 son lomas y 1, filos.
+    pub cresta: f64 = 0.0
+    /// Cuánto se tuerce el dibujo.
+    pub deforma: f64 = 0.3
+    /// Lo que sube por cada mm hacia x y hacia y.
+    pub inclina: [f64; 2] = [0.0, 0.0]
+    /// Lo que suben las orillas de cada lado; negativo las hunde.
+    pub borde: [f64; 2] = [0.0, 0.0]
+}
+
+/// Un relieve con semilla, sumado a la capa `base`.
+pub fn relieve(mut t: Terreno, m: Marco, p: Relieve) -> bool fails { ErrorTerreno } {
+    if !(p.escala > 0.0) || p.octavas == 0 || p.octavas > 12 { fail ErrorTerreno { por: "escala debe ser mayor que 0 y octavas va de 1 a 12" } }
+    let v = capa_de(t, m, BASE)
+    let (ax, ay) = m.lugar(0)
+    let medio_x = 0.5 * (m.ancho - 1).to_f64()
+    let medio_y = 0.5 * (m.alto - 1).to_f64()
+    for i in 0..v.len() {
+        let (cx, cy) = m.lugar(i)
+        let u = (cx - ax - medio_x) / medio_x
+        let w = (cy - ay - medio_y) / medio_y
+        let a = cx * t.celda / p.escala
+        let b = cy * t.celda / p.escala
+        if p.deforma > 0.0 {
+            let c = a + p.deforma * ruido(a + 17.3, b - 5.1, p.semilla + 9001)
+            b += p.deforma * ruido(a - 8.7, b + 23.9, p.semilla + 9002)
+            a = c
+        }
+        let suma: f64 = 0.0
+        let total: f64 = 0.0
+        let peso: f64 = 1.0
+        for k in 0..p.octavas {
+            let s = ruido(a, b, p.semilla % 2147483647 + k * 104729)
+            suma += peso * (s + (1.0 - 2.0 * std.f64.abs(s) - s) * p.cresta)
+            total += peso
+            peso *= p.persistencia
+            let siguiente = 1.6 * a - 1.2 * b
+            b = 1.2 * a + 1.6 * b
+            a = siguiente
+        }
+        let sube = p.alto * suma / total + p.inclina[0] * u * medio_x * t.celda + p.inclina[1] * w * medio_y * t.celda + p.borde[0] * u * u + p.borde[1] * w * w
+        v[i] = (v[i].to_f64() + sube).to_f32()
+        if !std.f32.is_finite(v[i]) { fail ErrorTerreno { por: "una altura se sale de lo que se puede guardar" } }
+    }
+    let cambio = Cambio {}
+    cambiar(t, m, BASE, v, mut cambio)
+    cerrar(mut t, move cambio)?
+}
+
+/// Abre las barreras de hasta `corta` mm y llena lo que quede.
+pub fn llenar(mut t: Terreno, m: Marco, mar: f64, corta: f64 = 0.0) -> bool fails { ErrorTerreno } {
+    let r = rejilla(t, m, mar)
+    let antes = r.h.clone()
+    if corta > 0.0 { let _ = r.cortar(corta) }
+    let _ = r.llenar()
+    cerrar(mut t, asentar(t, m, antes, r)?)?
+}
+
+pub fn erosionar(mut t: Terreno, m: Marco, mar: f64, q: Lluvia) -> bool fails { ErrorTerreno } {
+    let r = rejilla(t, m, mar)
+    let antes = r.h.clone()
+    let _ = r.erosionar(q)
+    cerrar(mut t, asentar(t, m, antes, r)?)?
+}
+
+pub fn rios(mut t: Terreno, m: Marco, mar: f64, q: Cauces) -> bool fails { ErrorTerreno } {
+    let r = rejilla(t, m, mar)
+    let antes = r.h.clone()
+    let (x0, y0) = m.lugar(0)
+    let agua = r.tallar(q, x0, y0)
+    let cambio = asentar(t, m, antes, r)?
+    cambio.moja = true
+    cambio.agua_antes = t.agua.clone()
+    if agua.rios.len() > 0 { cambio.agua_despues = [move agua] }
+    cerrar(mut t, move cambio)?
+}
+
+/// Dónde va un material. Cada pareja es de cuánto a cuánto.
+pub struct Regla {
+    /// 0 a 3 como MATERIALES; 4 es nieve.
+    pub material: u64
+    /// Grados, milímetros y de 0 a 1.
+    pub pendiente: [f64; 2] = [0.0, 90.0]
+    pub altura: [f64; 2] = [-1.0e300, 1.0e300]
+    pub humedad: [f64; 2] = [0.0, 1.0]
+    /// De -1, lo hundido, a 1, el lomo.
+    pub curvatura: [f64; 2] = [-1.0, 1.0]
+    /// De 0, de espaldas al sol, a 1, de frente. `rumbo` dice dónde está: grados de brújula, con 0 hacia +Y y 90 hacia +X, y grados sobre el horizonte.
+    pub sol: [f64; 2] = [0.0, 1.0], pub rumbo: [f64; 2] = [180.0, 45.0]
+    /// Lo ancho del cambio; 0 corta de golpe.
+    pub borde: f64 = 1.0
+    /// Cuánto se rompe la orilla para que no se vea trazada con regla.
+    pub rompe: f64 = 0.3
+    pub semilla: u64 = 1, pub fuerza: f64 = 1.0
+}
+
+/// Qué tan mojada está cada celda, de 0 a 1: el agua que junta contra su pendiente, o lo poco que sube sobre el cauce más cercano río abajo.
+pub fn Rejilla.humedad(r: Rejilla) -> Vec<f64> {
+    let n = r.h.len()
+    let f = r.flujo(0.005 * n.to_f64())
+    let bajo = r.h[0]
+    let alto = bajo
+    for h in r.h { bajo = std.f64.min(bajo, h); alto = std.f64.max(alto, h) }
+    let relieve = std.f64.max(alto - std.f64.max(bajo, r.mar), r.minimo())
+    let lado = std.f64.sqrt(n.to_f64())
+    let cauce = std.Vec.filled<f64>(n, 0.0)
+    let out = std.Vec.filled<f64>(n, 1.0)
+    for c in f.orden {
+        let i = c.to_u64()
+        if f.baja[i] == NADA { cauce[i] = f.lleno[i]; continue }
+        let j = f.baja[i].to_u64()
+        cauce[i] = if f.area[i] >= 0.005 * n.to_f64() { f.lleno[i] } else { cauce[j] }
+        let pendiente = std.f64.max(0.02, (f.lleno[i] - f.lleno[j]) / (lejos_de(r, i, j) * r.celda))
+        let junta = 0.5 + 0.25 * std.f64.log10(f.area[i] / lado / pendiente)
+        let cerca = 1.0 - (f.lleno[i] - cauce[i]) / (0.12 * relieve)
+        out[i] = std.f64.clamp(std.f64.max(junta, cerca), 0.0, 1.0)
+    }
+    // Dos promedios de vecinos quitan las rayas de una sola celda.
+    for _ in 0..2u64 {
+        let a = out.clone()
+        for y in 1..r.alto - 1 { for x in 1..r.ancho - 1 {
+            let i = y * r.ancho + x
+            out[i] = 0.25 * a[i] + 0.125 * (a[i - 1] + a[i + 1] + a[i - r.ancho] + a[i + r.ancho]) + 0.0625 * (a[i - r.ancho - 1] + a[i - r.ancho + 1] + a[i + r.ancho - 1] + a[i + r.ancho + 1])
+        } }
+    }
+    out
+}
+
+/// En grados, con los vecinos de cada lado.
+pub fn Rejilla.pendiente(r: Rejilla, i: u64) -> f64 {
+    let x = i % r.ancho
+    let y = i / r.ancho
+    let a = std.num.min(x + 1, r.ancho - 1)
+    let b = std.num.max(x, 1) - 1
+    let c = std.num.min(y + 1, r.alto - 1)
+    let d = std.num.max(y, 1) - 1
+    let sx = (r.h[y * r.ancho + a] - r.h[y * r.ancho + b]) / ((a - b).to_f64() * r.celda)
+    let sy = (r.h[c * r.ancho + x] - r.h[d * r.ancho + x]) / ((c - d).to_f64() * r.celda)
+    std.f64.atan(std.f64.hypot(sx, sy)) * 57.29577951308232
+}
+
+/// De -1, lo hundido, a 1, el lomo: lo que sobresale la celda de sus vecinos a tres de distancia. Lo plano y una ladera pareja dan 0.
+pub fn Rejilla.curvatura(r: Rejilla, i: u64) -> f64 {
+    let x = i % r.ancho
+    let y = i / r.ancho
+    // Cerca de la orilla se acorta igual de los dos lados.
+    let a = std.num.min(3, std.num.min(x, r.ancho - 1 - x))
+    let b = std.num.min(3, std.num.min(y, r.alto - 1 - y))
+    let c: f64 = 0.0
+    if a > 0 { c += (r.h[i] - 0.5 * (r.h[i - a] + r.h[i + a])) / (a.to_f64() * r.celda) }
+    if b > 0 { c += (r.h[i] - 0.5 * (r.h[i - b * r.ancho] + r.h[i + b * r.ancho])) / (b.to_f64() * r.celda) }
+    c / (std.f64.abs(c) + 0.1)
+}
+
+/// Cuánto mira al sol, de 0 a 1. No cuenta la sombra que echan otras lomas.
+pub fn Rejilla.sol(r: Rejilla, i: u64, rumbo: [f64; 2]) -> f64 {
+    let x = i % r.ancho
+    let y = i / r.ancho
+    let a = std.num.min(x + 1, r.ancho - 1)
+    let b = std.num.max(x, 1) - 1
+    let c = std.num.min(y + 1, r.alto - 1)
+    let d = std.num.max(y, 1) - 1
+    let n = perpendicular(Vector { x: (r.h[y * r.ancho + a] - r.h[y * r.ancho + b]) / (a - b).to_f64(), y: (r.h[c * r.ancho + x] - r.h[d * r.ancho + x]) / (c - d).to_f64(), z: 0.0 }, r.celda)
+    let giro = rumbo[0] * 0.017453292519943295
+    let alza = rumbo[1] * 0.017453292519943295
+    std.f64.clamp(std.f64.cos(alza) * (std.f64.sin(giro) * n.x + std.f64.cos(giro) * n.y) + std.f64.sin(alza) * n.z, 0.0, 1.0)
+}
+
+priv fn dentro(v: f64, de: [f64; 2], borde: f64) -> f64 {
+    if borde <= 0.0 { return if v >= de[0] && v <= de[1] { 1.0 } else { 0.0 } }
+    suave(std.f64.clamp((v - de[0]) / borde + 0.5, 0.0, 1.0)) * suave(std.f64.clamp((de[1] - v) / borde + 0.5, 0.0, 1.0))
+}
+
+/// Pinta donde se cumplen todas las condiciones, encima de lo que haya. Lo que se pinte después a mano manda.
+pub fn zona(mut t: Terreno, m: Marco, mar: f64, q: Regla) -> bool fails { ErrorTerreno } {
+    if q.material > 4 { fail ErrorTerreno { por: "ese material no existe" } }
+    let r = rejilla(t, m, mar)
+    let mojado: Vec<f64> = if q.humedad[0] > 0.0 || q.humedad[1] < 1.0 { r.humedad() } else { [] }
+    let bajo = r.h[0]
+    let alto = bajo
+    for h in r.h { bajo = std.f64.min(bajo, h); alto = std.f64.max(alto, h) }
+    let relieve = std.f64.max(alto - std.f64.max(bajo, mar), t.celda * 0.0001)
+    let tinta = capa_de(t, m, PINTURA)
+    let nieve = capa_de(t, m, NIEVE)
+    for i in 0..r.h.len() {
+        let peso = q.fuerza
+        let (cx, cy) = m.lugar(i)
+        let s = q.rompe * (0.6 * ruido(cx / 23.0, cy / 23.0, q.semilla) + 0.4 * ruido(cx / 5.0, cy / 5.0, q.semilla + 7))
+        // Los extremos abiertos no se difuminan: 0 grados o humedad 1 son el fin de la escala.
+        if q.pendiente[0] > 0.0 || q.pendiente[1] < 90.0 { peso *= dentro(r.pendiente(i) + 12.0 * s, [if q.pendiente[0] > 0.0 { q.pendiente[0] } else { -1.0e300 }, if q.pendiente[1] < 90.0 { q.pendiente[1] } else { 1.0e300 }], 8.0 * q.borde) }
+        if q.altura[0] > -1.0e299 || q.altura[1] < 1.0e299 { peso *= dentro(r.h[i] + 0.12 * relieve * s, q.altura, 0.05 * relieve * q.borde) }
+        if mojado.len() > 0 { peso *= dentro(mojado[i] + 0.2 * s, [if q.humedad[0] > 0.0 { q.humedad[0] } else { -1.0e300 }, if q.humedad[1] < 1.0 { q.humedad[1] } else { 1.0e300 }], 0.15 * q.borde) }
+        if q.curvatura[0] > -1.0 || q.curvatura[1] < 1.0 { peso *= dentro(r.curvatura(i) + 0.2 * s, [if q.curvatura[0] > -1.0 { q.curvatura[0] } else { -1.0e300 }, if q.curvatura[1] < 1.0 { q.curvatura[1] } else { 1.0e300 }], 0.2 * q.borde) }
+        if q.sol[0] > 0.0 || q.sol[1] < 1.0 { peso *= dentro(r.sol(i, q.rumbo) + 0.2 * s, [if q.sol[0] > 0.0 { q.sol[0] } else { -1.0e300 }, if q.sol[1] < 1.0 { q.sol[1] } else { 1.0e300 }], 0.15 * q.borde) }
+        if !(peso > 0.0) { continue }
+        if q.material == 4 { nieve[i] = (nieve[i].to_f64() + (1.0 - nieve[i].to_f64()) * peso).to_f32() } else {
+            tinta[i] = tenir_celda(tinta[i], q.material, peso)
+            nieve[i] = (nieve[i].to_f64() * (1.0 - peso)).to_f32()
+        }
+    }
+    let cambio = Cambio {}
+    cambiar(t, m, PINTURA, tinta, mut cambio)
+    cambiar(t, m, NIEVE, nieve, mut cambio)
+    cerrar(mut t, move cambio)?
+}

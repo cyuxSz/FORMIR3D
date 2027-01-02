@@ -48,6 +48,8 @@ de impresión solo describe la malla. Siguen fuera de los archivos de impresión
 
 ## Tomas
 
+`formir-pantalla proyecto.formir --tomas` lista cada toma y cuántos segundos dura. Solo lleva el proyecto.
+
 Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en el módulo `escena`; `ejemplos/caja-abre.formir` trae una.
 
 ```json
@@ -70,9 +72,20 @@ Una toma dice qué hacen la cámara, las piezas y las luces con el tiempo. Va en
   con su color de siempre, y un punto hace lo mismo a 100 mm: al doble de distancia llega la cuarta parte.
 - `claves` cambia la fuerza con el tiempo: `"claves": [{ "segundo": 0, "fuerza": 0 }, { "segundo": 2, "fuerza": 1 }]`.
 - Todas dan sombra, entre piezas y en el suelo, con el borde nítido. Una parte de la luz rebota, así que la sombra no queda negra. Lo
-  transparente da sombra como si fuera opaco, salvo en una toma con imagen final, y una pieza con luz propia brilla pero no alumbra a las demás.
+  transparente da sombra como si fuera opaco, salvo en una toma con imagen final, y una pieza con luz propia brilla pero no alumbra a las demás si no se enciende `luz_propia`.
 - `tamano` es lo que mide la lámpara: radio en milímetros para un punto, grados para un sol. `cono` son los grados que abre un punto
   que solo alumbra hacia `direccion`. El tamaño solo suaviza sombras en una toma con imagen final.
+- Un `panel` es un rectángulo que alumbra hacia un lado, como una caja de luz o una ventana: `"tipo": "panel", "lugar": [0, 0, 300], "direccion": [0, 0, -1], "panel": [400, 200, 0]`
+  lleva su ancho, su alto y los grados que gira sobre su frente. De frente y de lejos alumbra lo mismo que un punto de su misma fuerza. Se ve en los reflejos y no a simple vista.
+  Por orden, `luz TOMA panel lugar=0,0,300 direccion=0,0,-1 ancho=400 alto=200 fuerza=3`. Fuera de una imagen final se ve como un punto que abre 180°.
+
+**Curva de cine y gradación.** Van al final de la imagen, después del resplandor y antes del grano. Apagadas, la imagen sale igual byte por byte.
+
+- `efecto TOMA cine encender` cambia la película: lo oscuro y lo claro llegan despacio a su extremo y una luz muy fuerte se va a blanco. `fuerza` la mezcla con la de siempre;
+  `negros` y `blancos` son los pasos de luz desde el gris medio, y `apaga`, cuánto color pierde lo fuerte. Usa el `contraste` de `tono`, pero no baja de lo que necesita para llegar al blanco y al negro.
+- `efecto TOMA gradacion sombras.tono=210 sombras.cantidad=0.05 luces.nivel=-0.02 general=0,0;0.5,0.45;1,1 lut=cine.cube mezcla=0.6` da color. Hay ruedas para `sombras`, `medios` y
+  `luces`, `desfase`, las curvas `general`, `roja`, `verde` y `azul`, y una LUT `.cube` de la carpeta del proyecto. Trabajan con el color como se ve en pantalla. `lut=no` o `general=no` los quita.
+- La tarjeta traza y limpia la toma; este último paso lo hace el procesador, también con `FORMIR_REVELAR_TARJETA`. Las capas de `--capas` salen sin estos dos efectos.
 
 **Cámara con peso, soportes, lente y pisadas.** `"viva": {"peso": 0.5, "vibracion": 0.1, "pieza": "Nave", "soporte": "mano", "fuerza": 1, "escala": 1, "lente": 35, "lleva": "Cuerpo", "pisada": 0.5}`
 en la toma. Todos los campos son opcionales; sin ellos, el archivo y las cámaras no cambian.
@@ -102,6 +115,56 @@ antenas, que llegan tarde. Cada pie queda fijo en su huella mientras sostiene el
 - `--toma paseo --recorrido va.png` dibuja sin filmar por dónde va la cámara, la pedida y la real, dónde pisa cada pie y cuándo.
 - `--toma paseo --lamina hoja.png --instantes 0,1.5,3` junta esos momentos en una sola imagen, para revisarlos de un vistazo.
 
+**Seguir a otra pieza.** Una regla de una línea calcula un campo con otros, en cada instante. Se escribe con `sigue` y queda en `reglas` de la toma:
+
+```
+sigue va Rueda.giro y = grados(camino(Moto) / 310)
+sigue va Puerta.giro z = clamp(90 * (1 - dist(Puerta, Visita) / 2000), 0, 90)
+```
+
+- Lee los campos de `pista`, el lugar de cualquier pieza y `Pieza.gira`, lo que gira en la toma. Tiene `+ - * /`, paréntesis, `min`, `max`, `clamp`, `abs` y `grados`, que pasa de radianes a grados.
+- `dist(Pieza, Otra)` mide entre los centros de sus cajas. `camino(Pieza)` son los milímetros recorridos desde que empieza la toma: nunca baja, así que una rueda no se regresa en una curva. Un salto de una clave `quieta` no cuenta.
+- Una regla puede leer a otra, hasta 64 por toma. Un ciclo se rechaza y se dice completo. Un campo con claves no lleva regla.
+- `--sin reglas` las apaga. Si una cuenta divide entre cero o no da un número finito, se avisa con el segundo.
+
+**Unir con juntas.** `esqueletos` une piezas rígidas en un árbol de juntas con topes. Sirve para una grúa, un brazo, una lámpara o una cola.
+Al girar una junta se lleva todo lo que cuelga de ella.
+
+```json
+"esqueletos": [{ "nombre": "brazo", "juntas": [
+  { "id": 1, "pieza": "Base", "lugar": [0, 0, 0] },
+  { "id": 2, "padre": 1, "pieza": "Brazo", "lugar": [0, 0, 14], "min": [-60, 0, 0], "max": [60, 0, 0], "claves": [{ "segundo": 1, "giro": [45, 0, 0] }] },
+  { "id": 3, "padre": 2, "lugar": [0, 0, 54] }],
+  "alcanza": [{ "junta": 3, "tramos": 1, "claves": [{ "segundo": 2, "lugar": [0, 20, 48] }] }] }]
+```
+
+- Los lugares van en el proyecto, con todo en reposo. Los giros y los topes van en grados alrededor de X, luego Y, luego Z. Sin topes gira libre.
+- Entre claves va suave: arranca y termina despacio, y no frena en las de en medio.
+- Una junta sin `pieza` marca un punto, como la punta de una cadena.
+- `alcanza` dobla los `tramos` que hay antes de la junta para llevarla a cada lugar; sin `tramos` usa todos hasta la raíz. Manda sobre los giros de esas juntas.
+- Una pieza con junta no lleva claves propias ni es parte de un andar.
+- `--revisar` avisa si una clave pide más de lo que deja su tope, que nunca se rompe, o si la cadena no llega a su meta. Una pieza que cuelga de otra por una junta no cuenta como suelta en el aire.
+- La orden es `esqueleto`, igual en la terminal y para la IA: `formir funcion esqueleto`. `ejemplos/cadena-con-topes.formir` trae las dos formas.
+
+**Piel.** Una pieza puede doblarse con el esqueleto en vez de ir rígida en una junta.
+
+```text
+formir hacer mi.formir "esqueleto sube brazo piel Brazo suave=0.3"
+formir toma mi.formir "esqueleto sube brazo piel Brazo juntas=1,2 volumen=0.4 detalle=4"
+formir hacer mi.formir "esqueleto sube brazo rigida Brazo"
+```
+
+```json
+"piel": [{ "pieza": "Brazo", "juntas": [1, 2], "suave": 0.3, "volumen": 0.4, "detalle": 4 }]
+```
+
+- Sin campos usa todas las juntas, `suave` 0.5, `volumen` 1 y `detalle` 0. `suave` y `volumen` van de 0 a 1. `detalle` no puede ser negativo.
+- Una piel nueva lleva `camina`: cada hueso llega a la piel que ve por dentro y de ahí sigue por la superficie, así un brazo pegado al
+  cuerpo no jala la cadera. Con `camina=no`, o en un proyecto de antes, se mide en línea recta por el aire.
+- La pieza no lleva junta propia, claves propias ni otra piel. Caben 64 pieles por esqueleto.
+- En el `.glb` la piel va con su esqueleto, hasta cuatro pesos por punto y una animación por toma, para que el motor la doble en vivo. El motor mezcla en línea recta y aprieta un poco los dobleces: al guardar se dice cuántos milímetros se aparta. Con `grabar=si` va la forma exacta por puntos, sin esqueleto; ocupa más y ya no se dobla en vivo.
+- `rigida` la quita. `--revisar` avisa si la piel se estira, se aplasta o se voltea. Un dibujo o material sobre una pieza que se dobla va al procesador.
+
 ## Imagen final
 
 Una toma con su nombre en `imagen`, dentro del módulo `pantalla`, se calcula siguiendo la luz: sale de la cámara, rebota y llega a las
@@ -118,8 +181,10 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 ```
 
 - `entorno.mapa` admite `{"archivo":"estudio.hdr","gira":0,"fuerza":1,"se_ve":true}`. La ruta es relativa al proyecto. La imagen equirrectangular tiene Z arriba y +X al centro. Con `gira` de 90° la luz de +X pasa a +Y. Con `se_ve` en `false` la cámara ve el degradado y el mapa sigue iluminando y reflejándose. Las ventanas se suman en ambos casos.
+- Los mapas HDR distintos de la escena pueden ocupar hasta 256 MiB una vez abiertos. Cada punto ocupa cuatro bytes. En el ambiente `espacio` el mapa sigue visible si `se_ve` está activado, pero solo alumbra con la licencia `relleno`.
+- Con `FORMIR_ENTORNO=1` se busca la luz del cielo y de las ventanas para reducir el grano. En `imagen`, el tope de brillo por camino vale 8 de fábrica. Con un entorno muy brillante, buscar la luz reparte el aporte entre más caminos y el tope puede recortar menos luz. Por eso la media puede cambiar al activar la búsqueda. Para comparar las medias sin recorte, usa `--sin tope` en ambas tomas.
 - Todo se puede omitir y cada efecto se apaga en 0. `--sin lente,grano` los apaga al filmar sin tocar el proyecto, `--muestras` cambia
-  la calidad y `--cuadro N` saca uno solo.
+  la calidad y `--cuadro N` saca uno solo. `--cuadro 10-19` filma esa serie, con ambos extremos.
 - `--tarjeta` traza el cuadro en la tarjeta gráfica: Direct3D 12 en Windows y wgpu en Linux. Da la misma imagen, salvo un nivel de
   color en pocos puntos. Si no hay tarjeta, o la escena lleva algo que todavía no sabe, lo hace el procesador y el mensaje final
   dice por qué. `--revisar` lo avisa antes de filmar, con todas las causas y sus piezas: «La toma espacio irá al procesador: polvo de planeta en
@@ -132,6 +197,12 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   la nota dice cuántos trazó y cuántos reutilizó. Si no cabe, se traza de nuevo y sale igual. Admite hasta 1920×1080 y 16384 piezas. En Windows hay que generar los programas antes de compilar
   con `sh tarjeta/gpu/generar.sh`. En Linux usa wgpu. Si falla, el mensaje final lo indica y el procesador repite el cuadro.
   Sin limpieza temporal, `--tarjeta` intenta trazar el cuadro en la tarjeta con las limitaciones del trazador de fotos.
+- `"luz_propia": 1` deja que las piezas con `luz` en su acabado alumbren a las demás, también a lo mate. Viene en 0: así solo se ven y se
+  reflejan en lo que tiene aspereza menor que 0.6. Necesita al menos un rebote. Si la pieza ya lleva una lámpara dentro, quítala o se suman
+  las dos. Una pieza chica deja más grano que una grande: sube las `muestras`. `--sin luz_propia` lo apaga.
+- `niebla.densidad` es cuánta luz se queda en cada metro: a `d` metros pasa `exp(-densidad × d)`. `niebla.alcance` dice hasta cuántos metros
+  espesa. Viene en 3, y entonces lo que está más lejos se ve como si estuviera a 3 metros. Con 100, a 10 metros y densidad 0.3 pasa el 3 % de la
+  luz. El cielo queda detrás de todo ese aire: con mucho alcance y mucha densidad se tapa. Una toma guardada sin `alcance` no cambia.
 - `muestras` son los caminos de luz por punto. Más muestras, menos grano y más tiempo. `limpiar` quita el grano que queda.
 - `ruido` reparte las muestras: cada punto empieza con `minimo` y solo siguen los que todavía se equivocan más que esa parte de su
   luz, hasta `muestras`. Por ejemplo, 0.05 acepta un 5 %. En 0 todos llevan las mismas. `--sin zonas` lo apaga y la capa `calculo`
@@ -153,13 +224,16 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   `"dibujo nuevo"` vuelve al de fábrica. `FORMIR_MATERIA_AZAR32=0` pide el de antes sin tocar el proyecto. Los planetas y los materiales
   con historia no cambian. Lo ya filmado de un corto se vuelve a filmar una vez.
 - `FORMIR_MATERIA_DERIVADA=1` saca el relieve con una cuenta en vez de tres. Viene apagado: no ganó tiempo.
+- En `acabados`, `"dibujo": true` conserva el material del vidrio. Pide `transparencia`. El dibujo tiñe la luz transmitida y la sombra, el relieve
+  inclina el reflejo y la aspereza y el polvo varían por punto. Sigue siendo una placa delgada y la luz que pasa sigue recta.
+  De fábrica el dibujo del material está apagado. Las imágenes de color y relieve se ven también con el dibujo apagado.
 - Una pieza con `transparencia` es un vidrio delgado: se ve a través teñida de su color, refleja más de lado que de frente y su sombra deja
-  pasar luz. Con 1 es vidrio limpio; con menos, el resto queda como una capa opaca. No dobla la luz, así que sirve para ventanas y tapas, no
+  pasar luz. La luz cruza hasta 15 vidrios seguidos. Con 1 es vidrio limpio. Con menos, el resto queda como una capa opaca. No dobla la luz, así que sirve para ventanas y tapas, no
   para una lupa. En ella no cuentan `metal`, los materiales ni los brillos. Cada placa va como una pieza cerrada y delgada. Sale igual con `--tarjeta`.
   `reflejo` (de 0 a 6, normal 1) sube o quita lo que refleja, `capa` tiñe el reflejo de azul de frente y ámbar de lado, y `suciedad` pone
   polvo, motas y marcas de limpieza que se notan donde pega la luz. Una ventana doble son dos placas separadas. Contra un cielo negro no hay
   casi nada que reflejar: ahí el vidrio se nota por su suciedad y su canto.
-- Una pieza con luz propia se ve y se refleja, pero para que alumbre a las demás pon ahí una luz.
+- Una pieza con luz propia se ve y se refleja. Con `"luz_propia": 1` y al menos un rebote ya alumbra a las demás; una lámpara de más se suma a esa luz. Sin eso, pon ahí una luz.
 
 **Partículas.** `particulas`, en la imagen de la toma, lleva hasta 16 grupos. `tipo` da los valores de partida: `chispas`, `brasas`, `polvo`,
 `viruta`, `nieve` o `lluvia`; lo que escribas en `datos` manda.
@@ -175,6 +249,7 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
 - `"pieza": "Tornillo"` reparte copias de esa pieza en vez de granos.
 - Cada cuadro sale de la semilla y del segundo, no del cuadro anterior.
 - `"activo": false` apaga un grupo, `--sin particulas` todos y `--solo particulas` los deja solos sobre negro.
+- El polvo y las chispas de la física se dibujan solos: polvo del color de la pieza, chispas según su temperatura. Una lámpara junta las más fuertes y no pasa de ocho luces. `"restos": 0` o `--sin restos` los apaga y la imagen queda igual.
 - `--revisar` avisa si no aparecen, si quedan fuera del cuadro, si miden menos que un punto o si son demasiadas.
 
 **Humo, vapor y polvo.** `volumenes`, en la imagen de la toma, lleva hasta 16 formas llenas de aire que se ve: `caja`, `bola` o `cono`, de
@@ -194,6 +269,21 @@ lámparas o al entorno. De ahí salen las sombras suaves, el color que rebota, l
   interruptor; la ventana todavía dice que irá al procesador.
 - Con eso encendido, `FORMIR_HUMO_RAZON=1` hace que sus sombras dejen pasar una parte de la luz en vez de todo o nada: quita algo de grano, tarda
   un poco más y no cambia la imagen media. Va apagado de fábrica.
+
+**Fuego y humo simulados.** Para una fogata, una explosión o una columna de humo. Apagado no cambia nada:
+
+```
+formir hacer mi.formir "efecto abre fuego encendido=1 z=25 radio=10 combustible=4 semilla=2"
+formir hacer mi.formir "efecto abre fuego estorbo centro=0,0,120 medidas=80,80,10"
+```
+
+- El aire se calcula en bloques que solo existen donde hay humo, calor o combustible. Sube por calor, gira, se enfría, respeta el `viento` de la
+  toma y rodea los estorbos y el piso. Las piezas del proyecto no estorban solas: hay que poner su estorbo.
+- `detalle` son las celdas por radio de la fuente: al doble, unas 16 veces más cuentas. `memoria` es el tope; al llegar avisa y sigue.
+- Una explosión es una fuente corta, con `hasta` cerca de `desde`, mucho `combustible` y `expande`.
+- La toma se simula una vez, a 24 cuadros por segundo, y queda en una carpeta junto al proyecto (`mi.fuego`). Cambiar `densidad` o `brillo` no la
+  repite; una toma más larga sigue desde el último cuadro. La carpeta se puede borrar.
+- El color de la llama sale de su temperatura. Por ahora solo va en el procesador.
 
 **Aspectos del humo.** Pon `"aspecto": "velo"` en un volumen para una niebla clara, `"tormenta"` para jirones oscuros o `"neon"` para que
 brille la parte densa. Las tres opciones conservan el dibujo y su movimiento. Con `--sin aspectos` se vuelve a los valores del volumen.
@@ -267,7 +357,20 @@ deja un solo sol. Son luces normales: se cambian o se quitan. `--revisar` tambi�
 el sujeto se confunde con el fondo; son consejos y no cuentan como falla.
 
 **Por MCP.** `formir-pantalla proyecto.formir --mcp` da una herramienta, `toma`, con estas mismas órdenes para ese proyecto. No filma ni abre
-otros archivos.
+otros archivos. También admite `--costo` (y `--json`) sin carpeta para medir un cuadro en memoria.
+
+**Costo de un cuadro.** `--toma abrir --costo [--cuadro 0] [--tamano 1280x720] [--muestras N] [--tarjeta] [--json]` explica en qué se va el
+tiempo de un cuadro: preparación, trazado, texturas y materiales, sombras, niebla, limpieza, revelado, guardado, esperas y descansos por calor,
+más el reparto de pared entre espera a la tarjeta, descanso por calor y procesador, y un consejo por la parte más cara (nunca propone bajar
+muestras, resolución ni efectos).
+
+- Con `--costo` apagado el medidor no pide marcas de tiempo ni mide por píxel. Se conservan las opciones de diagnóstico independientes.
+- En el procesador se separan trazado, texturas y materiales, sombras y niebla dentro del camino de luz.
+- En la tarjeta se usan sus marcas de tiempo de hardware cuando el dispositivo las admite; lo que corre junto en el mismo programa de la tarjeta
+  (texturas y materiales, sombras y niebla) se marca como no separable. Vulkan informa tiempo de pared y esperas sin marcas de hardware.
+- Sin carpeta, codifica el PNG en memoria para medir `guardado` sin escribir en disco. Con carpeta guarda los cuadros en serie para medir la escritura e informa del último cuadro. `--cuadro 0-1` mide esa serie.
+- `--revisar` señala como aviso (sin fallar) configuraciones especialmente caras como muchas muestras fijas sin `ruido`, muchos rebotes o muchos
+  puntos de relieve lejano.
 
 **Materiales.** `materiales` da a cada pieza una superficie calculada, sin imágenes: `lisa`, `madera`, `pintura`, `metal`, `pared`, `ladrillo`,
 `planeta`, `roca`, `paneles` o `plano`.
@@ -309,8 +412,55 @@ El agujero negro dobla cada mirada con la gravedad de uno sin giro: el arco, el 
 
 El color de la pieza es el principal y `otro`, el segundo. `escala` va en milímetros.
 
+**Tela y madera.** Con `"limpio": true` la tela mezcla los lados en las curvas y suaviza los hilos finos según la distancia.
+En madera centra una tabla en el origen y apaga la junta lateral donde la superficie casi coincide con ella.
+De fábrica está apagado. `--revisar` avisa si el hilo sin filtrar mide menos de tres puntos a 1080 líneas.
+
 **Ladrillo con piezas distintas.** Con `FORMIR_MATERIA_DIBUJO=1`, apagado de fábrica, cada ladrillo tiene su tamaño, tono, ladeo y esquinas,
 y el mortero queda a ras en unas partes y hundido en otras. `variedad` va de 0, todos iguales, a 1. Con `esquinas` las hiladas dan vuelta en un muro recto; en una pieza redonda se deja apagado. Para verlo solo usa `--vara Muro`.
+
+**Medios: vidrio lleno, agua y hielo.** De fábrica un vidrio es la placa fina de arriba. Se llena cuando pide algo suyo:
+
+```json
+"acabados": { "Lente": { "transparencia": 1, "indice": 1.6 }, "Agua": { "transparencia": 1, "indice": 1.333, "distancia": 40, "prioridad": 1 } }
+```
+
+- `indice` dobla la luz. `distancia` dice a cuántos mm se ve el color. `turbidez` y `hacia` la dispersan por dentro.
+- Si dos piezas se pisan manda la de más `prioridad`: 2 el vidrio y 1 el agua. En empate, la última. Mete el agua un poco en la pared para que no quede aire.
+- Un vidrio de fábrica solo se llena si toca un líquido en algún momento de la toma. Líquido es el simulado, si el vidrio está en `choca`, o una pieza con
+  `prioridad` menor que 2. Los demás siguen finos aunque otra pieza de la escena pida volumen.
+- Una malla abierta no se llena. Las pistas pueden cambiar todos esos campos.
+- La espuma dentro del líquido es aire. Fuera de él se ve blanca.
+- Desde el aire, el reflejo lleva la `aspereza` de la pieza; por dentro es liso. Un vidrio apoyado justo sobre algo opaco no deja aire en medio.
+- La cámara y las lámparas pueden estar dentro. Con la lente abierta junto a una cara, cada rayo sabe de qué lado nace.
+- Caben cuatro medios encimados en un punto; el de menos prioridad se pierde hasta salir. Entre dos rebotes se cruzan hasta 32 caras.
+
+**Recetas.** El material `receta` es un texto de pasos con nombre; el programa no sabe si es un muro o una tela. De fábrica trae `liso` y `ladrillo`.
+En `pasos` va solo lo que cambia sobre la de fábrica. `formir hacer muro.formir "receta Muro"` la enseña completa.
+
+```json
+"materiales": { "Muro": { "tipo": "receta", "receta": "ladrillo", "escala": 60, "pasos": ["bulto mide=9", "moho = ruido en=cara mide=30 capas=3", "salida alto=alto+0.1*moho"] } }
+```
+
+| Operador | Qué da |
+| --- | --- |
+| `ruido` | Manchas; con tres tamaños en `mide`, vetas. Con `en=celdas.numero`, cuatro suertes por celda: `.a .b .c .d`. |
+| `celdas` | Hiladas, piedras sueltas o bolas. Da `.borde` en milímetros, `.u .v` y `.numero`. |
+| `trama` | Ondas, tejido o líneas. |
+| `rampa` | De un valor a otro, suave o recta. |
+| `mezcla` | Junta dos: entre, suma, por, menor, mayor, residuo o distancia. |
+| `deformar` | Otro lugar donde mirar: movido, girado o agrandado. |
+
+- Un paso también puede ser una cuenta: `cuerpo = 0.2*grano-max(borde,0)`. Van sin espacios. Caben perillas del material (`escala`, `desgaste`, `variedad`…) y `min` `max` `abs` `mod` `distancia`.
+- Anillos de un tronco: `radio = distancia(lugar.y,lugar.z)` y `anillo = mod(radio,7)/7`. Sarga: `hilo = cara.x-mod(cara.x,1)`, `hilera = cara.y-mod(cara.y,1)` y `pasa = mod(hilo-hilera,4)`.
+- `salida color= aspereza= metal= alto=` cierra la receta. `alto` va en milímetros. Con `mueve=1` las juntas quedan hundidas en la malla, no solo en la luz.
+- `pierde` dice cuántos milímetros levanta un paso. Cuando de lejos ya no se ve, eso pasa a la aspereza.
+- Al borrarse de lejos, un ruido u onda deja lo que variaba. Las rampas y mezclas lo usan para dar su tono medio, así unas manchas no desaparecen al alejarse. Supone que dos
+  pasos distintos no van de la mano: si `t` y `b` salen del mismo ruido por caminos distintos, el promedio falla. `promedia=0` en la salida lo apaga; `ladrillo` lo lleva apagado para dar lo mismo que el material de siempre.
+- La pendiente del relieve sale en la misma pasada que la altura. En un salto recto (`mod`, el número de una celda) es 0: para que un filo se vea, usa una rampa. `FORMIR_RECETA_JUNTA=0` la mide entre tres puntos.
+- Antes de trazar se calcula lo constante, se junta lo repetido y se quita lo que no llega a la salida. Caben 64 pasos ya simplificados.
+- La luz que rebota lejos usa el promedio de la receta. Procesador y tarjeta hacen las mismas cuentas.
+- `campos receta` dice qué lleva cada paso. Todavía no va en vidrio ni, en la tarjeta, con humo, líquidos o vidrio lleno: esa toma se hace en el procesador y `--revisar` lo dice.
 
 **Pintura que salta en los filos planos.** Con el mismo interruptor, `pintura_descascarada` reconoce las caras angostas entre dos aristas vivas:
 si las aristas salen, es un filo y se pela antes; si entran, es un rincón y junta polvo. Cuenta entero hasta 0.04 de `escala` de ancho y nada desde el doble.
@@ -361,8 +511,25 @@ calculan paso por paso: la pieza se fabrica, se pinta, se usa y envejece. La ray
 - `cepillado` estira el reflejo a lo ancho del `hilo`, que corre hacia `eje` o, con `vuelta`, lo rodea. Solo cuenta donde hay metal.
 - En `raso`, `tono` es el color del reflejo y `parte`, cuánta luz se lleva; en `tela`, `parte` es la pelusa que brilla de canto.
 - En `cera` la luz entra por un punto y sale por otro de la misma pieza. `alcance` son los milímetros que caminan el rojo, el verde y el azul.
-- `barniz` pone encima una capa transparente de esa aspereza. En negativo no lleva.
+- En el brillo `tela`, `tinte` va de 0 (solo `tono`, de fábrica) a 1 (lo tiñe el color local sin oscurecerlo por su intensidad).
+- La cera no lleva barniz. En los demás brillos, `barniz` pone encima una capa transparente de esa aspereza. En negativo no lleva.
 - Por ahora los calcula el procesador.
+
+**Fibras.** `fibras` siembra pelo, melena, pasto o felpa en una pieza. Cada una lleva hasta 16 grupos con nombre.
+
+```json
+"fibras": {
+  "Bicho": [{ "nombre": "melena", "en": "Cuello", "cantidad": 40000, "largo": 60, "raiz": 0.09, "punta": 0.03,
+    "peina": ["nuca"], "acostado": 0.7, "caida": 0.4, "mechones": 200, "color": "#5a3a22" }] }
+```
+
+- `en` es un paso, una parte o una zona; `Cuello.arriba` deja solo lo que mira hacia allá. Vacío es toda la pieza.
+- Se acuestan hacia `direccion` o siguen las líneas de `peina`. Sin nada, salen derechas. Rodean la pieza en vez de atravesarla.
+- El proyecto guarda solo estos datos. Al dibujar se arman unas mil guías y cada fibra se calcula de ellas; la misma `semilla` da las mismas.
+- El reflejo sigue a Marschner (2003), d'Eon (2011) y Chiang (2016): la luz rebota, atraviesa o da vuelta adentro. `aspereza` baja brilla más.
+- `--sin fibras` las quita. `formir campos fibras` da los rangos.
+- Por ahora solo salen en el render del procesador, no en la ventana, el juego ni al exportar. No siguen a la piel ni a la tela. El pelo muy claro
+  necesita más `rebotes` para verse igual de claro.
 
 **Medir un material.** `--vara Caja` da una tabla de su material: si se repite y cada cuánto, si su color y su brillo son creíbles, si el
 color acompaña al relieve y cuánto detalle tiene a cada tamaño. `--vara Caja,Tapa` compara dos; `--lado` son los puntos del cuadro, `--mide`
@@ -405,6 +572,16 @@ La segunda guarda todas las capas de cada cuadro.
 - `brillos` es la luz de las piezas con un brillo propio; lo demás queda negro.
 - `objeto` da un color fijo a cada pieza. `profundidad`, `normales` y `objeto` usan la primera muestra de cada punto y dejan el fondo negro.
 
+**EXR.** `--toma cae salida --exr` guarda también `cuadro-0012.exr` junto al PNG. Lleva la luz lineal antes del revelado, en canales `R`, `G` y `B` de 32 bits. Con `--capas`, cada capa pedida suma `nombre.R`, `nombre.G` y `nombre.B`. El PNG no cambia.
+
+```sh
+formir-pantalla ejemplos/roca-cae.formir --toma cae salida --cuadro 12 --exr
+formir-pantalla ejemplos/roca-cae.formir --toma cae salida --cuadro 12 --exr --capas directa
+```
+
+- Pide una toma con imagen final y una carpeta. No va con `--giro`, `--recorrido` ni `--lamina`. `--costo` con `--exr` también pide carpeta.
+- Si esa ruta de la tarjeta no tiene la luz lineal, falla y lo dice.
+
 ## Cómo se apoya una textura
 
 - `mide` dice cuántos milímetros cubre la imagen de lado a lado; de ahí se repite. Un ladrillo mide lo mismo en una pieza chica, en
@@ -418,9 +595,30 @@ La segunda guarda todas las capas de cada cuadro.
   cortarse donde cambia de cara.
 - El color multiplica a la imagen, y solo cuenta el que se pide con el mismo nombre que ella; sin él, se ve tal cual. Un paso con
   `{}` no lleva la textura de su pieza.
-- Las imágenes son PNG o JPEG, están en la carpeta del proyecto y tienen topes: 4096 puntos por lado, 16 MB cada una y 64 MB juntas.
+- Las imágenes son PNG o JPEG, están en la carpeta del proyecto y tienen topes: 4096 puntos por lado, 64 MB cada una y 256 MB juntas.
   Un proyecto puede venir de otra persona, así que la imagen no puede estar fuera de su carpeta ni llegar por un enlace.
 - El relieve es un mapa de normales como los de glTF, con lo alto en verde. Los hechos para DirectX lo traen al revés.
+
+- En la imagen final del procesador se leen color y relieve con el mismo apoyo del giro. Cada triángulo guarda dos gradientes
+  y dos constantes en los ejes de su pieza. Sus hijos heredan el apoyo. Al doblarse una tela o un cuerpo blando, se vuelven
+  a ajustar los gradientes a las esquinas nuevas con las coordenadas en reposo.
+- El color se multiplica en luz lineal después del material y de la pintura del terreno, igual en la vista y en los rebotes.
+  Un relieve sin imagen de color no cambia el color. El relieve se combina con el del material mediante normales reorientadas (RNM).
+  La longitud perdida al promediar normales se convierte en aspereza. Tras esa mezcla la normal no queda bajo la cara.
+- El ancho del cono suma en cada tramo la distancia por la apertura. Nace con el ángulo de un punto de la cámara.
+  Al reflejarse añade en cuadratura el doble de la aspereza al cuadrado, hasta una pendiente de 1. El nivel es el logaritmo
+  en base dos del ancho en puntos de textura y se mezclan los dos vecinos. De canto las muestras ya recorren la dirección larga.
+- Cada toma admite `memoria_texturas` dentro de su entrada de `imagen`, de 16 a 4096 MB. De fábrica son 512 MB.
+  Se cuentan cuatro bytes por punto con todos los niveles, una vez por archivo y uso; la altura, la aspereza y el metal del
+  mismo archivo comparten copia. Los archivos no tienen tope de peso: se respeta la RAM libre menos 512 MB. `--sin relieve` no cuenta el relieve.
+  Si faltan megas, la toma se detiene antes de abrir los píxeles. Al exportar o preparar el juego no se abren los niveles.
+  `--revisar` estima la escala y la resolución a 1080 líneas en trece instantes por toma. La vista de luz reutiliza los mapas
+  y deja solo los niveles que caben en 256 puntos.
+- `--capas textura,nivel` muestra el color sin teñir y el nivel en gris, de negro para 0 a blanco para 12. Con dos mapas se
+  muestra el nivel del color. `--sin texturas` apaga ambas imágenes.
+- Con `--tarjeta`, el color, el relieve, la aspereza, el metal, la imagen sin repetición y las capas de material salen igual que en el procesador.
+  Todavía van al procesador, y el aviso lo dice, el relieve con fondo, las imágenes o capas sobre vidrio o agua, las imágenes en una pieza que se dobla
+  y las tomas que además llevan humo o líquidos. Las imágenes ocupan lo mismo en la tarjeta que en la RAM: si no caben dejando 512 MB libres, sigue el procesador.
 
 ## Figuras
 
@@ -462,3 +660,29 @@ llamados «Placa choque 1»; en Unity hay que ponerles su `BoxCollider` a mano o
 ## De otros
 
 El código de `pantalla/` es propio. Lo que se tome de otro proyecto va en `AVISOS.md` con su licencia, archivo y commit.
+
+### Lente y desglose
+
+En una toma con imagen final, por línea, en hacer o por MCP, prueba
+
+```
+efecto mesa lente apertura=8 distancia=140 aspas=6 anamorfico=0.8 respiracion=0.08 distorsion=0.04 aberracion=0.01 halo=0.3 destello=0.7 exposicion=-0.5 sol=0.4 sombra=-0.2
+biblioteca guardar tipo=lente de=mesa nombre=nocturno
+biblioteca usar nocturno en=otra
+```
+
+Las medidas son milímetros. Con cero aspas la pupila es redonda, con 3 a 16 es poligonal.
+El valor anamórfico estrecha la pupila horizontalmente. Un paso de exposición duplica la luz.
+Sol y sombra ajustan la temperatura de la luz directa de las lámparas y del resto, respectivamente.
+El halo y las rayas necesitan luces intensas. El revelado óptico es común a los dos trazadores.
+
+```
+formir-pantalla sala.formir --toma mesa salida --cuadro 12 --capas desglose --exr
+```
+
+El desglose traza en el procesador. Suma en el EXR los canales de sol, puntos, cielo, propias,
+niebla, humo e indirecta para recuperar RGB lineal. El limpiador reparte el resultado según
+la proporción de cada origen por canal. En un punto sin señal asigna el relleno a indirecta.
+Gris es una vista del relieve con iluminación neutra y materiales muestra el color de superficie.
+Gradada, brillo y lente son vistas del revelado. No se suman. En MCP, agrega
+`"--capas", "desglose"` al pedido de un PNG para guardar las vistas a su lado.

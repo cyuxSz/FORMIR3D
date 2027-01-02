@@ -2,12 +2,12 @@
 namespace visor
 
 /// Dónde quedan los módulos y sus paquetes, junto al programa.
-pub struct Casa { pub modulos: str, pub paquetes: str, pub tema: str = "tema.txt" }
+pub struct Casa { pub modulos: str, pub paquetes: str, pub tema: str = "tema.txt", pub biblioteca: str = "" }
 
 fn lugares() -> Casa needs { std.os.Libc } {
     let kind = if std.os.target() is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
     let casa = try { std.path.parent_in(kind, std.os.self_path()?)? } catch { _ => "." }
-    Casa { modulos: std.path.join_in(kind, casa, "modulos"), paquetes: std.path.join_in(kind, casa, "paquetes"), tema: std.path.join_in(kind, casa, "tema.txt") }
+    Casa { modulos: std.path.join_in(kind, casa, "modulos"), paquetes: std.path.join_in(kind, casa, "paquetes"), tema: std.path.join_in(kind, casa, "tema.txt"), biblioteca: std.path.join_in(kind, casa, "biblioteca") }
 }
 
 /// Si la última vez la ventana quedó oscura y si llevaba los colores para daltonismo. Sin archivo, ninguna de las dos.
@@ -65,10 +65,15 @@ fn filmar(mut app: visor.vista.App, casa: Casa, cuadro: Option<u64>, solo: str) 
     let .Some(m) = puesto else { app.note = "No se filma: falta el módulo pantalla; instálalo en Módulos"; return }
     if !m.encendido { app.note = "No se filma: el módulo pantalla está apagado"; return }
     let ruta = app.doc.ruta.clone()
+    app.com.copia = ""
     // Se filma lo que se ve, también sin guardar: una copia al lado conserva las rutas de sus texturas.
     if app.doc.cambiado {
         ruta = "${app.doc.ruta}.vista.formir"
+        let n: u64 = 0
+        let hay = try { std.sys.Fs.exists(ruta)? } catch { _ => false }
+        while hay { n += 1; ruta = "${app.doc.ruta}.vista.$n.formir"; hay = try { std.sys.Fs.exists(ruta)? } catch { _ => false } }
         try { std.sys.Fs.write_atomic(ruta, std.bytes.of_str(app.doc.p.a_texto()).view_of())? } catch { f => { app.note = "No se filma: ${proyecto.reason(f.kind)}"; return } }
+        app.com.copia = ruta.clone()
     }
     let carpeta = "${proyecto.avance.carpeta(app.doc.ruta, toma)}${if cuadro.is_some() { "-vista" } else { "" }}"
     try {
@@ -82,14 +87,34 @@ fn filmar(mut app: visor.vista.App, casa: Casa, cuadro: Option<u64>, solo: str) 
     app.note = ""
 }
 
+priv fn suelta_copia(mut app: visor.vista.App) needs { std.sys.Fs } {
+    if app.com.copia.len == 0 { return }
+    try { std.sys.Fs.remove(app.com.copia)? } catch { _ => {} }
+    app.com.copia = ""
+}
+
+/// Un render sin noticias en este tiempo ya no sigue.
+const CALLADO: i64 = 600000000000
+
+priv fn callado(app: visor.vista.App, ahora: i64) -> bool needs { std.sys.Fs } {
+    let hace = try { ahora - std.sys.Fs.stat("${app.com.carpeta}/${proyecto.avance.ARCHIVO}")?.modified.ns } catch { _ => CALLADO }
+    hace >= CALLADO
+}
+
 /// Lo que dice el disco sobre el render en marcha.
-pub fn seguir(mut app: visor.vista.App) needs { std.sys.Fs } {
-    let .Some(a) = proyecto.avance.leer(app.com.carpeta) else { return }
+pub fn seguir(mut app: visor.vista.App, ahora: i64) needs { std.sys.Fs } {
+    let .Some(a) = proyecto.avance.leer(app.com.carpeta) else {
+        if app.com.filma && callado(app, ahora) { app.com.filma = false; suelta_copia(mut app); app.note = "El render se detuvo" }
+        return
+    }
     let nuevo = if app.com.avance is .Some(b) { b.ultimo != a.ultimo || b.hechos != a.hechos } else { true }
-    if nuevo && a.ultimo.len > 0 { try { app.com.png = std.sys.Fs.read("${app.com.carpeta}/${a.ultimo}")? } catch { _ => {} } }
-    if a.estado != "va" {
+    if nuevo && a.ultimo.len > 0 {
+        try { app.com.png = std.sys.Fs.read("${app.com.carpeta}/${a.ultimo}")? } catch { _ => { if (a.estado == "va" || a.estado == "listo") && !callado(app, ahora) { return } } }
+    }
+    if a.estado != "va" || (a.estado == "va" && callado(app, ahora)) {
         app.com.filma = false
-        try { std.sys.Fs.remove("${app.doc.ruta}.vista.formir")? } catch { _ => {} }
+        suelta_copia(mut app)
+        if a.estado == "va" { app.note = "El render se detuvo" }
     }
     app.com.avance = .Some(a)
 }
@@ -113,9 +138,6 @@ pub fn vigilar(mut app: visor.vista.App) needs { std.sys.Fs } {
     app.note = "Una orden cambió el proyecto; Ctrl+Z lo deshace"
 }
 
-/// Un render sin noticias en este tiempo ya no sigue.
-const CALLADO: i64 = 600000000000
-
 /// Al abrir un proyecto, vuelve a seguir el render que quedó en marcha.
 pub fn retomar(mut app: visor.vista.App, ahora: i64) needs { std.sys.Fs } {
     if app.com.filma { return }
@@ -127,13 +149,13 @@ pub fn retomar(mut app: visor.vista.App, ahora: i64) needs { std.sys.Fs } {
         app.com.carpeta = carpeta
         app.com.titulo = "Toma $toma"
         app.com.filma = true
-        seguir(mut app)
+        seguir(mut app, ahora)
         return
     }
 }
 
 /// Hace lo que se pidió en los paneles de la imagen y de los módulos.
-pub fn cumplir(mut app: visor.vista.App, casa: Casa) needs { std.sys.Fs, std.sys.Process } {
+pub fn cumplir(mut app: visor.vista.App, casa: Casa, ahora: i64) needs { std.sys.Fs, std.sys.Process } {
     let que = app.com.pide.clone()
     app.com.pide = .Nada
     app.stale = true
@@ -142,7 +164,7 @@ pub fn cumplir(mut app: visor.vista.App, casa: Casa) needs { std.sys.Fs, std.sys
         match que {
             .Nada => {}
             .Mirar => { cambia = true }
-            .Leer => seguir(mut app)
+            .Leer => seguir(mut app, ahora)
             .Cuadro { solo } => filmar(mut app, casa, .Some(0), solo)
             .Filmar => filmar(mut app, casa, .None, "")
             .Parar => { if proyecto.avance.pedir_parar(app.com.carpeta) { app.note = "Se detiene al terminar el cuadro que lleva" } }

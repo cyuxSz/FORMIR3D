@@ -1,0 +1,234 @@
+/// El orden en que un estilo dibuja: luz en pisos, aire, pinceladas, cuadros, línea, destellos, foco y acabado.
+namespace estilos
+
+/// Lo que todos los pasos necesitan y se calcula una vez.
+struct Mesa {
+    /// La pieza 0 es el fondo.
+    actores: Vec<bool>
+    luz: f64
+    /// Cuánta luz recibe cada punto, sin el color de la pieza. 1 es lo iluminado del personaje.
+    recibe: Vec<f32>
+    /// A qué distancia está el personaje y dónde queda su centro.
+    cerca: f64
+    centro: motor.V3
+    papel_luz: motor.V3, papel_acento: motor.V3, papel_sombra: motor.V3, papel_fondo: motor.V3
+}
+@inline
+fn Mesa.actua(m: Mesa, p: pantalla.Campo, i: u64) -> bool { let k = p.pieza(i); k > 0 && k < m.actores.len() && m.actores[k] }
+
+/// `actores` dice qué piezas son el personaje, en el orden del proyecto.
+priv fn Mesa.de(p: pantalla.Campo, e: Estilo, actores: Vec<bool>) -> Mesa fails { Falla } {
+    if p.ancho == 0 || p.alto == 0 { fail Falla { por: "los planos están vacíos" } }
+    let total = p.ancho * p.alto
+    let suyos: Vec<bool> = [false]
+    for a in actores { suyos.push(a) }
+    let recibe = std.Vec.with_capacity<f32>(total)
+    let cuenta = std.Vec.filled<u64>(512, 0)
+    let n: u64 = 0
+    let lejos: f64 = 0.0
+    let centro = motor.v3(0.0, 0.0, 0.0)
+    for i in 0..total {
+        let l = motor.v3(p.luz[i * 3].to_f64(), p.luz[i * 3 + 1].to_f64(), p.luz[i * 3 + 2].to_f64())
+        let r = claridad(l) / std.f64.max(claridad(p.color(i)), 0.02)
+        recibe.push(r.to_f32())
+        let k = p.pieza(i)
+        if k > 0 && k < suyos.len() && suyos[k] && p.tinta(i) > 0 && !p.tintes[p.tinta(i) - 1].propia {
+            // En pasos de un veinteavo del doble.
+            cuenta[(std.f64.clamp(std.f64.log2(std.f64.max(r, 0.000001)) * 20.0 + 256.0, 0.0, 511.0)).to_u64()] += 1
+            lejos += p.lejos(i)
+            centro = centro.add(p.lugar(i))
+            n += 1
+        }
+    }
+    let luz = e.luz
+    if luz == 0.0 {
+        luz = 1.0
+        let van: u64 = 0
+        for k in 0..512u64 { van += cuenta[k]; if n > 0 && van * 100 >= n * 85 { luz = 1.0 / std.f64.exp2((k.to_f64() - 256.0) / 20.0); break } }
+    }
+    for i in 0..total { recibe[i] = (recibe[i].to_f64() * luz).to_f32() }
+    Mesa { actores: suyos, luz, recibe, cerca: if n > 0 { lejos / n.to_f64() } else { p.camara.hacia.sub(p.camara.desde).len() }, centro: if n > 0 { centro.mul(1.0 / n.to_f64()) } else { p.camara.hacia },
+        papel_luz: tono(e.paleta.luz)?, papel_acento: tono(e.paleta.acento)?, papel_sombra: tono(e.paleta.sombra)?, papel_fondo: tono(e.paleta.fondo)? }
+}
+
+/// De cuál luz viene la mirada y cuánto refleja hacia la cámara.
+priv fn reflejo(p: pantalla.Campo, i: u64, cual: u64) -> (f64, f64) {
+    if cual >= p.luces.len() { return (0.0, 0.0) }
+    let l = p.luces[cual]
+    let hacia = if l.tipo == .Sol { l.direccion.unit() } else { l.lugar.sub(p.lugar(i)).unit() }
+    let n = p.mira(i)
+    let v = p.rayo(i).mul(-1.0)
+    (n.dot(hacia), std.f64.max(n.dot(hacia.add(v).unit()), 0.0))
+}
+
+/// El personaje, con su color de base y la luz en pisos.
+priv fn en_pisos(p: pantalla.Campo, m: Mesa, e: Escalones, i: u64) -> motor.V3 {
+    let t = p.tintes[p.tinta(i) - 1]
+    let c = a_pantalla(t.color)
+    if t.propia { return mezcla(c, motor.v3(1.0, 1.0, 1.0), 0.6) }
+    let r = m.recibe[i].to_f64()
+    // Coseno con la primera luz, sin ruido del trazado ni color de lo que hay detrás.
+    if e.directa > 0.0 {
+        let (coseno, _) = reflejo(p, i, 0)
+        r = r * (1.0 - e.directa) + std.f64.max(0.0, coseno) * e.directa
+    }
+    let nivel: f64 = 0.0
+    for corte in e.cortes { nivel += paso(corte * (1.0 - e.suave), corte * (1.0 + e.suave) + 0.000001, r) }
+    nivel /= e.cortes.len().to_f64()
+    // Un negro sin nada de azul se traga la forma.
+    let claro = mezcla(c, canal(c, m.papel_luz), 0.6).mul(1.06).add(m.papel_fondo.mul(0.05))
+    let oscuro = canal(c, m.papel_sombra).add(m.papel_sombra.mul(0.07))
+    let out = mezcla(oscuro, claro, nivel)
+    let (frente, espejo) = reflejo(p, i, 0)
+    if frente > 0.0 && nivel > 0.5 {
+        let punto = paso(0.965, 0.972, espejo) * e.brillo
+        out = mezcla(out, m.papel_luz.mul(0.35).add(motor.v3(0.65, 0.65, 0.65)), punto * (if t.metal > 0.5 { 1.0 } else { 0.75 }))
+    }
+    if e.contraluz <= 0.0 { return out }
+    // Sale de las luces que acompañan a la primera; si viene sola, de ella.
+    let otra = frente
+    if p.luces.len() > 1 {
+        otra = -1.0
+        for k in 1..p.luces.len() { let (f, _) = reflejo(p, i, k); otra = std.f64.max(otra, f) }
+    }
+    let orilla = 1.0 - std.f64.max(0.0 - p.mira(i).dot(p.rayo(i)), 0.0)
+    out = mezcla(out, m.papel_acento, paso(0.62, 0.68, orilla) * paso(0.0, 0.08, otra) * e.contraluz)
+    out
+}
+
+/// La imagen antes de los trazos.
+priv fn base(p: pantalla.Campo, m: Mesa, e: Estilo) -> Lienzo needs { std.tasks.Tasks } {
+    let out = liso(p.ancho, p.alto)
+    let ancho = p.ancho
+    let pisos = e.escalones.cortes.len() > 0
+    std.tasks.par_for_chunks_mut<f32>(mut out.v.view_of_mut(), ancho * 3, |fila: u64, mut sale: [f32]| -> () {
+        for x in 0..ancho {
+            let i = fila * ancho + x
+            let l = motor.v3(p.luz[i * 3].to_f64(), p.luz[i * 3 + 1].to_f64(), p.luz[i * 3 + 2].to_f64()).mul(m.luz)
+            let c = if pisos && (m.actua(p, i) || (e.escalones.directa > 0.0 && p.pieza(i) >= m.actores.len())) { en_pisos(p, m, e.escalones, i) } else { expuesta(l) }
+            if e.bruma.alcance > 0.0 { c = aire(p, m, e, i, c) }
+            sale[x * 3] = c.x.to_f32()
+            sale[x * 3 + 1] = c.y.to_f32()
+            sale[x * 3 + 2] = c.z.to_f32()
+        }
+    })
+    out
+}
+
+/// La imagen terminada, con rojo, verde, azul y opacidad por punto. Los planos miden `FINO` veces cada lado.
+pub fn Estilo.pintar(e: Estilo, p: pantalla.Campo, actores: Vec<bool>) -> Vec<u8> needs { std.tasks.Tasks } fails { Falla } {
+    // Sin velocidades ni impacto, lo que se mueve no cambia nada.
+    let quieta = escena.Camara { desde: motor.v3(0.0, 0.0, 0.0), hacia: motor.v3(0.0, 1.0, 0.0), abertura: 40.0, derecha: motor.v3(1.0, 0.0, 0.0) }
+    e.pintar_movido(p, actores, EstadoMovimiento { instante: escena.Instante { camara: quieta } })?
+}
+
+/// Lo mismo, con el estirón por velocidad y el cuadro de impacto que diga `estado`.
+pub fn Estilo.pintar_movido(e: Estilo, p: pantalla.Campo, actores: Vec<bool>, estado: EstadoMovimiento) -> Vec<u8> needs { std.tasks.Tasks } fails { Falla } {
+    e.revisar()?
+    if p.ancho % FINO != 0 || p.alto % FINO != 0 { fail Falla { por: "los planos no son del doble de la imagen" } }
+    let m = Mesa.de(p, e, actores)?
+    let l = base(p, m, e)
+    if e.pixel.mosaico > 0.0 { l.mosaico(p, m, e) }
+    if e.brocha.personaje + e.brocha.fondo > 0.0 { l.brochazos(p, m, e) }
+    if e.pixel.lado > 0.0 { l.cuadros(p, m, e) }
+    if e.linea.grosor > 0.0 { l.entintar(p, m, e)? }
+    if e.movimiento.estiron.fuerza > 0.0 { l.estirar(p, estado, e) }
+    if e.destellos.resplandor > 0.0 || e.destellos.cuantos > 0 { l.destellar(p, m, e) }
+    if e.foco.fuerza > 0.0 { l = l.enfocar(p, m, e) }
+    if estado.impacto > 0.0 { l.impactar(p, m, estado, e) }
+    l.acabar(e)
+}
+
+/// El estilo de ese segundo, con las pistas `estilo.*` ya aplicadas.
+fn estilo_en(e: Estilo, toma: escena.Toma, segundo: f64) -> Estilo fails { Falla } {
+    let cambios: Vec<(str, str)> = []
+    for v in (try { toma.cambios_en(segundo)? } catch { f => fail Falla { por: f.por.clone() } }) {
+        if v.ruta.starts_with("estilo.") { cambios.push((v.ruta[7..v.ruta.len()].clone(), v.texto.clone())) }
+    }
+    if cambios.len() == 0 { return e.clone() }
+    editar_campos(e, cambios, false)?
+}
+
+/// Renderiza un cuadro de una toma con el estilo completo (aspecto + movimiento + mezcla + piezas + tarjeta).
+/// Con `mezcla_v` en 0 devuelve el cuadro normal byte por byte.
+pub fn rodar_cuadro(e: Estilo, mut r: pantalla.Rodaje, cajas: Vec<escena.Caja>, actores: Vec<bool>, solo_piezas: Vec<bool>, mezcla_v: f64, cuadro: u64, cps: u64, ancho: u64, alto: u64) -> Vec<u8> needs { std.tasks.Tasks, tarjeta.Luz } fails { Falla } {
+    e.revisar()?
+    if !(mezcla_v >= 0.0 && mezcla_v <= 1.0) { fail Falla { por: "mezcla va de 0 a 1" } }
+    let estilo = estilo_en(e, r.toma, cuadro.to_f64() / cps.to_f64())?
+    if mezcla_v == 0.0 { return r.cuadro_normal(cuadro, cps, ancho, alto) }
+    let estado = evaluar_movimiento(r.toma, cajas, actores, estilo.movimiento, cuadro, cps, estilo.semilla, alto)
+    let luz = try { r.luz_en(estado.instante.camara, estado.instante.piezas.clone(), estado.instante.luces.clone(), estado.segundo, ancho * FINO, alto * FINO)? } catch { f => fail Falla { por: f.por } }
+    let planos = try { r.planos_en(estado.instante.camara, estado.instante.piezas.clone(), estado.instante.luces.clone(), estado.segundo, ancho * FINO, alto * FINO, move luz)? } catch { f => fail Falla { por: f.por } }
+    let estilizada = estilo.pintar_movido(planos, actores, estado)?
+    if mezcla_v < 1.0 || solo_piezas.len() > 0 {
+        // La normal se dibuja con la misma pose, o el recorte quedaría corrido.
+        if estado.instante != r.toma.en(estado.segundo) { r.toma.sostener(.Some(estado.instante.clone())) }
+        let normal = r.cuadro_normal(estado.cuadro, cps, ancho, alto)
+        r.toma.sostener(.None)
+        return mezclar_imagen(normal, estilizada, planos, solo_piezas, mezcla_v)?
+    }
+    estilizada
+}
+
+/// Mezcla entre la imagen normal y la estilizada (0 = normal byte por byte, 1 = estilo completo).
+/// Si `solo_piezas` no está vacío, el estilo solo entra en esas piezas (en el orden del proyecto).
+pub fn mezclar_imagen(normal: Vec<u8>, estilizada: Vec<u8>, p: pantalla.Campo, solo_piezas: Vec<bool>, fuerza: f64) -> Vec<u8> fails { Falla } {
+    if !(fuerza >= 0.0 && fuerza <= 1.0) { fail Falla { por: "mezcla va de 0 a 1" } }
+    if normal.len() != estilizada.len() { fail Falla { por: "las imágenes a mezclar no miden lo mismo" } }
+    if fuerza == 0.0 { return normal.clone() }
+    let parcial = solo_piezas.len() > 0
+    if fuerza == 1.0 && !parcial { return estilizada.clone() }
+    let w = p.ancho / FINO
+    let h = p.alto / FINO
+    if w * h * 4 != normal.len() { fail Falla { por: "los planos no corresponden al tamaño de la imagen" } }
+    let out = std.Vec.with_capacity<u8>(normal.len())
+    let finos = (FINO * FINO).to_f64()
+    for y in 0..h { for x in 0..w {
+        let t = fuerza
+        if parcial {
+            let cubre: u64 = 0
+            for dy in 0..FINO { for dx in 0..FINO {
+                let k = p.pieza((y * FINO + dy) * p.ancho + x * FINO + dx)
+                if k > 0 && k - 1 < solo_piezas.len() && solo_piezas[k - 1] { cubre += 1 }
+            } }
+            t = fuerza * (cubre.to_f64() / finos)
+        }
+        let idx = (y * w + x) * 4
+        if t == 0.0 {
+            for c in 0..4u64 { out.push(normal[idx + c]) }
+        } else if t == 1.0 {
+            for c in 0..4u64 { out.push(estilizada[idx + c]) }
+        } else {
+            for c in 0..3u64 {
+                let v = normal[idx + c].to_f64() * (1.0 - t) + estilizada[idx + c].to_f64() * t
+                out.push((std.f64.clamp(v, 0.0, 255.0) + 0.5).to_u8())
+            }
+            out.push(255u8)
+        }
+    } }
+    out
+}
+
+/// Cuánta luz se midió en el personaje: sirve para dejarla fija en una toma.
+pub fn luz_medida(e: Estilo, p: pantalla.Campo, actores: Vec<bool>) -> f64 fails { Falla } { Mesa.de(p, e, actores)?.luz }
+
+priv fn Lienzo.acabar(l: Lienzo, e: Estilo) -> Vec<u8> {
+    let w = l.ancho / FINO
+    let h = l.alto / FINO
+    let out = std.Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w {
+        let c = motor.v3(0.0, 0.0, 0.0)
+        for dy in 0..FINO { for dx in 0..FINO { c = c.add(l.en((y * FINO + dy) * l.ancho + x * FINO + dx)) } }
+        c = c.mul(1.0 / (FINO * FINO).to_f64())
+        let g = claridad(c)
+        c = mezcla(motor.v3(g, g, g), c, e.saturacion)
+        c = c.sub(motor.v3(0.5, 0.5, 0.5)).mul(e.contraste).add(motor.v3(0.5, 0.5, 0.5))
+        let u = (x.to_f64() + 0.5) / w.to_f64() * 2.0 - 1.0
+        let v = (y.to_f64() + 0.5) / h.to_f64() * 2.0 - 1.0
+        c = c.mul(1.0 - e.vineta * paso(0.45, 2.0, u * u + v * v))
+        let sal = (suerte(y * w + x, e.semilla) + suerte(y * w + x, e.semilla.wrapping_add(1)) - 1.0) * e.grano * 0.25
+        for k in [c.x, c.y, c.z] { out.push((acotar(k + sal) * 255.0 + 0.5).to_u8()) }
+        out.push(255u8)
+    } }
+    out
+}

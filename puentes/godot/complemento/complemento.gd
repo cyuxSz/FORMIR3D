@@ -47,7 +47,9 @@ func _exit_tree() -> void:
 
 
 func _disable_plugin() -> void:
-	remove_autoload_singleton(JUEGO)
+	var clave := "autoload/" + JUEGO
+	if ProjectSettings.has_setting(clave) and str(ProjectSettings.get_setting(clave)).trim_prefix("*") == "res://addons/formir/juego.gd":
+		remove_autoload_singleton(JUEGO)
 
 
 ## Primero el archivo vacío y sin permiso para los demás; después la clave.

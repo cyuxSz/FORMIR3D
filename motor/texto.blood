@@ -25,7 +25,13 @@ pub fn LetterError.text(e: LetterError) -> str {
 }
 
 /// Una fuente ya leída. Vacía si no se cargó ninguna. `old` son las listas de pares del formato antiguo, si son las que valen.
-pub struct Letter { b: Vec<u8> = [], glyf: u64 = 0, loca: u64 = 0, cmap: u64 = 0, hmtx: u64 = 0, wide: bool = false, spans: u64 = 0, cap: f64 = 0.0, pairs: Vec<Pairs> = [], old: Vec<u64> = [] }
+pub struct Letter {
+    /// Los bytes libres al empezar. Va con la letra porque también es algo de fuera que hace falta para construir.
+    pub memoria: u64 = 0
+    /// Lo que ya se hizo antes y se leyó del disco, para no repetirlo.
+    pub hechas: Vec<Hecha> = []
+    b: Vec<u8> = [], glyf: u64 = 0, loca: u64 = 0, cmap: u64 = 0, hmtx: u64 = 0, wide: bool = false, spans: u64 = 0, cap: f64 = 0.0, pairs: Vec<Pairs> = [], old: Vec<u64> = []
+}
 
 /// Una tabla de ajustes entre pares y el grupo al que pertenece: de cada grupo solo cuenta la primera que sirva.
 @derive(Copy) priv struct Pairs { at: u64, group: u64 }
@@ -117,7 +123,6 @@ priv fn Letter.find_pairs(mut l: Letter, gpos: u64, fin: u64) -> bool fails { Le
         if indice >= nf { fail LetterError.NoFont }
         let f = features + 2 + 6 * indice
         if l.u32at(f) != 1801810542 { continue }
-        any = true
         let kern = features + l.u16at(f + 4)
         let consultas = l.cantidad(kern + 2, 2, fin, mut resto)?
         for j in 0..consultas {
@@ -139,6 +144,7 @@ priv fn Letter.find_pairs(mut l: Letter, gpos: u64, fin: u64) -> bool fails { Le
                 if at + 10 > fin || (l.u16at(at) == 2 && at + 16 > fin) { fail LetterError.NoFont }
                 // Una fuente dañada puede decir que trae miles.
                 if l.pairs.len() >= 256 { return true }
+                any = true
                 l.pairs.push(Pairs { at, group: j })
             }
         }
@@ -253,6 +259,11 @@ priv fn Letter.glyph(l: Letter, c: u64) -> u64 {
 
 /// Agrega los contornos de un dibujo corridos por `by`. Una letra con acento es la suma de otros dos dibujos.
 priv fn Letter.trace(l: Letter, g: u64, by: P2, deep: u64, mut out: Vec<Vec<Dot>>) -> bool {
+    let resto: u64 = 4096
+    l.trazar_partes(g, by, deep, mut out, mut resto)
+}
+
+priv fn Letter.trazar_partes(l: Letter, g: u64, by: P2, deep: u64, mut out: Vec<Vec<Dot>>, mut resto: u64) -> bool {
     let (a, b) = if l.wide { (l.u32at(l.loca + 4 * g), l.u32at(l.loca + 4 * g + 4)) } else { (2 * l.u16at(l.loca + 2 * g), 2 * l.u16at(l.loca + 2 * g + 2)) }
     if a >= b { return true }
     let p = l.glyf + a
@@ -277,7 +288,9 @@ priv fn Letter.trace(l: Letter, g: u64, by: P2, deep: u64, mut out: Vec<Vec<Dot>
                 if y > 127.0 { y -= 256.0 }
                 p += 2
             }
-            if !l.trace(part, P2 { x: by.x + x, y: by.y + y }, deep - 1, mut out) { return false }
+            if resto == 0 { return false }
+            resto -= 1
+            if !l.trazar_partes(part, P2 { x: by.x + x, y: by.y + y }, deep - 1, mut out, mut resto) { return false }
             if (f & 32) == 0 { return true }
         }
     }
@@ -391,6 +404,57 @@ pub fn Letter.contornos(l: Letter, s: str, tall: f64) -> (Vec<Vec<P2>>, f64) fai
     (out, pen * k)
 }
 
+/// Las curvas de un renglón tal como las trae la fuente, sin partirlas en rectas. La mayúscula mide 1 y el renglón se apoya en y = 0. También dice cuánto avanza.
+pub fn Letter.curvas(l: Letter, s: str) -> (Vec<LetraCurva>, f64) fails { LetterError } {
+    if l.b.len() == 0 { fail LetterError.NoFont }
+    let k = 1.0 / l.cap
+    let out: Vec<LetraCurva> = []
+    let pen: f64 = 0.0
+    let before: u64 = 0
+    for c: u32 in s.chars() {
+        let g = l.glyph(c.to_u64())
+        if g == 0 { fail LetterError.Missing { c: letter_name(c) } }
+        if before != 0 { pen += l.between_pair(before, g) }
+        before = g
+        let rings: Vec<Vec<Dot>> = []
+        if !l.trace(g, P2 { x: 0.0, y: 0.0 }, 4, mut rings) { fail LetterError.NoFont }
+        let contornos: Vec<Vec<Cuad>> = []
+        for r in rings { contornos.push(quads_of(r, k)) }
+        if contornos.len() > 0 { out.push(LetraCurva { x: pen * k, contornos: move contornos }) }
+        pen += l.u16at(l.hmtx + 4 * std.num.min<u64>(g, l.spans - 1)).to_f64()
+    }
+    (out, pen * k)
+}
+
+/// Un contorno de la fuente en curvas de tres puntos, a escala `k`.
+priv fn quads_of(ring: Vec<Dot>, k: f64) -> Vec<Cuad> {
+    let q: Vec<Dot> = []
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        q.push(a)
+        if !a.on && !b.on { q.push(Dot { p: between(a.p, b.p, 0.5), on: true }) }
+    }
+    let n = q.len()
+    let s: u64 = 0
+    while s < n && !q[s].on { s += 1 }
+    let out: Vec<Cuad> = []
+    if s == n { return out }
+    let a = P2 { x: q[s].p.x * k, y: q[s].p.y * k }
+    let i: u64 = 1
+    while i <= n {
+        let d = q[(s + i) % n]
+        let p = P2 { x: d.p.x * k, y: d.p.y * k }
+        if d.on { out.push(Cuad.recta(a, p)); a = p; i += 1; continue }
+        let e = q[(s + i + 1) % n].p
+        let c = P2 { x: e.x * k, y: e.y * k }
+        out.push(Cuad { a, b: p, c })
+        a = c
+        i += 2
+    }
+    out
+}
+
 /// El texto como un cuerpo de `h` de grueso apoyado en z = 0. `tall` es el alto de las mayúsculas; queda centrado en X por lo
 /// que ocupa y en Y por las mayúsculas. Superficies: 0 abajo, 1 arriba y desde 2 los costados.
 pub fn Letter.solid(l: Letter, s: str, tall: f64, h: f64) -> Mesh fails { LetterError } {
@@ -478,4 +542,25 @@ pub fn Letter.solid(l: Letter, s: str, tall: f64, h: f64) -> Mesh fails { Letter
         out.append(one)
     }
     out
+}
+
+test "una consulta GPOS sin pares deja usar kern" {
+    let l = Letter { b: [
+        0,1,0,0,0,10,0,30,0,44,
+        0,1,108,97,116,110,0,8,0,4,0,0,0,0,255,255,0,1,0,0,
+        0,1,107,101,114,110,0,8,0,0,0,1,0,0,
+        0,1,0,4,0,1,0,0,0,1,0,8,0,1
+    ] }
+    assert !l.find_pairs(0,58)?
+}
+
+test "los componentes vacíos también consumen el límite de una letra" {
+    let l = Letter { loca: 0, glyf: 6, b: [0,0,48,8,48,8,255,255,0,0,0,0,0,0,0,0] }
+    for i in 0..4097u64 {
+        l.b.push(0u8)
+        l.b.push(if i == 4096 { 2u8 } else { 34u8 })
+        for x in [0u8,1u8,0u8,0u8] { l.b.push(x) }
+    }
+    let out: Vec<Vec<Dot>> = []
+    assert !l.trace(0,P2 { x: 0.0, y: 0.0 },4,mut out)
 }
