@@ -1,0 +1,261 @@
+/// Lo que se le pide a cualquier motor: poner cuerpos, avanzar, decir dónde quedaron y qué se tocó.
+namespace simulacion
+
+/// Un cuerpo listo para simularse. Sus puntos van en metros y desde su centro de masa; cada parte es convexa.
+pub struct Solido {
+    pub nombre: str
+    pub partes: Vec<Vec<motor.V3>> = []
+    /// Una pieza fija con huecos choca con cada una de sus caras. Va en su sitio y en milímetros.
+    pub hueca: Option<motor.Mesh> = .None
+    pub masa: fisica.Masa
+    pub fijo: bool = false
+    pub roce: f64 = 0.5, pub rebote: f64 = 0.0
+    pub empieza: fisica.Estado = fisica.Estado {}
+    pub tamano: f64 = 0.0
+    /// Un trozo empieza a chocar más chico de lo que se ve; este es su contorno completo.
+    pub entera: Vec<motor.V3> = []
+}
+
+fn Solido.clone_solido(s: Solido) -> Solido {
+    Solido { nombre: s.nombre.clone(), partes: s.partes.clone(), hueca: if s.hueca is .Some(m) { .Some(m.clone_flat()) } else { .None }, masa: s.masa, fijo: s.fijo, roce: s.roce, rebote: s.rebote, empieza: s.empieza, tamano: s.tamano, entera: s.entera.clone() }
+}
+
+pub struct Mundo {
+    escena: Scene
+    /// Si no es 0, el mundo es de Jolt y sus cuerpos llevan los números de `Solido`.
+    jolt: u64 = 0
+    ids: Vec<i32> = []
+    /// Qué cuerpo es cada uno del motor, y cada malla con huecos.
+    quien: std.Map<i32, u32>
+    guarda: Vec<f64> = []
+}
+
+/// Un resorte que rebota lo pedido: `w` es qué tan rápido responde y el freno sale del rebote.
+priv fn muelle(rebote: f64, w: f64) -> str {
+    let e = std.f64.clamp(rebote, 0.001, 0.999)
+    let l = std.f64.ln(e)
+    let freno = 0.0 - l / std.f64.sqrt(9.869604401089358 + l * l)
+    "${1.0 / (freno * w)} $freno"
+}
+
+priv fn numeros(v: Vec<motor.V3>) -> str {
+    let out: Vec<str> = []
+    for p in v { out.push("${p.x} ${p.y} ${p.z}") }
+    join(out, " ")
+}
+
+/// `dt` va en segundos y la gravedad, en m/s². `con` es el motor: ya tiene que estar abierto.
+pub fn Mundo.abrir(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64, con: str = "mujoco") -> Mundo needs { Puente } fails { SimError } {
+    if con == "jolt" { return en_jolt(solidos, gravedad, dt)? }
+    let mallas: Vec<str> = []
+    let cuerpos: Vec<str> = []
+    let extra: Vec<str> = []
+    let flota = gravedad.len() == 0.0
+    let puntos: u64 = 0
+    for i in 0..solidos.len() {
+        let s = solidos[i]
+        let trato = "friction='${s.roce} 0.002 0.0002' condim='${if flota { "3" } else { "6" }}' solref='${muelle(s.rebote, 0.35 / dt)}' solimp='0.95 0.99 0.0005'"
+        if s.hueca is .Some(m) { extra.push(hollow_fixed("s$i", m)); continue }
+        let geoms: Vec<str> = []
+        for k in 0..s.partes.len() {
+            puntos += s.partes[k].len()
+            mallas.push("<mesh name='s${i}p$k' maxhullvert='64' vertex='${numeros(s.partes[k])}'/>")
+            // MuJoCo cambia la malla a sus propios ejes; al ponerla en el cuerpo la regresa a su lugar.
+            geoms.push("<geom type='mesh' mesh='s${i}p$k' mass='0' $trato/>")
+        }
+        let e = s.empieza
+        let n = s.masa.inercia
+        let peso = if s.fijo { "" } else { "<freejoint/><inertial pos='0 0 0' mass='${s.masa.kg}' fullinertia='${n[0]} ${n[1]} ${n[2]} ${n[3]} ${n[4]} ${n[5]}'/>" }
+        cuerpos.push("<body name='s$i' pos='${e.p.x} ${e.p.y} ${e.p.z}' quat='${e.q.w} ${e.q.x} ${e.q.y} ${e.q.z}'>$peso${join(geoms, "")}</body>")
+    }
+    // La memoria crece con lo que se puede tocar.
+    let mb = std.num.min(1024u64, 16 + solidos.len() * 2)
+    let xml = "<mujoco><compiler boundmass='0' boundinertia='0'/><size memory='${mb}M'/><option timestep='$dt' integrator='implicitfast' cone='elliptic' impratio='10' gravity='${gravedad.x} ${gravedad.y} ${gravedad.z}'/><asset>${join(mallas, "")}</asset><worldbody>${join(cuerpos, "")}</worldbody>${join(extra, "")}</mujoco>"
+    let m = Mundo { escena: Scene.load(xml)?, quien: std.Map.new<i32, u32>() }
+    let flex: i32 = 0i32
+    for i in 0..solidos.len() {
+        if solidos[i].hueca.is_some() { m.quien.insert(-2i32 - flex, i.to_u32()); flex += 1i32; m.ids.push(-1i32); continue }
+        let id = m.escena.cuerpo("s$i")
+        m.ids.push(id)
+        m.quien.insert(id, i.to_u32())
+        if !solidos[i].fijo { m.poner(i, solidos[i].empieza) }
+    }
+    m
+}
+
+fn juntos(v: Vec<motor.V3>, mut out: Vec<f64>) { for p in v { out.push(p.x); out.push(p.y); out.push(p.z) } }
+
+fn trece(e: fisica.Estado) -> [f64; 13] { [e.p.x, e.p.y, e.p.z, e.q.w, e.q.x, e.q.y, e.q.z, e.v.x, e.v.y, e.v.z, e.w.x, e.w.y, e.w.z] }
+
+/// Mete un cuerpo al mundo de Jolt y dice su número; negativo si su forma no sirve.
+fn Mundo.poner_en_jolt(m: Mundo, s: Solido) -> i32 needs { Puente } {
+    let puntos: Vec<f64> = []
+    if s.hueca is .Some(h) {
+        let caras: Vec<u32> = []
+        h.triangles(mut caras)
+        for p in h.pts { puntos.push(p.x * 0.001); puntos.push(p.y * 0.001); puntos.push(p.z * 0.001) }
+        return Puente.j_hueca(m.jolt, puntos.view_of(), caras.view_of(), s.roce, s.rebote)
+    } else {
+        let cuantos: Vec<u32> = []
+        for q in s.partes { cuantos.push(q.len().to_u32()); juntos(q, mut puntos) }
+        return Puente.j_cuerpo(m.jolt, cuantos.view_of(), puntos.view_of(), trece(s.empieza), if s.fijo { 0.0 } else { s.masa.kg }, s.masa.inercia, s.roce, s.rebote)
+    }
+}
+
+priv fn en_jolt(solidos: Vec<Solido>, gravedad: motor.V3, dt: f64) -> Mundo needs { Puente } fails { SimError } {
+    let g: [f64; 3] = [gravedad.x, gravedad.y, gravedad.z]
+    let m = Mundo { escena: Scene { h: 0 }, jolt: Puente.j_abrir(solidos.len().to_u32() + 64u32, g, dt), quien: std.Map.new<i32, u32>() }
+    if m.jolt == 0 { fail SimError.Scene("no se pudo abrir Jolt") }
+    for i in 0..solidos.len() {
+        let s = solidos[i]
+        let id = m.poner_en_jolt(s)
+        if id < 0i32 { m.cerrar(); fail SimError.Scene("«${s.nombre}» no tiene una forma que sirva para chocar") }
+        m.ids.push(id)
+        m.quien.insert(id, i.to_u32())
+        if !s.fijo { m.poner(i, s.empieza) }
+    }
+    m
+}
+
+pub fn Mundo.cerrar(m: Mundo) needs { Puente } { if m.jolt != 0 { Puente.j_cerrar(m.jolt) } else { m.escena.close() } }
+
+pub fn Mundo.paso(m: Mundo) needs { Puente } fails { SimError } {
+    if m.jolt == 0 { return m.escena.step(1u32)? }
+    if Puente.j_paso(m.jolt) != 0i32 { fail SimError.Unstable }
+}
+
+pub fn Mundo.estado(m: Mundo, i: u64) -> Option<fisica.Estado> needs { Puente } {
+    let v: [f64; 13] = [0.0; 13]
+    if m.jolt != 0 { return m.leer(m.ids[i]) }
+    if !m.escena.estado(m.ids[i], mut v) { return .None }
+    let q = fisica.Giro { w: v[3], x: v[4], y: v[5], z: v[6] }.unidad()
+    .Some(fisica.Estado { p: motor.v3(v[0], v[1], v[2]), q, v: motor.v3(v[7], v[8], v[9]), w: q.gira(motor.v3(v[10], v[11], v[12])) })
+}
+
+/// Lo mismo, por el número que le dio Jolt.
+fn Mundo.leer(m: Mundo, id: i32) -> Option<fisica.Estado> needs { Puente } {
+    let v: [f64; 13] = [0.0; 13]
+    if Puente.j_estado(m.jolt, id, mut v) == 0i32 { return .None }
+    .Some(fisica.Estado { p: motor.v3(v[0], v[1], v[2]), q: fisica.Giro { w: v[3], x: v[4], y: v[5], z: v[6] }.unidad(), v: motor.v3(v[7], v[8], v[9]), w: motor.v3(v[10], v[11], v[12]) })
+}
+
+pub fn Mundo.poner(m: Mundo, i: u64, e: fisica.Estado) needs { Puente } {
+    if m.jolt != 0 { Puente.j_poner(m.jolt, m.ids[i], trece(e)); return }
+    let w = e.q.inverso().gira(e.w)
+    let v: [f64; 13] = [e.p.x, e.p.y, e.p.z, e.q.w, e.q.x, e.q.y, e.q.z, e.v.x, e.v.y, e.v.z, w.x, w.y, w.z]
+    m.escena.poner(m.ids[i], v)
+}
+
+/// Pone una tela y dice su número. Solo Jolt sabe de telas.
+fn Mundo.tela(m: Mundo, t: fisica.Tela, r: fisica.Rejilla, vueltas: u32 = 3u32) -> i32 needs { Puente } fails { SimError } {
+    if m.jolt == 0 { fail SimError.Scene("las telas piden jolt") }
+    let puntos: Vec<f64> = []
+    for p in r.puntos { puntos.push(p.x * 0.001); puntos.push(p.y * 0.001); puntos.push(p.z * 0.001) }
+    if t.forma != "tela" {
+        let cuerda = t.forma == "cuerda"
+        // Un blando va de la gelatina a la llanta. El número es lo que aguanta por metro cuadrado, así que no depende del tamaño de los cuartitos.
+        let duro = std.f64.pow(10.0, 3.0 + t.tiesa * 4.0)
+        let cede = if cuerda { if t.estira <= 0.0 { 0.0 } else { 0.0000001 * std.f64.pow(10.0, t.estira * 4.0) } } else { 1.0 / (duro * r.lado * MM) }
+        let dobla = std.f64.pow(10.0, 1.0 - t.tiesa * 5.0)
+        let id = Puente.j_blando(m.jolt, puntos.view_of(), r.sujetos.view_of(), r.caras.view_of(), r.orillas.view_of(), r.dobleces.view_of(), r.cuartos.view_of(), r.kg, cede, dobla, t.roce, t.freno, if cuerda { r.grueso * 0.0005 } else { 0.0005 }, if cuerda { 8u32 } else { 6u32 })
+        if id < 0i32 { fail SimError.Scene("«${t.pieza}» no se pudo armar") }
+        if cuerda && (t.choca ?? false) {
+            // Lo más cerrado que se dobla: suave, hasta tocarse sola; tiesa, el triple.
+            let ya = Puente.j_chocar(m.jolt, id, r.grueso * 0.0005, t.roce, r.grueso * 0.0005 * (1.0 + 2.0 * t.tiesa))
+            if ya < 0i32 { fail SimError.Library("esta biblioteca de Jolt no sabe hacer chocar cables; vuelve a armarla con simulacion/jolt/armar.sh") }
+            if ya == 0i32 { fail SimError.Scene("«${t.pieza}» no se pudo hacer chocar") }
+        }
+        return id
+    }
+    let caras = fisica.cuadricula(r.ancho, r.alto)
+    // Entre la seda y el cartón hay cientos de miles de veces: se recorre por potencias. Más suave ya no cae distinto y, amontonada, se cruza.
+    let dobla = if t.tiesa >= 1.0 { 0.0 } else { std.f64.pow(10.0, (1.0 - t.tiesa) * 5.4) }
+    let cede = if t.estira <= 0.0 { 0.0 } else { 0.0000001 * std.f64.pow(10.0, t.estira * 4.0) }
+    let id = Puente.j_tela(m.jolt, puntos.view_of(), caras.view_of(), r.sujetos.view_of(), r.kg, cede, dobla, t.roce, t.freno, std.f64.max(r.grueso * 0.0005, 0.002), vueltas, if t.propia { 1u32 } else { 0u32 }, 300.0)
+    if id < 0i32 { fail SimError.Scene("la tela «${t.pieza}» no se pudo armar") }
+    id
+}
+
+/// Los puntos de la tela, en mm.
+fn Mundo.puntos(m: Mundo, id: i32, cuantos: u64) -> Vec<motor.V3> needs { Puente } {
+    let v = std.Vec.filled<f64>(cuantos * 3, 0.0)
+    let _ = Puente.j_puntos(m.jolt, id, mut v.view_of_mut())
+    let out: Vec<motor.V3> = std.Vec.with_capacity<motor.V3>(cuantos)
+    for i in 0..cuantos { out.push(motor.v3(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]).mul(1000.0)) }
+    out
+}
+
+/// Lo que toca una tela, como un contacto más: cada uno trae a qué velocidad llegó la parte que pegó. `yo` es su número en el registro.
+fn Mundo.roces(m: Mundo, id: i32, yo: u32, mut out: Vec<fisica.Toque>) -> motor.V3 needs { Puente } {
+    let g: [f64; 2112] = [0.0; 2112]
+    let n = Puente.j_roces(m.jolt, id, mut g).to_u64()
+    let (lleva, f) = (motor.v3(0.0, 0.0, 0.0), 0.0f64)
+    for k in 0..n {
+        let j = k * 11
+        let .Some(b) = m.quien.lookup(g[j].to_i32()) else { continue }
+        out.push(fisica.Toque { a: yo, b, punto: motor.v3(g[j + 1], g[j + 2], g[j + 3]), normal: motor.v3(g[j + 4], g[j + 5], g[j + 6]), fuerza: g[j + 7] })
+        lleva = lleva.add(motor.v3(g[j + 8], g[j + 9], g[j + 10]).mul(g[j + 7]))
+        f += g[j + 7]
+    }
+    if f > 0.0 { lleva.mul(1.0 / f) } else { lleva }
+}
+
+/// Dónde está encimado un cable en este momento: con cuál, el lugar y cuánto, en mm. Va primero lo más hondo, y solo un lugar por cable.
+fn Mundo.nudos(m: Mundo, id: i32) -> Vec<(i32, motor.V3, f64)> needs { Puente } {
+    let v = std.Vec.filled<f64>(320, 0.0)
+    let total = Puente.j_nudos(m.jolt, id, mut v.view_of_mut()).to_u64()
+    if total * 5 > v.len() {
+        v = std.Vec.filled<f64>(total * 5, 0.0)
+        let _ = Puente.j_nudos(m.jolt, id, mut v.view_of_mut())
+    }
+    let out: Vec<(i32, motor.V3, f64)> = []
+    for k in 0..total {
+        let con = v[k * 5].to_i32()
+        let ya = false
+        for x in out { if x.0 == con { ya = true } }
+        if !ya { out.push((con, motor.v3(v[k * 5 + 1], v[k * 5 + 2], v[k * 5 + 3]).mul(1000.0), v[k * 5 + 4] * 1000.0)) }
+    }
+    out
+}
+
+fn Mundo.cruces(m: Mundo, id: i32) -> i32 needs { Puente } { Puente.j_cruces(m.jolt, id) }
+
+/// El viento de la escena en ese segundo. Se mide en varios lugares a lo largo de la tela y el motor pone lo de en medio.
+fn Mundo.sopla(m: Mundo, id: i32, w: motor.Viento, desde: f64, hasta: f64, t: f64) needs { Puente } {
+    let rapidez = w.va.len()
+    let rumbo = w.va.mul(1.0 / rapidez)
+    // Lo que el viento avanza en cinco centésimas: entre dos lugares así la ráfaga casi va recta.
+    let partes = std.f64.clamp(std.f64.ceil((hasta - desde) / (rapidez * 0.05)), 1.0, 200.0).to_u64()
+    let cada = motor.most(hasta - desde, 1.0) / partes.to_f64()
+    let v: Vec<f64> = [w.va.x * MM, w.va.y * MM, w.va.z * MM, desde * MM, cada * MM]
+    for k in 0..partes + 1 { v.push(w.en(rumbo.mul(desde + cada * k.to_f64()), t).dot(rumbo) / rapidez) }
+    Puente.j_viento(m.jolt, id, v.view_of(), 1.2)
+}
+
+/// Lo más adentro que quedó de algo, en mm, y de qué cuerpo.
+fn Mundo.hondo(m: Mundo, id: i32) -> (f64, Option<u64>) needs { Puente } {
+    let cual: i32 = -1i32
+    let d = Puente.j_hondo(m.jolt, id, mut cual)
+    for i in 0..m.ids.len() { if m.ids[i] == cual { return (d * 1000.0, .Some(i)) } }
+    (d * 1000.0, .None)
+}
+
+priv fn Mundo.leer_toques(mut m: Mundo) -> u64 needs { Puente } { (if m.jolt != 0 { Puente.j_toques(m.jolt, mut m.guarda.view_of_mut()) } else { m.escena.toques(mut m.guarda.view_of_mut()) }).to_u64() }
+
+/// Lo que se tocó en el último paso.
+pub fn Mundo.toques(mut m: Mundo, mut out: Vec<fisica.Toque>) needs { Puente } {
+    out.clear()
+    if m.guarda.len() == 0 { m.guarda = std.Vec.filled<f64>(2560, 0.0) }
+    let n = m.leer_toques()
+    if n * 10 > m.guarda.len() {
+        m.guarda = std.Vec.filled<f64>(n * 15, 0.0)
+        let _ = m.leer_toques()
+    }
+    for k in 0..n {
+        let j = k * 10
+        let g = m.guarda
+        let .Some(a) = m.quien.lookup(g[j].to_i32()) else { continue }
+        let .Some(b) = m.quien.lookup(g[j + 1].to_i32()) else { continue }
+        out.push(fisica.Toque { a, b, punto: motor.v3(g[j + 2], g[j + 3], g[j + 4]), normal: motor.v3(g[j + 5], g[j + 6], g[j + 7]), fuerza: g[j + 8], hondo: g[j + 9] })
+    }
+}

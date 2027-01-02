@@ -1,0 +1,294 @@
+namespace simulacion
+
+test "tejido Jolt caída, paño colgado y voladizo bajo peso propio" {
+    provide { Puente, std.os.Libc } {
+        abrir_motor("jolt", lib())?
+        for sujeta in ["", "arriba", "izquierda"] {
+            let m = Mundo.abrir([], motor.v3(0.0, 0.0, -9.81), 0.002, "jolt")?
+            let t = fisica.Tela { pieza: "prueba", lado: 20.0, sujeta: sujeta.clone(), freno: 0.0, tiesa: 1.0 }
+            let alto = if sujeta == "arriba" { motor.v3(40.0, 1.0, 100.0) } else { motor.v3(100.0, 40.0, 1.0) }
+            let r = t.rejilla(motor.v3(0.0, 0.0, 0.0), alto)?
+            let tela = m.colgar(0, t, r)?
+            for _ in 0..50u64 { m.paso()? }
+            let p = m.vertices_agua(tela)
+            let dz = r.puntos[r.ancho - 1].z * 0.001 - p[r.ancho - 1].z
+            m.cerrar()
+            std.os.print("Jolt $sujeta descenso $dz m\n")?
+            if sujeta == "" { assert std.f64.abs(dz - 0.04905) < 0.002 }
+            if sujeta == "arriba" { assert std.f64.abs(dz) < 0.001 }
+            // Se sujeta una sola fila, por lo que gira como una bisagra.
+            if sujeta == "izquierda" { assert dz > 0.01 }
+        }
+    }
+}
+
+test "tejido viga empotrada, masa húmeda y extensión por dirección" {
+    provide { std.os.Libc } {
+        let o = motor.v3(0.0, 0.0, 0.0)
+        let r = fisica.Tela { pieza: "lona", lado: 20.0, gramos: 200.0 }.rejilla(o, motor.v3(100.0, 40.0, 1.0))?
+        let ei = 0.0001
+        let t = Lienzo.nuevo(0, r, Tejido { estira: motor.v3(1000.0, 0.0, 0.0), flexion: motor.v3(ei, 0.0, 0.0), amortigua: 0.0, aire: 80.0 }, 0.5)
+        for i in 0..t.p.len() { if i % r.ancho < 2 { t.fijo[i] = 1u8 } }
+        let j = 2 * r.ancho - 1
+        let z = t.p[j].z
+        for _ in 0..600u64 { t.integrar(motor.v3(0.0, 0.0, -9.81), 1000.0, 0.0005) }
+        // Empotramiento entre las dos primeras filas. Carga repartida qL⁴/8EI.
+        let l = 0.09
+        let teoria = 0.2 * 0.02 * 9.81 * l * l * l * l / (8.0 * ei)
+        let baja = z - t.p[j].z
+        std.os.print("voladizo $baja m, teoría $teoria m\n")?
+        assert std.f64.abs(baja - teoria) < 0.1 * teoria
+        let kg = t.masa(j, 1000.0)
+        t.poros.agua[j] = t.poros.capacidad[j]
+        assert std.f64.abs(t.masa(j, 1000.0) / kg - 3.5) < 1.0e-8
+    }
+}
+
+test "tejido integrado conserva volumen y masa al recoger una lámina" {
+    provide { Puente, std.os.Libc, std.tasks.PoolTasks } {
+        abrir_motor("jolt", lib())?
+        let o = motor.v3(0.0, 0.0, 0.0)
+        let dt = 0.001
+        let m = Mundo.abrir([], o, dt, "jolt")?
+        let r = fisica.Tela { pieza: "lona", lado: 40.0 }.rejilla(motor.v3(-60.0, -60.0, -2.0), motor.v3(60.0, 60.0, 2.0))?
+        let telas: Vec<Lienzo> = [Lienzo.nuevo(0, r, Tejido {}, 0.8)]
+        let p: Vec<agua.Pieza> = [agua.Pieza {}]
+        let l = agua.Liquido.nuevo(agua.Ajustes { lado: 0.01, gravedad: o, espuma: 0.0 })
+        l.llenar(caja_agua(0.04, 0.04, 0.04, 0.0, 0.0, 0.02), p, o)?
+        let v = l.volumen()
+        let b: Vec<Mojado> = []
+        let golpes: Vec<fisica.Contacto> = []
+        m.paso_tejido(mut l, mut p, mut b, dt, mut golpes, mut telas)?
+        m.cerrar()
+        assert telas[0].poros.contenido() > 0.0
+        assert std.f64.abs(l.volumen() + telas[0].poros.contenido() - v) < 1.0e-14
+    }
+}
+
+test "tejido Hooke ortótropo en un nudo libre con vecinos fijos" {
+    let o = motor.v3(0.0, 0.0, 0.0)
+    let r = fisica.Tela { pieza: "lona", lado: 20.0 }.rejilla(o, motor.v3(40.0, 40.0, 1.0))?
+    let dt = 0.001
+    for eje in [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0)] {
+        let t = Lienzo.nuevo(0, r, Tejido { estira: motor.v3(40.0, 80.0, 0.0), flexion: o, amortigua: 0.0, vueltas: 32 }, 0.0)
+        for i in 0..t.p.len() { if i != 4 { t.fijo[i] = 1u8 } }
+        let x = t.p[4]
+        t.integrar(eje, 1000.0, dt)
+        // Dos resortes en paralelo, Euler implícito.
+        let k = if eje.x > 0.0 { 40.0 } else { 80.0 }
+        let dx = dt * dt / (1.0 + 2.0 * k * dt * dt / t.seco[4])
+        assert std.f64.abs(t.p[4].sub(x).dot(eje) - dx) < 1.0e-11
+    }
+}
+
+test "tejido cortante de las diagonales en un nudo libre" {
+    let o = motor.v3(0.0, 0.0, 0.0)
+    let r = fisica.Tela { pieza: "lona", lado: 20.0 }.rejilla(o, motor.v3(40.0, 40.0, 1.0))?
+    let dt = 0.001
+    for eje in [motor.v3(1.0, 0.0, 0.0), motor.v3(0.0, 1.0, 0.0)] {
+        let t = Lienzo.nuevo(0, r, Tejido { estira: motor.v3(0.0, 0.0, 60.0), flexion: o, amortigua: 0.0, vueltas: 64 }, 0.0)
+        for i in 0..t.p.len() { if i != 4 { t.fijo[i] = 1u8 } }
+        let x = t.p[4]
+        t.integrar(eje, 1000.0, dt)
+        // Cuatro diagonales a 45 grados: cada una aporta k cos² = k / 2.
+        let dx = dt * dt / (1.0 + 2.0 * 60.0 * dt * dt / t.seco[4])
+        assert std.f64.abs(t.p[4].sub(x).dot(eje) - dx) < 1.0e-9
+    }
+}
+
+test "tejido cae libre sin frenarse, seco y empapado" {
+    let o = motor.v3(0.0, 0.0, 0.0)
+    let r = fisica.Tela { pieza: "lona", lado: 20.0 }.rejilla(o, motor.v3(100.0, 60.0, 1.0))?
+    for mojado in [false, true] {
+        let t = Lienzo.nuevo(0, r, Tejido {}, 0.8)
+        if mojado { for i in 0..t.p.len() { t.poros.agua[i] = t.poros.capacidad[i] } }
+        let antes = t.p.clone()
+        for _ in 0..100u64 { t.integrar(motor.v3(0.0, 0.0, -9.81), 1000.0, 0.001) }
+        // Euler simpléctico: g dt² n (n + 1) / 2.
+        for i in 0..t.p.len() {
+            assert std.f64.abs(antes[i].z - t.p[i].z - 0.0495405) < 1.0e-8
+            assert std.f64.abs(t.v[i].z + 0.981) < 1.0e-7
+        }
+    }
+}
+
+test "tejido colgado se alarga por su peso, seco y empapado" {
+    provide { std.os.Libc } {
+        let r = fisica.Tela { pieza: "lona", lado: 20.0, gramos: 200.0 }.rejilla(motor.v3(0.0, 0.0, 0.0), motor.v3(40.0, 1.0, 100.0))?
+        let k = 4.0
+        for mojado in [false, true] {
+            let t = Lienzo.nuevo(0, r, Tejido { estira: motor.v3(k, k, 0.0), flexion: motor.v3(0.0, 0.0, 0.0), aire: 8.0, vueltas: 30 }, 0.5)
+            if mojado { for i in 0..t.p.len() { t.poros.agua[i] = t.poros.capacidad[i] } }
+            let (alto, bajo) = (t.p[0].z, t.p[0].z)
+            for x in t.p { alto = motor.most(alto, x.z); bajo = motor.least(bajo, x.z) }
+            for i in 0..t.p.len() { if t.p[i].z > alto - 1.0e-9 { t.fijo[i] = 1u8 } }
+            // Columna del centro: cada resorte carga lo que cuelga debajo de él.
+            let medio = 0.5 * (t.p[0].x + t.p[t.p.len() - 1].x)
+            let columna: Vec<u64> = []
+            for i in 0..t.p.len() { if std.f64.abs(t.p[i].x - medio) < 1.0e-9 && t.fijo[i] == 0u8 { columna.push(i) } }
+            // Cuatro nudos interiores y media celda al pie. Área de
+            // cada nudo interior 4 cm², carga seca 200 g/m² y agua 500 g/m².
+            let densidad = if mojado { 0.7f64 } else { 0.2f64 }
+            let teoria = 9.81 * densidad * 0.0004 * (4.5 + 3.5 + 2.5 + 1.5 + 0.5) / k
+            let ultimo = columna[0]
+            for a in columna { if t.p[a].z < t.p[ultimo].z { ultimo = a } }
+            let z = t.p[ultimo].z
+            for _ in 0..3000u64 { t.integrar(motor.v3(0.0, 0.0, -9.81), 1000.0, 0.0005) }
+            let baja = z - t.p[ultimo].z
+            std.os.print("colgado mojado $mojado baja $baja m, teoría $teoria m, rapidez ${t.v[ultimo].len()}\n")?
+            assert teoria > 0.001
+            assert std.f64.abs(baja - teoria) < 0.02 * teoria
+            assert t.v[ultimo].len() < 1.0e-4
+        }
+    }
+}
+
+test "tejido absorbe, escurre y se seca sin perder agua" {
+    provide { Puente, std.os.Libc, std.tasks.PoolTasks } {
+        abrir_motor("jolt", lib())?
+        let o = motor.v3(0.0, 0.0, 0.0)
+        let dt = 0.001
+        let m = Mundo.abrir([], o, dt, "jolt")?
+        let r = fisica.Tela { pieza: "lona", lado: 20.0 }.rejilla(motor.v3(-60.0, -60.0, -2.0), motor.v3(60.0, 60.0, 2.0))?
+        let telas: Vec<Lienzo> = [Lienzo.nuevo(0, r, Tejido {}, 0.8)]
+        for i in 0..telas[0].p.len() { if i % r.ancho == 0 || (i + 1) % r.ancho == 0 || i < r.ancho || i + r.ancho >= telas[0].p.len() { telas[0].fijo[i] = 1u8 } }
+        telas[0].poros.retiene = 0.1
+        telas[0].poros.secado = 4.0
+        telas[0].poros.hilo = 0.002
+        telas[0].poros.trama = 0.001
+        let p: Vec<agua.Pieza> = [agua.Pieza {}]
+        let l = agua.Liquido.nuevo(agua.Ajustes { lado: 0.01, espuma: 0.0 })
+        l.llenar(caja_agua(0.04, 0.04, 0.02, 0.0, 0.0, 0.01), p, o)?
+        let v = l.volumen()
+        let gota = 1.25e-7
+        let b: Vec<Mojado> = []
+        let golpes: Vec<fisica.Contacto> = []
+        let (maximo, caen) = (0.0f64, 0u64)
+        for _ in 0..160u64 {
+            m.paso_tejido(mut l, mut p, mut b, dt, mut golpes, mut telas)?
+            let t = telas[0].poros
+            let total = l.volumen() + t.contenido() + t.vapor + l.medido.salieron.to_f64() * gota
+            assert std.f64.abs(total - v) < 1.0e-14
+            maximo = motor.most(maximo, t.contenido())
+            let abajo: u64 = 0
+            for x in l.pos { if x.z < -0.02 && std.f64.abs(x.x) < 0.04 && std.f64.abs(x.y) < 0.04 { abajo += 1 } }
+            caen = std.num.max(caen, abajo)
+            let (seca, moja) = (0.0f64, 0.0f64)
+            for i in 0..telas[0].p.len() { seca += telas[0].seco[i]; moja += telas[0].masa(i, 1000.0) }
+            assert std.f64.abs(moja - seca - 1000.0 * t.contenido()) < 1.0e-12
+        }
+        m.cerrar()
+        let t = telas[0].poros
+        std.os.print("agua $v m³: líquido ${l.volumen()} tela ${t.contenido()} (máximo $maximo) vapor ${t.vapor} gotas bajo el paño $caen\n")?
+        assert maximo > 0.05 * v
+        assert t.vapor > 0.005 * v
+        assert caen > 0
+        let seco = t.acabados()
+        for i in 0..seco.len() {
+            let s = t.humedad(i)
+            assert seco[i].x <= 1.0 && seco[i].x >= 0.65 && seco[i].y <= 1.0 && seco[i].y >= 0.35 && seco[i].z >= 0.0 && seco[i].z <= 1.0
+            if s == 0.0 { assert seco[i].x == 1.0 && seco[i].y == 1.0 && seco[i].z == 0.0 }
+        }
+    }
+}
+
+fn tejido_cae(mojado: bool) needs { Puente, std.os.Libc, std.tasks.Tasks } fails { SimError, agua.FallaLiquido, fisica.Falla } {
+        let o = motor.v3(0.0, 0.0, 0.0)
+        let dt = 0.0008
+        {
+            let m = Mundo.abrir([], o, dt, "jolt")?
+            let r = fisica.Tela { pieza: "lona", lado: 20.0 }.rejilla(motor.v3(-60.0, -60.0, -0.5), motor.v3(60.0, 60.0, 0.5))?
+            let telas: Vec<Lienzo> = [Lienzo.nuevo(0, r, Tejido {}, 0.8)]
+            telas[0].poros.retiene = 1.0
+            if mojado { for i in 0..telas[0].p.len() { telas[0].poros.agua[i] = telas[0].poros.capacidad[i] } }
+            let p: Vec<agua.Pieza> = [agua.Pieza {}, caja_agua(0.04, 0.04, 0.02, 0.0, 0.0, -0.03)]
+            let l = agua.Liquido.nuevo(agua.Ajustes { lado: 0.02, espuma: 0.0 })
+            let b: Vec<Mojado> = []
+            let golpes: Vec<fisica.Contacto> = []
+            let radio = 0.5 * telas[0].poros.espesor
+            let (bajo, toca) = (0.0f64, 1.0f64)
+            for _ in 0..250u64 {
+                m.paso_tejido(mut l, mut p, mut b, dt, mut golpes, mut telas)?
+                for x in telas[0].p {
+                    bajo = motor.least(bajo, x.z)
+                    if std.f64.abs(x.x) < 0.019 && std.f64.abs(x.y) < 0.019 {
+                        toca = motor.least(toca, x.z + 0.02)
+                        assert x.z + 0.02 > radio - 1.0e-6
+                    }
+                }
+            }
+            m.cerrar()
+            let menor: f64 = 1.0
+            for i in 0..telas[0].p.len() { for j in 0..i { menor = motor.least(menor, telas[0].p[i].sub(telas[0].p[j]).len()) } }
+            let _ = try std.os.print("caída mojado $mojado: sobre la caja $toca m, orilla baja hasta $bajo m, nudos a $menor m\n")
+            assert toca < 2.0 * radio + 1.0e-4
+            assert bajo < -0.03
+            assert menor > 0.01
+            assert l.pos.len() == 0
+        }
+}
+test "tejido seco cae sobre una caja sin atravesarla" { provide { Puente, std.os.Libc, std.tasks.PoolTasks } { abrir_motor("jolt", lib())?; tejido_cae(false)? } }
+test "tejido empapado cae sobre una caja sin atravesarla" { provide { Puente, std.os.Libc, std.tasks.PoolTasks } { abrir_motor("jolt", lib())?; tejido_cae(true)? } }
+
+test "un cuerpo suelto apoyado en una tela de baño recibe reacción y no la atraviesa" {
+    provide { Puente, std.os.Libc, std.tasks.PoolTasks } {
+        abrir_motor("jolt", lib())?
+        let o = motor.v3(0.0, 0.0, 0.0)
+        let dt = 0.001
+        let e = fisica.Estado { p: motor.v3(0.0, 0.0, 0.03), v: motor.v3(0.0, 0.0, -0.5) }
+        let masa = fisica.Masa.de(motor.box(40.0, 40.0, 40.0, o), 400.0)
+        let s = Solido { nombre: "caja", partes: [motor.box(0.04, 0.04, 0.04, o).pts.clone()], empieza: e, masa }
+        let m = Mundo.abrir([s], motor.v3(0.0, 0.0, -9.81), dt, "jolt")?
+        let r = fisica.Tela { pieza: "lona", lado: 20.0, gramos: 500.0 }.rejilla(motor.v3(-80.0, -80.0, -0.5), motor.v3(80.0, 80.0, 0.5))?
+        let telas: Vec<Lienzo> = [Lienzo.nuevo(0, r, Tejido { estira: motor.v3(2000.0, 2000.0, 400.0), vueltas: 24 }, 0.5)]
+        for i in 0..telas[0].p.len() {
+            if i % r.ancho == 0 || (i + 1) % r.ancho == 0 || i < r.ancho || i + r.ancho >= telas[0].p.len() { telas[0].fijo[i] = 1u8 }
+        }
+        let p: Vec<agua.Pieza> = [agua.Pieza {}, caja_agua(0.04, 0.04, 0.04, e.p.x, e.p.y, e.p.z)]
+        let b: Vec<Mojado> = [Mojado { pieza: 1, cuerpo: 0, masa }]
+        let l = agua.Liquido.nuevo(agua.Ajustes { lado: 0.02, espuma: 0.0 })
+        let golpes: Vec<fisica.Contacto> = []
+        for _ in 0..120u64 { m.paso_tejido(mut l, mut p, mut b, dt, mut golpes, mut telas)? }
+        let fin = m.estado(0) ?? e
+        m.cerrar()
+        let libre = e.p.z + e.v.z * 0.12 - 0.5 * 9.81 * 0.12 * 0.12
+        std.os.print("caja sobre tela z ${fin.p.z} m, caída libre $libre m\n")?
+        assert fin.p.z > libre + 0.03
+        assert fin.p.z > -0.02
+    }
+}
+
+test "tejido de baño conserva tiesa, estira, freno y roce" {
+    let suave = tejido_de(fisica.Tela { pieza: "seda", tiesa: 0.0, estira: 1.0, freno: 0.0, roce: 0.2 })
+    let dura = tejido_de(fisica.Tela { pieza: "carton", tiesa: 1.0, estira: 0.0, freno: 4.0, roce: 0.9 })
+    assert dura.flexion.x > suave.flexion.x * 100.0
+    assert dura.estira.x > suave.estira.x * 50.0
+    assert dura.amortigua > 0.0 && suave.amortigua == 0.0
+    assert dura.aire > suave.aire && dura.roce == 0.9 && suave.roce == 0.2
+}
+
+test "el viento mueve una tela dentro de un baño" {
+    provide { Puente, std.os.Libc, std.tasks.PoolTasks } {
+        abrir_motor("jolt", lib())?
+        let o = motor.v3(0.0, 0.0, 0.0)
+        let dt = 0.002
+        let m = Mundo.abrir([], o, dt, "jolt")?
+        let r = fisica.Tela { pieza: "bandera", lado: 20.0, gramos: 120.0 }.rejilla(motor.v3(-0.5, -40.0, 0.0), motor.v3(0.5, 40.0, 80.0))?
+        let telas: Vec<Lienzo> = [Lienzo.nuevo(0, r, Tejido {}, 0.5)]
+        for i in 0..telas[0].p.len() { if telas[0].p[i].z > 0.079 { telas[0].fijo[i] = 1u8 } }
+        telas[0].viento = motor.Viento { va: motor.v3(8000.0, 0.0, 0.0), rafagas: 0.2, semilla: 7 }
+        let p: Vec<agua.Pieza> = [agua.Pieza {}]
+        let l = agua.Liquido.nuevo(agua.Ajustes { lado: 0.02, gravedad: o, espuma: 0.0 })
+        let b: Vec<Mojado> = []
+        let golpes: Vec<fisica.Contacto> = []
+        for k in 0..40u64 { m.paso_tejido(mut l, mut p, mut b, dt, mut golpes, mut telas, true, k.to_f64() * dt)? }
+        m.cerrar()
+        let x_max: f64 = 0.0
+        for i in 0..telas[0].p.len() {
+            if telas[0].fijo[i] != 0u8 { assert std.f64.abs(telas[0].p[i].x) < 0.001 }
+            else { x_max = motor.most(x_max, telas[0].p[i].x) }
+        }
+        std.os.print("bandera en baño con viento x_max $x_max m\n")?
+        assert x_max > 0.005
+    }
+}

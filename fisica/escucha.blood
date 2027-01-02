@@ -1,0 +1,242 @@
+/// Convierte los contactos de cada paso en algo que se entiende: golpes, roces y cosas que ruedan. No sabe qué motor los calculó.
+namespace fisica
+
+/// Un punto donde dos cuerpos se tocan en un paso. En metros y newtons; `normal` empuja a `a`.
+@derive(Copy, Eq, Show)
+pub struct Toque { pub a: u32, pub b: u32, pub punto: motor.V3, pub normal: motor.V3, pub fuerza: f64, pub hondo: f64 = 0.0 }
+
+/// En metros, con el origen en el centro de masa. `w` va en radianes por segundo y en los ejes del mundo.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Estado { pub p: motor.V3 = O, pub q: Giro = Giro {}, pub v: motor.V3 = O, pub w: motor.V3 = O }
+
+pub fn Estado.en(e: Estado, p: motor.V3) -> motor.V3 { e.v.add(e.w.cross(p.sub(e.p))) }
+
+/// Lo que dura un golpe. Si se siguen tocando después, ya es otra cosa.
+const GOLPE: f64 = 0.02
+/// Dos toques más juntos que esto son el mismo.
+const PAUSA: f64 = 0.02
+/// Más lento que esto no se oye ni levanta nada.
+const LENTO: f64 = 0.02
+const LENTA_VUELTA: f64 = 0.5
+/// Cada cuánto se anota un roce.
+const TRAMO: f64 = 1.0 / 60.0
+
+priv struct Par {
+    a: u32, b: u32, desde: f64, ultimo: f64
+    golpe: bool = true
+    choca: f64 = 0.0, resbala: f64 = 0.0, gira: f64 = 0.0
+    impulso: f64 = 0.0, fuerza: f64 = 0.0
+    punto: motor.V3 = O, normal: motor.V3 = O, peso: f64 = 0.0
+    /// El tramo que se está midiendo.
+    tramo: f64 = 0.0, t_fuerza: f64 = 0.0, t_lado: f64 = 0.0, t_vuelta: f64 = 0.0, t_pasos: f64 = 0.0
+    activo: f64 = 0.0, vueltas: f64 = 0.0
+    curva: Vec<Vec<f64>> = []
+    /// Lo de este paso, sumado por si el motor parte el contacto en varios puntos.
+    paso_fuerza: f64 = 0.0, paso_lado: f64 = 0.0, paso_vuelta: f64 = 0.0, paso_n: f64 = 0.0
+}
+
+/// Lo que se sabe de cada cuerpo para llenar el registro.
+pub struct Quien { pub nombre: str, pub materia: str = "", pub kg: f64 = 0.0, pub tamano: f64 = 0.0 }
+
+pub struct Escucha {
+    abiertos: Vec<Par> = []
+    sitio: std.Map<u64, u64>
+    pub contactos: Vec<Contacto> = []
+    pub encimado: f64 = 0.0
+    /// Lo más que se metió una en otra, en metros, y cuándo.
+    hondos: std.Map<u64, (f64, f64)>
+}
+
+pub fn Escucha.nueva() -> Escucha { Escucha { sitio: std.Map.new<u64, u64>(), hondos: std.Map.new<u64, (f64, f64)>() } }
+
+priv fn tres(v: motor.V3, k: f64) -> Vec<f64> { [corta(v.x * k, 1000.0), corta(v.y * k, 1000.0), corta(v.z * k, 1000.0)] }
+
+priv fn Escucha.anotar(mut e: Escucha, c: Par, tipo: str, quien: Vec<Quien>) {
+    let a = quien[c.a.to_u64()]
+    let b = quien[c.b.to_u64()]
+    let k = 1.0 / motor.most(c.peso, 1.0e-30)
+    let x = Contacto { desde: corta(c.desde, 1000000.0), dura: corta(c.ultimo - c.desde, 1000000.0), tipo: tipo.clone(), a: a.nombre.clone(), b: b.nombre.clone(), materia_a: a.materia.clone(), materia_b: b.materia.clone(), punto: tres(c.punto.mul(k), 1000.0), normal: tres(c.normal.unit(), 1.0), impulso: corta(c.impulso, 1.0e9), fuerza: corta(c.fuerza, 1.0e6), choca: corta(c.choca, 1.0e5), resbala: corta(c.resbala, 1.0e5), gira: corta(c.gira, 1000.0), masa_a: corta(a.kg, 1.0e9), masa_b: corta(b.kg, 1.0e9), tamano_a: corta(a.tamano, 100.0), tamano_b: corta(b.tamano, 100.0) }
+    if tipo != "golpe" { x.curva = c.curva.clone() }
+    e.contactos.push(move x)
+}
+
+/// Termina lo que se estaba midiendo de un par.
+priv fn Escucha.cerrar(mut e: Escucha, i: u64, quien: Vec<Quien>) {
+    let c = e.abiertos[i].clone()
+    if c.golpe {
+        if c.choca > LENTO { e.anotar(c, "golpe", quien) }
+    } else if c.activo > TRAMO * 1.5 {
+        c.resbala = c.resbala / c.activo
+        c.gira = c.vueltas / c.activo
+        e.anotar(c, if c.resbala > LENTO { "roce" } else { "rodar" }, quien)
+    }
+}
+
+priv fn Par.tramar(mut c: Par, t: f64) -> bool {
+    let k = 1.0 / motor.most(c.t_pasos, 1.0)
+    let lado = c.t_lado * k
+    let vuelta = c.t_vuelta * k
+    let vivo = lado > LENTO || vuelta > LENTA_VUELTA
+    if vivo {
+        let d = t - c.tramo
+        c.curva.push([corta(c.tramo, 10000.0), corta(c.t_fuerza * k, 100000.0), corta(lado, 10000.0)])
+        c.activo += d
+        c.resbala += lado * d
+        c.vueltas += vuelta * d
+    }
+    c.tramo = t
+    c.t_fuerza = 0.0
+    c.t_lado = 0.0
+    c.t_vuelta = 0.0
+    c.t_pasos = 0.0
+    vivo
+}
+
+/// Un paso de la simulación: `antes` es cómo se movía todo justo antes de los contactos. Los fijos llevan `Estado {}`.
+pub fn Escucha.oir(mut e: Escucha, t: f64, dt: f64, toques: Vec<Toque>, antes: Vec<Estado>, quien: Vec<Quien>) {
+    for i in 0..e.abiertos.len() { e.abiertos[i].paso_fuerza = 0.0; e.abiertos[i].paso_lado = 0.0; e.abiertos[i].paso_vuelta = 0.0; e.abiertos[i].paso_n = 0.0 }
+    for x in toques {
+        e.encimado = motor.most(e.encimado, x.hondo * 1000.0)
+        if x.hondo > 0.0 {
+            let k = if x.a < x.b { x.a.to_u64() << 32u64 | x.b.to_u64() } else { x.b.to_u64() << 32u64 | x.a.to_u64() }
+            let (ya, _) = e.hondos.lookup(k) ?? (0.0f64, 0.0f64)
+            if x.hondo > ya { e.hondos.insert(k, (x.hondo, t)) }
+        }
+        if !(x.fuerza > 0.0) { continue }
+        let a = if x.a < x.b { x.a } else { x.b }
+        let b = if x.a < x.b { x.b } else { x.a }
+        let n = if x.a < x.b { x.normal } else { x.normal.mul(-1.0) }
+        let r = antes[a.to_u64()].en(x.punto).sub(antes[b.to_u64()].en(x.punto))
+        let choca = 0.0 - r.dot(n)
+        let lado = r.add(n.mul(choca)).len()
+        let vuelta = antes[a.to_u64()].w.sub(antes[b.to_u64()].w).len()
+        let clave = a.to_u64() << 32u64 | b.to_u64()
+        let i: u64 = 0
+        if e.sitio.lookup(clave) is .Some(ya) { i = ya } else {
+            i = e.abiertos.len()
+            e.sitio.insert(clave, i)
+            e.abiertos.push(Par { a, b, desde: t, ultimo: t })
+        }
+        // Un golpe nuevo mientras se arrastra cuenta aparte.
+        if !e.abiertos[i].golpe && choca > motor.most(LENTO * 3.0, e.abiertos[i].choca * 2.0) && x.fuerza > 0.0 {
+            e.cerrar(i, quien)
+            e.abiertos[i] = Par { a, b, desde: t, ultimo: t }
+        }
+        let j = x.fuerza * dt
+        e.abiertos[i].ultimo = t
+        e.abiertos[i].impulso += j
+        e.abiertos[i].peso += j
+        e.abiertos[i].punto = e.abiertos[i].punto.add(x.punto.mul(j))
+        e.abiertos[i].normal = e.abiertos[i].normal.add(n.mul(j))
+        e.abiertos[i].paso_fuerza += x.fuerza
+        e.abiertos[i].paso_lado += lado
+        e.abiertos[i].paso_vuelta += vuelta
+        e.abiertos[i].paso_n += 1.0
+        if e.abiertos[i].golpe {
+            e.abiertos[i].choca = motor.most(e.abiertos[i].choca, choca)
+            e.abiertos[i].resbala = motor.most(e.abiertos[i].resbala, lado)
+            e.abiertos[i].gira = motor.most(e.abiertos[i].gira, vuelta)
+        }
+    }
+    for i in 0..e.abiertos.len() {
+        if !(e.abiertos[i].paso_n > 0.0) { continue }
+        e.abiertos[i].fuerza = motor.most(e.abiertos[i].fuerza, e.abiertos[i].paso_fuerza)
+        if !e.abiertos[i].golpe {
+            e.abiertos[i].t_fuerza += e.abiertos[i].paso_fuerza
+            e.abiertos[i].t_lado += e.abiertos[i].paso_lado / e.abiertos[i].paso_n
+            e.abiertos[i].t_vuelta += e.abiertos[i].paso_vuelta / e.abiertos[i].paso_n
+            e.abiertos[i].t_pasos += 1.0
+        }
+    }
+    let i: u64 = 0
+    while i < e.abiertos.len() {
+        let c = e.abiertos[i].clone()
+        let fuera = t - c.ultimo > PAUSA
+        if !fuera && c.golpe && t - c.desde > GOLPE {
+            // Se quedaron juntas: lo de hasta aquí fue el golpe.
+            e.cerrar(i, quien)
+            e.abiertos[i] = Par { a: c.a, b: c.b, desde: t, ultimo: c.ultimo, golpe: false, tramo: t }
+        } else if !fuera && !c.golpe && t - c.tramo >= TRAMO {
+            if !c.tramar(t) {
+                // Se detuvo: termina el roce y se espera a que vuelva a moverse.
+                e.abiertos[i] = c.clone()
+                e.cerrar(i, quien)
+                c = Par { a: c.a, b: c.b, desde: t, ultimo: c.ultimo, golpe: false, tramo: t }
+            }
+            e.abiertos[i] = move c
+        }
+        if fuera {
+            e.cerrar(i, quien)
+            e.quitar(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn Escucha.quitar(mut e: Escucha, i: u64) {
+    let c = e.abiertos[i].clone()
+    let _ = e.sitio.remove(c.a.to_u64() << 32u64 | c.b.to_u64())
+    let z = e.abiertos.len() - 1
+    if i < z {
+        e.abiertos[i] = e.abiertos[z].clone()
+        e.sitio.insert(e.abiertos[i].a.to_u64() << 32u64 | e.abiertos[i].b.to_u64(), i)
+    }
+    e.abiertos.truncate(z)
+}
+
+/// Cierra lo que quedó abierto y ordena. Si hay más de `tope`, quedan los más fuertes; devuelve cuántos se quitaron.
+/// Al partirse algo se arma otra vez la escena, y un contacto que seguía queda anotado en pedazos: aquí se vuelven a unir.
+pub fn coser(mut v: Vec<Contacto>, cortes: Vec<f64>, cerca: f64) {
+    if cortes.len() == 0 { return }
+    v.sort_by(|a: Contacto, b: Contacto| -> Ordering { motor.order_key(a.desde).cmp(motor.order_key(b.desde)) })
+    let out: Vec<Contacto> = []
+    let ultimo = std.Map.new<str, u64>()
+    for c in v {
+        let clave = "${c.a}|${c.b}"
+        if ultimo.lookup(clave) is .Some(i) {
+            let fin = out[i].desde + out[i].dura
+            let sigue = false
+            for t in cortes { if std.f64.abs(fin - t) <= cerca && (std.f64.abs(c.desde - t) <= cerca || (c.tipo != "golpe" && c.desde >= t && c.desde - t <= GOLPE + cerca)) { sigue = true } }
+            if sigue && (out[i].tipo == c.tipo || c.tipo == "golpe") {
+                out[i].dura = corta(c.desde + c.dura - out[i].desde, 1000000.0)
+                out[i].impulso += c.impulso
+                out[i].fuerza = motor.most(out[i].fuerza, c.fuerza)
+                out[i].choca = motor.most(out[i].choca, c.choca)
+                for x in c.curva { out[i].curva.push(x.clone()) }
+                continue
+            }
+        }
+        ultimo.insert(clave, out.len())
+        out.push(c.clone())
+    }
+    v.clear()
+    for c in out { v.push(c.clone()) }
+}
+
+/// De lo mismo se avisa una vez, con lo peor.
+pub fn sin_repetir(mut v: Vec<Aviso>) {
+    let out: Vec<Aviso> = []
+    for a in v {
+        let ya = false
+        for i in 0..out.len() { if out[i].tipo == a.tipo && out[i].pieza == a.pieza && out[i].con == a.con { ya = true; if a.cuanto > out[i].cuanto { out[i] = a.clone() } } }
+        if !ya { out.push(a.clone()) }
+    }
+    v.clear()
+    for a in out { v.push(a.clone()) }
+}
+
+pub fn Escucha.terminar(mut e: Escucha, quien: Vec<Quien>, tope: u64) -> u64 {
+    for i in 0..e.abiertos.len() { e.cerrar(i, quien) }
+    e.abiertos = []
+    let n = e.contactos.len()
+    if n > tope {
+        e.contactos.sort_by(|a: Contacto, b: Contacto| -> Ordering { motor.order_key(b.impulso).cmp(motor.order_key(a.impulso)) })
+        e.contactos.truncate(tope)
+    }
+    e.contactos.sort_by(|a: Contacto, b: Contacto| -> Ordering {
+        let k = motor.order_key(a.desde).cmp(motor.order_key(b.desde))
+        if k == .Equal { let j = a.a.cmp(b.a); if j == .Equal { a.b.cmp(b.b) } else { j } } else { k }
+    })
+    if n > tope { n - tope } else { 0 }
+}

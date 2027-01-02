@@ -1,0 +1,138 @@
+/// Espuma, burbujas y gotas finas: nacen donde el líquido se revuelve y no cambian lo simulado.
+namespace agua
+
+const TOPE_ESPUMA: u64 = 60000
+
+@inline
+priv fn Liquido.red_en(l: Liquido, p: motor.V3) -> Option<motor.V3> {
+    let g = l.r.g
+    if g.donde.len() == 0 { return .None }
+    let q = p.sub(g.o).mul(1.0 / g.h)
+    if !(q.x > 1.0 && q.y > 1.0 && q.z > 1.0) { return .None }
+    let c = g.id(q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
+    if c >= g.len() || l.r.cuenta[c] == 0u32 { return .None }
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    for e in 0..3u64 {
+        let o = g.rodea(q, e)
+        for k in 0..8u64 { v[e] += (if k & 1u64 > 0 { o.f.x } else { 1.0 - o.f.x }) * (if k & 2u64 > 0 { o.f.y } else { 1.0 - o.f.y }) * (if k & 4u64 > 0 { o.f.z } else { 1.0 - o.f.z }) * l.r.u[e * g.todos() + o.id[k]] }
+    }
+    .Some(motor.v3(v[0], v[1], v[2]))
+}
+
+@derive(Copy, Eq, Show)
+pub enum FaseEspuma { Rocio, Espuma, Burbuja }
+
+/// Aire abierto por cara. Una pared sumergida no es superficie libre.
+priv fn Liquido.aire_libre(l: Liquido, c: u64) -> motor.V3 {
+    let g = l.r.g
+    let a = [0.0f64, 0.0, 0.0]
+    for e in 0..3u64 {
+        let d = g.sigue(c, e)
+        if l.r.cuenta[d] == 0u32 { a[e] += l.r.ab[e * g.todos() + d].to_f64() }
+        if l.r.cuenta[g.previo(c, e)] == 0u32 { a[e] -= l.r.ab[e * g.todos() + c].to_f64() }
+    }
+    motor.v3(a[0], a[1], a[2])
+}
+
+pub fn Liquido.fase_espuma(l: Liquido, p: motor.V3) -> FaseEspuma {
+    let g = l.r.g
+    if g.len() == 0 { return .Rocio }
+    let c = g.de(p)
+    if c >= g.len() || l.r.cuenta[c] == 0u32 { return .Rocio }
+    // Dos caras opuestas abiertas se cancelarían al sumar sus normales.
+    for e in 0..3u64 {
+        let d = g.sigue(c, e)
+        if l.r.cuenta[d] == 0u32 && l.r.ab[e * g.todos() + d] > 0.0f32 { return .Espuma }
+        if l.r.cuenta[g.previo(c, e)] == 0u32 && l.r.ab[e * g.todos() + c] > 0.0f32 { return .Espuma }
+    }
+    .Burbuja
+}
+
+// Ihmsen y otros (2012). Diferencia de velocidad transversal y convergencia
+// en el entorno, y crestas que avanzan hacia el aire.
+priv fn Liquido.fuentes(l: Liquido, i: u64, v: Vecindad, normal: motor.V3) -> (f64, f64) {
+    let aire: f64 = 0.0
+    let choque: f64 = 0.0
+    let relativa: f64 = 0.0
+    let suma: f64 = 0.0
+    for c in v.cerca(l.pos[i], v.g.h) {
+        let k = v.primero[c].to_u64()
+        while k > 0 {
+            let j = k - 1
+            k = v.otro[j].to_u64()
+            let d = l.pos[j].sub(l.pos[i])
+            let r = d.len()
+            if r <= 0.0 || r >= v.g.h { continue }
+            let w = 1.0 - r / v.g.h
+            let dv = l.vel[i].sub(l.vel[j])
+            let frente = dv.dot(d) / r
+            let rapidez = dv.len()
+            relativa += w * rapidez
+            aire += w * (rapidez - std.f64.abs(frente))
+            choque += w * motor.most(frente, 0.0)
+            suma += w
+        }
+    }
+    let den = motor.most(suma, 0.01)
+    let cresta = motor.most(normal.len() - 1.0, 0.0) * std.f64.clamp(normal.unit().dot(l.vel[i]), 0.0, relativa / den)
+    (aire / den, choque / den + cresta)
+}
+
+fn Liquido.espumar(mut l: Liquido, piezas: Vec<Pieza>, dura: f64) {
+    if l.a.espuma <= 0.0 && l.espumas.len() == 0 { return }
+    let h = l.a.lado
+    let queda: Vec<Burbuja> = []
+    for b in l.espumas {
+        let x = b
+        x.edad += dura
+        if x.edad >= x.vida { continue }
+        let antes = x.p
+        if l.red_en(x.p) is .Some(v) {
+            // Adentro sube; en la superficie va con ella.
+            let g = l.a.gravedad.len()
+            let tam = azar_de(b.numero)
+            let sube = if g > 0.0 { l.a.gravedad.mul(-(0.11 + 0.12 * tam * tam) / g) } else { motor.v3(0.0, 0.0, 0.0) }
+            x.v = if l.fase_espuma(x.p) == .Burbuja { v.add(sube) } else { v.add(x.v.sub(v).mul(std.f64.exp(-dura * 45.0))) }
+            x.p = x.p.add(x.v.mul(dura))
+        } else {
+            x.p = x.p.add(x.v.mul(dura)).add(l.a.gravedad.mul(0.5 * dura * dura))
+            x.v = x.v.add(l.a.gravedad.mul(dura))
+        }
+        let (a, b) = (l.a.bajo, l.a.alto)
+        if !(x.p.x > a.x && x.p.y > a.y && x.p.z > a.z && x.p.x < b.x && x.p.y < b.y && x.p.z < b.z) { continue }
+        // Al tocar una pieza se queda en ella hasta secarse.
+        for p in piezas {
+            if p.nx == 0 { continue }
+            let q = p.ahora.vuelve(x.p)
+            if p.distancia(q) < 0.0 { x.p = p.ahora.va(p.antes.vuelve(antes)); x.v = motor.v3(0.0, 0.0, 0.0); if l.r.g.donde.len() == 0 || l.red_en(x.p).is_none() { x.edad += dura * 6.0 } }
+        }
+        queda.push(x)
+    }
+    l.espumas = move queda
+    if l.a.espuma <= 0.0 || l.r.g.donde.len() == 0 { return }
+    let vecinos = try { Vecindad.de(l.pos, l.separa())? } catch { _ => return }
+    for i in 0..l.pos.len() {
+        if l.espumas.len() >= TOPE_ESPUMA { break }
+        let energia = std.f64.clamp((l.vel[i].dot(l.vel[i]) - 0.25) / 8.75, 0.0, 1.0)
+        if energia <= 0.0 { continue }
+        let c = l.r.g.de(l.pos[i])
+        if c >= l.r.g.len() { continue }
+        let normal = l.aire_libre(c)
+        if normal.len() < 0.01 && l.fase_espuma(l.pos[i]) != .Espuma { continue }
+        let (aire, ola) = l.fuentes(i, vecinos, normal)
+        let giro = 2.0 * ola + aire * std.f64.clamp(ola / 0.12, 0.0, 1.0)
+        let nace = l.a.espuma * std.f64.clamp((giro - 0.15) / 1.8, 0.0, 1.0) * energia * dura * 30.0
+        let k = 1u64 << 60u64 | l.cuadro
+        let veces = std.f64.floor(nace + l.suerte(k, i * 32)).to_u64()
+        for j in 0..std.num.min(veces, 4u64) {
+            if l.espumas.len() >= TOPE_ESPUMA { break }
+            let z = i * 32 + 1 + j * 5
+            let atrapada = l.suerte(k, z + 4) < aire / (aire + ola + 0.001)
+            let de = motor.v3(l.suerte(k, z) - 0.5, l.suerte(k, z + 1) - 0.5, l.suerte(k, z + 2) - 0.5)
+            l.nacidas += 1
+            let eje = normal.unit().mul(if atrapada { -0.55 } else { 0.24 })
+            let vida = (if atrapada { 0.7 } else { 0.14 }) * (1.0 + 2.0 * l.suerte(k, z + 3))
+            l.espumas.push(Burbuja { p: l.pos[i].add(de.add(eje).mul(h * 0.7)), v: l.vel[i].add(de.add(eje).mul(giro)), edad: 0.0, vida, numero: l.nacidas })
+        }
+    }
+}

@@ -1,0 +1,295 @@
+/// El oleaje. Hay un solo mar y una sola suma de olas: la usan el agua que se simula, el mar abierto y la imagen.
+/// Con viento, JONSWAP (Hasselmann y otros, 1973) y el recorte por profundidad TMA (Bouws y otros, 1985).
+namespace agua
+
+const VUELTA: f64 = 6.283185307179586
+const G: f64 = 9.81
+/// Tensión superficial entre densidad, en m³/s².
+const TENSION: f64 = 0.0000728
+/// Lo más que se junta la superficie. Con menos de 1 no se cruza en ningún punto ni instante.
+const JUNTA: f64 = 0.85
+
+/// SI. Dirección desde +X en radianes. El mar se pide con su altura significativa y su largo de pico, o con `distancia`,
+/// los metros de agua que lleva soplando el viento: entonces la altura y el largo salen del viento y del fondo.
+@derive(Eq, Show)
+pub struct Clima {
+    pub viento: f64 = 10.0
+    pub direccion: f64 = 0.0
+    pub altura: f64 = 1.0
+    pub largo: f64 = 20.0
+    pub profundidad: f64 = 30.0
+    pub semilla: u64 = 0
+    pub ciclo: f64 = 0.0
+    pub distancia: f64 = 0.0
+    /// Solo con `distancia`, de aquí en adelante. Veces la altura natural, y de 0, redondas, a 1, tan afiladas como se puede.
+    pub veces: f64 = 1.0
+    pub filo: f64 = 1.0
+    /// La ola más chica, en metros, y cuántas se suman.
+    pub minima: f64 = 0.03
+    pub cuantas: u64 = 64
+    /// Lado del mosaico que se repite sin costura. En 0 no se repite.
+    pub mosaico: f64 = 0.0
+}
+
+/// `q` es cuánto se junta hacia su cresta.
+@derive(Copy, Eq, Show)
+struct Ola { x: f64, y: f64, k: f64, a: f64, fase: f64, omega: f64, q: f64 = 1.0 }
+
+@derive(Eq, Show)
+pub struct Mar {
+    /// De la más larga a la más corta.
+    olas: Vec<Ola> = []
+    ciclo: f64
+    /// Fracción eliminada del desplazamiento horizontal.
+    pub recorte: f64 = 0.0
+}
+
+priv fn sorteo(base: u64, i: u64) -> f64 {
+    let h = base.wrapping_add((i + 1).wrapping_mul(0xd1342543de82ef95u64))
+    h = (h ^ (h >> 32u64)).wrapping_mul(0xa24baed4963ee407u64)
+    h = (h ^ (h >> 29u64)).wrapping_mul(0x9fb21c651e98df25u64)
+    (h >> 11u64).to_f64()/9007199254740992.0
+}
+
+/// Frecuencia angular de una ola de número `k` con esa profundidad: gravedad y, si se pide, tensión superficial.
+pub fn frecuencia(k: f64, profundidad: f64, tension: f64 = 0.0) -> f64 {
+    let e = std.f64.exp(-2.0*k*profundidad)
+    std.f64.sqrt((G*k + tension*k*k*k)*(1.0 - e)/(1.0 + e))
+}
+
+/// La más cercana que da vueltas enteras en el ciclo.
+priv fn entera(w: f64, ciclo: f64) -> f64 { if ciclo > 0.0 { VUELTA*std.f64.max(1.0, std.f64.round(w*ciclo/VUELTA))/ciclo } else { w } }
+
+pub fn mar(c: Clima) -> Mar {
+    let m = Mar { ciclo: c.ciclo }
+    if c.viento <= 0.0 || c.profundidad <= 0.0 { return m }
+    if c.distancia > 0.0 { m.levantar(c); return m }
+    if c.altura <= 0.0 || c.largo <= 0.0 { return m }
+    let suma = 0.0
+    let pendiente = 0.0
+    for i in 0..24u64 {
+        let u = std.f64.exp2(1.5 - i.to_f64()/3.0)
+        let k = VUELTA/(c.largo*u)
+        let g = c.direccion + (sorteo(c.semilla, 2*i) - 0.5)*1.4
+        // Energía por intervalo logarítmico de número de onda.
+        let peso = u*u*std.f64.exp(-1.25*u*u)
+        let a = std.f64.sqrt(peso)
+        suma += peso
+        pendiente += a*k
+        m.olas.push(Ola { x: std.f64.cos(g), y: std.f64.sin(g), k: k, a: a,
+            fase: VUELTA*sorteo(c.semilla, 2*i + 1), omega: entera(frecuencia(k, c.profundidad), c.ciclo) })
+    }
+    // Hs = 4 sigma. La suma de a*k acota la contracción en toda dirección.
+    let hs = std.f64.min(c.altura, 0.21*c.viento*c.viento/G)
+    let escala = hs/std.f64.sqrt(8.0*suma)
+    if pendiente*escala > 0.9 { m.recorte = 1.0 - 0.9/(pendiente*escala) }
+    for i in 0..m.olas.len() { m.olas[i].a = m.olas[i].a * escala; m.olas[i].q = 1.0 - m.recorte }
+    m
+}
+
+/// Energía por frecuencia, en m²·s, con ese viento, esa distancia y ese fondo.
+pub fn espectro(c: Clima, w: f64) -> f64 {
+    if w <= 0.0 || c.viento <= 0.0 { return 0.0 }
+    let (pico, alfa) = cresta(c)
+    let ancho = if w <= pico { 0.07 } else { 0.09 }
+    let d = (w - pico)/(ancho*pico)
+    let r = pico/w
+    // Kitaigorodskii por Thompson y Vincent.
+    let wh = w*std.f64.sqrt(c.profundidad/G)
+    let baja = if wh <= 1.0 { 0.5*wh*wh } else if wh < 2.0 { 1.0 - 0.5*(2.0 - wh)*(2.0 - wh) } else { 1.0 }
+    alfa*G*G/(w*w*w*w*w)*std.f64.exp(-1.25*r*r*r*r)*std.f64.pow(3.3, std.f64.exp(-0.5*d*d))*baja
+}
+
+/// Frecuencia del pico y nivel de la cola. Con mucha distancia el mar deja de crecer.
+priv fn cresta(c: Clima) -> (f64, f64) {
+    let u = c.viento
+    let d = std.f64.max(c.distancia, 1.0)
+    (std.f64.max(22.0*std.f64.cbrt(G*G/(u*d)), 0.855*G/u), std.f64.max(0.076*std.f64.pow(u*u/(d*G), 0.22), 0.0081))
+}
+
+/// Número de onda con esa frecuencia. Se parte el tramo a la mitad; siempre los mismos pasos.
+priv fn numero(w: f64, profundidad: f64) -> f64 {
+    let lo: f64 = 0.0
+    let hi: f64 = 2.0*w*w/G + w/std.f64.sqrt(G*profundidad)*2.0
+    for _ in 0..60u64 {
+        let k = 0.5*(lo + hi)
+        if frecuencia(k, profundidad, TENSION) < w { lo = k } else { hi = k }
+    }
+    0.5*(lo + hi)
+}
+
+/// Las olas que levanta el viento.
+priv fn Mar.levantar(mut m: Mar, c: Clima) {
+    if c.veces <= 0.0 || c.cuantas == 0 { return }
+    let (pico, _) = cresta(c)
+    let desde = numero(0.6*pico, c.profundidad)
+    let hasta = std.f64.max(VUELTA/std.f64.max(c.minima, 0.001), desde*4.0)
+    let paso = std.f64.ln(hasta/desde)/c.cuantas.to_f64()
+    let gastado = 0.0
+    let pendiente = 0.0
+    for i in 0..c.cuantas {
+        let k = desde*std.f64.exp((i.to_f64() + sorteo(c.semilla, 5*i))*paso)
+        // Mitsuyasu: el pico va derecho y lo corto se abre.
+        let r = frecuencia(k, c.profundidad, TENSION)/pico
+        let s = std.f64.clamp(10.0*(if r < 1.0 { r*r*r*r*r } else { std.f64.pow(r, -2.5) }), 0.8, 10.0)
+        let azar = std.f64.sqrt(-2.0*std.f64.ln(1.0 - sorteo(c.semilla, 5*i + 1)))*std.f64.cos(VUELTA*sorteo(c.semilla, 5*i + 2))
+        let g = c.direccion + std.f64.clamp(azar*std.f64.sqrt(2.0/(s + 1.0)), -2.0, 2.0)
+        let x = std.f64.cos(g)
+        let y = std.f64.sin(g)
+        if c.mosaico > 0.0 {
+            // Cada ola da vueltas enteras en los dos lados del mosaico.
+            let u = VUELTA/c.mosaico
+            let a = std.f64.round(k*x/u)
+            let b = std.f64.round(k*y/u)
+            if a == 0.0 && b == 0.0 { continue }
+            k = u*std.f64.sqrt(a*a + b*b)
+            x = a*u/k
+            y = b*u/k
+        }
+        let w = frecuencia(k, c.profundidad, TENSION)
+        // dw = (dw/dk) dk, con dk = k·paso.
+        let h = k*0.0001
+        let dw = (frecuencia(k + h, c.profundidad, TENSION) - frecuencia(k - h, c.profundidad, TENSION))/(2.0*h)*k*paso
+        let a = c.veces*std.f64.sqrt(2.0*espectro(c, w)*dw)
+        // Las largas se afilan primero. La suma de q·a·k acota lo que se junta en cualquier rumbo.
+        let q = std.f64.clamp((JUNTA*std.f64.clamp(c.filo, 0.0, 1.0) - gastado)/std.f64.max(a*k, 1.0e-12), 0.0, 1.0)
+        gastado += q*a*k
+        pendiente += a*k
+        m.olas.push(Ola { x, y, k, a, fase: VUELTA*sorteo(c.semilla, 5*i + 3), omega: entera(w, c.ciclo), q })
+    }
+    if pendiente > 0.0 { m.recorte = 1.0 - gastado/pendiente }
+}
+
+/// Altura significativa, en metros: cuatro veces la desviación.
+pub fn altura(m: Mar) -> f64 {
+    let suma = 0.0
+    for o in m.olas { suma += 0.5*o.a*o.a }
+    4.0*std.f64.sqrt(suma)
+}
+
+/// Lo más que se mueve de lado un punto, en metros.
+pub fn vaiven(m: Mar) -> f64 {
+    let suma = 0.0
+    for o in m.olas { suma += o.q*o.a }
+    suma
+}
+
+@derive(Eq, Show)
+pub struct Muestra {
+    pub desplazamiento: Vector
+    pub normal: Vector
+    pub velocidad: Vector
+    pub jacobiano: f64
+    /// Raíz de la varianza de pendiente sin resolver.
+    pub aspereza: f64
+}
+
+priv fn instante(m: Mar, t: f64) -> f64 {
+    if m.ciclo > 0.0 { t - m.ciclo*std.f64.floor(t/m.ciclo) } else { t }
+}
+
+/// Cuánto queda de una ola en un píxel: de lejos se promedia.
+@inline
+priv fn resta(k: f64, pixel: f64) -> f64 { std.f64.clamp(2.0 - 2.0*pixel*k/VUELTA, 0.0, 1.0) }
+
+/// Coordenadas materiales XY, Z arriba. Píxel en metros, cero conserva todo.
+/// `(ex, ey)` alarga el píxel sobre ese rumbo, como al ver el mar de lado: es cuánto crece al cuadrado.
+pub fn muestra(m: Mar, x: f64, y: f64, t: f64, pixel: f64, ex: f64 = 0.0, ey: f64 = 0.0) -> Muestra {
+    let alarga = ex != 0.0 || ey != 0.0
+    let tiempo = instante(m, t)
+    let dx = 0.0
+    let dy = 0.0
+    let dz = 0.0
+    let vx = 0.0
+    let vy = 0.0
+    let vz = 0.0
+    let xx = 1.0
+    let yy = 1.0
+    let xy = 0.0
+    let zx = 0.0
+    let zy = 0.0
+    let varianza = 0.0
+    for o in m.olas {
+        let q = o.q
+        let ancho = pixel
+        if alarga { let e = ex*o.x + ey*o.y; ancho = pixel*std.f64.sqrt(1.0 + e*e) }
+        let f = resta(o.k, ancho)
+        let ak = o.a*o.k
+        varianza += 0.5*ak*ak*(1.0 - f*f)
+        // Ya promediada no mueve nada: solo cuenta en la aspereza.
+        if f == 0.0 { continue }
+        let fase = o.k*(o.x*x + o.y*y) + o.fase - o.omega*tiempo
+        let s = f*o.a*std.f64.sin(fase)
+        let c = f*o.a*std.f64.cos(fase)
+        dx -= q*s*o.x
+        dy -= q*s*o.y
+        dz += c
+        vx += q*c*o.omega*o.x
+        vy += q*c*o.omega*o.y
+        vz += s*o.omega
+        xx -= q*c*o.k*o.x*o.x
+        yy -= q*c*o.k*o.y*o.y
+        xy -= q*c*o.k*o.x*o.y
+        zx -= s*o.k*o.x
+        zy -= s*o.k*o.y
+    }
+    let j = xx*yy - xy*xy
+    let a = xy*zy - yy*zx
+    let b = xy*zx - xx*zy
+    let r = std.f64.sqrt(a*a + b*b + j*j)
+    Muestra { desplazamiento: Vector { x: dx, y: dy, z: dz },
+        normal: Vector { x: a/r, y: b/r, z: j/r },
+        velocidad: Vector { x: vx, y: vy, z: vz },
+        jacobiano: j, aspereza: std.f64.sqrt(varianza) }
+}
+
+/// Parte del mar con espuma según el viento. Monahan y O'Muircheartaigh, 1980.
+pub fn blanca(viento: f64) -> f64 { std.f64.clamp(0.00000384*std.f64.pow(std.f64.max(viento, 0.0), 3.41), 0.0, 0.5) }
+
+/// Para `espuma`: la compresión desde la que rompe esa parte de la superficie y el tramo en que se llena.
+pub fn rompiente(m: Mar, parte: f64) -> (f64, f64) {
+    let suma = 0.0
+    for o in m.olas { suma += 0.5*o.q*o.q*o.a*o.a*o.k*o.k }
+    let varia = std.f64.sqrt(suma)
+    if parte <= 0.0 || varia <= 0.0 { return (-1.0e30, 1.0) }
+    // Cuantil de la normal. Abramowitz y Stegun 26.2.23.
+    let t = std.f64.sqrt(-2.0*std.f64.ln(std.f64.min(parte, 0.5)))
+    let z = t - (2.515517 + 0.802853*t + 0.010328*t*t)/(1.0 + 1.432788*t + 0.189269*t*t + 0.001308*t*t*t)
+    (1.0 - z*varia, 0.35*varia)
+}
+
+/// Espuma de 0 a 1 donde la superficie se juntó en los últimos tres segundos, sin estado. Nace al bajar de `desde` y se llena en `ancho`.
+pub fn espuma(m: Mar, x: f64, y: f64, t: f64, pixel: f64 = 0.0, desde: f64 = 0.85, ancho: f64 = 0.35) -> f64 {
+    if desde < -1.0e29 { return 0.0 }
+    let tiempo = instante(m, t)
+    // Un lugar por cada cuarto de segundo hacia atrás.
+    let xx: [f64; 12] = [1.0; 12]
+    let yy: [f64; 12] = [1.0; 12]
+    let xy: [f64; 12] = [0.0; 12]
+    for o in m.olas {
+        if o.q <= 0.0 { continue }
+        let f = resta(o.k, pixel)
+        if f == 0.0 { continue }
+        let junta = f*o.q*o.a*o.k
+        let fase = o.k*(o.x*x + o.y*y) + o.fase - o.omega*tiempo
+        let c = junta*std.f64.cos(fase)
+        let s = junta*std.f64.sin(fase)
+        // Girar la fase de una edad a la siguiente evita otro seno y otro coseno.
+        let gira = std.f64.cos(0.25*o.omega)
+        let lado = std.f64.sin(0.25*o.omega)
+        for i in 0..12u64 {
+            xx[i] -= c*o.x*o.x
+            yy[i] -= c*o.y*o.y
+            xy[i] -= c*o.x*o.y
+            let antes = c
+            c = c*gira - s*lado
+            s = s*gira + antes*lado
+        }
+    }
+    let valor = 0.0
+    for i in 0..12u64 {
+        let resto = 1.0 - i.to_f64()/12.0
+        valor = std.f64.max(valor, std.f64.clamp((desde - (xx[i]*yy[i] - xy[i]*xy[i]))/ancho, 0.0, 1.0)*resto*resto)
+    }
+    valor
+}

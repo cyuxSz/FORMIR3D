@@ -1,0 +1,120 @@
+namespace simulacion
+
+// Repetir las escrituras exactas del acople conserva también el estado interno
+// de contactos del motor, que una pose sola no puede restablecer.
+@derive(std.Json)
+struct PanoGuardado { p: Vec<motor.V3>, v: Vec<motor.V3>, poros: agua.Poros }
+@derive(std.Json)
+struct AguaGuardada {
+    estado: str, paso: u64, dentro: Vec<bool> = [], telas: Vec<PanoGuardado> = []
+}
+@derive(std.Json)
+struct Intervalo {
+    cambios: Vec<Vec<Option<fisica.Estado>>> = []
+    despues: Vec<Vec<Option<fisica.Estado>>> = []
+    golpes: Vec<fisica.Contacto> = []
+    aguas: Vec<AguaGuardada> = []
+}
+struct Continuacion {
+    dir: str = "", id: str = "", clave: str = "", datos: Vec<escena.Vertido> = []
+    leidos: u64 = 0
+}
+
+fn Continuacion.nueva(dir: str, s: fisica.Simulacion, a: Vec<Armada>, lista: Vec<escena.Vertido>, p: Plan) -> Continuacion {
+    if dir.len == 0 || lista.len() == 0 { return Continuacion {} }
+    let sim = s.clone()
+    sim.grabado = .None
+    sim.segundos = 0.0
+    sim.restos = fisica.Restos {}
+    let clave = "conjunto-2/${p.cada}/${std.json.encode(sim)}"
+    for pieza in a {
+        let caras: Vec<u32> = []
+        pieza.malla.triangles(mut caras)
+        clave.push(proyecto.liquidos.firma("${pieza.nombre}/${std.json.encode(pieza.malla.pts)}/${std.json.encode(caras)}"))
+        for parte in pieza.partes { clave.push(proyecto.liquidos.firma(std.json.encode(parte.pts))) }
+    }
+    for v in lista {
+        let x = v.clone()
+        x.indice = 1.0; x.distancia = 1.0
+        if x.hasta > 0.0 { x.desde = 0.0; x.hasta = 1.0 }
+        clave.push(std.json.encode(x))
+    }
+    Continuacion { dir: dir.clone(), id: proyecto.liquidos.firma(s.toma), clave: proyecto.liquidos.firma(clave), datos: lista.clone() }
+}
+
+fn Continuacion.abrir(mut c: Continuacion, p: Plan, k: u64, rieles: Vec<Riel>) -> Intervalo needs { std.sys.Fs } {
+    if c.dir.len == 0 { return Intervalo {} }
+    let t = (k + 1).to_f64() / p.cps
+    for v in c.datos { c.clave.push("/${motor.least(t, v.desde).to_bits()}/${motor.least(t, v.hasta).to_bits()}") }
+    for r in rieles {
+        if k >= r.desde && k < r.hasta {
+            c.clave.push(p.solidos[r.quien].nombre.clone())
+            for j in 0..p.cada {
+                let x = k.to_f64() + j.to_f64() / p.cada.to_f64()
+                c.clave.push(std.json.encode(r.en(x, p.cps, p.solidos[r.quien].masa.centro)))
+            }
+        }
+    }
+    c.clave = proyecto.liquidos.firma("${c.clave}/$k")
+    let datos = proyecto.liquidos.leer("${c.dir}/${c.id}-$k.liq", c.clave)
+    if datos.len() == 0 { return Intervalo {} }
+    let x = try { std.json.decode<Intervalo>(std.text.from_utf8_lossy(datos.view_of()))? } catch { _ => return Intervalo {} }
+    if x.cambios.len() != p.cada || x.aguas.len() != c.datos.len() { return Intervalo {} }
+    c.leidos += 1
+    x
+}
+
+fn Continuacion.guardar(c: Continuacion, k: u64, mut x: Intervalo, banos: Vec<Bano>) needs { std.sys.Fs } fails { SimError } {
+    if c.dir.len == 0 { return }
+    for b in banos {
+        let a = AguaGuardada { estado: std.enc.base64_str(b.l.estado().view_of(), .Standard), paso: b.l.cuadro }
+        for m in b.cuerpos { a.dentro.push(m.dentro) }
+        for t in b.telas { a.telas.push(PanoGuardado { p: t.p.clone(), v: t.v.clone(), poros: t.poros.clone() }) }
+        x.aguas.push(move a)
+    }
+    try {
+        let _ = proyecto.liquidos.guardar(c.dir, "${c.dir}/${c.id}-$k.liq", c.clave, std.bytes.of_str(std.json.encode(x)))?
+    } catch { f => fail SimError.Scene(proyecto.reason(f.kind)) }
+}
+
+fn Bano.recuperar(mut b: Bano, a: AguaGuardada) fails { SimError } {
+    if a.telas.len() != b.telas.len() || a.dentro.len() != b.cuerpos.len() { fail SimError.Scene("estado de acople incompleto") }
+    try {
+        let d = std.enc.base64_decode_vec(std.bytes.of_str(a.estado).view_of(), .Standard)?
+        b.l.retomar(d, a.paso)?
+    } catch { _ => fail SimError.Scene("estado de agua incompleto") }
+    for i in 0..a.dentro.len() { b.cuerpos[i].dentro = a.dentro[i] }
+    for i in 0..a.telas.len() {
+        b.telas[i].p = a.telas[i].p.clone()
+        b.telas[i].v = a.telas[i].v.clone()
+        b.telas[i].poros = a.telas[i].poros.clone()
+    }
+}
+
+fn Mundo.intervalo(m: Mundo, mut banos: Vec<Bano>, dt: f64, mut x: Intervalo, j: u64, repetir: bool, tiempo: f64 = 0.0) needs { Puente, std.tasks.Tasks } fails { SimError } {
+    if repetir {
+        let i: u64 = 0
+        for b in banos { for c in b.cuerpos {
+            if i >= x.cambios[j].len() { fail SimError.Scene("faltan impulsos grabados") }
+            if x.cambios[j][i] is .Some(e) { m.poner(c.cuerpo, e) }
+            i += 1
+        } }
+        m.paso()?
+        if j < x.despues.len() {
+            let k: u64 = 0
+            for b in banos { for c in b.cuerpos {
+                if k < x.despues[j].len() { if x.despues[j][k] is .Some(e) { m.poner(c.cuerpo, e) } }
+                k += 1
+            } }
+        }
+    } else {
+        m.con_agua(mut banos, dt, mut x.golpes, tiempo)?
+        if banos.len() > 0 {
+            let cambios: Vec<Option<fisica.Estado>> = []
+            let despues: Vec<Option<fisica.Estado>> = []
+            for b in banos { for c in b.cuerpos { cambios.push(c.aplicado); despues.push(c.reacciona) } }
+            x.cambios.push(move cambios)
+            x.despues.push(move despues)
+        }
+    }
+}

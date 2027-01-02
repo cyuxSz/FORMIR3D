@@ -1,0 +1,118 @@
+namespace simulacion
+
+fn vertidos_de(p: proyecto.Proyecto, toma: str) -> Vec<escena.Vertido> fails { Falla } {
+    let d = proyecto.nodo.leer(p.modulo("pantalla") ?? "{}")
+    let .Some(a) = proyecto.nodo.en(d, ["imagen", toma.clone(), "liquidos"]) else { return [] }
+    let lista = try { std.json.decode<Vec<escena.Vertido>>(proyecto.nodo.texto(a))? } catch { _ => fail Falla { por: "líquidos ilegibles" } }
+    for v in lista { if v.responde.len() > 0 { return lista } }
+    []
+}
+
+struct Bano {
+    l: agua.Liquido, piezas: Vec<agua.Pieza> = [], cuerpos: Vec<Mojado> = []
+    telas: Vec<Lienzo> = [], indices: Vec<u64> = [], serie: fisica.Fluido
+    guiadas: Vec<(u64, u64)> = []
+}
+
+fn responde_tela(lista: Vec<escena.Vertido>, n: str) -> bool {
+    for v in lista { if v.responde.contains(n) { return true } }
+    false
+}
+
+fn preparar_banos(p: Plan, lista: Vec<escena.Vertido>, armadas: Vec<Armada>) -> Vec<Bano> fails { Falla } {
+    let out: Vec<Bano> = []
+    let usadas: Vec<str> = []
+    for v in lista {
+        try { v.validar()? } catch { f => fail Falla { por: f.por } }
+        let h = v.detalle * MM
+        let a = agua.Ajustes { lado: h, gravedad: p.gravedad, densidad: v.densidad, viscosidad: v.viscosidad, tension: v.tension, semilla: v.semilla, espuma: v.espuma }
+        let b = Bano { l: agua.Liquido.nuevo(a), serie: fisica.Fluido { nombre: v.nombre.clone(), cps: p.cps } }
+        let nombres = v.choca.clone()
+        for n in v.responde { nombres.push(n.clone()) }
+        nombres.push(v.pieza.clone())
+        for n in nombres {
+            let j = b.piezas.len()
+            if p.es_tela(n) {
+                if !v.responde.contains(n) || usadas.contains(n) { fail Falla { por: "asigna la tela $n a un solo líquido con responde" } }
+                usadas.push(n.clone())
+                for i in 0..p.telas.len() {
+                    if p.telas[i].pieza != n { continue }
+                    if p.telas[i].forma != "tela" { fail Falla { por: "«$n» no es una tela: el líquido solo moja telas" } }
+                    let t = Lienzo.nuevo(j, p.rejillas[i], tejido_de(p.telas[i]), v.porosidad ?? 0.5)
+                    t.viento = motor.Viento { va: viento_de(p, i), rafagas: p.telas[i].rafagas, semilla: p.semilla }
+                    for k in 0..t.p.len() { t.poros.agua[k] = t.poros.capacidad[k] * (v.humedad ?? 0.0) }
+                    b.telas.push(move t)
+                    b.indices.push(i)
+                    b.piezas.push(agua.Pieza { nombre: n.clone() })
+                }
+                continue
+            }
+            let i = armadas.len()
+            for k in 0..armadas.len() { if armadas[k].nombre == n { i = k } }
+            if i == armadas.len() { fail Falla { por: "falta $n en el vertido" } }
+            let centro = motor.v3(0.0, 0.0, 0.0)
+            for k in p.sueltos {
+                if p.solidos[k].nombre != n { continue }
+                let s = p.solidos[k]
+                centro = s.masa.centro
+                if v.responde.contains(n) { b.cuerpos.push(Mojado { pieza: j, cuerpo: k, masa: s.masa, materia: p.quien[k].materia.clone() }) }
+                else { b.guiadas.push((j, k)) }
+            }
+            if v.responde.contains(n) && (b.cuerpos.len() == 0 || b.cuerpos[b.cuerpos.len() - 1].pieza != j) { fail Falla { por: "$n necesita un cuerpo móvil o una tela" } }
+            let puntos: Vec<motor.V3> = []
+            for x in armadas[i].malla.pts { puntos.push(x.sub(centro).mul(MM)) }
+            let caras: Vec<u32> = []
+            armadas[i].malla.triangles(mut caras)
+            let pieza = agua.Pieza.nueva(n, puntos, caras, h)
+            pieza.ahora.o = centro.mul(MM)
+            pieza.antes = pieza.ahora
+            if n == v.pieza {
+                try {
+                    if v.hasta == 0.0 { b.l.llenar(pieza, b.piezas, v.velocidad)? }
+                    else { b.l.abrir(pieza, v.velocidad, v.desde, v.hasta)? }
+                } catch { f => fail Falla { por: f.por } }
+            } else { b.piezas.push(move pieza) }
+        }
+        out.push(move b)
+    }
+    out
+}
+
+fn Bano.foto(mut b: Bano, mut v: Vuelta, tela: bool) {
+    b.serie.estados.push(std.enc.base64_str(b.l.estado().view_of(), .Standard))
+    b.serie.pasos.push(b.l.cuadro)
+    if !tela { return }
+    for j in 0..b.telas.len() {
+        let t = b.telas[j]
+        let puntos: Vec<motor.V3> = []
+        let agua_en: Vec<f64> = []
+        for k in 0..t.p.len() {
+            puntos.push(t.p[k].mul(1000.0))
+            agua_en.push(t.poros.humedad(k))
+        }
+        v.telas[b.indices[j]].push(move puntos)
+        v.humedad[b.indices[j]].push(move agua_en)
+    }
+}
+
+fn Mundo.con_agua(m: Mundo, mut banos: Vec<Bano>, dt: f64, mut golpes: Vec<fisica.Contacto>, tiempo: f64 = 0.0) needs { Puente, std.tasks.Tasks } fails { SimError } {
+    if banos.len() > 1 { separar_fases(mut banos, dt) }
+    if banos.len() > 0 {
+        for i in 0..banos.len() {
+            for (j, k) in banos[i].guiadas {
+                let .Some(e) = m.estado(k) else { fail SimError.Unstable }
+                banos[i].piezas[j].mueve = true
+                banos[i].piezas[j].antes = marco_agua(e.p, e.q)
+                banos[i].piezas[j].ahora = marco_agua(e.p.add(e.v.mul(dt)), fisica.Giro.de(e.w.mul(dt)).por(e.q).unidad())
+            }
+            try { banos[i].empujar(m, dt, mut golpes, i + 1 == banos.len(), tiempo)? }
+            catch { agua.FallaLiquido { por } => fail SimError.Scene(por), e => fail e }
+        }
+    }
+    if banos.len() > 1 { separar_fases(mut banos, 0.0) }
+    if banos.len() == 0 { m.paso()? }
+}
+
+fn Bano.empujar(mut b: Bano, m: Mundo, dt: f64, mut golpes: Vec<fisica.Contacto>, ultimo: bool, tiempo: f64 = 0.0) needs { Puente, std.tasks.Tasks } fails { SimError, agua.FallaLiquido } {
+    m.paso_tejido(mut b.l, mut b.piezas, mut b.cuerpos, dt, mut golpes, mut b.telas, ultimo, tiempo)?
+}

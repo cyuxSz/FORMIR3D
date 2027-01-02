@@ -1,0 +1,182 @@
+namespace simulacion
+
+/// Índices independientes para permitir paredes sin cuerpo en Jolt.
+pub struct Mojado {
+    pub pieza: u64, pub cuerpo: u64, pub masa: fisica.Masa
+    pub materia: str = ""
+    aplicado: Option<fisica.Estado> = .None
+    reacciona: Option<fisica.Estado> = .None
+    pub dentro: bool = false
+    /// Antes de corregir la transferencia, en agua aislada: cuánto difiere el impulso que
+    /// perdió el agua del que recibió la pieza, entre el segundo. 0 es exacto.
+    pub desajuste: f64 = 0.0
+}
+
+fn marco_agua(p: motor.V3, q: fisica.Giro) -> agua.Marco {
+    agua.Marco { o: p, x: q.gira(motor.v3(1.0, 0.0, 0.0)), y: q.gira(motor.v3(0.0, 1.0, 0.0)), z: q.gira(motor.v3(0.0, 0.0, 1.0)) }
+}
+
+pub fn momento_agua(l: agua.Liquido) -> motor.V3 {
+    let suma = motor.v3(0.0, 0.0, 0.0)
+    for v in l.vel { suma = suma.add(v) }
+    let d = l.separa()
+    suma.mul(l.a.densidad * d * d * d)
+}
+
+/// Energía de entrada disipada en el choque normal inelástico, en J.
+pub fn energia_agua(c: fisica.Contacto) -> f64 { 0.5 * c.impulso * c.choca }
+
+/// Un paso del reloj de Jolt. Las piezas móviles se dan en metros desde su centro de masa.
+/// Los cuerpos de masa cero solo registran golpes y conservan su marco.
+pub fn Mundo.paso_liquido(m: Mundo, mut l: agua.Liquido, mut piezas: Vec<agua.Pieza>, mut cuerpos: Vec<Mojado>, dt: f64, mut golpes: Vec<fisica.Contacto>, telas: Vec<TelaMojada> = [], avanzar: bool = true) needs { Puente, std.tasks.Tasks } fails { SimError, agua.FallaLiquido } {
+    for j in 0..cuerpos.len() { cuerpos[j].aplicado = .None }
+    if l.pos.len() == 0 && l.chorros.len() == 0 { if avanzar { m.paso()? }; return }
+    if dt <= 0.0 { fail SimError.Scene("el paso del líquido debe ser positivo") }
+    let antes = momento_agua(l)
+    let libres = l.chorros.len() == 0
+    let salen = l.medido.salieron
+    let estados: Vec<fisica.Estado> = []
+    for b in cuerpos {
+        if b.pieza >= piezas.len() { fail SimError.Scene("falta la pieza mojada") }
+        if b.masa.kg <= 0.0 { estados.push(fisica.Estado {}); continue }
+        if b.cuerpo >= m.ids.len() { fail SimError.Scene("falta el cuerpo mojado") }
+        let .Some(e) = m.estado(b.cuerpo) else { fail SimError.Unstable }
+        estados.push(e)
+        piezas[b.pieza].mueve = true
+        piezas[b.pieza].antes = marco_agua(e.p, e.q)
+        piezas[b.pieza].ahora = marco_agua(e.p.add(e.v.mul(dt)), fisica.Giro.de(e.w.mul(dt)).por(e.q).unidad())
+    }
+    let puntos: Vec<Vec<motor.V3>> = []
+    for t in telas {
+        if t.pieza >= piezas.len() { fail SimError.Scene("falta la pieza de la tela") }
+        puntos.push(m.vertices_agua(t))
+        piezas[t.pieza] = t.pared(puntos[puntos.len() - 1], l.a.lado)
+        piezas[t.pieza].mueve = true
+    }
+    let movilidad = std.Vec.filled<agua.Movilidad>(piezas.len(), agua.Movilidad {})
+    for j in 0..cuerpos.len() {
+        let b = cuerpos[j]
+        if b.masa.kg <= 0.0 { continue }
+        let q = estados[j].q
+        let eje = agua.Marco {}
+        movilidad[b.pieza] = agua.Movilidad { velocidad: estados[j].v, inversa: 1.0 / b.masa.kg,
+            x: q.gira(b.masa.acelera(q.inverso().gira(eje.x))),
+            y: q.gira(b.masa.acelera(q.inverso().gira(eje.y))),
+            z: q.gira(b.masa.acelera(q.inverso().gira(eje.z))) }
+    }
+    let n = cuerpos.len()
+    let local = std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0))
+    let cuenta = std.Vec.filled<u64>(n, 0u64)
+    let zona: Vec<u64> = []
+    let separadas = libres && n > 1 && n == piezas.len()
+    for b in cuerpos { if b.masa.kg <= 0.0 { separadas = false } }
+    if separadas { separadas = zonas_agua(l, estados, mut local, mut cuenta, mut zona, dt, 1.0) }
+    let cargas = l.avanzar_con_empuje(mut piezas, dt, movilidad)?
+    if separadas {
+        let fin = std.Vec.filled<u64>(n, 0u64)
+        separadas = salen == l.medido.salieron && zonas_agua(l, estados, mut local, mut fin, mut zona, 0.0, -1.0)
+        for j in 0..n { if fin[j] != cuenta[j] { separadas = false } }
+    }
+    let moviles = std.Vec.filled<bool>(piezas.len(), false)
+    let masa = l.volumen() * l.a.densidad
+    let saldo = antes.add(l.a.gravedad.mul(dt * masa)).sub(momento_agua(l))
+    let mojadas: u64 = 0
+    for f in cargas { if f.area > 0.0 { mojadas += 1 } }
+    let aislada = libres && salen == l.medido.salieron && mojadas == 1
+    let reparto = std.Vec.filled<f64>(l.pos.len(), 0.0)
+    let total: f64 = 0.0
+    for j in 0..cuerpos.len() {
+        cuerpos[j].desajuste = 0.0
+        let i = cuerpos[j].pieza
+        let kg = cuerpos[j].masa.kg
+        let f = cargas[i]
+        let e = estados[j]
+        let entra = f.entrada
+        if f.area > 0.0 && !cuerpos[j].dentro && entra > 0.05 {
+            let p = f.punto.mul(1000.0)
+            let n = f.normal
+            let fuerza = motor.most(f.fuerza.dot(n), 0.0)
+            if fuerza > 0.0 {
+                cuerpos[j].dentro = true
+                golpes.push(fisica.Contacto { desde: f.instante, dura: dt, tipo: "golpe", a: piezas[i].nombre.clone(), b: "agua", materia_a: cuerpos[j].materia.clone(), materia_b: "agua", punto: [p.x, p.y, p.z], normal: [n.x, n.y, n.z], impulso: fuerza * dt, fuerza, choca: entra, gira: e.w.len(), masa_a: kg })
+            }
+        }
+        if f.area == 0.0 { cuerpos[j].dentro = false }
+        if kg <= 0.0 || f.area <= 0.0 { continue }
+        moviles[i] = true
+        let radio = std.f64.sqrt(f.area / 12.566370614359172)
+        let suma: f64 = 0.0
+        for k in 0..l.pos.len() {
+            if separadas && zona[k] != j { continue }
+            let d = l.pos[k].sub(e.p)
+            let alcance = motor.most(3.0 * radio, 2.0 * l.a.lado)
+            let peso = 1.0 - d.dot(d) / (alcance * alcance)
+            if peso <= 0.0 { continue }
+            suma += peso; total += peso
+            reparto[k] += peso
+        }
+        let cambio = f.fuerza.mul(dt / kg)
+        // Con una sola frontera mojada se conoce su reacción completa,
+        // incluidos los choques de partículas que no pasan por la presión.
+        // Proyecta el residuo de la transferencia APIC sobre una traslación
+        // común, atenuada a distancia. El denominador suma las masas que
+        // reciben esa velocidad, con los mismos pesos del reparto.
+        if aislada || separadas {
+            let reaccion = if separadas { local[j] } else { saldo }
+            let falta = reaccion.sub(cambio.mul(kg))
+            cuerpos[j].desajuste = falta.len() / motor.most(cambio.len() * kg, 1.0e-12)
+            cambio = cambio.add(falta.mul(1.0 / (kg + l.a.densidad * l.separa() * l.separa() * l.separa() * suma)))
+        }
+        if separadas && suma > 0.0 {
+            let dv = local[j].sub(cambio.mul(kg)).mul(l.vel.len().to_f64() / (masa * suma))
+            for k in 0..l.vel.len() {
+                if zona[k] == j { l.vel[k] = l.vel[k].add(dv.mul(reparto[k])) }
+            }
+        }
+        e.v = e.v.add(cambio)
+        e.w = e.w.add(e.q.gira(cuerpos[j].masa.acelera(e.q.inverso().gira(f.giro))).mul(dt))
+        cuerpos[j].aplicado = .Some(e)
+        m.poner(cuerpos[j].cuerpo, e)
+        saldo = saldo.sub(cambio.mul(kg))
+    }
+    // En agua compartida solo se conoce el saldo global. Se conservan las
+    // fuerzas individuales del sistema y se reparte el saldo en el agua.
+    for i in 0..piezas.len() { if !moviles[i] && cargas[i].area > 0.0 { libres = false } }
+    if !separadas && total > 0.0 && libres && salen == l.medido.salieron && masa > 0.0 {
+        let dv = saldo.mul(l.vel.len().to_f64() / (masa * total))
+        for i in 0..l.vel.len() { l.vel[i] = l.vel[i].add(dv.mul(reparto[i])) }
+    }
+    for j in 0..telas.len() { m.mojar(telas[j], puntos[j], cargas[telas[j].pieza], l, dt) }
+    if !avanzar { return }
+    m.paso()?
+    // Los contactos de Jolt pueden haber cambiado la pose predicha.
+    for b in cuerpos {
+        if b.masa.kg <= 0.0 { continue }
+        let .Some(e) = m.estado(b.cuerpo) else { fail SimError.Unstable }
+        piezas[b.pieza].ahora = marco_agua(e.p, e.q)
+    }
+    for j in 0..telas.len() {
+        let t = telas[j]
+        if t.diametro == 0.0 { l.barrer_tela(piezas[t.pieza], m.vertices_agua(t)) }
+    }
+}
+
+/// Volúmenes de control fijos. Solo se separan si hay aire entre ellos
+/// para no confundir transporte de líquido con reacción de una pieza.
+priv fn zonas_agua(l: agua.Liquido, estados: Vec<fisica.Estado>, mut saldo: Vec<motor.V3>, mut cuenta: Vec<u64>, mut zona: Vec<u64>, dt: f64, signo: f64) -> bool {
+    let d = l.separa()
+    let kg = signo * l.a.densidad * d * d * d
+    for k in 0..l.pos.len() {
+        let (menor, otro, j) = (1.0e30f64, 1.0e30f64, 0u64)
+        for i in 0..estados.len() {
+            let r = l.pos[k].sub(estados[i].p).len()
+            if r < menor { otro = menor; menor = r; j = i }
+            else { otro = motor.least(otro, r) }
+        }
+        if otro - menor < 4.0 * l.a.lado { return false }
+        saldo[j] = saldo[j].add(l.vel[k].add(l.a.gravedad.mul(dt)).mul(kg))
+        cuenta[j] += 1
+        if signo < 0.0 { zona.push(j) }
+    }
+    true
+}

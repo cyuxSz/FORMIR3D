@@ -1,0 +1,282 @@
+namespace simulacion
+
+/// Rigidez de cada resorte en N/m y de cada hilo a flexión en N m².
+/// La tercera componente del estiramiento corresponde a las diagonales.
+pub struct Tejido {
+    pub estira: motor.V3 = motor.V3 { x: 500.0, y: 500.0, z: 100.0 }
+    pub flexion: motor.V3 = motor.V3 { x: 1.0e-6, y: 1.0e-6, z: 0.0 }
+    /// Segundos de amortiguamiento interno: cada resorte frena su propio
+    /// estiramiento (c = k por este tiempo) y no la caída ni el giro del paño.
+    pub amortigua: f64 = 0.002
+    /// Freno contra el aire quieto, en 1/s. Este sí frena la caída.
+    pub aire: f64 = 0.0
+    pub roce: f64 = 0.5
+    pub adhesion: f64 = 0.0
+    pub vueltas: u64 = 12
+}
+
+struct Hebra { a: u64, b: u64, c: u64, longitud: f64, k: f64, lambda: f64 = 0.0 }
+
+/// Malla opcional en metros. Los anclajes y el orden son los de Rejilla.
+pub struct Lienzo {
+    pub pieza: u64, pub tejido: Tejido
+    pub p: Vec<motor.V3>, pub v: Vec<motor.V3>
+    pub poros: agua.Poros
+    pub viento: motor.Viento = motor.Viento { va: motor.V3 { x: 0.0, y: 0.0, z: 0.0 }, rafagas: 0.0, semilla: 1 }
+    pub fijo: Vec<u8>, pub seco: Vec<f64>
+    caras: Vec<u32>, hebras: Vec<Hebra> = []
+}
+
+const AIRE_RHO: f64 = 1.2
+
+/// Convierte los parámetros físicos de una tela a la rigidez y amortiguamiento de XPBD.
+pub fn tejido_de(t: fisica.Tela) -> Tejido {
+    let estira_f = std.f64.pow(10.0, -2.0 * std.f64.clamp(t.estira, 0.0, 1.0))
+    let ei = 1.0e-6 * std.f64.pow(10.0, 4.0 * (std.f64.clamp(t.tiesa, 0.0, 1.0) - 0.1))
+    let freno = motor.most(0.0, t.freno)
+    Tejido {
+        estira: motor.v3(500.0 * estira_f, 500.0 * estira_f, 100.0 * estira_f),
+        flexion: motor.v3(ei, ei, 0.0),
+        amortigua: freno * 0.005,
+        aire: freno,
+        roce: t.roce,
+    }
+}
+
+pub fn Lienzo.nuevo(pieza: u64, r: fisica.Rejilla, tejido: Tejido, porosidad: f64) -> Lienzo {
+    let n = r.puntos.len()
+    let p = r.puntos.clone()
+    let seco = std.Vec.filled<f64>(n, 0.0)
+    let cap = seco.clone()
+    let grueso = r.grueso * MM
+    for i in 0..n { p[i] = p[i].mul(MM) }
+    let ancho = r.ancho
+    let largo = p[1].sub(p[0]).len() * p[ancho].sub(p[0]).len()
+    for i in 0..n {
+        let u = if i % ancho == 0 || (i + 1) % ancho == 0 { 0.5 } else { 1.0 }
+        let w = if i < ancho || i + ancho >= n { 0.5 } else { 1.0 }
+        seco[i] = r.kg * u * w / ((ancho - 1) * (r.alto - 1)).to_f64()
+        cap[i] = grueso * largo * u * w * std.f64.clamp(porosidad, 0.0, 1.0)
+    }
+    let poros = agua.Poros.nuevo(ancho, cap)
+    poros.espesor = grueso
+    let t = Lienzo { pieza, tejido: tejido.clone(), p, v: std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0)), poros, fijo: r.sujetos.clone(), seco, caras: fisica.cuadricula(ancho, r.alto) }
+    for i in 0..n {
+        for e in 0..2u64 {
+            let d = if e == 0 { 1u64 } else { ancho }
+            if i + d >= n || (e == 0 && (i + 1) % ancho == 0) { continue }
+            let h = t.p[i + d].sub(t.p[i]).len()
+            let k = if e == 0 { t.tejido.estira.x } else { t.tejido.estira.y }
+            if k > 0.0 { t.hebras.push(Hebra { a: i, b: i + d, c: i, longitud: h, k }) }
+            if i + 2 * d >= n || (e == 0 && i % ancho + 2 >= ancho) { continue }
+            let ei = if e == 0 { t.tejido.flexion.x } else { t.tejido.flexion.y }
+            if ei > 0.0 { t.hebras.push(Hebra { a: i, b: i + d, c: i + 2 * d, longitud: 0.0, k: ei / (h * h * h) }) }
+        }
+        if i + ancho + 1 >= n || (i + 1) % ancho == 0 || t.tejido.estira.z <= 0.0 { continue }
+        for (a, b) in [(i, i + ancho + 1), (i + 1, i + ancho)] {
+            t.hebras.push(Hebra { a, b, c: a, longitud: t.p[a].sub(t.p[b]).len(), k: t.tejido.estira.z })
+        }
+    }
+    t
+}
+
+pub fn Lienzo.masa(t: Lienzo, i: u64, rho: f64) -> f64 {
+    t.seco[i] + rho * (t.poros.agua[i] + t.poros.gotas[i])
+}
+
+/// XPBD (Macklin y otros, 2016). La curvatura discreta usa tres puntos.
+/// Los multiplicadores se conservan durante las iteraciones del paso.
+pub fn Lienzo.integrar(mut t: Lienzo, g: motor.V3, rho: f64, dt: f64) {
+    if dt <= 0.0 { return }
+    let antes = t.p.clone()
+    let w = std.Vec.filled<f64>(t.p.len(), 0.0)
+    let calma = std.f64.exp(-motor.most(t.tejido.aire, 0.0) * dt)
+    let gama = motor.most(t.tejido.amortigua, 0.0) / dt
+    for i in 0..t.p.len() {
+        if t.fijo[i] != 0u8 { continue }
+        w[i] = 1.0 / motor.most(1.0e-12, t.masa(i, rho))
+        t.p[i] = t.p[i].add(t.v[i].mul(dt * calma)).add(g.mul(dt * dt))
+    }
+    for i in 0..t.hebras.len() { t.hebras[i].lambda = 0.0 }
+    for _ in 0..t.tejido.vueltas {
+        for i in 0..t.hebras.len() {
+            let h = t.hebras[i]
+            let (a, b, c) = (h.a, h.b, h.c)
+            let dobla = a != c
+            let d = t.p[a].sub(t.p[b])
+            if dobla { d = d.add(t.p[c].sub(t.p[b])) }
+            let alpha = 1.0 / (dt * dt * h.k)
+            let pesa = w[a] + (if dobla { 4.0 * w[b] + w[c] } else { w[b] })
+            // Macklin (2016), ecuación 26: el término gama frena la rapidez
+            // con que cambia la restricción durante este paso.
+            let cambia = t.p[a].sub(antes[a]).sub(t.p[b].sub(antes[b]).mul(if dobla { 2.0 } else { 1.0 }))
+            if dobla { cambia = cambia.add(t.p[c].sub(antes[c])) }
+            let dl = (h.longitud - d.len() - alpha * h.lambda - gama * d.unit().dot(cambia)) / ((1.0 + gama) * pesa + alpha)
+            t.hebras[i].lambda += dl
+            let dx = d.unit().mul(dl)
+            t.p[a] = t.p[a].add(dx.mul(w[a]))
+            t.p[b] = t.p[b].sub(dx.mul(w[b] * (if dobla { 2.0 } else { 1.0 })))
+            if dobla { t.p[c] = t.p[c].add(dx.mul(w[c])) }
+        }
+    }
+    for i in 0..t.p.len() { t.v[i] = t.p[i].sub(antes[i]).mul(1.0 / dt) }
+}
+
+/// Presión a ambos lados, con el área de cada triángulo repartida en tercios.
+fn Lienzo.cargar(mut t: Lienzo, l: agua.Liquido, dt: f64) {
+    for j in 0..t.caras.len() / 3 {
+        let (a, b, c) = (t.caras[3 * j].to_u64(), t.caras[3 * j + 1].to_u64(), t.caras[3 * j + 2].to_u64())
+        let area = t.p[b].sub(t.p[a]).cross(t.p[c].sub(t.p[a])).mul(0.5)
+        let x = t.p[a].add(t.p[b]).add(t.p[c]).mul(1.0 / 3.0)
+        let dx = area.unit().mul(0.6 * l.a.lado)
+        let dp = l.presion(x.sub(dx)) - l.presion(x.add(dx))
+        for i in [a, b, c] {
+            if t.fijo[i] != 0u8 { continue }
+            let kg = t.masa(i, l.a.densidad)
+            let fluido = l.a.densidad * area.len() * l.a.lado / 3.0
+            t.v[i] = t.v[i].add(area.mul(dt * dp / (3.0 * (kg + fluido))))
+        }
+    }
+}
+
+/// Arrastre aerodinámico del viento y sus ráfagas sobre cada triángulo del lienzo.
+fn Lienzo.soplar(mut t: Lienzo, rho: f64, tiempo: f64, dt: f64) {
+    if dt <= 0.0 || t.viento.va.dot(t.viento.va) == 0.0 { return }
+    for j in 0..t.caras.len() / 3 {
+        let (a, b, c) = (t.caras[3 * j].to_u64(), t.caras[3 * j + 1].to_u64(), t.caras[3 * j + 2].to_u64())
+        let area_v = t.p[b].sub(t.p[a]).cross(t.p[c].sub(t.p[a])).mul(0.5)
+        let area = area_v.len()
+        if area <= 1.0e-18 { continue }
+        let n = area_v.mul(1.0 / area)
+        let x = t.p[a].add(t.p[b]).add(t.p[c]).mul(1.0 / 3.0)
+        let w = t.viento.en(x.mul(1000.0), tiempo).mul(MM)
+        let vc = t.v[a].add(t.v[b]).add(t.v[c]).mul(1.0 / 3.0)
+        let vn = w.sub(vc).dot(n)
+        if vn == 0.0 { continue }
+        let empuja = 0.6 * AIRE_RHO * area * std.f64.abs(vn) * dt / 3.0
+        for i in [a, b, c] {
+            if t.fijo[i] != 0u8 { continue }
+            let m_i = motor.most(1.0e-12, t.masa(i, rho))
+            let fraccion = empuja / (m_i + empuja)
+            t.v[i] = t.v[i].add(n.mul(vn * fraccion))
+        }
+    }
+}
+
+struct ChoqueTela { indice: u64, nudo: u64, cuerpo: u64, previo: motor.V3, corr: motor.V3, dp: motor.V3, masa: f64 }
+
+/// Reserva una pieza por lienzo. El camino anterior no necesita este estado.
+pub fn Mundo.paso_tejido(m: Mundo, mut l: agua.Liquido, mut piezas: Vec<agua.Pieza>, mut cuerpos: Vec<Mojado>, dt: f64, mut golpes: Vec<fisica.Contacto>, mut telas: Vec<Lienzo>, avanzar: bool = true, tiempo: f64 = 0.0) needs { Puente, std.tasks.Tasks } fails { SimError, agua.FallaLiquido } {
+    if dt <= 0.0 { fail SimError.Scene("el paso de la tela debe ser positivo") }
+    for j in 0..cuerpos.len() { cuerpos[j].reacciona = .None }
+    for indice in 0..telas.len() {
+        let t = telas[indice]
+        if t.pieza >= piezas.len() { fail SimError.Scene("falta la pieza del lienzo") }
+        piezas[t.pieza] = agua.Pieza.nueva("lienzo", t.p, t.caras, l.a.lado)
+        piezas[t.pieza].mueve = true
+        l.filtrar(mut telas[indice].poros, piezas[t.pieza], dt, telas[indice].v)
+        // Choque inelástico: lo absorbido reparte su momento en la masa mojada.
+        for i in 0..telas[indice].p.len() {
+            let empuja = telas[indice].poros.impulso[i]
+            if empuja.dot(empuja) == 0.0 { continue }
+            telas[indice].poros.impulso[i] = motor.v3(0.0, 0.0, 0.0)
+            if telas[indice].fijo[i] == 0u8 { telas[indice].v[i] = telas[indice].v[i].add(empuja.mul(l.a.densidad / telas[indice].masa(i, l.a.densidad))) }
+        }
+    }
+    let hay = l.pos.len() > 0 || l.chorros.len() > 0
+    // Sin agua nadie mueve las piezas: se guarda de dónde sale cada cuerpo para que el paño no lo atraviese.
+    let salen: Vec<Option<fisica.Estado>> = []
+    for b in cuerpos { salen.push(if !hay && b.cuerpo < m.ids.len() { m.estado(b.cuerpo) } else { .None }) }
+    m.paso_liquido(mut l, mut piezas, mut cuerpos, dt, mut golpes, [], avanzar)?
+    let estados_c: Vec<Option<fisica.Estado>> = std.Vec.filled<Option<fisica.Estado>>(cuerpos.len(), .None)
+    let suma_m: Vec<f64> = std.Vec.filled<f64>(cuerpos.len(), 0.0)
+    let rot_m: Vec<f64> = std.Vec.filled<f64>(cuerpos.len(), 0.0)
+    let impulso_c: Vec<motor.V3> = std.Vec.filled<motor.V3>(cuerpos.len(), motor.v3(0.0, 0.0, 0.0))
+    let torca_c: Vec<motor.V3> = std.Vec.filled<motor.V3>(cuerpos.len(), motor.v3(0.0, 0.0, 0.0))
+    let movido_c: Vec<motor.V3> = std.Vec.filled<motor.V3>(cuerpos.len(), motor.v3(0.0, 0.0, 0.0))
+    let tocado_c: Vec<bool> = std.Vec.filled<bool>(cuerpos.len(), false)
+    let mapa_c: Vec<u64> = std.Vec.filled<u64>(piezas.len(), cuerpos.len())
+    for c in 0..cuerpos.len() {
+        let b = cuerpos[c]
+        if b.masa.kg <= 0.0 || b.pieza >= piezas.len() || b.cuerpo >= m.ids.len() { continue }
+        if m.estado(b.cuerpo) is .Some(e) {
+            mapa_c[b.pieza] = c
+            estados_c[c] = .Some(e)
+            if !hay {
+                let de = salen[c] ?? e
+                piezas[b.pieza].antes = marco_agua(de.p, de.q)
+                piezas[b.pieza].ahora = marco_agua(e.p, e.q)
+            }
+        }
+    }
+    let antes_telas: Vec<Vec<motor.V3>> = []
+    let choques: Vec<ChoqueTela> = []
+    for indice in 0..telas.len() {
+        let antes = telas[indice].p.clone()
+        if hay { telas[indice].cargar(l, dt) }
+        telas[indice].soplar(l.a.densidad, tiempo, dt)
+        telas[indice].integrar(l.a.gravedad, l.a.densidad, dt)
+        for i in 0..telas[indice].p.len() {
+            if telas[indice].fijo[i] != 0u8 { continue }
+            let radio = telas[indice].poros.espesor * 0.5
+            let pega = motor.least(radio, motor.most(0.0, telas[indice].tejido.adhesion) * telas[indice].poros.humedad(i) * dt * dt / telas[indice].masa(i, l.a.densidad))
+            let m_i = motor.most(1.0e-12, telas[indice].masa(i, l.a.densidad))
+            for j in 0..piezas.len() {
+                let yo = j == telas[indice].pieza
+                let previo = telas[indice].p[i]
+                let corr = piezas[j].deslizar(antes[i], previo, if yo { i } else { 4294967296u64 }, if yo { 2.0 * radio } else { radio }, telas[indice].tejido.roce, if yo { 0.0 } else { pega }, dt)
+                let cual = mapa_c[j]
+                let dp = corr.sub(previo)
+                if !yo && dp.dot(dp) > 0.0 && cual < cuerpos.len() {
+                    if estados_c[cual] is .Some(e) {
+                        let b = cuerpos[cual]
+                        let dl = dp.len()
+                        let n_dp = dp.mul(1.0 / dl)
+                        let rn = corr.sub(e.p).cross(n_dp)
+                        let w_rot = rn.dot(e.q.gira(b.masa.acelera(e.q.inverso().gira(rn))))
+                        suma_m[cual] += m_i
+                        rot_m[cual] += m_i * w_rot
+                        choques.push(ChoqueTela { indice, nudo: i, cuerpo: cual, previo, corr, dp, masa: m_i })
+                    }
+                }
+                telas[indice].p[i] = corr
+            }
+        }
+        antes_telas.push(move antes)
+    }
+    // Reacción bilateral con masa reducida acumulada: conserva momento y no explota con paños pesados.
+    for h in choques {
+        if estados_c[h.cuerpo] is .Some(e) {
+            let b = cuerpos[h.cuerpo]
+            let escala = 1.0 / (1.0 + suma_m[h.cuerpo] / b.masa.kg + rot_m[h.cuerpo])
+            let dp_tela = h.dp.mul(escala)
+            let corr_tela = h.previo.add(dp_tela)
+            let imp = dp_tela.mul(h.masa / dt)
+            telas[h.indice].p[h.nudo] = telas[h.indice].p[h.nudo].add(corr_tela.sub(h.corr))
+            impulso_c[h.cuerpo] = impulso_c[h.cuerpo].sub(imp)
+            torca_c[h.cuerpo] = torca_c[h.cuerpo].sub(corr_tela.sub(e.p).cross(imp))
+            movido_c[h.cuerpo] = movido_c[h.cuerpo].sub(dp_tela.mul(h.masa / b.masa.kg))
+            tocado_c[h.cuerpo] = true
+        }
+    }
+    for c in 0..cuerpos.len() {
+        if !tocado_c[c] { continue }
+        if estados_c[c] is .Some(prev) {
+            let cuerpo_id = cuerpos[c].cuerpo
+            let masa = cuerpos[c].masa
+            let e = prev
+            e.p = e.p.add(movido_c[c])
+            e.v = e.v.add(impulso_c[c].mul(1.0 / masa.kg))
+            e.w = e.w.add(e.q.gira(masa.acelera(e.q.inverso().gira(torca_c[c]))))
+            m.poner(cuerpo_id, e)
+            if avanzar { cuerpos[c].reacciona = .Some(e) } else { cuerpos[c].aplicado = .Some(e) }
+        }
+    }
+    for indice in 0..telas.len() {
+        for i in 0..telas[indice].p.len() {
+            if telas[indice].fijo[i] != 0u8 { continue }
+            telas[indice].v[i] = telas[indice].p[i].sub(antes_telas[indice][i]).mul(1.0 / dt)
+        }
+        l.barrer_tela(piezas[telas[indice].pieza], telas[indice].p)
+    }
+}

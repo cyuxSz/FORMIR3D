@@ -1,0 +1,147 @@
+/// `formir-fisica`: cambia la física de un proyecto, la simula y dice qué no se ve natural.
+namespace simulacion
+
+const USO: str = "Uso: formir-fisica proyecto.formir [\"orden\" ...] [--simular [TOMA]] [--revisar] [--contactos TOMA [--json]]\nSin nada más, dice qué física tiene. Con órdenes, aplica todas o ninguna. --simular calcula y guarda el movimiento en el proyecto.\nÓrdenes:"
+const TOPE: u64 = 16777216
+
+pub struct Salida { pub codigo: u8, pub texto: str, pub avisos: bool = false }
+priv fn mal(t: str) -> Salida { Salida { codigo: 1, texto: t.clone() } }
+priv fn duda(t: str) -> Salida { Salida { codigo: 2, texto: "$t\n$USO\n${fisica.ORDENES}" } }
+
+/// Seis cifras que cuentan, sea grande o chico.
+priv fn cifras(v: f64) -> str { if v == 0.0 { return "0" }; let k = std.f64.pow(10.0, 5.0 - std.f64.floor(std.f64.log10(std.f64.abs(v)))); proyecto.cifra(std.f64.floor(v * k + 0.5) / k) }
+priv fn dos(v: f64) -> str { proyecto.cifra(std.f64.floor(v * 100.0 + 0.5) / 100.0) }
+
+/// `biblioteca` es dónde está el motor y `letras`, la carpeta de las fuentes.
+pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Salida needs { std.sys.Fs, Puente, std.tasks.Tasks } {
+    if args.len() == 0 { return duda("Falta el proyecto.") }
+    let ruta = args[0]
+    let ordenes: Vec<str> = []
+    let simular = false
+    let revisar = false
+    let cual = ""
+    let ver = ""
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--simular" { simular = true; if i + 1 < args.len() && !args[i + 1].starts_with("--") { cual = args[i + 1].clone(); i += 1 } } else if a == "--revisar" { revisar = true } else if a == "--json" { json = true } else if a == "--contactos" && i + 1 < args.len() { ver = args[i + 1].clone(); i += 1 } else if a.starts_with("--") { return duda("No conozco $a.") } else { ordenes.push(a.clone()) }
+        i += 1
+    }
+    if json && (ver.len == 0 || simular || revisar || ordenes.len() > 0) { return duda("--json va solo con --contactos TOMA.") }
+    let p = proyecto.Proyecto.nuevo()
+    let leido: Vec<u8> = []
+    try {
+        if std.sys.Fs.stat(ruta)?.len > TOPE { return mal("$ruta: proyecto demasiado grande") }
+        leido = std.sys.Fs.read(ruta)?
+        p = proyecto.historia.leer(leido)?
+    } catch {
+        std.sys.IoError { kind, .. } => return mal("$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
+        f => return mal("$ruta: ${f.texto()}"),
+    }
+    let letra = p.letra(letras, ruta)
+    let out = ""
+    try {
+        let f = fisica.leer(p)?
+        for o in ordenes { try { f.ordenar(o)?; f.vestir(mut p)? } catch { x => return Salida { codigo: 2, texto: "$o: ${x.por}. No se cambió nada." } } }
+        let armadas = if simular || revisar { armar(p, letra)? } else { std.Vec.new<Armada>() }
+        if simular {
+            f.en(mut p)?
+            out.push(simular_en(mut f, p, armadas, cual, biblioteca, ruta, letra)?)
+        }
+        if simular || ordenes.len() > 0 {
+            f.en(mut p)?
+            if p.a_texto().len > TOPE { return mal("$ruta: el proyecto quedaría demasiado grande") }
+            let sube = proyecto.historia.aviso(leido, p)
+            if sube.len > 0 && !json { out.push("$sube\n") }
+            if !proyecto.historia.editar(ruta, p, .Some(leido), ahora)? { return mal("$ruta: el archivo cambió mientras tanto; no se guardó nada, repite la orden") }
+        }
+        if json { return Salida { codigo: 0, texto: "${fisica.contactos_json(p, ver)?}\n" } }
+        if ver.len > 0 { for c in fisica.contactos(p, ver)? { out.push("${proyecto.cifra(c.desde)} s · ${c.tipo} · ${c.a} con ${c.b} · ${proyecto.cifra(c.fuerza)} N · ${proyecto.cifra(c.choca)} m/s\n") } }
+        if revisar {
+            let nombres: Vec<str> = []
+            for a in armadas { nombres.push(a.nombre.clone()) }
+            let avisos = f.avisos(p, nombres)
+            for a in avisos { out.push("$a\n") }
+            if avisos.len() > 0 { return Salida { codigo: 1, texto: out, avisos: true } }
+            out.push("Sin avisos\n")
+        }
+        if out.len == 0 || ordenes.len() > 0 { out.push(f.resumen()) }
+        Salida { codigo: 0, texto: out }
+    } catch {
+        fisica.Falla { por } => mal("$ruta: $por"),
+        Falla { por } => mal("$ruta: $por"),
+        std.sys.IoError { kind, .. } => mal("$ruta: ${proyecto.reason(kind)}"),
+        _ => mal("$ruta: no se pudo guardar el proyecto con su historial"),
+    }
+}
+
+/// Si la toma mueve una copia, entra a la física como las piezas. Un terreno que se mueve no encierra volumen.
+priv fn armadas_de_toma(p: proyecto.Proyecto, armadas: Vec<Armada>, toma: escena.Toma, letra: motor.Letter) -> Vec<Armada> fails { Falla } {
+    let out = armadas.clone()
+    let hay = std.Map.new<str, bool>()
+    for a in out { hay.insert(a.nombre.clone(), true) }
+    let todas = p.puestas()
+    let formas = proyecto.formas_de(todas)
+    for q in todas {
+        if q.copia == 0 { continue }
+        let n = p.nombre_de(q)
+        if hay.lookup(n.clone()).is_some() || !toma.se_mueve(n.clone()) { continue }
+        let (m, _, _) = try { formas.hacer(p, q, letra)? } catch { f => fail Falla { por: f.texto() } }
+        q.acomodar(mut m)
+        m.move_by(q.lugar)
+        out.push(Armada { nombre: n.clone(), malla: move m })
+        hay.insert(n, true)
+    }
+    let terrenos = try { escena.terrenos_de(p)? } catch { f => fail Falla { por: f.por.clone() } }
+    for t in terrenos {
+        if !t.activo || hay.lookup(t.nombre.clone()).is_some() || !toma.se_mueve(t.nombre.clone()) { continue }
+        fail Falla { por: "la simulación no mueve el terreno «${t.nombre}»; quita la regla que lo mueve o deja el terreno quieto" }
+    }
+    out
+}
+
+priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Armada>, cual: str, biblioteca: str, ruta: str, letra: motor.Letter) -> str needs { Puente, std.tasks.Tasks, std.sys.Fs } fails { Falla } {
+    let tomas = try { escena.de(p, 16.0 / 9.0, letra)? } catch { x => fail Falla { por: x.por } }
+    let out = ""
+    let hechas: u64 = 0
+    for i in 0..f.simulaciones.len() {
+        let s = f.simulaciones[i].clone()
+        if (cual.len > 0 && s.toma != cual) || s.apagada { continue }
+        let k: u64 = 0
+        while k < tomas.len() && tomas[k].nombre != s.toma { k += 1 }
+        if k == tomas.len() { fail Falla { por: "no hay una toma «${s.toma}» en el proyecto" } }
+        try { abrir_para(s, biblioteca)? } catch { SimError.Library(por) => fail Falla { por: "$por. Instala el módulo de física: lo ya guardado se sigue viendo sin él" }, _ => fail Falla { por: "no se abrió el motor" } }
+        let m = Medida {}
+        let vasos = vertidos_de(p, s.toma)?
+        let antes = tomas[k].sin_grabar()
+        let suyas = armadas_de_toma(p, armadas, antes.clone(), letra)?
+        let g = grabar(suyas, s, antes, mut m, vasos, "$ruta.liquidos")?
+        g.huella = f.huella(p, i)
+        out.push("${s.toma}: ${m.cuerpos} piezas sueltas, ${g.cuadros} cuadros en ${dos(m.segundos)} s con ${s.motor}; ${m.pasos} pasos de ${proyecto.cifra(std.f64.floor(m.dt * 1.0e6 + 0.5) / 1000.0)} ms; ${g.contactos.len()} contactos; lo más encimado ${dos(g.encimado)} mm\n")
+        if m.granos > 0 {
+            let (a, d) = (m.antes, m.despues)
+            out.push("  ${g.quiebres.len()} piezas rotas, ${m.granos} trocitos. Masa ${cifras(a.kg)} → ${cifras(d.kg)} kg; impulso ${cifras(a.impulso.len())} → ${cifras(d.impulso.len())} kg·m/s, error ${cifras(d.impulso.sub(a.impulso).len())}; vueltas ${cifras(a.vueltas.len())} → ${cifras(d.vueltas.len())}, error ${cifras(d.vueltas.sub(a.vueltas).len())}; energía ${cifras(a.energia)} → ${cifras(d.energia)} J\n")
+        }
+        for a in g.avisos { out.push("  ${a.texto()}\n") }
+        f.simulaciones[i].grabado = .Some(move g)
+        hechas += 1
+    }
+    let _ = close_library()
+    if hechas == 0 { fail Falla { por: if cual.len > 0 { "«$cual» no tiene física encendida" } else { "no hay física que simular" } } }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, Puente, motor.Memoria, std.sys.SystemFs, proyecto.ConMemoria, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
+        let windows = std.os.target() is .Windows
+        let kind = if windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+        let casa = try { std.path.parent_in(kind, std.os.self_path()?)? } catch { _ => "." }
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--medir" { return medir(std.path.join_in(kind, casa, if windows { "mujoco.dll" } else { "libmujoco.so" })) }
+        if args.len() == 1 && args[0] == "--mcp" { return servir(std.path.join_in(kind, casa, if windows { "mujoco.dll" } else { "libmujoco.so" }), std.path.join_in(kind, casa, "letras")) }
+        let s = atender(args, std.path.join_in(kind, casa, if windows { "mujoco.dll" } else { "libmujoco.so" }), std.path.join_in(kind, casa, "letras"), std.sys.Clock.wall().ns)
+        if s.codigo == 0 { let _ = try std.os.print(s.texto) } else { let _ = try std.os.eprint("${s.texto}\n") }
+        s.codigo
+    }
+}
