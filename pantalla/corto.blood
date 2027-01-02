@@ -23,6 +23,8 @@ pub struct Filmacion {
     rodando: Vec<Rodando> = []
     laminas: Vec<Lamina> = []
     cuentas: Vec<Cuenta> = []
+    /// RAM libre al abrir el corto; 0 si no se preguntó.
+    libre: u64 = 0
     en_tarjeta: bool = false
     revelar_tarjeta: bool = false
     muestras: u64 = 0
@@ -71,7 +73,7 @@ priv fn Escena.cambiar(mut e: Escena, toma: str, cambios: Vec<corto.Cambio>) fai
         let hay = false
         for i in 0..e.cosas.len() {
             if e.cosas[i].nombre != c.pieza { continue }
-            for t in e.cosas[i].tintas.clone() {
+            for t in e.tintas_de(i).to_owned() {
                 let .Some(k) = e.tintas[t.to_u64()].materia else { continue }
                 let x = e.materias[k.to_u64()].clone()
                 if x.tipo != "planeta" { continue }
@@ -120,7 +122,10 @@ pub fn Filmacion.abrir(move c: corto.Corto, base: str, letras: str) -> Filmacion
                 for x in f.cuentas { if x.archivo == a.archivo { ya = true } }
                 if ya { continue }
                 let n: u64 = 0
-                while n < DIBUJOS && (try { std.sys.Fs.exists("$base${a.archivo}/${nombre_de(n)}")? } catch { _ => false }) { n += 1 }
+                while n < DIBUJOS && (try { std.sys.Fs.exists("$base${a.archivo}/${nombre_de(n)}")? } catch { _ => false }) {
+                    propio(base, "${a.archivo}/${nombre_de(n)}", PESO)?
+                    n += 1
+                }
                 if n == 0 { fail Falla { por: "${a.archivo}: falta ${nombre_de(0)}" } }
                 f.cuentas.push(Cuenta { archivo: a.archivo.clone(), dibujos: n })
                 continue
@@ -153,6 +158,15 @@ pub fn Filmacion.abrir(move c: corto.Corto, base: str, letras: str) -> Filmacion
                 try {
                     if c.pieza.len() > 0 { let _ = w.hacer(c.pieza)? } else { Imagen { entorno: e }.revisar("cielo")? }
                 } catch { g => fail Falla { por: "plano #${p.id}: ${g.por}" } }
+                if c.pieza.len() > 0 {
+                    let escena_pieza = Escena.de(abrir_en(base, a.archivo)?, motor.Letter {}, false)?
+                    let hay = false
+                    for q in escena_pieza.cosas {
+                        if q.nombre != c.pieza { continue }
+                        for tinta in q.tintas { if escena_pieza.tintas[tinta.to_u64()].materia is .Some(k) { if escena_pieza.materias[k.to_u64()].tipo == "planeta" { hay = true } } }
+                    }
+                    if !hay { fail Falla { por: "plano #${p.id}: «${c.pieza}» no es un planeta de esa toma" } }
+                }
             }
         }
     }
@@ -162,8 +176,9 @@ pub fn Filmacion.abrir(move c: corto.Corto, base: str, letras: str) -> Filmacion
 priv fn Filmacion.montar(mut f: Filmacion, archivo: str, toma: str = "") -> u64 needs { std.sys.Fs } fails { Falla } {
     for i in 0..f.montados.len() { if f.montados[i].archivo == archivo && f.montados[i].toma == toma { return i } }
     let p = abrir_en(f.base, archivo)?
-    let e = Escena.de(p, p.letra(f.letras), false)?
+    let e = Escena.de(p, p.letra(f.letras, "${f.base}$archivo"), false, !f.en_tarjeta)?
     e.muestreo = f.muestreo
+    e.libre = f.libre
     e.cargar("${f.base}${proyecto.carpeta_de(archivo)}")?
     if toma.len() > 0 { e.partir(p, toma)? }
     f.montados.push(Montado { archivo: archivo.clone(), toma: toma.clone(), escena: move e })
@@ -206,6 +221,7 @@ priv fn Filmacion.rodar(mut f: Filmacion, i: u64, a: corto.Capa) -> u64 needs { 
     for q in 0..f.rodando.len() { if f.rodando[q].capa == a.id { return q } }
     let (t, m) = f.toma(i, a)?
     f.montados[m].escena.simular_liquidos("${f.base}${a.archivo}", t)?
+    f.montados[m].escena.leer_fuego("${f.base}${a.archivo}", t.nombre)
     let r = if a.cambios.len() > 0 {
         let e = f.montados[m].escena.clone()
         e.cambiar(t.nombre, a.cambios)?
@@ -213,6 +229,7 @@ priv fn Filmacion.rodar(mut f: Filmacion, i: u64, a: corto.Capa) -> u64 needs { 
     } else {
         Rodaje.final(f.montados[m].escena, move t, [], f.muestras, "", false, f.modo)?
     }
+    r.guardar_fuego(f.montados[m].escena)
     r.en_tarjeta = f.en_tarjeta
     r.revelar_tarjeta = f.revelar_tarjeta
     f.rodando.push(Rodando { capa: a.id, rodaje: move r })
@@ -343,6 +360,8 @@ priv fn Filmacion.plano(mut f: Filmacion, v: corto.Vista) -> Vec<u8> needs { std
             let foto = f.rodando[r].hecha.clone()
             f.rodando[r].hecha = []
             if foto.len() != ancho * alto * 4 { foto = f.rodando[r].rodaje.elegir_video(v.cuadro, f.corto.cuadros_por_segundo, ancho, alto, mut canales) }
+            if f.rodando[r].rodaje.pistas_mal() is .Some(por) { fail Falla { por: por.clone() } }
+            if f.rodando[r].rodaje.piel_mal() is .Some(por) { fail Falla { por: por.clone() } }
             if foto.len() == 0 { fail Falla { por: motivo_parada() } }
             for nota in f.rodando[r].rodaje.notas { f.notas.push(nota.clone()) }
             f.rodando[r].rodaje.notas = []
@@ -508,6 +527,7 @@ priv fn filmar_corto(pedido: Vec<str>, letras: str, modo: ModoMateria, muestreo:
     }
     if desde > hasta { return mala("--desde no puede ir después de --hasta.") }
     let f = try { Filmacion.abrir(move c, proyecto.carpeta_de(ruta), letras)? } catch { x => return mal("$ruta: ${x.por}") }
+    f.libre = tarjeta.medida(94u32)
     f.muestras = muestras
     if revisar { return try { f.revision()? } catch { x => mal("$ruta: ${x.por}") } }
     f.modo = modo
