@@ -1,0 +1,250 @@
+/// La imagen de una pieza a varias distancias. Cada nivel guarda promedios de luz o de direcciones.
+namespace pantalla
+
+@derive(Copy)
+struct Nivel { inicio: u64, ancho: u64, alto: u64 }
+
+/// Cada punto ocupa cuatro bytes, como en el archivo; `valor` dice cuánta luz o qué dirección es cada byte.
+struct Mapa { foto: u64, relieve: bool, niveles: Vec<Nivel> = [], puntos: Vec<u8> = [], valor: Vec<f64> = []
+    /// Alturas de 0 a 1, sin la curva de las pantallas.
+    gris: bool = false
+    /// En un relieve sacado de alturas, lo hondo entre lo que mide la imagen.
+    empina: f64 = 0.0
+}
+
+/// El promedio de toda la imagen: su nivel más chico es de un punto.
+fn Mapa.media(m: Mapa) -> motor.V3 { m.punto(m.niveles[m.niveles.len() - 1].inicio) }
+
+@inline
+priv fn Mapa.punto(m: Mapa, i: u64) -> motor.V3 {
+    motor.v3(m.valor[m.puntos[i * 4].to_u64()], m.valor[m.puntos[i * 4 + 1].to_u64()], m.valor[m.puntos[i * 4 + 2].to_u64()])
+}
+
+/// Escalones de las tablas que van de luz a byte: suficientes para que ninguno se note ni en lo oscuro.
+const PASOS: u64 = 16384
+/// Cuánta luz cabe en un byte con la curva de las pantallas.
+fn a_byte(v: f64) -> u8 { ((if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8() }
+fn tabla_bytes() -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(PASOS)
+    for i in 0..PASOS { out.push(a_byte(i.to_f64() / (PASOS - 1).to_f64())) }
+    out
+}
+@inline
+fn escalon(v: f64) -> u64 { (v * (PASOS - 1).to_f64() + 0.5).to_u64() }
+
+fn amplio(p: trazo.dibujo.F3) -> motor.V3 { motor.v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+
+/// Cada punto del nivel nuevo cubre un rectángulo del anterior. Si el lado es impar,
+/// las dos celdas que comparten un punto se reparten su luz según el área.
+priv fn Mapa.reducir(mut m: Mapa, n: Nivel, bytes: Vec<u8>) {
+    let a = std.num.max<u64>(1, n.ancho / 2)
+    let b = std.num.max<u64>(1, n.alto / 2)
+    m.niveles.push(Nivel { inicio: m.puntos.len() / 4, ancho: a, alto: b })
+    let peso = 1.0 / (n.ancho * n.alto).to_f64()
+    for y in 0..b {
+        let v = y * n.alto
+        for x in 0..a {
+            let u = x * n.ancho
+            let suma = motor.v3(0.0, 0.0, 0.0)
+            for j in v / b..(v + n.alto + b - 1) / b {
+                let dy = std.num.min<u64>((j + 1) * b, v + n.alto) - std.num.max<u64>(j * b, v)
+                for i in u / a..(u + n.ancho + a - 1) / a {
+                    let dx = std.num.min<u64>((i + 1) * a, u + n.ancho) - std.num.max<u64>(i * a, u)
+                    suma = suma.add(m.punto(n.inicio + j * n.ancho + i).mul((dx * dy).to_f64()))
+                }
+            }
+            let q = suma.mul(peso)
+            for v in [q.x, q.y, q.z] {
+                m.puntos.push(if m.relieve { std.f64.clamp((v + 1.0) * 127.5 + 0.5, 0.0, 255.0).to_u8() } else { bytes[escalon(std.f64.clamp(v, 0.0, 1.0))] })
+            }
+            m.puntos.push(if m.relieve { (std.f64.min(1.0, q.len()) * 255.0 + 0.5).to_u8() } else { 255u8 })
+        }
+    }
+}
+
+/// Los mapas de cada tinta. `lado` mayor que 0 deja fuera los niveles más finos que esa vista.
+fn Escena.abrir_mapas(e: Escena, relieve: bool, lado: u64, mut mapas: Vec<Mapa>) -> Vec<Canales> fails { Falla } {
+    let out: Vec<Canales> = []
+    let usadas = e.tintas_usadas()
+    for i in 0..e.tintas.len() {
+        let canales = Canales {}
+        if !usadas[i] { out.push(canales); continue }
+        if e.tintas[i].textura is .Some(k) {
+            let x = e.texturas[k.to_u64()]
+            canales.color = e.mapa(x.imagen, false, mut mapas, lado)
+            if relieve { canales.relieve = e.mapa(x.relieve, true, mut mapas, lado) }
+            canales.altura = e.mapa(x.altura, false, mut mapas, lado, true)
+            if relieve && x.relieve.len() == 0 && x.hondo > 0.0 { canales.relieve = e.mapa(x.altura, true, mut mapas, lado, false, x.hondo / x.mide) }
+            canales.aspereza = e.mapa(x.aspereza, false, mut mapas, lado, true)
+            canales.metal = e.mapa(x.metal, false, mut mapas, lado, true)
+            if x.aspereza.len() > 0 && canales.aspereza.is_none() { fail Falla { por: "No se pudo abrir la aspereza «${x.aspereza}»" } }
+            if x.metal.len() > 0 && canales.metal.is_none() { fail Falla { por: "No se pudo abrir el metal «${x.metal}»" } }
+            if x.altura.len() > 0 && canales.altura.is_none() { fail Falla { por: "No se pudo abrir la altura «${x.altura}»" } }
+            if x.imagen.len() > 0 && canales.color.is_none() { fail Falla { por: "No se pudo abrir la textura «${x.imagen}»" } }
+            if relieve && x.relieve.len() > 0 && canales.relieve.is_none() { fail Falla { por: "No se pudo abrir el relieve «${x.relieve}»" } }
+        }
+        out.push(canales)
+    }
+    out
+}
+
+/// Deja en la escena los mapas chicos que la revisión usa en todas sus tomas.
+fn Escena.mapas_chicos(mut e: Escena, relieve: bool, lado: u64) fails { Falla } {
+    if e.fotos.len() == 0 || (e.canales_mapa.len() == e.tintas.len() && e.relieve_mapas == relieve && e.lado_mapas == lado) { return }
+    let mapas: Vec<Mapa> = []
+    e.canales_mapa = e.abrir_mapas(relieve, lado, mut mapas)?
+    e.mapas_textura = move mapas
+    e.relieve_mapas = relieve
+    e.lado_mapas = lado
+}
+
+/// La misma foto puede usarse como color y como relieve. Solo el color viene en sRGB.
+fn Escena.mapa(e: Escena, ruta: str, relieve: bool, mut mapas: Vec<Mapa>, lado: u64 = 0, gris: bool = false, empina: f64 = 0.0) -> Option<u64> {
+    if ruta.len() == 0 { return .None }
+    let foto: u64 = 0
+    while foto < e.fotos.len() && e.fotos[foto].ruta != ruta { foto += 1 }
+    if foto == e.fotos.len() { return .None }
+    for i in 0..mapas.len() { if mapas[i].foto == foto && mapas[i].relieve == relieve && mapas[i].gris == gris && mapas[i].empina == empina { return .Some(i) } }
+    // Escena.cargar ya comprobó el archivo y sus medidas.
+    let f = e.fotos[foto]
+    let im = try { image.decode(f.bytes.view_of(), image.Caps { max_pixels: 16777216 })? } catch { _ => return .None }
+    let n = Nivel { inicio: 0, ancho: im.w.to_u64(), alto: im.h.to_u64() }
+    let m = Mapa { foto, relieve, niveles: [n], puntos: move im.pixels, gris, empina }
+    if empina > 0.0 { m.empinar(n) }
+    if relieve { for i in 0..n.ancho * n.alto { m.puntos[i * 4 + 3] = 255u8 } }
+    for i in 0..256u64 { m.valor.push(if relieve { i.to_f64() / 127.5 - 1.0 } else if gris { i.to_f64() / 255.0 } else { lineal(i.to_u32()) }) }
+    let bytes = if gris { tabla_gris() } else { tabla_bytes() }
+    // La vista chica no guarda los niveles que no llega a leer.
+    while lado > 0 && (n.ancho > lado || n.alto > lado) {
+        m.reducir(n, bytes)
+        let bajo = m.niveles[m.niveles.len() - 1]
+        let puntos: Vec<u8> = []
+        for i in bajo.inicio * 4..m.puntos.len() { puntos.push(m.puntos[i]) }
+        m.puntos = puntos
+        m.niveles = [Nivel { inicio: 0, ancho: bajo.ancho, alto: bajo.alto }]
+        n = m.niveles[0]
+    }
+    m.puntos.reserve(bytes_niveles(n.ancho, n.alto) - m.puntos.len())
+    while n.ancho > 1 || n.alto > 1 {
+        m.reducir(n, bytes)
+        n = m.niveles[m.niveles.len() - 1]
+    }
+    mapas.push(move m)
+    .Some(mapas.len() - 1)
+}
+
+priv fn tabla_gris() -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(PASOS)
+    for i in 0..PASOS { out.push((i.to_f64() / (PASOS - 1).to_f64() * 255.0 + 0.5).to_u8()) }
+    out
+}
+
+/// Cambia alturas por direcciones, con la pendiente real en milímetros. Da la vuelta en las orillas: una imagen que empata sigue empatando.
+priv fn Mapa.empinar(mut m: Mapa, n: Nivel) {
+    let alto = std.Vec.with_capacity<f64>(n.ancho * n.alto)
+    for i in 0..n.ancho * n.alto { alto.push(m.puntos[i * 4].to_f64() / 255.0) }
+    let k = m.empina * n.ancho.to_f64() * 0.5
+    for y in 0..n.alto {
+        for x in 0..n.ancho {
+            let dx = (alto[y * n.ancho + (x + 1) % n.ancho] - alto[y * n.ancho + (x + n.ancho - 1) % n.ancho]) * k
+            let dy = (alto[(y + 1) % n.alto * n.ancho + x] - alto[(y + n.alto - 1) % n.alto * n.ancho + x]) * k
+            let d = motor.v3(0.0 - dx, dy, 1.0).unit()
+            let i = (y * n.ancho + x) * 4
+            m.puntos[i] = ((d.x + 1.0) * 127.5 + 0.5).to_u8()
+            m.puntos[i + 1] = ((d.y + 1.0) * 127.5 + 0.5).to_u8()
+            m.puntos[i + 2] = ((d.z + 1.0) * 127.5 + 0.5).to_u8()
+        }
+    }
+}
+
+priv fn entre(a: motor.V3, b: motor.V3, t: f64) -> motor.V3 { a.add(b.sub(a).mul(t)) }
+
+/// El centro del primer punto está a media celda de la unión con la copia anterior.
+priv fn celda(u: f64, ancho: u64) -> (u64, u64, f64) {
+    let x = (u - std.f64.floor(u)) * ancho.to_f64() + 0.5
+    let i = x.to_u64()
+    ((i + ancho - 1) % ancho, i % ancho, x - i.to_f64())
+}
+
+priv fn Mapa.en(m: Mapa, n: Nivel, u: f64, v: f64) -> motor.V3 {
+    let (x, x1, fx) = celda(u, n.ancho)
+    let (y, y1, fy) = celda(v, n.alto)
+    let a = n.inicio + y * n.ancho
+    let b = n.inicio + y1 * n.ancho
+    entre(entre(m.punto(a + x), m.punto(a + x1), fx), entre(m.punto(b + x), m.punto(b + x1), fx), fy)
+}
+
+@derive(Copy)
+struct Coordenadas { u: motor.V3, v: motor.V3, signo: f64 }
+
+fn Cosa.coordenadas(c: Cosa, f: u64, p: [motor.V3; 3], ancho: f64, alto: f64) -> Coordenadas {
+    let q = c.apoyo(f, p)
+    let (x, y) = q[0]
+    let (a, b) = q[1]
+    let (d, e) = q[2]
+    // La imagen se lee de arriba abajo, pero el verde del relieve apunta hacia arriba.
+    let signo: f64 = if (a - x) * (e - y) < (d - x) * (b - y) { -1.0 } else { 1.0 }
+    Coordenadas { u: motor.v3(x, a, d).mul(1.0 / ancho), v: motor.v3(y, b, e).mul(-1.0 / alto), signo }
+}
+
+priv fn huella(a: Coordenadas, paso: motor.V3, n: Nivel) -> f64 {
+    let x = a.u.dot(paso) * n.ancho.to_f64()
+    let y = a.v.dot(paso) * n.alto.to_f64()
+    x * x + y * y
+}
+
+fn Mapa.muestra(m: Mapa, a: Coordenadas, h: trazo.dibujo.Hit) -> motor.V3 {
+    let u = a.u.dot(h.weights)
+    let v = a.v.dot(h.weights)
+    let n = m.niveles[0]
+    // Un punto de la imagen mide `DOBLE` del dibujo.
+    let lado2 = std.f64.max(huella(a, h.dx, n), huella(a, h.dy, n)) * (DOBLE * DOBLE).to_f64()
+    m.leer(u, v, if lado2 <= 1.0 { 0.0 } else { 0.5 * std.f64.log2(lado2) })
+}
+
+fn Mapa.leer(m: Mapa, u: f64, v: f64, nivel: f64) -> motor.V3 {
+    if nivel <= 0.0 { return m.en(m.niveles[0], u, v) }
+    let ultimo = m.niveles.len() - 1
+    if nivel >= ultimo.to_f64() { return m.en(m.niveles[ultimo], u, v) }
+    let i = nivel.to_u64()
+    entre(m.en(m.niveles[i], u, v), m.en(m.niveles[i + 1], u, v), nivel - i.to_f64())
+}
+
+/// `lado` y `otro` son dos lados del triángulo como está ahora: así el relieve gira con la pieza.
+fn Coordenadas.inclinar(a: Coordenadas, n: motor.V3, r: motor.V3, lado: motor.V3, otro: motor.V3) -> motor.V3 {
+    let derecha = otro.mul(a.v.y - a.v.x).sub(lado.mul(a.v.z - a.v.x)).mul(a.signo)
+    let arriba = n.cross(derecha).unit()
+    if arriba.dot(arriba) == 0.0 { return n }
+    arriba.cross(n).mul(r.x).add(arriba.mul(a.signo * r.y)).add(n.mul(r.z)).unit()
+}
+
+fn Escena.uv(e: Escena, c: Cosa, f: u64, p: [motor.V3; 3], k: u32) -> Coordenadas {
+    if f < c.reposo.len() { return c.reposo[f] }
+    let (ancho, alto) = e.paso_de(k)
+    c.coordenadas(f, p, ancho, alto)
+}
+
+/// El cono mide el eje corto. De canto, los rayos del píxel ya recorren el largo.
+fn Mapa.nivel(m: Mapa, a: Apoyo, ancho: f64) -> f64 {
+    let n = m.niveles[0]
+    let puntos = ancho * std.f64.max(a.gu.len() * n.ancho.to_f64(), a.gv.len() * n.alto.to_f64())
+    if puntos <= 1.0 { 0.0 } else { std.f64.min(std.f64.log2(puntos), (m.niveles.len() - 1).to_f64()) }
+}
+
+priv fn Mapa.largo_en(m: Mapa, n: Nivel, u: f64, v: f64) -> f64 {
+    let (x, x1, fx) = celda(u, n.ancho)
+    let (y, y1, fy) = celda(v, n.alto)
+    let a = n.inicio + y * n.ancho
+    let b = n.inicio + y1 * n.ancho
+    let arriba = m.puntos[(a + x) * 4 + 3].to_f64() * (1.0 - fx) + m.puntos[(a + x1) * 4 + 3].to_f64() * fx
+    let abajo = m.puntos[(b + x) * 4 + 3].to_f64() * (1.0 - fx) + m.puntos[(b + x1) * 4 + 3].to_f64() * fx
+    (arriba * (1.0 - fy) + abajo * fy) / 255.0
+}
+
+fn Mapa.longitud(m: Mapa, u: f64, v: f64, nivel: f64) -> f64 {
+    if nivel <= 0.0 { return 1.0 }
+    let i = nivel.to_u64()
+    let a = m.largo_en(m.niveles[i], u, v)
+    if i + 1 >= m.niveles.len() { return a }
+    a + (m.largo_en(m.niveles[i + 1], u, v) - a) * (nivel - i.to_f64())
+}

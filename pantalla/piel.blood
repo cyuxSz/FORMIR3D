@@ -1,0 +1,350 @@
+/// Piezas que se doblan con un esqueleto: la malla ya va en el mundo y cambia en cada pose.
+namespace pantalla
+
+/// Una piel lista para verse. `hueso` agrupa las que comparten esqueleto, para no pedir dos veces la misma pose.
+struct PielViva {
+    cosa: u64, hueso: u64
+    cubierta: esqueleto.Cubierta, arbol: esqueleto.Arbol, plan: esqueleto.Plan
+    aviso: str = ""
+    /// Por qué no se pudo doblar. Ese cuadro no se entrega.
+    mal: str = ""
+    /// Dónde empiezan sus normales en el sólido del camino sin imagen: una por canto, como en el plato.
+    luz: u64 = 0
+    puntos: Vec<motor.V3> = [], normales: Vec<motor.V3> = []
+}
+
+fn PielViva.copia(p: PielViva) -> PielViva {
+    PielViva { cosa: p.cosa, hueso: p.hueso, cubierta: p.cubierta.clone(), arbol: p.arbol.clone(), plan: p.plan.clone(), aviso: p.aviso.clone() }
+}
+
+fn Escena.es_piel(e: Escena, i: u64) -> bool {
+    for p in e.pieles { if p.cosa == i { return true } }
+    false
+}
+
+fn Plato.es_piel(s: Plato, i: u64) -> bool {
+    for p in s.pieles { if p.cosa == i { return true } }
+    false
+}
+
+priv fn u64s(v: Vec<u32>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in v { out.push(x.to_u64()) }
+    out
+}
+
+priv fn u32s(v: Vec<u64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in v { out.push(x.to_u32()) }
+    out
+}
+
+/// Malla, lista y tintas de una cubierta ya puesta en esa pose.
+priv fn lista_piel(c: esqueleto.Cubierta, pose: esqueleto.Pose, tintas0: Vec<u32>) -> (motor.Mesh, Ligera, Vec<u32>) fails { Falla } {
+    let puntos: Vec<motor.V3> = []
+    let normales: Vec<motor.V3> = []
+    try { c.poner(pose, mut puntos, mut normales)? } catch { f => fail Falla { por: f.por } }
+    let esquinas = u32s(c.esquinas)
+    let luces = u32s(c.esquinas_normal)
+    let tintas: Vec<u32> = []
+    let m = motor.Mesh { pts: puntos.clone(), idx: esquinas.clone() }
+    for t in 0..c.origen.len() {
+        m.ends.push((t * 3 + 3).to_u32())
+        m.tags.push(motor.Tag { kind: .Round })
+        let o = c.origen[t]
+        tintas.push(if o < tintas0.len() { tintas0[o] } else { tintas0[0] })
+    }
+    let lista = Ligera { puntos, normales, esquinas, luces, tintas: tintas.clone(), piezas: std.Vec.filled<u32>(tintas.len(), 0u32) }
+    (move m, lista, tintas)
+}
+
+/// Dobla una piel en sus propias listas. La pose se comparte entre las del mismo esqueleto. Si falla, deja escrito por qué.
+priv fn PielViva.doblar(mut p: PielViva, segundo: f64, mut pose: Option<esqueleto.Pose>, mut hueso: u64) -> bool {
+    try {
+        if pose.is_none() || p.hueso != hueso {
+            pose = .Some(p.arbol.pose(segundo, p.plan)?)
+            hueso = p.hueso
+        }
+        let .Some(q) = pose else { return false }
+        p.cubierta.poner(q, mut p.puntos, mut p.normales)?
+        true
+    } catch { f => {
+        pose = .None
+        p.mal = "la piel de la pieza ${p.cosa + 1} no se pudo doblar en el segundo ${mm(segundo)}: ${f.por}"
+        false
+    } }
+}
+
+/// Lo que impidió doblar una piel, si pasó.
+fn Rodaje.piel_mal(r: Rodaje) -> Option<str> {
+    for p in r.pieles { if p.mal.len() > 0 { return .Some(p.mal.clone()) } }
+    for s in r.plato { for p in s.pieles { if p.mal.len() > 0 { return .Some(p.mal.clone()) } } }
+    .None
+}
+
+/// Cada canto de una piel lleva su propia normal, igual que en el plato: un cubo doblado sigue con los cantos duros.
+fn Rodaje.cantos(mut r: Rodaje, e: Escena) {
+    for k in 0..r.pieles.len() {
+        let inicio: u64 = 0
+        for i in 0..r.pieles[k].cosa { inicio += e.cosas[i].malla.idx.len() - 2 * e.cosas[i].malla.faces() }
+        let luz = r.estudio.solido.normals.len()
+        r.pieles[k].luz = luz
+        for n in r.pieles[k].cubierta.pares_normal { r.estudio.solido.normals.push(trazo.dibujo.narrow(n)) }
+        for j in 0..r.pieles[k].cubierta.esquinas_normal.len() {
+            r.estudio.solido.corners[inicio * 3 + j].n = (luz + r.pieles[k].cubierta.esquinas_normal[j]).to_u32()
+        }
+    }
+}
+
+fn hay_piel(p: proyecto.Proyecto) -> bool {
+    let .Some(texto) = p.modulo("escena") else { return false }
+    texto.contains("\"piel\"")
+}
+
+priv fn choca_piel(f: fisica.Fisica, toma: str, pieza: str) -> str {
+    for s in f.simulaciones {
+        if s.apagada || s.toma != toma { continue }
+        for t in s.telas { if t.pieza == pieza { return "«$pieza» lleva piel y es tela: quita la piel o la tela" } }
+        for r in s.roturas { if r.pieza == pieza { return "«$pieza» lleva piel y se rompe: quita la piel o la rotura" } }
+        for c in s.cuerpos { if c.pieza == pieza && c.tipo != "fuera" { return "«$pieza» lleva piel y entra a una simulación: quita la piel o el cuerpo" } }
+    }
+    ""
+}
+
+/// Arma las pieles al final de partir, cuando ya están los números de las piezas. La malla queda en reposo: `doblar` la pone. Solo lee la toma si hay piel.
+fn Escena.vestir_pieles(mut e: Escena, p: proyecto.Proyecto, toma: str) fails { Falla } {
+    if !hay_piel(p) { return }
+    e.soltar_copias()
+    let tomas = try { escena.leer(p, e.cajas(), 1.5)? } catch { f => fail Falla { por: f.por } }
+    let t: Option<escena.Toma> = .None
+    for x in tomas { if x.nombre == toma { t = .Some(x.clone()) } }
+    let .Some(toma_leida) = t else { return }
+    if toma_leida.pieles().len() == 0 { return }
+    for x in escena.tarjeta.de_pieles(p, toma) { e.sin_tarjeta.push(x.clone()) }
+    let f = try { fisica.leer(p)? } catch { x => fail Falla { por: x.por } }
+    let vistos: Vec<str> = []
+    for piel in toma_leida.pieles() {
+        let cual: Option<u64> = .None
+        for i in 0..e.cosas.len() { if e.cosas[i].nombre == piel.pieza { cual = .Some(i) } }
+        let .Some(i) = cual else { fail Falla { por: "no existe la pieza «${piel.pieza}»" } }
+        let mal = choca_piel(f, toma, piel.pieza)
+        if mal.len() > 0 { fail Falla { por: mal } }
+        let ya = false
+        for n in vistos { if n == piel.pieza { ya = true } }
+        if ya { fail Falla { por: "«${piel.pieza}» está repetida" } }
+        vistos.push(piel.pieza.clone())
+        let c = e.cosas[i]
+        let entera = c.malla.clone_flat()
+        entera.move_by(c.lugar)
+        let l = Ligera.de(entera, c.tintas, 0u32)
+        let cubierta = try { piel.arbol.cubierta(l.puntos, u64s(l.esquinas), l.normales, u64s(l.luces), piel.ajuste)? } catch { x => fail Falla { por: "«${piel.pieza}»: ${x.por}" } }
+        let aviso = cubierta.aviso.clone()
+        let (m, lista, tintas) = lista_piel(cubierta.clone(), piel.arbol.quieta(), l.tintas)?
+        let centro = c.centro
+        let lleva = escultura.Pintura { pts: entera.pts.clone(), lleva: c.lleva.clone() }.en_puntos(m.pts)
+        e.cosas[i] = Cosa { nombre: piel.pieza.clone(), malla: move m, lugar: motor.v3(0.0, 0.0, 0.0), tintas, lista: .Some(lista), centro, lleva }
+        e.pieles.push(PielViva { cosa: i, hueso: piel.hueso, cubierta, arbol: piel.arbol.clone(), plan: piel.plan.clone(), aviso })
+    }
+}
+
+/// Ejes de una punta: hacia afuera y a lo largo de una orilla. Nada si no tiene ancho.
+priv fn ejes_punta(n: motor.V3, orilla: motor.V3) -> Option<(motor.V3, motor.V3, motor.V3)> {
+    let x = orilla.sub(n.mul(orilla.dot(n)))
+    if !(x.len() > 1.0e-9) { return .None }
+    let u = x.unit()
+    .Some((u, n.cross(u), n))
+}
+
+/// Dónde se mide el dibujo en ese punto. Una pieza con piel lo lee en su lugar en reposo, y así el dibujo no se resbala al doblarse.
+fn Plato.marco_en(s: Plato, tri: u64, p: motor.V3) -> Marco {
+    let quien = s.pieza_de(tri).to_u64()
+    for k in 0..s.pieles.len() {
+        if s.pieles[k].cosa != quien { continue }
+        let p0 = if quien > 0 { s.hasta_punto[quien - 1] } else { 0u64 }
+        let n0 = if quien > 0 { s.hasta_normal[quien - 1] } else { 0u64 }
+        let (fa, fb, fc) = s.solido.triangle(tri)
+        let a = amplio(fa)
+        let ab = amplio(fb).sub(a)
+        let ac = amplio(fc).sub(a)
+        let g = ab.cross(ac)
+        let gg = g.dot(g)
+        if !(gg > 0.0) { break }
+        let ap = p.sub(a)
+        let wb = std.f64.clamp(ap.cross(ac).dot(g) / gg, 0.0, 1.0)
+        let wc = std.f64.clamp(ab.cross(ap).dot(g) / gg, 0.0, 1.0)
+        // Un choque apenas afuera de la orilla se lee en la orilla: los tres pesos siempre suman 1.
+        if wb + wc > 1.0 { let suma = wb + wc; wb /= suma; wc = 1.0 - wb }
+        let pesos: [f64; 3] = [1.0 - wb - wc, wb, wc]
+        let q = motor.v3(0.0, 0.0, 0.0)
+        let quieta = q
+        let ahora = q
+        for e in 0..3u64 {
+            let c = s.solido.corners[tri * 3 + e]
+            q = q.add(s.pieles[k].cubierta.puntos[c.p.to_u64() - p0].mul(pesos[e]))
+            quieta = quieta.add(s.pieles[k].cubierta.pares_normal[c.n.to_u64() - n0].mul(pesos[e]))
+            ahora = ahora.add(amplio(s.solido.normal(tri * 3 + e)).mul(pesos[e]))
+        }
+        if !(quieta.len() > 1.0e-9) || !(ahora.len() > 1.0e-9) { break }
+        let orilla = s.pieles[k].cubierta.puntos[s.solido.corners[tri * 3 + 1].p.to_u64() - p0].sub(s.pieles[k].cubierta.puntos[s.solido.corners[tri * 3].p.to_u64() - p0])
+        let .Some((a0, b0, c0)) = ejes_punta(quieta.unit(), orilla) else { break }
+        let .Some((a1, b1, c1)) = ejes_punta(ahora.unit(), ab) else { break }
+        let m = Marco { x: a1.mul(a0.x).add(b1.mul(b0.x)).add(c1.mul(c0.x)), y: a1.mul(a0.y).add(b1.mul(b0.y)).add(c1.mul(c0.y)), z: a1.mul(a0.z).add(b1.mul(b0.z)).add(c1.mul(c0.z)), o: p }
+        m.o = p.sub(m.gira(q))
+        return m
+    }
+    s.marcos[quien]
+}
+
+/// Pone los puntos de cada piel como van en ese segundo. Una pose por esqueleto.
+fn Plato.doblar(mut s: Plato, segundo: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.pieles.len() == 0 { return out }
+    let pose: Option<esqueleto.Pose> = .None
+    let hueso: u64 = 0
+    for i in 0..s.pieles.len() {
+        if !s.pieles[i].doblar(segundo, mut pose, mut hueso) { continue }
+        let cosa = s.pieles[i].cosa
+        let puntos = std.mem.take<Vec<motor.V3>>(mut s.pieles[i].puntos)
+        let normales = std.mem.take<Vec<motor.V3>>(mut s.pieles[i].normales)
+        let a = if cosa > 0 { s.hasta_punto[cosa - 1] } else { 0u64 }
+        let b = if cosa > 0 { s.hasta_normal[cosa - 1] } else { 0u64 }
+        let cambio = puntos.len() != s.hasta_punto[cosa] - a
+        for k in 0..puntos.len() {
+            let v = trazo.dibujo.narrow(puntos[k])
+            if !cambio && (s.puntos[a + k].x.to_bits() != v.x.to_bits() || s.puntos[a + k].y.to_bits() != v.y.to_bits() || s.puntos[a + k].z.to_bits() != v.z.to_bits()) { cambio = true }
+            s.puntos[a + k] = v
+        }
+        for k in 0..normales.len() { s.normales[b + k] = trazo.dibujo.narrow(normales[k]) }
+        s.pieles[i].puntos = move puntos
+        s.pieles[i].normales = move normales
+        if cambio { out.push(cosa) }
+    }
+    out
+}
+
+/// Lo mismo en el camino sin imagen: las normales de los cantos y la de cada cara, que usan las líneas.
+fn Rodaje.doblar(mut r: Rodaje, segundo: f64) -> bool {
+    if r.pieles.len() == 0 { return false }
+    let pose: Option<esqueleto.Pose> = .None
+    let hueso: u64 = 0
+    let cambio = false
+    let caras = r.puntos.len()
+    for i in 0..r.pieles.len() {
+        if !r.pieles[i].doblar(segundo, mut pose, mut hueso) { continue }
+        let cosa = r.pieles[i].cosa
+        let luz = r.pieles[i].luz
+        let puntos = std.mem.take<Vec<motor.V3>>(mut r.pieles[i].puntos)
+        let normales = std.mem.take<Vec<motor.V3>>(mut r.pieles[i].normales)
+        let p0 = if cosa > 0 { r.hasta_punto[cosa - 1] } else { 0u64 }
+        let f0 = if cosa > 0 { r.hasta_cara[cosa - 1] } else { 0u64 }
+        for k in 0..puntos.len() {
+            let v = trazo.dibujo.narrow(puntos[k])
+            let era = r.estudio.solido.pts[p0 + k]
+            if era.x.to_bits() != v.x.to_bits() || era.y.to_bits() != v.y.to_bits() || era.z.to_bits() != v.z.to_bits() { cambio = true }
+            r.estudio.solido.pts[p0 + k] = v
+        }
+        for k in 0..normales.len() { r.estudio.solido.normals[luz + k] = trazo.dibujo.narrow(normales[k]) }
+        for t in 0..r.pieles[i].cubierta.origen.len() {
+            let a = puntos[r.pieles[i].cubierta.esquinas[t * 3]]
+            let b = puntos[r.pieles[i].cubierta.esquinas[t * 3 + 1]]
+            let c = puntos[r.pieles[i].cubierta.esquinas[t * 3 + 2]]
+            let n = b.sub(a).cross(c.sub(a))
+            r.estudio.solido.normals[caras + f0 + t] = trazo.dibujo.narrow(if n.len() > 1.0e-12 { n.unit() } else { motor.v3(0.0, 0.0, 1.0) })
+        }
+        r.pieles[i].puntos = move puntos
+        r.pieles[i].normales = move normales
+    }
+    cambio
+}
+
+/// Qué parte de los triángulos puede voltear un pliegue antes de avisar.
+const VOLTEA_PIEL: f64 = 0.03
+
+/// Estira y tope del afinado. Mira a 30 por segundo como mucho.
+fn pieles_mal(e: Escena, t: escena.Toma) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    if t.pieles().len() == 0 { return out }
+    for piel in t.pieles() {
+        let cual: Option<u64> = .None
+        for i in 0..e.cosas.len() { if e.cosas[i].nombre == piel.pieza { cual = .Some(i) } }
+        let .Some(i) = cual else { continue }
+        let c = e.cosas[i]
+        let hecha: Option<esqueleto.Cubierta> = .None
+        for p in e.pieles { if p.cosa == i { hecha = .Some(p.cubierta.clone()) } }
+        if hecha.is_none() {
+            let entera = c.malla.clone_flat()
+            entera.move_by(c.lugar)
+            let l = Ligera.de(entera, c.tintas, 0u32)
+            hecha = try { .Some(piel.arbol.cubierta(l.puntos, u64s(l.esquinas), l.normales, u64s(l.luces), piel.ajuste)?) } catch { x => {
+                out.push(Aviso { regla: "esqueleto", que: "«${piel.pieza}» no se pudo vestir: ${x.por}", arreglo: "revisa la malla y las juntas" })
+                continue
+            } }
+        }
+        let .Some(cubierta) = hecha else { continue }
+        if cubierta.aviso.len() > 0 {
+            out.push(Aviso { regla: "esqueleto", que: "«${piel.pieza}»: ${cubierta.aviso}", arreglo: "sube el detalle o simplifica la malla" })
+        }
+        // De cada mal, solo el peor instante.
+        let (estira, en_estira) = (2.0f64, 0.0f64)
+        let (comprime, en_comprime) = (0.25f64, 0.0f64)
+        let (voltea, en_voltea) = ((cubierta.origen.len().to_f64() * VOLTEA_PIEL).to_u64(), 0.0f64)
+        let sobra = voltea
+        for k in 0..std.f64.ceil(t.segundos * 30.0).to_u64() + 1 {
+            let s = motor.least(k.to_f64() / 30.0, t.segundos)
+            let q = try { cubierta.estira(piel.arbol.pose(s, piel.plan)?)? } catch { x => {
+                out.push(Aviso { regla: "esqueleto", que: "«${piel.pieza}» no se puede doblar en el segundo ${mm(s)}: ${x.por}", arreglo: "revisa las juntas y las metas de ese segundo" })
+                break
+            } }
+            if q.estira > estira { estira = q.estira; en_estira = s }
+            if q.comprime < comprime { comprime = q.comprime; en_comprime = s }
+            if q.volteados > voltea { voltea = q.volteados; en_voltea = s }
+        }
+        let arreglo = if piel.ajuste.camina { "dobla menos o reparte el giro entre más juntas" } else { "ponle camina=si a la piel, dobla menos o reparte el giro entre más juntas" }
+        if estira > 2.0 { out.push(Aviso { regla: "esqueleto", que: "«${piel.pieza}» se estira hasta ${mm(estira)} veces en el segundo ${mm(en_estira)}", arreglo: arreglo.clone() }) }
+        if comprime < 0.25 { out.push(Aviso { regla: "esqueleto", que: "«${piel.pieza}» se encoge hasta ${mm(comprime)} de su largo en el segundo ${mm(en_comprime)}", arreglo: arreglo.clone() }) }
+        if voltea > sobra { out.push(Aviso { regla: "esqueleto", que: "«${piel.pieza}» se encima en el pliegue: $voltea de ${cubierta.origen.len()} triángulos en el segundo ${mm(en_voltea)}", arreglo }) }
+    }
+    out
+}
+
+/// Si algo de esa pieza lleva dibujo que deba seguir al doblez: material, brillo o vidrio sucio.
+priv fn Plato.lleva_dibujo(s: Plato, desde: u64, hasta: u64) -> bool {
+    let antes: Option<u32> = .None
+    for i in desde..hasta {
+        if antes == .Some(s.tinta[i]) { continue }
+        antes = .Some(s.tinta[i])
+        let t = s.pintadas[s.tinta[i].to_u64()]
+        if t.lustre > 0 || t.materia.clase != .Lisa || t.materia.mundo > 0 || (t.vidrio > 0.0 && t.cristal.suciedad > 0.0) { return true }
+    }
+    false
+}
+
+/// El reposo de cada piel con dibujo va al final de `fijas`, que se sube una sola vez: una cabecera y un registro por triángulo.
+/// `en_reposo` en `gpu/camino.inc` los lee. Sin pieles no agrega nada.
+fn Plato.guardar_reposos(mut s: Plato) {
+    s.reposos = []
+    let nada = trazo.dibujo.narrow(motor.v3(0.0, 0.0, 0.0))
+    for k in 0..s.pieles.len() {
+        let pieza = s.pieles[k].cosa
+        let desde: u64 = 0
+        while desde < s.pieza.len() && s.pieza[desde].to_u64() != pieza { desde += 1 }
+        let hasta = desde
+        while hasta < s.pieza.len() && s.pieza[hasta].to_u64() == pieza { hasta += 1 }
+        if !s.lleva_dibujo(desde, hasta) { continue }
+        let p0 = if pieza > 0 { s.hasta_punto[pieza - 1] } else { 0u64 }
+        let n0 = if pieza > 0 { s.hasta_normal[pieza - 1] } else { 0u64 }
+        // `n0` en uno pide el programa completo, el único que sabe leerlo.
+        s.fijas.push(tarjeta.Pintada { m: tarjeta.Hecha { u: nada, clase: 0u32, v: nada, escala: 0.0f32, w: nada, semilla: 0u32, otro: nada, relieve: 0.0f32, desgaste: 0.0f32, polvo: 0.0f32, n0: 1u32, n1: desde.to_u32() }, color: nada, metal: 0.0f32, luz: nada, aspereza: 0.0f32 })
+        s.reposos.push((pieza, s.fijas.len().to_u32()))
+        for tri in desde..hasta {
+            let p: Vec<trazo.dibujo.F3> = []
+            let n: Vec<trazo.dibujo.F3> = []
+            for e in 0..3u64 {
+                let c = s.solido.corners[tri * 3 + e]
+                p.push(trazo.dibujo.narrow(s.pieles[k].cubierta.puntos[c.p.to_u64() - p0]))
+                n.push(trazo.dibujo.narrow(s.pieles[k].cubierta.pares_normal[c.n.to_u64() - n0]))
+            }
+            s.fijas.push(tarjeta.Pintada { m: tarjeta.Hecha { u: p[0], clase: 0u32, v: p[1], escala: 0.0f32, w: p[2], semilla: 0u32, otro: n[0], relieve: 0.0f32, desgaste: 0.0f32, polvo: 0.0f32 }, color: n[1], metal: 0.0f32, luz: n[2], aspereza: 0.0f32 })
+        }
+    }
+}

@@ -1,0 +1,529 @@
+/// Pruebas de interruptores, conservación de energía en horno blanco y varianza del muestreo.
+namespace pantalla
+
+priv fn proyecto_muestreo() -> proyecto.Proyecto fails { proyecto.Falla } {
+    let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Base\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":80,\"fondo\":80,\"alto\":2}}]},{\"nombre\":\"Bloque\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":18,\"fondo\":18,\"alto\":20},\"z\":2}]}]}")?
+    p.poner("pantalla", "{\"colores\":{\"Base\":\"#cccccc\",\"Bloque\":\"#c07040\"},\"acabados\":{\"Base\":{\"metal\":0,\"aspereza\":0.85},\"Bloque\":{\"metal\":1,\"aspereza\":0.75}},\"imagen\":{\"mesa\":{\"muestras\":8,\"rebotes\":2,\"limpiar\":1}}}")?
+    p.poner("escena", "{\"tomas\":[{\"nombre\":\"mesa\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[55,-90,65],\"hacia\":[0,0,10],\"abertura\":38}],\"luces\":[{\"tipo\":\"punto\",\"lugar\":[45,-40,85],\"tamano\":16,\"fuerza\":3}]}]}")?
+    p
+}
+
+test "con los interruptores apagados el PNG es idéntico byte por byte y medir zonas no lo altera" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, tarjeta.Luz } {
+        let p = proyecto_muestreo()?
+        std.sys.Fs.write("a.formir", std.bytes.of_str(p.a_texto()))?
+        let base = correr(["a.formir", "--toma", "mesa", "base", "--cuadro", "0", "--tamano", "32x24"], "letras")
+        assert base.codigo == 0u8 && !base.texto.contains("zona ")
+        let apagado = correr(["a.formir", "--toma", "mesa", "apagado", "--cuadro", "0", "--tamano", "32x24"], "letras", 0, ModoMateria {}, OpcionesMuestreo {})
+        assert apagado.codigo == 0u8
+        let zonas = correr(["a.formir", "--toma", "mesa", "zonas", "--cuadro", "0", "--tamano", "32x24"], "letras", 0, ModoMateria {}, OpcionesMuestreo { medir: true, crudo: true })
+        assert zonas.codigo == 0u8 && std.text.split(zonas.texto, "zona ").len() == 17
+        for y in 0..4u64 { for x in 0..4u64 { assert zonas.texto.contains("zona $x $y ") } }
+        let png = std.sys.Fs.read("base/cuadro-0000.png")?
+        assert png == std.sys.Fs.read("apagado/cuadro-0000.png")?
+        assert png == std.sys.Fs.read("zonas/cuadro-0000.png")?
+        assert OpcionesMuestreo {}.mascara() == 0u32
+        // La luz sin limpiar solo se guarda si se pide: 8 bytes de medidas y 12 por punto.
+        assert std.sys.Fs.read("zonas/cuadro-0000.luz")?.len() == 8 + 32 * 24 * 12
+        assert !std.sys.Fs.exists("base/cuadro-0000.luz")?
+    }
+}
+
+/// Integración hemisférica exacta en rejilla 2D para comprobar el horno blanco.
+priv fn energia_horno(sup: Superficie, parte: f64, correlada: bool = false, lado: u64 = 300) -> f64 {
+    let bien: f64 = 0.0
+    for i in 0..lado { for j in 0..lado {
+        let z = (i.to_f64() + 0.5) / lado.to_f64()
+        let g = 2.0 * PI * (j.to_f64() + 0.5) / lado.to_f64()
+        let r = std.f64.sqrt(1.0 - z * z)
+        let m = sup.manda_muestreo(motor.v3(r * std.f64.cos(g), r * std.f64.sin(g), z), parte, false, 1.0, correlada)
+        bien += (m.mate.x + m.reflejo.x) * 2.0 / (lado * lado).to_f64()
+    } }
+    bien
+}
+
+test "el muestreo acotado de caras visibles cumple el horno blanco con menos de 0.5 % de error y menos rechazos" {
+    for (nv, aspereza, metal) in [(0.9f64, 0.85f64, 1.0f64), (0.3f64, 0.85f64, 1.0f64), (0.6f64, 0.6f64, 1.0f64), (0.4f64, 0.9f64, 0.0f64)] {
+        let v = motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv)
+        let alfa = aspereza * aspereza
+        let alfa2 = alfa * alfa
+        let f0 = parejo(if metal > 0.5 { 1.0 } else { 0.04 })
+        let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v, nv, difusa: parejo(0.5 * (1.0 - metal)), f0, alfa2, sale: smith(nv, alfa2) }
+        let parte: f64 = if metal > 0.5 { 1.0 } else { 0.4 }
+        let cota = cota_acotada(nv, alfa2)
+        assert cota > 1.0
+        let bien = energia_horno(sup, parte)
+        let suma: f64 = 0.0
+        let rechazos_std: u64 = 0
+        let rechazos_bnd: u64 = 0
+        for k in 0..8192u64 {
+            let r = Reparto { punto: 19, muestra: k.to_u32() }
+            let (x, y) = r.par(RUMBO)
+            let (tipo, _) = r.par(CUAL)
+            let hs = cara_vista(v, alfa, x, y)
+            if hs.mul(2.0 * v.dot(hs)).sub(v).z <= 0.0 { rechazos_std += 1 }
+            let hb = cara_vista_acotada(v, alfa, x, y)
+            let rb = hb.mul(2.0 * v.dot(hb)).sub(v)
+            if rb.z <= 0.0 { rechazos_bnd += 1 }
+            let rumbo = if tipo < parte { rb } else {
+                let (a, b) = trazo.lampara.disco(x, y)
+                motor.v3(a, b, std.f64.sqrt(std.f64.max(1.0 - x, 0.0)))
+            }
+            if rumbo.z <= 0.0 { continue }
+            let m = sup.manda_muestreo(rumbo, parte, true, cota, false)
+            let pesa = (m.mate.x + m.reflejo.x) / m.seguido
+            assert pesa <= 1.0 / parte + 0.000001
+            suma += pesa / 8192.0
+        }
+        assert rechazos_bnd < rechazos_std
+        assert std.f64.abs(suma - bien) < 0.005 * bien
+    }
+}
+
+test "el reflejo acotado coincide con la mezcla con lámparas sin sesgo" {
+    provide { std.tasks.PoolTasks } {
+        let p = proyecto.de_texto("{\"formato\":1,\"piezas\":[{\"nombre\":\"Piso\",\"pasos\":[{\"tipo\":\"caja\",\"medidas\":{\"ancho\":120,\"fondo\":120,\"alto\":2}}]}]}")?
+        p.poner("pantalla", "{\"acabados\":{\"Piso\":{\"metal\":1,\"aspereza\":0.8}},\"imagen\":{\"mesa\":{\"muestras\":256,\"rebotes\":1,\"limpiar\":0}}}")?
+        p.poner("escena", "{\"tomas\":[{\"nombre\":\"mesa\",\"segundos\":1,\"camara\":[{\"segundo\":0,\"desde\":[0,-60,40],\"hacia\":[0,0,2],\"abertura\":30}],\"luces\":[{\"tipo\":\"punto\",\"lugar\":[0,0,60],\"tamano\":20}]}]}")?
+        let e0 = Escena.de(p)?
+        let e1 = Escena.de(p)?
+        e1.muestreo = OpcionesMuestreo { acotado: true }
+        let toma = escena.leer(p, e0.cajas(), 1.5)?[0].clone()
+        let r0 = Rodaje.final(e0, toma.clone())?
+        let r1 = Rodaje.final(e1, toma)?
+        let c0 = Capas { pedidas: pedir_capas("directa,rebotes")? }
+        let c1 = Capas { pedidas: pedir_capas("directa,rebotes")? }
+        let _ = r0.con_capas(0.4, 24, 16, mut c0)
+        let _ = r1.con_capas(0.4, 24, 16, mut c1)
+        let s0: f64 = 0.0
+        let s1: f64 = 0.0
+        for i in 0..24 * 16u64 { for k in 0..3u64 {
+            s0 += c0.datos[i * c0.paso() + k].to_f64() / c0.muestras
+            s1 += c1.datos[i * c1.paso() + k].to_f64() / c1.muestras
+        } }
+        assert s0 > 1.0 && std.f64.abs(s1 - s0) < 0.015 * s0
+    }
+}
+
+/// Media y varianza en horno blanco para un piso dado del reparto entre reflejo y mate.
+priv fn varianza_piso(nv: f64, aspereza: f64, difusa: f64, piso: f64) -> (f64, f64, f64) {
+    let v = motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv)
+    let alfa = aspereza * aspereza
+    let alfa2 = alfa * alfa
+    let f0 = parejo(0.04)
+    let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v, nv, difusa: parejo(difusa), f0, alfa2, sale: smith(nv, alfa2) }
+    let lado = 1.0 - std.f64.min(nv, 1.0)
+    let borde = f0.add(parejo(1.0).sub(f0).mul(lado * lado * lado * lado * lado * (1.0 - aspereza * 0.7)))
+    let parte = std.f64.clamp(brillo(borde) / (brillo(borde) + difusa), piso, 0.9)
+    let bien = energia_horno(sup, parte)
+    let suma: f64 = 0.0
+    let suma2: f64 = 0.0
+    for k in 0..8192u64 {
+        let r = Reparto { punto: 42, muestra: k.to_u32() }
+        let (x, y) = r.par(RUMBO)
+        let (_, tipo) = r.par(CUAL)
+        let rumbo = if tipo < parte {
+            let h = cara_vista(v, alfa, x, y)
+            h.mul(2.0 * v.dot(h)).sub(v)
+        } else {
+            let (a, b) = trazo.lampara.disco(x, y)
+            motor.v3(a, b, std.f64.sqrt(std.f64.max(1.0 - x, 0.0)))
+        }
+        let pesa: f64 = 0.0
+        if rumbo.z > 0.0 {
+            let m = sup.manda(rumbo, parte)
+            if m.seguido > 0.0 { pesa = (m.mate.x + m.reflejo.x) / m.seguido }
+        }
+        suma += pesa
+        suma2 += pesa * pesa
+    }
+    let media = suma / 8192.0
+    (media, suma2 / 8192.0 - media * media, bien)
+}
+
+test "bajar el piso del reparto a 0.02 conserva la energía y reduce la varianza en materiales mates claros" {
+    for (nv, aspereza, difusa) in [(0.8f64, 0.85f64, 0.8f64), (0.7f64, 0.8f64, 0.4f64), (0.7f64, 0.15f64, 0.5f64)] {
+        let (m12, v12, bien) = varianza_piso(nv, aspereza, difusa, 0.12)
+        let (m02, v02, _) = varianza_piso(nv, aspereza, difusa, 0.02)
+        assert std.f64.abs(m12 - bien) < 0.005 * bien
+        assert std.f64.abs(m02 - bien) < 0.005 * bien
+        assert v02 < 0.85 * v12
+    }
+}
+
+test "la sombra entre caras correlacionada recupera energía rasante, no pasa de 1 y cumple el horno blanco" {
+    for (nv, aspereza) in [(0.15f64, 0.85f64), (0.3f64, 0.85f64), (0.15f64, 1.0f64), (0.6f64, 0.85f64)] {
+        let v = motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv)
+        let alfa = aspereza * aspereza
+        let alfa2 = alfa * alfa
+        let g2_sym = smith_g2_correlada(nv, 0.4, alfa2)
+        assert std.f64.abs(g2_sym - smith_g2_correlada(0.4, nv, alfa2)) < 0.000000000001
+        assert g2_sym >= smith(nv, alfa2) * smith(0.4, alfa2) && g2_sym <= 1.0
+        let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v, nv, difusa: parejo(0.0), f0: parejo(1.0), alfa2, sale: smith(nv, alfa2) }
+        let e_sep = energia_horno(sup, 1.0, false)
+        let e_cor = energia_horno(sup, 1.0, true)
+        assert e_cor > e_sep && e_cor <= 1.0
+        if nv <= 0.16 { assert e_cor > 1.15 * e_sep }
+        let cota = cota_acotada(nv, alfa2)
+        for acotado in [false, true] {
+            let suma: f64 = 0.0
+            for k in 0..8192u64 {
+                let r = Reparto { punto: 13, muestra: k.to_u32() }
+                let (x, y) = r.par(RUMBO)
+                let h = if acotado { cara_vista_acotada(v, alfa, x, y) } else { cara_vista(v, alfa, x, y) }
+                let rumbo = h.mul(2.0 * v.dot(h)).sub(v)
+                if rumbo.z <= 0.0 { continue }
+                let m = sup.manda_muestreo(rumbo, 1.0, acotado, cota, true)
+                let pesa = m.reflejo.x / m.seguido
+                assert pesa <= 1.000001
+                suma += pesa / 8192.0
+            }
+            assert std.f64.abs(suma - e_cor) < 0.005 * e_cor
+        }
+    }
+}
+
+test "la tabla de ruido azul conserva las celdas diádicas y baja el error filtrado entre píxeles" {
+    let tabla = tabla_azul()
+    assert tabla.len() == LADO_AZUL * LADO_AZUL * 2
+    // Cada rectángulo diádico recibe exactamente una muestra en dos grupos seguidos.
+    for (px, py) in [(0u64, 0u64), (13u64, 27u64), (63u64, 41u64)] {
+        let h = semilla_azul(px, py)
+        let (a_az, b_az) = azul_par(tabla, px, py)
+        for cual in [BORDE, REBOTE + PRIMERA, REBOTE + RUMBO, REBOTE + CUAL] {
+            for (n, veces) in [(16u64, 4u64), (64u64, 6u64), (256u64, 8u64)] {
+                for grupo in 0..2u64 { for a in 0..veces + 1 {
+                    let hay = std.Vec.filled<bool>(n, false)
+                    for k in 0..n {
+                        let (x, y) = Reparto { punto: h, muestra: (grupo * n + k).to_u32(), azul_a: a_az, azul_b: b_az }.par(cual)
+                        assert x >= 0.0 && x < 1.0 && y >= 0.0 && y < 1.0
+                        let columnas = 1u64 << a
+                        let filas = n / columnas
+                        let celda = (y * filas.to_f64()).to_u64() * columnas + (x * columnas.to_f64()).to_u64()
+                        assert !hay[celda]
+                        hay[celda] = true
+                    }
+                } }
+            }
+        }
+    }
+    // En 64x64 a 1 y 16 muestras, el promedio local 3x3 de una frontera inclinada tiene menos varianza con ruido azul.
+    for (muestras, tope_razon) in [(1u64, 0.55f64), (16u64, 0.90f64)] {
+        let base = std.Vec.filled<f64>(LADO_AZUL * LADO_AZUL, 0.0)
+        let azul = std.Vec.filled<f64>(LADO_AZUL * LADO_AZUL, 0.0)
+        for y in 0..LADO_AZUL { for x in 0..LADO_AZUL {
+            let h = semilla_azul(x, y)
+            let (a_az, b_az) = azul_par(tabla, x, y)
+            let sb: f64 = 0.0
+            let sa: f64 = 0.0
+            for k in 0..muestras {
+                let (xb, yb) = Reparto { punto: h, muestra: k.to_u32() }.par(REBOTE + RUMBO)
+                let (xa, ya) = Reparto { punto: h, muestra: k.to_u32(), azul_a: a_az, azul_b: b_az }.par(REBOTE + RUMBO)
+                if xb + yb > 1.0 { sb += 1.0 }
+                if xa + ya > 1.0 { sa += 1.0 }
+            }
+            let i = y * LADO_AZUL + x
+            base[i] = sb / muestras.to_f64() - 0.5
+            azul[i] = sa / muestras.to_f64() - 0.5
+        } }
+        let vb: f64 = 0.0
+        let va: f64 = 0.0
+        for y in 0..LADO_AZUL { for x in 0..LADO_AZUL {
+            let mb: f64 = 0.0
+            let ma: f64 = 0.0
+            for dy in 0..3u64 { for dx in 0..3u64 {
+                let j = ((y + dy + LADO_AZUL - 1) & 63u64) * LADO_AZUL + ((x + dx + LADO_AZUL - 1) & 63u64)
+                mb += base[j]
+                ma += azul[j]
+            } }
+            vb += mb * mb
+            va += ma * ma
+        } }
+        assert va < tope_razon * vb
+    }
+}
+
+test "apagado, la superficie y los números salen con los mismos bits que antes" {
+    for (nv, aspereza) in [(0.02f64, 0.045f64), (0.3f64, 0.5f64), (0.9f64, 1.0f64)] {
+        let alfa2 = aspereza * aspereza * aspereza * aspereza
+        let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v: motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv), nv, difusa: parejo(0.3), f0: parejo(0.2), alfa2, sale: smith(nv, alfa2) }
+        for k in 0..64u64 {
+            let (x, y) = Reparto { punto: 5, muestra: k.to_u32() }.par(RUMBO)
+            let (a, b) = trazo.lampara.disco(x, y)
+            let hacia = motor.v3(a, b, std.f64.sqrt(1.0 - x))
+            let antes = sup.manda(hacia, 0.12)
+            let ahora = sup.manda_muestreo(hacia, 0.12, false, 1.0, false)
+            assert antes.mate.x.to_bits() == ahora.mate.x.to_bits() && antes.reflejo.x.to_bits() == ahora.reflejo.x.to_bits() && antes.seguido.to_bits() == ahora.seguido.to_bits()
+        }
+    }
+}
+
+test "la tabla azul no se repite entre bloques ni entre cuadros, y dentro de un bloque da cada celda una vez" {
+    let otra = (0.5f64).to_bits()
+    let fijos: u64 = 0
+    let cuadros: u64 = 0
+    for by in 0..8u64 { for bx in 0..8u64 {
+        let (ax, ay) = lugar_azul(bx * 64, by * 64, 0)
+        let (vx, vy) = lugar_azul(bx * 64 + 64, by * 64, 0)
+        let (cx, cy) = lugar_azul(bx * 64, by * 64, otra)
+        if ax == vx && ay == vy { fijos += 1 }
+        if ax == cx && ay == cy { cuadros += 1 }
+    } }
+    // Al azar coincidirían 64 / 4096: casi nunca.
+    assert fijos <= 1 && cuadros <= 1
+    let hay = std.Vec.filled<bool>(LADO_AZUL * LADO_AZUL, false)
+    for y in 64..128u64 { for x in 192..256u64 {
+        let (cx, cy) = lugar_azul(x, y, otra)
+        assert !hay[cy * LADO_AZUL + cx]
+        hay[cy * LADO_AZUL + cx] = true
+    } }
+}
+
+test "el ruido azul fijo no parpadea entre cuadros en una escena quieta, y el otro no se repite" {
+    provide { std.tasks.PoolTasks } {
+        let p = proyecto_muestreo()?
+        let e0 = Escena.de(p)?
+        let e1 = Escena.de(p)?
+        e1.muestreo = OpcionesMuestreo { azul: true, azul_fijo: true }
+        let e2 = Escena.de(p)?
+        e2.muestreo = OpcionesMuestreo { azul: true }
+        let toma = escena.leer(p, e0.cajas(), 1.5)?[0].clone()
+        let r0 = Rodaje.final(e0, toma.clone())?
+        let r1 = Rodaje.final(e1, toma.clone())?
+        let r2 = Rodaje.final(e2, toma)?
+        let c2a = Capas { pedidas: pedir_capas("directa")? }
+        let c2b = Capas { pedidas: pedir_capas("directa")? }
+        let _ = r2.con_capas(0.0, 24, 16, mut c2a)
+        let _ = r2.con_capas(0.5, 24, 16, mut c2b)
+        let cambia = false
+        for i in 0..c2a.datos.len() { if c2a.datos[i] != c2b.datos[i] { cambia = true; break } }
+        assert cambia
+        let c0a = Capas { pedidas: pedir_capas("directa")? }
+        let c0b = Capas { pedidas: pedir_capas("directa")? }
+        let c1a = Capas { pedidas: pedir_capas("directa")? }
+        let c1b = Capas { pedidas: pedir_capas("directa")? }
+        let _ = r0.con_capas(0.0, 24, 16, mut c0a)
+        let _ = r0.con_capas(0.5, 24, 16, mut c0b)
+        let _ = r1.con_capas(0.0, 24, 16, mut c1a)
+        let _ = r1.con_capas(0.5, 24, 16, mut c1b)
+        let dif_base = false
+        for i in 0..c0a.datos.len() { if c0a.datos[i] != c0b.datos[i] { dif_base = true; break } }
+        assert dif_base
+        assert c1a.datos.len() == c1b.datos.len()
+        for i in 0..c1a.datos.len() { assert c1a.datos[i] == c1b.datos[i] }
+    }
+}
+
+test "con cielo fijo las dos referencias no usan la misma semilla" {
+    provide { std.tasks.PoolTasks } {
+        let p = proyecto_muestreo()?
+        let e = Escena.de(p)?
+        let t = escena.leer(p, e.cajas(), 4.0 / 3.0)?[0].clone()
+        let s = Plato.de(e, Imagen { detalle: "bajo" }, true, Dictamen {}, t)?
+        s.cielo.estrellas = 1.0
+        assert s.semilla_de_rayos(0) == 0
+        s.muestreo.referencia = true
+        let a = s.semilla_de_rayos(0)
+        s.muestreo.referencia = false
+        s.muestreo.otra_mitad = true
+        let b = s.semilla_de_rayos(0)
+        assert a != 0 && b != 0 && a != b
+    }
+}
+
+test "juntas, las mejoras reducen el error contra una referencia independiente de 2048 muestras sin sesgo" {
+    let tabla = tabla_azul()
+    for (nv, aspereza, difusa, metal) in [(0.7f64, 0.85f64, 0.0f64, 1.0f64), (0.8f64, 0.85f64, 0.8f64, 0.0f64)] {
+        let v = motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv)
+        let alfa = aspereza * aspereza
+        let alfa2 = alfa * alfa
+        let f0 = parejo(if metal > 0.5 { 1.0 } else { 0.04 })
+        let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v, nv, difusa: parejo(difusa), f0, alfa2, sale: smith(nv, alfa2) }
+        let cota = cota_acotada(nv, alfa2)
+        let lado = 1.0 - std.f64.min(nv, 1.0)
+        let borde = f0.add(parejo(1.0).sub(f0).mul(lado * lado * lado * lado * lado * (1.0 - aspereza * 0.7)))
+        let p_base = if difusa <= 0.0001 { 1.0 } else { std.f64.clamp(brillo(borde) / (brillo(borde) + difusa), 0.12, 0.9) }
+        let p_bajo = if difusa <= 0.0001 { 1.0 } else { std.f64.clamp(brillo(borde) / (brillo(borde) + difusa), 0.02, 0.9) }
+        let ref_suma: f64 = 0.0
+        for p in 0..16u64 {
+            let h_ref = revolver(p.wrapping_mul(0x9e3779b97f4a7c15u64) ^ 0x873126b9u64)
+            for k in 0..2048u64 {
+                let r = Reparto { punto: h_ref, muestra: k.to_u32() }
+                let (x, y) = r.par(REBOTE + RUMBO)
+                let (_, tipo) = r.par(REBOTE + CUAL)
+                let rumbo = if tipo < p_base {
+                    let mh = cara_vista(v, alfa, x, y)
+                    mh.mul(2.0 * v.dot(mh)).sub(v)
+                } else {
+                    let (a, b) = trazo.lampara.disco(x, y)
+                    motor.v3(a, b, std.f64.sqrt(std.f64.max(1.0 - x, 0.0)))
+                }
+                if rumbo.z <= 0.0 { continue }
+                let m = sup.manda(rumbo, p_base)
+                if !(m.seguido > 0.0) { continue }
+                let cielo = 0.6 + 0.8 * rumbo.z + (if rumbo.x > 0.15 { 0.7 } else { 0.0 })
+                ref_suma += cielo * (m.mate.x + m.reflejo.x) / m.seguido
+            }
+        }
+        let ref_val = ref_suma / (16.0 * 2048.0)
+        let eb2: f64 = 0.0
+        let ej2: f64 = 0.0
+        let media_j: f64 = 0.0
+        for py in 0..16u64 { for px in 0..16u64 {
+            let h = semilla_azul(px, py)
+            let (a_az, b_az) = azul_par(tabla, px, py)
+            let sb: f64 = 0.0
+            let sj: f64 = 0.0
+            for k in 0..64u64 {
+                let rb = Reparto { punto: h, muestra: k.to_u32() }
+                let (xb, yb) = rb.par(REBOTE + RUMBO)
+                let (_, tb) = rb.par(REBOTE + CUAL)
+                let db = if tb < p_base {
+                    let mh = cara_vista(v, alfa, xb, yb)
+                    mh.mul(2.0 * v.dot(mh)).sub(v)
+                } else {
+                    let (a, b) = trazo.lampara.disco(xb, yb)
+                    motor.v3(a, b, std.f64.sqrt(std.f64.max(1.0 - xb, 0.0)))
+                }
+                if db.z > 0.0 {
+                    let mb = sup.manda(db, p_base)
+                    if mb.seguido > 0.0 { sb += (0.6 + 0.8 * db.z + (if db.x > 0.15 { 0.7 } else { 0.0 })) * (mb.mate.x + mb.reflejo.x) / mb.seguido }
+                }
+                let rj = Reparto { punto: h, muestra: k.to_u32(), azul_a: a_az, azul_b: b_az }
+                let (xj, yj) = rj.par(REBOTE + RUMBO)
+                let (_, tj) = rj.par(REBOTE + CUAL)
+                let dj = if tj < p_bajo {
+                    let mh = cara_vista_acotada(v, alfa, xj, yj)
+                    mh.mul(2.0 * v.dot(mh)).sub(v)
+                } else {
+                    let (a, b) = trazo.lampara.disco(xj, yj)
+                    motor.v3(a, b, std.f64.sqrt(std.f64.max(1.0 - xj, 0.0)))
+                }
+                if dj.z > 0.0 {
+                    let mj = sup.manda_muestreo(dj, p_bajo, true, cota, false)
+                    if mj.seguido > 0.0 { sj += (0.6 + 0.8 * dj.z + (if dj.x > 0.15 { 0.7 } else { 0.0 })) * (mj.mate.x + mj.reflejo.x) / mj.seguido }
+                }
+            }
+            let vb = sb / 64.0 - ref_val
+            let vj = sj / 64.0 - ref_val
+            eb2 += vb * vb
+            ej2 += vj * vj
+            media_j += sj / 64.0
+        } }
+        assert std.f64.abs(media_j / 256.0 - ref_val) < 0.005 * ref_val
+        assert ej2 < 0.85 * eb2
+    }
+}
+
+test "con la energía completa un espejo áspero devuelve casi toda la luz y nunca de más" {
+    for aspereza in [0.045f64, 0.2, 0.4, 0.6, 0.8, 1.0] { for nv in [0.1f64, 0.3, 0.6, 0.95] { for correlada in [false, true] {
+        // En lo muy pulido ni una rejilla fina alcanza a ver el reflejo: ahí basta con que casi no se sume nada.
+        let alfa = aspereza * aspereza
+        let falta = falta_de(perdida(alfa, nv, correlada), 1.026)
+        if aspereza < 0.1 { assert falta < 0.03; continue }
+        let v = motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv)
+        let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v, nv, difusa: parejo(0.0), f0: parejo(1.0), alfa2: alfa * alfa, sale: smith(nv, alfa * alfa) }
+        let sale = energia_horno(sup, 1.0, correlada, if aspereza < 0.3 { 1200 } else { 300 }) * (1.0 + falta)
+        assert sale > 0.94 && sale < 1.003
+    } } }
+}
+
+test "la energía tiñe otra vez el metal, no toca lo mate y apagada da lo mismo" {
+    let v = motor.v3(0.8, 0.0, 0.6)
+    let sup = Superficie { n: motor.v3(0.0, 0.0, 1.0), v, nv: 0.6, difusa: parejo(0.2), f0: motor.v3(1.0, 0.7, 0.3), alfa2: 0.4096, sale: smith(0.6, 0.4096) }
+    let hacia = motor.v3(-0.6, 0.0, 0.8)
+    let antes = sup.manda_suya(hacia, 0.5)
+    assert antes.reflejo.x == sup.manda(hacia, 0.5).reflejo.x
+    sup.falta = falta_de(perdida(0.64, 0.6, false), 1.026)
+    let luego = sup.manda_suya(hacia, 0.5)
+    assert luego.mate.x == antes.mate.x && luego.seguido == antes.seguido
+    assert luego.reflejo.x > 1.2 * antes.reflejo.x && luego.reflejo.z / luego.reflejo.x < antes.reflejo.z / antes.reflejo.x
+    assert OpcionesMuestreo { energia: true }.mascara() == 32u32
+}
+
+test "el metal cepillado recupera su luz y con barniz se queda igual" {
+    let n = motor.v3(0.0, 0.0, 1.0)
+    let sup = Superficie { n, v: motor.v3(0.8, 0.0, 0.6), nv: 0.6, difusa: parejo(0.0), f0: parejo(1.0), alfa2: 0.1296, sale: smith(0.6, 0.1296) }
+    let t = Toque { color: parejo(1.0), metal: 1.0, aspereza: 0.6 }
+    let x = motor.v3(1.0, 0.0, 0.0)
+    let y = motor.v3(0.0, 1.0, 0.0)
+    for barniz in [-1.0f64, 0.3] {
+        let p = Brillo { tipo: "cepillado", hilo: 0.5, barniz }.hacer("b")?.piel(sup, t, 0.6, x, filtro.Momentos {}, x, y)
+        p.compensar()
+        if barniz >= 0.0 { assert p.falta == 0.0; continue }
+        assert p.falta > 0.0
+        let suma: f64 = 0.0
+        for i in 0..300u64 { for j in 0..300u64 {
+            let z = (i.to_f64() + 0.5) / 300.0
+            let g = 2.0 * PI * (j.to_f64() + 0.5) / 300.0
+            let r = std.f64.sqrt(1.0 - z * z)
+            suma += p.manda(motor.v3(r * std.f64.cos(g), r * std.f64.sin(g), z), 1.0).reflejo.x * 2.0 / 90000.0
+        } }
+        assert suma > 0.88 && suma < 1.0
+    }
+}
+
+/// Horno blanco con lo mismo que usa el trazador. El reflejo se integra con caras visibles y el mate con su coseno: así se ve lo muy liso.
+priv fn horno_parejo(sup: Superficie, n: u64) -> (f64, f64) {
+    let alfa = std.f64.sqrt(sup.alfa2)
+    let mate: f64 = 0.0
+    let reflejo: f64 = 0.0
+    for k in 0..n {
+        let r = Reparto { punto: 77, muestra: k.to_u32() }
+        let (x, y) = r.par(RUMBO)
+        let h = cara_vista(sup.v, alfa, x, y)
+        let l = h.mul(2.0 * sup.v.dot(h)).sub(sup.v)
+        if l.z > 0.0 {
+            let m = sup.manda_suya(l, 1.0)
+            if m.seguido > 0.0 { reflejo += m.reflejo.x / m.seguido }
+        }
+        let (a, b) = trazo.lampara.disco(x, y)
+        let z = std.f64.sqrt(std.f64.max(1.0 - x, 0.0))
+        if z > 0.0 { mate += sup.manda_suya(motor.v3(a, b, z), 0.0).mate.x / z }
+    }
+    (mate / n.to_f64(), reflejo / n.to_f64())
+}
+
+priv fn superficie_horno(nv: f64, aspereza: f64, f0: f64, correlada: bool, energia: bool) -> Superficie {
+    let alfa = aspereza * aspereza
+    Superficie { n: motor.v3(0.0, 0.0, 1.0), v: motor.v3(std.f64.sqrt(1.0 - nv * nv), 0.0, nv), nv, difusa: parejo(1.0), f0: parejo(f0), alfa2: alfa * alfa, sale: smith(nv, alfa * alfa), correlada, falta: if energia { falta_de(perdida(alfa, nv, correlada), 1.026) } else { 0.0 } }
+}
+
+test "con el mate parejo un blanco devuelve lo que recibe, liso o áspero y desde cualquier ángulo" {
+    for aspereza in [0.045f64, 0.1, 0.3, 0.5, 0.7, 1.0] { for nv in [0.05f64, 0.2, 0.5, 0.9] { for f0 in [0.04f64, 0.5] { for correlada in [false, true] { for energia in [false, true] {
+        let sup = superficie_horno(nv, aspereza, f0, correlada, energia)
+        sup.emparejar()
+        let (mate, reflejo) = horno_parejo(sup, 4096)
+        assert mate + reflejo < 1.0051 && mate + reflejo > 0.98
+    } } } } }
+}
+
+test "apagado, lo liso visto de canto devuelve de más: por eso existe el interruptor" {
+    let (mate, reflejo) = horno_parejo(superficie_horno(0.05, 0.045, 0.04, false, false), 4096)
+    assert mate + reflejo > 1.6
+    assert OpcionesMuestreo { mate: true }.mascara() == 2048u32 && OpcionesMuestreo { barniz: true }.mascara() == 4096u32
+}
+
+test "el mate parejo vale lo mismo al revés y elegir rumbo suma lo mismo que la integral" {
+    for (a, b, aspereza) in [(0.1f64, 0.8f64, 0.3f64), (0.4f64, 0.95f64, 0.045f64), (0.05f64, 0.5f64, 0.7f64)] {
+        let ida = superficie_horno(a, aspereza, 0.04, false, false)
+        let vuelta = superficie_horno(b, aspereza, 0.04, false, false)
+        ida.emparejar()
+        vuelta.emparejar()
+        let x = ida.manda_suya(motor.v3(0.0 - std.f64.sqrt(1.0 - b * b), 0.0, b), 0.4).mate.x / b
+        let y = vuelta.manda_suya(motor.v3(0.0 - std.f64.sqrt(1.0 - a * a), 0.0, a), 0.4).mate.x / a
+        assert std.f64.abs(x - y) < 1.0e-9
+    }
+    let sup = superficie_horno(0.3, 0.5, 0.04, false, false)
+    sup.emparejar()
+    let (mate, reflejo) = horno_parejo(sup, 8192)
+    let suma: f64 = 0.0
+    for k in 0..16384u64 {
+        let r = Reparto { punto: 42, muestra: k.to_u32() }
+        let (x, y) = r.par(RUMBO)
+        let (_, tipo) = r.par(CUAL)
+        let l = if tipo < 0.3 { let h = cara_vista(sup.v, 0.25, x, y); h.mul(2.0 * sup.v.dot(h)).sub(sup.v) } else { let (a, b) = trazo.lampara.disco(x, y); motor.v3(a, b, std.f64.sqrt(std.f64.max(1.0 - x, 0.0))) }
+        if l.z > 0.0 { let m = sup.manda_suya(l, 0.3); if m.seguido > 0.0 { suma += (m.mate.x + m.reflejo.x) / m.seguido / 16384.0 } }
+    }
+    assert std.f64.abs(suma - mate - reflejo) < 0.006
+}

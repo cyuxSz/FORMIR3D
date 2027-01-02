@@ -1,0 +1,211 @@
+/// Textos y dibujos planos encima de la imagen. Todo se mide en partes del cuadro: se ve igual a cualquier tamaño.
+namespace pantalla
+
+/// Renglones de cálculo por cada punto de alto. De lado a lado la cuenta es exacta.
+priv const FILAS: u64 = 8
+
+/// Cuánto tapa una forma en cada punto, de 0 a 1. Cuenta vueltas: los huecos van al revés y dos partes encimadas no se restan.
+fn cubrir(formas: Vec<Vec<motor.P2>>, ancho: u64, alto: u64) -> Vec<f32> {
+    let out = std.Vec.filled<f32>(ancho * alto, 0.0f32)
+    let n = alto * FILAS
+    let cruces: Vec<Vec<(f64, i64)>> = []
+    for _ in 0..n { cruces.push([]) }
+    let fino = FILAS.to_f64()
+    for f in formas {
+        for i in 0..f.len() {
+            let a = f[i]
+            let b = f[(i + 1) % f.len()]
+            if a.y == b.y { continue }
+            let (p, q, va) = if a.y < b.y { (a, b, 1i64) } else { (b, a, -1i64) }
+            // Los renglones cuyo centro queda entre los dos extremos.
+            let desde = std.f64.clamp(std.f64.ceil(p.y * fino - 0.5), 0.0, n.to_f64()).to_u64()
+            let hasta = std.f64.clamp(std.f64.ceil(q.y * fino - 0.5), 0.0, n.to_f64()).to_u64()
+            for j in desde..hasta {
+                let y = (j.to_f64() + 0.5) / fino
+                cruces[j].push((p.x + (q.x - p.x) * (y - p.y) / (q.y - p.y), va))
+            }
+        }
+    }
+    let parte = 1.0 / fino
+    for j in 0..n {
+        let v = cruces[j].clone()
+        if v.len() < 2 { continue }
+        v.sort_by(|a: (f64, i64), b: (f64, i64)| -> Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        let vueltas: i64 = 0
+        let fila = j / FILAS * ancho
+        for i in 0..v.len() - 1 {
+            vueltas += v[i].1
+            if vueltas == 0 { continue }
+            let x0 = std.f64.clamp(v[i].0, 0.0, ancho.to_f64())
+            let x1 = std.f64.clamp(v[i + 1].0, 0.0, ancho.to_f64())
+            if x1 <= x0 { continue }
+            let k0 = x0.to_u64()
+            let k1 = std.num.min(x1.to_u64(), ancho - 1)
+            for k in k0..k1 + 1 {
+                let tapa = std.f64.min(x1, k.to_f64() + 1.0) - std.f64.max(x0, k.to_f64())
+                if tapa > 0.0 { out[fila + k] += (tapa * parte).to_f32() }
+            }
+        }
+    }
+    out
+}
+
+/// Pinta de un color lo que tapa `cubre`.
+fn tenir(mut out: Vec<u8>, cubre: Vec<f32>, tono: u32, opacidad: f64) {
+    let c = [(tono >> 16u32 & 255u32).to_f32(), (tono >> 8u32 & 255u32).to_f32(), (tono & 255u32).to_f32()]
+    for i in 0..cubre.len() {
+        let a = std.num.min(cubre[i], 1.0f32) * opacidad.to_f32()
+        if a <= 0.0f32 { continue }
+        for q in 0..3u64 { out[i * 4 + q] = (out[i * 4 + q].to_f32() * (1.0f32 - a) + c[q] * a + 0.5f32).to_u8() }
+    }
+}
+
+/// La línea hecha forma: cada tramo es un rectángulo y cada punto, un disco. Todos giran hacia el mismo lado.
+fn engrosar(v: Vec<motor.P2>, radio: f64) -> Vec<Vec<motor.P2>> {
+    let out: Vec<Vec<motor.P2>> = []
+    let lados = std.f64.clamp(radio * 4.0, 8.0, 48.0).to_u64()
+    for i in 0..v.len() {
+        let disco: Vec<motor.P2> = []
+        for k in 0..lados {
+            let g = 0.0 - 6.283185307179586 * k.to_f64() / lados.to_f64()
+            disco.push(motor.P2 { x: v[i].x + radio * std.f64.cos(g), y: v[i].y + radio * std.f64.sin(g) })
+        }
+        out.push(disco)
+        if i == 0 { continue }
+        let (a, b) = (v[i - 1], v[i])
+        let largo = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if largo < 1.0e-9 { continue }
+        let x = (a.y - b.y) / largo * radio
+        let y = (b.x - a.x) / largo * radio
+        out.push([motor.P2 { x: a.x + x, y: a.y + y }, motor.P2 { x: b.x + x, y: b.y + y }, motor.P2 { x: b.x - x, y: b.y - y }, motor.P2 { x: a.x - x, y: a.y - y }])
+    }
+    out
+}
+
+priv fn por_tramo(u: f64, p: f64, q: f64, r: f64, s: f64) -> f64 { q + 0.5 * u * (r - p + u * (2.0 * p - 5.0 * q + 4.0 * r - s + u * (3.0 * (q - r) + s - p))) }
+
+/// Los puntos de un trazo, en partes del alto. `suave` pasa por todos sin esquinas.
+priv fn puntos_de(t: corto.Trazo) -> Vec<motor.P2> {
+    let v: Vec<motor.P2> = []
+    for i in 0..t.puntos.len() / 2 { v.push(motor.P2 { x: t.puntos[i * 2], y: t.puntos[i * 2 + 1] }) }
+    let n = v.len()
+    if t.suave && n > 2 {
+        let w: Vec<motor.P2> = []
+        let tramos = if t.cerrado { n } else { n - 1 }
+        for i in 0..tramos {
+            let a = if i > 0 { v[i - 1] } else if t.cerrado { v[n - 1] } else { v[0] }
+            let b = v[i]
+            let c = v[(i + 1) % n]
+            let d = if i + 2 < n || t.cerrado { v[(i + 2) % n] } else { v[n - 1] }
+            for k in 0..12u64 {
+                let u = k.to_f64() / 12.0
+                w.push(motor.P2 { x: por_tramo(u, a.x, b.x, c.x, d.x), y: por_tramo(u, a.y, b.y, c.y, d.y) })
+            }
+        }
+        if !t.cerrado { w.push(v[n - 1]) }
+        v = w
+    }
+    if t.cerrado { v.push(v[0]) }
+    v
+}
+
+/// La primera parte de una línea, por su largo.
+priv fn hasta(v: Vec<motor.P2>, parte: f64) -> Vec<motor.P2> {
+    if parte >= 1.0 { return v.clone() }
+    let total: f64 = 0.0
+    for i in 1..v.len() { total += std.f64.hypot(v[i].x - v[i - 1].x, v[i].y - v[i - 1].y) }
+    let queda = total * parte
+    let out: Vec<motor.P2> = [v[0]]
+    for i in 1..v.len() {
+        let d = std.f64.hypot(v[i].x - v[i - 1].x, v[i].y - v[i - 1].y)
+        if d >= queda {
+            let u = if d > 0.0 { queda / d } else { 0.0 }
+            out.push(motor.P2 { x: v[i - 1].x + (v[i].x - v[i - 1].x) * u, y: v[i - 1].y + (v[i].y - v[i - 1].y) * u })
+            break
+        }
+        queda -= d
+        out.push(v[i])
+    }
+    out
+}
+
+/// Los contornos de cada renglón y su ancho, en puntos de una imagen de ese alto.
+fn renglones(letra: motor.Letter, r: corto.Rotulo, alto: f64) -> Vec<(Vec<Vec<motor.P2>>, f64)> fails { Falla } {
+    let out: Vec<(Vec<Vec<motor.P2>>, f64)> = []
+    for s in std.text.split(r.texto, "\n") {
+        if s.len() == 0 { out.push(([], 0.0)); continue }
+        out.push(try { letra.contornos(s, r.alto * alto)? } catch { f => fail Falla { por: "«$s»: ${f.text()}" } })
+    }
+    out
+}
+
+/// Lo que ocupa un texto en partes del cuadro: izquierda, arriba, derecha y abajo.
+fn ocupa(letra: motor.Letter, r: corto.Rotulo, aspecto: f64) -> (f64, f64, f64, f64) fails { Falla } {
+    let v = renglones(letra, r, 1.0)?
+    let mayor: f64 = 0.0
+    for (_, w) in v { mayor = std.f64.max(mayor, w) }
+    let a = mayor / aspecto
+    let x = if r.alinea == "izquierda" { r.x } else if r.alinea == "derecha" { r.x - a } else { r.x - a * 0.5 }
+    let h = r.alto * (1.0 + 1.7 * (v.len() - 1).to_f64())
+    (x, r.y - h * 0.5, x + a, r.y + h * 0.5)
+}
+
+/// Dibuja un rótulo como va en ese cuadro del material. `punto` es de dónde se cuenta su lugar.
+fn pintar(mut out: Vec<u8>, r: corto.Rotulo, cuadro: u64, opacidad: f64, punto: (f64, f64), letra: motor.Letter, ancho: u64, alto: u64) fails { Falla } {
+    let (llega, ve) = r.en(cuadro)
+    if ve * opacidad <= 0.0 { return }
+    let tono = color(r.color)?
+    let w = ancho.to_f64()
+    let h = alto.to_f64()
+    let x0 = (punto.0 + r.x - 0.5) * w
+    let y0 = (punto.1 + r.y - 0.5) * h
+    let traza = r.aparece == "traza"
+    if r.texto.len() > 0 {
+        let v = renglones(letra, r, h)?
+        let salto = r.alto * h * 1.7
+        let y = y0 + r.alto * h * 0.5 - salto * 0.5 * (v.len() - 1).to_f64()
+        for (contornos, largo) in v {
+            let x = if r.alinea == "izquierda" { x0 } else if r.alinea == "derecha" { x0 - largo } else { x0 - largo * 0.5 }
+            let formas: Vec<Vec<motor.P2>> = []
+            for c in contornos {
+                let f: Vec<motor.P2> = []
+                for p in c { f.push(motor.P2 { x: x + p.x, y: y - p.y }) }
+                formas.push(f)
+            }
+            let cubre = cubrir(formas, ancho, alto)
+            if traza && llega < 1.0 {
+                // Se descubre de izquierda a derecha, con la orilla suave.
+                let orilla = std.f64.max(r.alto * h, 1.0)
+                let va = x - orilla + (largo + orilla) * llega
+                for i in 0..cubre.len() { if cubre[i] > 0.0f32 { cubre[i] = cubre[i] * std.f64.clamp((va + orilla - (i % ancho).to_f64()) / orilla, 0.0, 1.0).to_f32() } }
+            }
+            tenir(mut out, cubre, tono, ve * opacidad)
+            y += salto
+        }
+    }
+    for t in r.trazos {
+        let v: Vec<motor.P2> = []
+        for p in puntos_de(t) { v.push(motor.P2 { x: x0 + p.x * h, y: y0 + p.y * h }) }
+        if t.relleno {
+            let cubre = cubrir([v.clone()], ancho, alto)
+            tenir(mut out, cubre, tono, ve * opacidad * (if traza { std.f64.clamp((llega - 0.6) / 0.4, 0.0, 1.0) } else { 1.0 }))
+            if !traza { continue }
+        }
+        tenir(mut out, cubrir(engrosar(hasta(v, if traza { llega } else { 1.0 }), r.grosor * h * 0.5), ancho, alto), tono, ve * opacidad)
+    }
+}
+
+/// Dónde se ve en el cuadro el punto al que se pega un rótulo; nada si queda detrás de la cámara.
+fn en_cuadro(t: escena.Toma, r: corto.Rotulo, segundo: f64, aspecto: f64) -> Option<(f64, f64)> fails { Falla } {
+    let i = t.en(segundo)
+    let p = motor.v3(r.punto[0], r.punto[1], r.punto[2])
+    if r.pieza.len() > 0 {
+        let .Some(k) = t.cual_pieza(r.pieza) else { fail Falla { por: "un rótulo se pega a «${r.pieza}», que no existe" } }
+        p = i.piezas[k].punto(p)
+    }
+    let c = i.camara
+    let d = p.sub(c.desde)
+    let hondo = d.dot(c.frente()) * c.pendiente()
+    if hondo <= 1.0e-9 { return .None }
+    .Some((0.5 + d.dot(c.derecha) / (hondo * aspecto) * 0.5, 0.5 - d.dot(c.arriba()) / hondo * 0.5))
+}

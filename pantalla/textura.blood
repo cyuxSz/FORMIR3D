@@ -1,0 +1,573 @@
+/// Imágenes sobre las piezas: de color y de relieve, siempre a la misma escala en milímetros. Dónde cae cada una sale de los pasos:
+/// en una cara plana se apoya derecha y en un cilindro se enrolla. Nadie tiene que acomodar nada a mano.
+namespace pantalla
+
+/// Lo que pide el proyecto. Los nombres de archivo se cuentan desde la carpeta del proyecto.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Textura {
+    /// La de color. Vacío: solo el color de la pieza.
+    pub imagen: str = ""
+    /// La de relieve, un mapa de normales como los de glTF: hunde y levanta la luz sin cambiar la forma.
+    pub relieve: str = ""
+    /// Cuántos milímetros cubre la imagen de lado a lado antes de repetirse.
+    pub mide: f64 = 50.0
+    /// Una imagen gris de alturas: lo blanco arriba y lo negro hundido `hondo` milímetros. Se ve con fondo y se hace sombra. Sin
+    /// `relieve`, de aquí sale también hacia dónde mira la luz.
+    pub altura: str = ""
+    pub hondo: f64 = 2.0
+    /// 0 repite la imagen tal cual. Con otro número la arma con trozos sin orden, de ese tamaño respecto a la imagen; 0.5 va bien.
+    pub romper: f64 = 0.0
+    /// Los trozos también giran. Déjalo apagado si el dibujo tiene un sentido, como una veta.
+    pub girar: bool = false
+    pub semilla: u64 = 0
+    /// Qué tan mate es cada punto: lo blanco, mate. Se lee el verde, así que sirve una gris o la que junta todo de glTF.
+    @std.Json(omit_empty: true) pub aspereza: str = ""
+    /// Qué es metal: lo blanco. Se lee el azul; puede ser el mismo archivo que la aspereza.
+    @std.Json(omit_empty: true) pub metal: str = ""
+    /// Reservadas: se guardan con el proyecto y todavía no se dibujan.
+    @std.Json(omit_empty: true) pub emision: str = ""
+    @std.Json(omit_empty: true) pub opacidad: str = ""
+}
+
+/// Las imágenes que sí se dibujan.
+fn Textura.rutas(t: Textura) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in [t.imagen.clone(), t.relieve.clone(), t.altura.clone(), t.aspereza.clone(), t.metal.clone()] { if r.len() > 0 { out.push(r.clone()) } }
+    out
+}
+
+/// Un archivo de imagen. Llega vacío hasta `Escena.cargar`.
+pub struct Foto { pub ruta: str, pub bytes: Vec<u8> = [], pub tipo: str = "", pub ancho: u32 = 0u32, pub alto: u32 = 0u32 }
+
+/// Un tramo recto de un eje y hacia dónde mira ahí el centro de la imagen.
+@derive(Copy)
+priv struct Recta { desde: motor.V3, va: motor.V3, largo: f64, centro: motor.V3 }
+
+/// Una curva del eje: sale de `desde` hacia `va` y dobla hacia `lado`.
+@derive(Copy)
+priv struct Codo { desde: motor.V3, va: motor.V3, lado: motor.V3, curva: f64, angulo: f64 }
+
+/// El eje de un cilindro o de una barra, para enrollar la imagen a su alrededor. Entre dos rectas hay un codo.
+pub struct Rollo {
+    pub paso: u64
+    pub radio: f64
+    /// La mitad de lo ancho y de lo alto, si la barra es rectangular. En una redonda, cero.
+    pub ancho: f64 = 0.0
+    pub alto: f64 = 0.0
+    rectas: Vec<Recta> = []
+    codos: Vec<Codo> = []
+    /// Lo recorrido hasta donde empieza cada parte: recta, codo, recta...
+    hecho: Vec<f64> = []
+    /// Cuántos puntos se dieron y cuál de ellos empieza cada recta: con eso numera el motor sus superficies.
+    puntos: u64 = 0
+    inicio: Vec<u64> = []
+}
+
+// Las láminas de corto conservan su límite.
+const PESO: u64 = 16777216
+/// Lo que se deja libre para Windows y los demás programas.
+const MARGEN_RAM: u64 = 536870912
+/// Sin saber cuánta memoria hay, lo mismo que deja pedir `memoria_texturas`.
+const SIN_SABER: u64 = 4294967296
+const LADO: u32 = 4096u32
+
+/// Cuánta memoria pueden ocupar las imágenes: la libre menos 0.5 GB.
+fn Escena.cabe(e: Escena) -> u64 { if e.libre == 0 { SIN_SABER } else if e.libre > MARGEN_RAM { e.libre - MARGEN_RAM } else { 0 } }
+
+/// Solo un archivo dentro de la carpeta del proyecto, escrito igual en Windows y en Linux.
+fn adentro(ruta: str) -> bool {
+    if ruta.contains("\\") || ruta.contains(":") { return false }
+    for p in std.text.split(ruta, "/") { if p.len() == 0 || p == "." || p == ".." { return false } }
+    true
+}
+
+/// El sitio de una imagen en `fotos`; la misma en dos piezas va una sola vez.
+priv fn Escena.foto(mut e: Escena, ruta: str) -> u64 {
+    let k: u64 = 0
+    while k < e.fotos.len() && e.fotos[k].ruta != ruta { k += 1 }
+    if k == e.fotos.len() { e.fotos.push(Foto { ruta: ruta.clone() }) }
+    k
+}
+
+/// Anota una textura y sus imágenes, sin abrirlas. `quien` es para decir de cuál se habla.
+fn Escena.anotar(mut e: Escena, t: Textura, quien: str) -> u32 fails { Falla } {
+    if !(t.mide >= 0.01 && t.mide <= 1000000.0) { fail Falla { por: "textura de «$quien»: mide va en milímetros, desde 0.01" } }
+    t.vale("textura de «$quien»")?
+    for ruta in t.rutas() {
+        if !adentro(ruta) { fail Falla { por: "textura de «$quien»: «$ruta» debe estar en la carpeta del proyecto, escrita como texturas/madera.png" } }
+        let _ = e.foto(ruta)
+    }
+    e.texturas.push(t.clone())
+    (e.texturas.len() - 1).to_u32()
+}
+
+/// Lee las imágenes que pide la escena. `carpeta` es la del proyecto, vacía o terminada en diagonal.
+/// Cada una se abre completa: un archivo cortado se dice aquí y no aparece roto dentro del juego.
+pub fn Escena.cargar(mut e: Escena, carpeta: str, toma: str = "", sin_texturas: bool = false, relieve: bool = true) needs { std.sys.Fs } fails { Falla } {
+    e.mapas.clear()
+    e.luts = []
+    e.mapas_textura = []
+    e.canales_mapa = []
+    for i in 0..e.imagenes.len() {
+        if toma.len() > 0 && e.imagenes[i].0 != toma { continue }
+        if e.imagenes[i].1.entorno.mapa is .Some(m) {
+            let mapa = m.clone()
+            e.cargar_mapa(carpeta, mapa)?
+        }
+        if e.imagenes[i].1.gradacion.lut is .Some(x) { let lut = x.clone(); e.cargar_lut(carpeta, lut)? }
+    }
+    if sin_texturas || e.fotos.len() == 0 { return }
+    e.leer_fotos(carpeta)?
+    // Sin toma no hay imagen final: el .glb y el juego no abren los niveles, y el corto los comprueba al trazar.
+    if toma.len() > 0 {
+        let limite: u64 = 512
+        for (nombre, m) in e.imagenes { if nombre == toma { limite = m.memoria_texturas } }
+        e.comprobar_memoria(limite, relieve)?
+    }
+    for f in e.fotos {
+        try { let _ = image.decode(f.bytes.view_of(), image.Caps { max_pixels: f.ancho.to_u64() * f.alto.to_u64() })? } catch { _ => fail Falla { por: "${f.ruta}: no es una imagen PNG o JPEG, o está dañada" } }
+    }
+}
+
+/// Las tintas que lleva alguna pieza. Sin piezas armadas cuentan todas.
+fn Escena.tintas_usadas(e: Escena) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(e.tintas.len(), e.cosas.len() == 0)
+    for c in e.cosas { for t in c.tintas { out[t.to_u64()] = true } }
+    for i in 0..e.tintas.len() { if out[i] { if e.tintas[i].capas is .Some(k) { for x in e.capas[k.to_u64()] { out[x.tinta.to_u64()] = true } } } }
+    out
+}
+
+/// Una textura anotada puede no estar en ninguna cara: tapada por otra, o de una rotura que esta toma no tiene.
+fn Escena.texturas_usadas(e: Escena) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(e.texturas.len(), e.cosas.len() == 0)
+    let tintas = e.tintas_usadas()
+    for i in 0..e.tintas.len() { if tintas[i] { if e.tintas[i].textura is .Some(k) { out[k.to_u64()] = true } } }
+    out
+}
+
+/// Una copia por uso distinto. Los canales son RGBA8, también para la normal y su longitud.
+/// `lado` mayor que 0 deja fuera los niveles más finos que esa vista.
+fn Escena.comprobar_memoria(e: Escena, limite: u64, relieve: bool = true, lado: u64 = 0) fails { Falla } {
+    if limite < 16 || limite > 4096 { fail Falla { por: "imagen.memoria_texturas va de 16 a 4096 MB" } }
+    let suma: u64 = 0
+    let usadas = e.texturas_usadas()
+    for f in e.fotos {
+        let color = false
+        let usa_relieve = false
+        let gris = false
+        let normales: Vec<f64> = []
+        let acabado = false
+        for k in 0..e.texturas.len() {
+            if !usadas[k] { continue }
+            let t = e.texturas[k]
+            if t.imagen == f.ruta { color = true }
+            if relieve && t.relieve == f.ruta { usa_relieve = true }
+            // La misma foto de alturas se abre una vez; el relieve derivado, una por pendiente.
+            if t.altura == f.ruta {
+                gris = true
+                if relieve && t.relieve.len() == 0 && t.hondo > 0.0 {
+                    let empina = t.hondo / t.mide
+                    if !normales.contains(empina) { normales.push(empina) }
+                }
+            }
+            if t.aspereza == f.ruta || t.metal == f.ruta { acabado = true }
+        }
+        let (ancho, alto) = lado_mapa(f.ancho.to_u64(), f.alto.to_u64(), lado)
+        let peso = bytes_niveles(ancho, alto)
+        if color { suma += peso }
+        if usa_relieve { suma += peso }
+        // La altura, la aspereza y el metal del mismo archivo se leen de una sola copia.
+        if gris || acabado { suma += peso }
+        suma += peso * normales.len()
+    }
+    if suma > limite * 1048576 {
+        fail Falla { por: "Las texturas abiertas con sus niveles piden ${(suma + 1048575) / 1048576} MB y hay $limite MB. Ajusta imagen.memoria_texturas para esta toma." }
+    }
+    if suma > e.cabe() {
+        fail Falla { por: "Las texturas abiertas con sus niveles piden ${(suma + 1048575) / 1048576} MB y quedan ${e.cabe() / 1048576} MB libres sin contar 512 MB de margen. Cierra otros programas o usa imágenes más chicas." }
+    }
+}
+
+/// El tamaño del nivel más fino que se guarda. Con `lado` 0 se conserva el original.
+fn lado_mapa(ancho: u64, alto: u64, lado: u64) -> (u64, u64) {
+    let a: u64 = ancho
+    let b: u64 = alto
+    while lado > 0 && (a > lado || b > lado) {
+        a = std.num.max<u64>(1, a / 2)
+        b = std.num.max<u64>(1, b / 2)
+    }
+    (a, b)
+}
+
+fn bytes_niveles(ancho: u64, alto: u64) -> u64 {
+    let a = ancho
+    let b = alto
+    let total = a * b * 4
+    while a > 1 || b > 1 {
+        a = std.num.max<u64>(1, a / 2)
+        b = std.num.max<u64>(1, b / 2)
+        total += a * b * 4
+    }
+    total
+}
+
+/// Lee solo los archivos comprimidos y sus cabeceras. La revisión tampoco necesita abrir los píxeles.
+fn Escena.leer_fotos(mut e: Escena, carpeta: str) needs { std.sys.Fs } fails { Falla } {
+    let suma: u64 = 0
+    for k in 0..e.fotos.len() {
+        let ruta = e.fotos[k].ruta.clone()
+        let bytes: Vec<u8> = []
+        try {
+            // Una carpeta enlazada llevaría a leer fuera del proyecto. `stat` no sigue el enlace: dice que lo es.
+            for i in 0..ruta.len() {
+                if ruta.byte(i) != 47u8 { continue }
+                let dir = ruta[0..i].clone()
+                if !(std.sys.Fs.stat("$carpeta$dir")?.kind is .Dir) { fail Falla { por: "$ruta: «$dir» debe ser una carpeta del proyecto, no un enlace" } }
+            }
+            let s = std.sys.Fs.stat("$carpeta$ruta")?
+            if !(s.kind is .File) { fail Falla { por: "$ruta: no es un archivo" } }
+            suma += s.len
+            if suma > e.cabe() { fail Falla { por: "$ruta: las imágenes pesan ${(suma + 1048575) / 1048576} MB y quedan ${e.cabe() / 1048576} MB libres sin contar 512 MB de margen" } }
+            bytes = std.sys.Fs.read("$carpeta$ruta")?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Falla { por: "$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}" },
+            f => fail f,
+        }
+        let caps = image.Caps { max_pixels: LADO.to_u64() * LADO.to_u64() }
+        let h = try { image.inspect(bytes.view_of(), caps)? } catch {
+            image.Error.PixelLimit { .. } => fail Falla { por: "$ruta: cada lado puede tener hasta $LADO puntos" },
+            _ => fail Falla { por: "$ruta: no es una imagen PNG o JPEG, o está dañada" },
+        }
+        // glTF 2.0 solo acepta estos dos tipos.
+        if h.format != .Png && h.format != .Jpeg { fail Falla { por: "$ruta: guárdala como PNG o JPEG" } }
+        if h.w > LADO || h.h > LADO { fail Falla { por: "$ruta: cada lado puede tener hasta $LADO puntos" } }
+        e.fotos[k] = Foto { ruta, bytes, tipo: h.format.mime(), ancho: h.w, alto: h.h }
+    }
+    for t in e.texturas {
+        let guia = if t.imagen.len() > 0 { t.imagen.clone() } else { t.relieve.clone() }
+        for otra in [t.aspereza.clone(), t.metal.clone()] {
+            let primera = t.rutas()
+            if otra.len() == 0 || otra == primera[0] { continue }
+            let a = e.foto(primera[0])
+            let b = e.foto(otra)
+            if e.fotos[a].ancho.to_u64() * e.fotos[b].alto.to_u64() != e.fotos[a].alto.to_u64() * e.fotos[b].ancho.to_u64() {
+                fail Falla { por: "${primera[0]} y $otra deben tener la misma proporción" }
+            }
+        }
+        if t.altura.len() > 0 && guia.len() > 0 {
+            let a = e.foto(guia)
+            let b = e.foto(t.altura)
+            if e.fotos[a].ancho.to_u64() * e.fotos[b].alto.to_u64() != e.fotos[a].alto.to_u64() * e.fotos[b].ancho.to_u64() {
+                fail Falla { por: "$guia y ${t.altura} deben tener la misma proporción" }
+            }
+        }
+        if t.imagen.len() == 0 || t.relieve.len() == 0 { continue }
+        let a = e.foto(t.imagen)
+        let b = e.foto(t.relieve)
+        // Las dos se apoyan igual: con otra proporción, una saldría estirada.
+        if e.fotos[a].ancho.to_u64() * e.fotos[b].alto.to_u64() != e.fotos[a].alto.to_u64() * e.fotos[b].ancho.to_u64() {
+            fail Falla { por: "${t.imagen} y ${t.relieve} deben tener la misma proporción" }
+        }
+    }
+}
+
+/// Las medidas de una repetición de la textura, en milímetros. `alto` sigue la proporción de la imagen.
+fn Escena.paso_de(e: Escena, t: u32) -> (f64, f64) {
+    let x = e.texturas[t.to_u64()]
+    let rutas = x.rutas()
+    let ruta = if rutas.len() > 0 { rutas[0].clone() } else { "" }
+    for f in e.fotos { if f.ruta == ruta && f.ancho > 0u32 { return (x.mide, x.mide * f.alto.to_f64() / f.ancho.to_f64()) } }
+    (x.mide, x.mide)
+}
+
+/// `v` girado `t` alrededor de `eje`.
+priv fn girar_en(v: motor.V3, eje: motor.V3, t: f64) -> motor.V3 {
+    v.mul(std.f64.cos(t)).add(eje.cross(v).mul(std.f64.sin(t))).add(eje.mul(eje.dot(v) * (1.0 - std.f64.cos(t))))
+}
+
+/// El eje de una barra de `ancho` por `alto`.
+pub fn Rollo.recto(paso: u64, ancho: f64, alto: f64, curva: f64, puntos: Vec<motor.V3>) -> Rollo {
+    let out = Rollo.de(paso, std.f64.hypot(ancho, alto) / 2.0, curva, puntos, 0.999)
+    out.ancho = ancho / 2.0
+    out.alto = alto / 2.0
+    out
+}
+
+/// El eje que pasa por `puntos` y dobla con radio `curva`, igual que lo dobla el motor. Está parado si sube más que `parado`.
+pub fn Rollo.de(paso: u64, radio: f64, curva: f64, puntos: Vec<motor.V3>, parado: f64 = 0.7) -> Rollo {
+    // Un punto en medio de una recta no es una esquina: el motor tampoco lo cuenta.
+    let ps: Vec<motor.V3> = [puntos[0]]
+    let inicio: Vec<u64> = [0]
+    for i in 1..puntos.len() - 1 {
+        let a = puntos[i].sub(ps[ps.len() - 1]).unit()
+        let b = puntos[i + 1].sub(puntos[i]).unit()
+        if a.cross(b).len() / (1.0 + a.dot(b)) > 0.000000001 { ps.push(puntos[i]); inicio.push(i) }
+    }
+    ps.push(puntos[puntos.len() - 1])
+    let out = Rollo { paso, radio, puntos: puntos.len(), inicio }
+    let desde = ps[0]
+    let va = ps[1].sub(ps[0]).unit()
+    // La unión queda atrás si empieza parado, y abajo si empieza acostado.
+    let mira = if std.f64.abs(va.z) >= parado { motor.v3(0.0, -1.0, 0.0) } else { motor.v3(0.0, 0.0, 1.0) }
+    let centro = mira.sub(va.mul(va.dot(mira))).unit()
+    let hecho: f64 = 0.0
+    for i in 1..ps.len() {
+        out.hecho.push(hecho)
+        if i + 1 == ps.len() { out.rectas.push(Recta { desde, va, largo: ps[i].sub(desde).dot(va), centro }); break }
+        let sigue = ps[i + 1].sub(ps[i]).unit()
+        // Tangente de medio giro.
+        let medio = va.cross(sigue).len() / (1.0 + va.dot(sigue))
+        // El motor deja en esquina los giros muy chicos. Ahí la imagen dobla en un radio de la barra a cada lado, si cabe.
+        let cabe = 0.45 * std.f64.min(ps[i].sub(ps[i - 1]).len(), ps[i + 1].sub(ps[i]).len()) / medio
+        let c = Codo { desde: motor.v3(0.0, 0.0, 0.0), va, lado: sigue.sub(va.mul(va.dot(sigue))).unit(), curva: if 2.0 * std.f64.atan(medio) <= ESQUINA { std.f64.min(radio / medio, cabe) } else { curva }, angulo: 2.0 * std.f64.atan(medio) }
+        c.desde = ps[i].sub(va.mul(c.curva * medio))
+        let largo = c.desde.sub(desde).dot(va)
+        out.rectas.push(Recta { desde, va, largo, centro })
+        hecho += largo
+        out.hecho.push(hecho)
+        hecho += c.curva * c.angulo
+        centro = girar_en(centro, va.cross(c.lado), c.angulo)
+        desde = ps[i].add(sigue.mul(c.curva * medio))
+        va = sigue
+        out.codos.push(c)
+    }
+    out
+}
+
+/// Dónde queda un punto respecto al eje: cuánto lleva recorrido, hacia dónde sale y, ahí mismo, hacia dónde quedan la derecha y el
+/// centro de la imagen.
+@derive(Copy)
+priv struct Sitio { hecho: f64, sale: motor.V3, derecha: motor.V3, centro: motor.V3 }
+
+priv fn Sitio.angulo(s: Sitio) -> f64 { std.f64.atan2(s.sale.dot(s.derecha), s.sale.dot(s.centro)) }
+
+/// El sitio de un punto contado desde la recta o el codo `k`, y cuánto se sale de sus extremos.
+priv fn Rollo.en(r: Rollo, k: u64, p: motor.V3) -> (Sitio, f64) {
+    if k % 2 == 0 {
+        let a = r.rectas[k / 2]
+        let x = p.sub(a.desde).dot(a.va)
+        return (Sitio { hecho: r.hecho[k] + x, sale: p.sub(a.desde).sub(a.va.mul(x)), derecha: a.va.cross(a.centro), centro: a.centro }, if x < 0.0 { x } else { std.f64.max(x - a.largo, 0.0) })
+    }
+    let c = r.codos[k / 2]
+    let eje = c.va.cross(c.lado)
+    let v = p.sub(c.desde).sub(c.lado.mul(c.curva))
+    let t = std.f64.atan2(v.dot(c.va), -v.dot(c.lado))
+    let centro = girar_en(r.rectas[k / 2].centro, eje, t)
+    (Sitio { hecho: r.hecho[k] + c.curva * t, sale: v.add(girar_en(c.lado, eje, t).mul(c.curva)), derecha: girar_en(c.va, eje, t).cross(centro), centro }, if t < 0.0 { t * c.curva } else { std.f64.max(t - c.angulo, 0.0) * c.curva })
+}
+
+/// La parte del eje, recta o codo, de donde salió la superficie `part` del motor: `2 + i` es la recta que sale del punto `i` y, después
+/// de todas, va la curva de cada punto. Las que quedan a media recta no cuentan.
+priv fn Rollo.parte(r: Rollo, part: u64) -> u64 {
+    for k in 0..r.inicio.len() {
+        if part == 2 + r.inicio[k] { return 2 * k }
+        if k > 0 && part == r.puntos + r.inicio[k] { return 2 * k - 1 }
+    }
+    0
+}
+
+/// El sitio de un punto. `parte` es la del eje de donde salió su cara; si el punto ya cae en la de junto, se mide en esa: así dos
+/// caras vecinas dan siempre lo mismo.
+priv fn Rollo.lugar(r: Rollo, parte: u64, p: motor.V3) -> Sitio {
+    let k = std.num.min<u64>(parte, r.hecho.len() - 1)
+    let antes = false
+    let despues = false
+    loop {
+        let (s, fuera) = r.en(k, p)
+        if fuera < 0.0 && k > 0 && !despues { k -= 1; antes = true; continue }
+        if fuera > 0.0 && k + 1 < r.hecho.len() && !antes { k += 1; despues = true; continue }
+        return s
+    }
+}
+
+/// El sitio de un punto de una barra rectangular. Sus lados planos no dicen de qué parte del eje salieron: es la que lo contiene.
+priv fn Rollo.buscar(r: Rollo, p: motor.V3) -> Sitio {
+    let (mejor, _) = r.en(0, p)
+    let peor: f64 = 1.0e300
+    for k in 0..r.hecho.len() {
+        let (s, fuera) = r.en(k, p)
+        let falta = std.f64.abs(fuera) + std.f64.max(std.f64.abs(s.sale.dot(s.derecha)) - r.ancho, 0.0) + std.f64.max(std.f64.abs(s.sale.dot(s.centro)) - r.alto, 0.0)
+        if falta < peor { peor = falta; mejor = s }
+    }
+    mejor
+}
+
+/// Dónde cae un triángulo que mira hacia `n` en una barra rectangular. La imagen da la vuelta doblando en cada arista, con el centro
+/// arriba, o al frente si la barra empieza parada, y la unión en una arista del lado contrario.
+priv fn Rollo.doblado(r: Rollo, n: motor.V3, p: [motor.V3; 3]) -> [(f64, f64); 3] {
+    let c = r.buscar(p[0].add(p[1]).add(p[2]).mul(1.0 / 3.0))
+    let al_lado = std.f64.abs(n.dot(c.derecha)) > std.f64.abs(n.dot(c.centro))
+    let positivo = c.sale.dot(if al_lado { c.derecha } else { c.centro }) > 0.0
+    // En un conducto se mira desde adentro y la derecha es la otra.
+    let lado: f64 = if n.dot(c.sale) < 0.0 { -1.0 } else { 1.0 }
+    let out: [(f64, f64); 3] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    for k in 0..3u64 {
+        let s = r.buscar(p[k])
+        let x = s.sale.dot(s.derecha)
+        let y = s.sale.dot(s.centro)
+        let u = if !al_lado { if positivo { x } else { 2.0 * r.ancho + 2.0 * r.alto - x } } else if positivo { r.ancho + r.alto - y } else { y - r.ancho - r.alto }
+        out[k] = (lado * u, s.hecho)
+    }
+    out
+}
+
+/// Dónde cae en la imagen cada esquina de un triángulo que salió de la cara `f`, en milímetros: a la derecha y hacia arriba, vista
+/// desde fuera.
+fn Cosa.apoyo(a: Cosa, f: u64, puesto: [motor.V3; 3]) -> [(f64, f64); 3] {
+    let n = a.malla.normal(f)
+    let p = puesto
+    if a.ejes is .Some(e) {
+        // La imagen gira con su pieza.
+        n = motor.v3(e[0].dot(n), e[1].dot(n), e[2].dot(n))
+        for k in 0..3u64 { let q = puesto[k]; p[k] = motor.v3(e[0].dot(q), e[1].dot(q), e[2].dot(q)) }
+    }
+    let marca = a.malla.tags[f]
+    let out: [(f64, f64); 3] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    // Las superficies 0 y 1 de una barra son sus puntas, y la imagen va apoyada en ellas como en cualquier cara plana.
+    for r in a.rollos { if r.ancho > 0.0 && r.paso == marca.op.to_u64() && marca.part > 1u32 { return r.doblado(n, p) } }
+    if marca.kind == .Round {
+        for r in a.rollos {
+            if r.paso != marca.op.to_u64() { continue }
+            // Un cilindro es una sola recta.
+            let parte = if r.codos.len() > 0 { r.parte(marca.part.to_u64()) } else { 0 }
+            let vuelta = 6.283185307179586
+            let s0 = r.lugar(parte, p[0])
+            let primero = s0.angulo()
+            // En un agujero se mira desde adentro y la derecha es la otra.
+            let lado = if n.dot(s0.sale) < 0.0 { -r.radio } else { r.radio }
+            let suma: f64 = 0.0
+            for k in 0..3u64 {
+                let s = r.lugar(parte, p[k])
+                let t = s.angulo()
+                // Las tres esquinas se cuentan del mismo lado de la unión.
+                if t - primero > vuelta / 2.0 { t -= vuelta } else if primero - t > vuelta / 2.0 { t += vuelta }
+                suma += t
+                out[k] = (t, s.hecho)
+            }
+            let mueve = if suma / 3.0 > vuelta / 2.0 { -vuelta } else if suma / 3.0 <= -vuelta / 2.0 { vuelta } else { 0.0f64 }
+            for k in 0..3u64 { let (t, s) = out[k]; out[k] = (lado * (t + mueve), s) }
+            return out
+        }
+        // Otra curva, como un redondeo, sigue a la cara plana a la que más se parece.
+        let x = std.f64.abs(n.x)
+        let y = std.f64.abs(n.y)
+        let z = std.f64.abs(n.z)
+        n = if z >= x && z >= y { motor.v3(0.0, 0.0, if n.z < 0.0 { -1.0 } else { 1.0 }) } else if x >= y { motor.v3(if n.x < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0) } else { motor.v3(0.0, if n.y < 0.0 { -1.0 } else { 1.0 }, 0.0) }
+    }
+    let derecha = if std.f64.abs(n.z) > 0.999999 { motor.v3(1.0, 0.0, 0.0) } else { motor.v3(-n.y, n.x, 0.0).unit() }
+    let arriba = n.cross(derecha)
+    for k in 0..3u64 { out[k] = (derecha.dot(p[k]), arriba.dot(p[k])) }
+    out
+}
+
+/// La revisión no recibe el tamaño de salida. Usa los mismos 1080 renglones
+/// y trece instantes por toma que la subdivisión, con la pieza en su lugar.
+fn Escena.revisar_superficies(e: Escena, tomas: Vec<escena.Toma>) -> Vec<Aviso> {
+    let out: Vec<Aviso> = []
+    // Los trece instantes se calculan una vez por toma, no por cada pieza.
+    let momentos: Vec<Vec<escena.Instante>> = []
+    for t in tomas {
+        if e.fotos.len() == 0 { break }
+        let fila: Vec<escena.Instante> = []
+        for j in 0..13u64 { fila.push(t.en(t.segundos * j.to_f64() / 12.0)) }
+        momentos.push(fila)
+    }
+    for i in 0..e.cosas.len() {
+        let c = e.cosas[i]
+        let usadas: Vec<u32> = []
+        let oculta = false
+        for id in c.tintas {
+            let t = e.tintas[id.to_u64()]
+            if t.acabado.transparencia > 0.0 && !t.acabado.dibujo && t.materia.is_some() { oculta = true }
+            if t.textura is .Some(k) { if !usadas.contains(k) { usadas.push(k) } }
+        }
+        if oculta {
+            out.push(Aviso { regla: "vidrio", que: "En «${c.nombre}» el vidrio oculta el dibujo del material", arreglo: "pon \"dibujo\": true en su entrada de `acabados`" })
+        }
+        if usadas.len() == 0 || tomas.len() == 0 { continue }
+        let (lo, hi) = c.malla.bounds()
+        let cerca: f64 = 1.0e30
+        let nombre = ""
+        for k in 0..tomas.len() {
+            let t = tomas[k]
+            for j in 0..13u64 {
+                let instante = momentos[k][j]
+                let l = Marco.de(instante.piezas[i])
+                let ojo = l.vuelve(instante.camara.desde.sub(l.o)).sub(c.lugar)
+                let caja = falta_a(ojo, lo, hi)
+                // Dentro de la caja, la distancia es a la malla: si no, siempre faltan puntos.
+                let distancia = if caja > 0.0 { caja } else { lejos_malla(ojo, c.malla) }
+                let paso = 2.0 * instante.camara.pendiente() * std.f64.max(distancia, 0.001) / RENGLONES
+                if paso < cerca { cerca = paso; nombre = t.nombre.clone() }
+            }
+        }
+        for k in usadas {
+            let x = e.texturas[k.to_u64()]
+            for (r, que) in [(x.emision.clone(), "emision"), (x.opacidad.clone(), "opacidad")] {
+                if r.len() > 0 { out.push(Aviso { regla: "texturas", que: "En «${c.nombre}» la imagen de $que se guarda pero todavía no se dibuja", arreglo: "usa `acabados` para la luz propia o la transparencia" }) }
+            }
+            let (ancho, alto) = e.paso_de(k)
+            let grande = hi.sub(lo).len() * 4.0 < std.f64.min(ancho, alto)
+            if std.f64.max(ancho, alto) < 2.0 * cerca || grande {
+                let por = if grande { "es tan grande que la pieza cubre menos de un cuarto de la imagen" } else { "es tan chica que ocupa menos de dos puntos incluso en «$nombre»" }
+                out.push(Aviso { regla: "texturas", que: "La textura de «${c.nombre}» $por", arreglo: "ajusta mide en milímetros" })
+            }
+            for f in e.fotos {
+                if f.ancho == 0u32 || (f.ruta != x.imagen && f.ruta != x.relieve && f.ruta != x.aspereza && f.ruta != x.metal) { continue }
+                if ancho > cerca * f.ancho.to_f64() {
+                    out.push(Aviso { regla: "texturas", que: "A «${f.ruta}» en «${c.nombre}» le faltan puntos para la toma «$nombre» a 1080 líneas", arreglo: "usa una imagen de más resolución o reduce mide" })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Distancia de un punto a la malla. Dentro de una caja envolvente, la caja da cero y esto no.
+fn lejos_malla(p: motor.V3, m: motor.Mesh) -> f64 {
+    let mejor: f64 = 1.0e30
+    for f in 0..m.faces() {
+        let a = m.at(m.from(f))
+        for k in m.from(f) + 1..m.to(f) - 1 {
+            let d = lejos_triangulo(p, a, m.at(k), m.at(k + 1))
+            if d < mejor { mejor = d }
+        }
+    }
+    mejor
+}
+
+fn lejos_triangulo(p: motor.V3, a: motor.V3, b: motor.V3, c: motor.V3) -> f64 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return ap.len() }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return bp.len() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = if d1 - d3 != 0.0 { d1 / (d1 - d3) } else { 0.0 }
+        return p.sub(a.add(ab.mul(v))).len()
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return cp.len() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = if d2 - d6 != 0.0 { d2 / (d2 - d6) } else { 0.0 }
+        return p.sub(a.add(ac.mul(w))).len()
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = if (d4 - d3) + (d5 - d6) != 0.0 { (d4 - d3) / ((d4 - d3) + (d5 - d6)) } else { 0.0 }
+        return p.sub(b.add(c.sub(b).mul(w))).len()
+    }
+    let den = va + vb + vc
+    if den == 0.0 { return ap.len() }
+    p.sub(a.add(ab.mul(vb / den)).add(ac.mul(vc / den))).len()
+}
