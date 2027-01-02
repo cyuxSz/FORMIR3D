@@ -1,0 +1,7 @@
+// Fuentes SHA-256 6c7775d90e5ff96aae99cc69cab76ca194635f5c3a5f226f7072840b047626da
+// sencillo.spv SHA-256 eecfea0eb8694568f0d3c50d1bac2c362e0695bff9cbab89eb5721b83734293c
+// completo.spv SHA-256 06b509bb51d8fba9258b3482560076e0bb84b55243926cdaa803e2410eed6afa
+// amplio.spv SHA-256 9b21ca2fd58afcf6b3bf6794453f6d469642844d1e14f12e941b1e4fcd1c6d5f
+// rapida.spv SHA-256 b0b4ed09d363ba7b5176808111391f23e6c6d37ecdbe66c9d33bec1c4af97446
+// imagen.spv SHA-256 617a90ffd6e6ac1b826575661d7c59818b22db1d1e1cf09cff3cd94e75c02c35
+#define FORMIR_VULKAN_CRC { 0xf4bb1afdu, 0x8c65935au, 0x00fc2f18u, 0xa14038bdu, 0x5df8ed57u }

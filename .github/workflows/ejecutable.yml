@@ -1,0 +1,191 @@
+# Deja listo para bajar el programa de Windows que filma, sin compilarlo en cada PC.
+name: Programa de Windows
+on:
+  push:
+    branches: ["ejecutable-*", "medir-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ejecutable-${{ github.sha }}
+  cancel-in-progress: true
+jobs:
+  compilar:
+    if: ${{ !startsWith(github.event.head_commit.message, 'Medir telas') }}
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - run: sh tarjeta/gpu/generar.sh luz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programas-tarjeta-${{ github.sha }}
+          path: |
+            tarjeta/gpu/programas*.inc
+            tarjeta/gpu/unidad.inc
+            tarjeta/gpu/variantes.inc
+            tarjeta/gpu/contraste.inc
+          if-no-files-found: error
+          retention-days: 3
+      # Cabeceras oficiales de Vulkan, en un commit fijo. Solo se usan al compilar.
+      - name: Traer las cabeceras de Vulkan
+        run: |
+          git init -q "$RUNNER_TEMP/vulkan"
+          git -C "$RUNNER_TEMP/vulkan" fetch -q --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git b32b336a4e540ca06c830c48deee337b6f5bca20
+          git -C "$RUNNER_TEMP/vulkan" checkout -q FETCH_HEAD
+          echo "FORMIR_VULKAN_INCLUDE=$(cygpath -m "$RUNNER_TEMP/vulkan/include")" >> "$GITHUB_ENV"
+      - run: ./construir.sh pantalla
+      - name: Comprobar que el programa lleva Vulkan
+        run: grep -qa 'vulkan-1.dll' salida/formir-pantalla.exe
+      - name: Si no compiló, decir todos los errores
+        if: failure()
+        run: |
+          cp -r simulacion blood/apps/
+          cd blood && BLOOD_TOOLCHAIN=local ./blood.exe check --all-errors apps/fisica/ apps/pantalla/ apps/simulacion/
+      - name: Comprobar que abre y filma
+        run: |
+          foto() { ./salida/formir-pantalla ejemplos/caja-abre.formir --toma abrir salida/prueba --cuadro 10 --tamano 320x180; }
+          foto > salida/normal.txt 2>&1
+          test -s salida/prueba/cuadro-0010.png
+          if grep -q '^etapas ' salida/normal.txt; then exit 1; fi
+          mv salida/prueba/cuadro-0010.png salida/base.png
+          FORMIR_ETAPAS=1 foto > salida/etapas.txt 2>&1
+          grep 'etapas us entrada=' salida/etapas.txt
+          grep 'etapas us proyecto=.* letras=' salida/etapas.txt
+          grep 'etapas us png=' salida/etapas.txt
+          cmp salida/base.png salida/prueba/cuadro-0010.png
+          rm -r salida/prueba
+          (cd salida && sha256sum formir-pantalla.exe) | tee salida/sha256.txt
+      # Aquí no hay tarjeta: limpia con el procesador. Con una NVIDIA el mismo paquete usa CUDA.
+      - name: Empacar el módulo limpiador y probarlo
+        run: |
+          ./construir.sh orden
+          ./limpiador/traer.sh windows
+          ./construir.sh paquetes
+          ./limpiador/probar.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formir-pantalla-${{ github.sha }}
+          path: |
+            salida/formir-pantalla.exe
+            salida/letras
+            salida/sha256.txt
+            salida/formir.exe
+            salida/paquetes
+          retention-days: 3
+  # Prueba la física con sus dos motores y deja el programa junto a ellos, con sus licencias.
+  fisica:
+    if: ${{ !startsWith(github.event.head_commit.message, 'Medir telas') }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      MUJOCO: 4.2.0
+      MUJOCO_ZIP: 3e423ba77687a34cdca54d25db443542708c746a46373e7e0673006c699872ff
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Bajar MuJoCo y comprobar su suma
+        run: |
+          mkdir baja
+          curl -fsSL -o baja/mujoco.zip "https://github.com/google-deepmind/mujoco/releases/download/$MUJOCO/mujoco-$MUJOCO-windows-x86_64.zip"
+          echo "$MUJOCO_ZIP  baja/mujoco.zip" | sha256sum -c
+          python -c "import zipfile; z = zipfile.ZipFile('baja/mujoco.zip'); n = [x for x in z.namelist() if x.endswith('/mujoco.dll')][0]; open('simulacion/terceros/mujoco.dll', 'wb').write(z.read(n))"
+      # Si nada de su carpeta cambió, sirve la biblioteca que ya se compiló.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: jolt
+        with:
+          path: simulacion/terceros/jolt.dll
+          key: jolt-windows-2025-${{ hashFiles('simulacion/jolt/*') }}
+      - name: Compilar Jolt en su versión fija
+        if: steps.jolt.outputs.cache-hit != 'true'
+        run: ./simulacion/jolt/armar.sh
+      - run: ./construir.sh fisica
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "180000"
+      # Aunque falle una prueba, el programa sirve para ver qué pasa. La corrida queda en rojo igual.
+      - name: Compilar el programa si alguna prueba falló
+        if: failure()
+        run: |
+          mkdir -p salida/letras && cp visor/recursos/letras/* salida/letras/ && cp simulacion/terceros/*.dll salida/
+          cd blood && BLOOD_TOOLCHAIN=local ./blood.exe build --release simulacion.main -o ../salida/formir-fisica.exe
+      - name: Simular los ejemplos y buscar fallas
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          # Aquí solo se anotan los avisos, en salida/avisos.txt: así también se pueden ver los cuadros con fallas.
+          # Van de cuatro en cuatro y se cuentan en orden.
+          todos="roca-en-la-lona roca-al-agua agua-cae roca-cae asteroides-chocan mantel-cae bandera-ondea goma-y-cable cables-al-viento"
+          una() { ( time timeout 90 ./salida/formir-fisica salida/$1.formir --simular --revisar ) > $1.txt 2>&1 || echo "$1: hay avisos o fallas" >> $1.txt; }
+          export -f una
+          for e in $todos; do cp ejemplos/$e.formir salida/$e.formir; done
+          echo $todos | xargs -n 1 -P 4 bash -c 'una $0'
+          for e in $todos; do echo "== $e"; cat $e.txt; grep "hay avisos o fallas" $e.txt >> salida/avisos.txt || true; done
+          cp simulacion/terceros/LICENSE salida/LICENSE-MuJoCo
+          cp simulacion/terceros/LICENSES_THIRD_PARTY.md salida/LICENSES-MuJoCo.md
+          cp AVISOS.md salida/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: formir-fisica-${{ github.sha }}
+          path: salida
+          retention-days: 3
+  # En un minuto dice todos los errores de escritura de la simulación, sin esperar a que se compilen los motores.
+  revisar:
+    if: ${{ !startsWith(github.event.head_commit.message, 'Medir telas') }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - run: |
+          ./preparar.sh
+          for p in motor esqueleto agua escultura jaula versiones proyecto terreno escena fisica simulacion; do mkdir -p blood/apps/$p; cp -r $p/* blood/apps/$p/; done
+          cd blood && BLOOD_TOOLCHAIN=local ./blood.exe check --all-errors apps/simulacion/
+  # Todas las pruebas que no piden un motor de física.
+  pruebas:
+    if: ${{ !startsWith(github.event.head_commit.message, 'Medir telas') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # El trabajo de física prueba simulacion con las dos bibliotecas.
+        paquetes: ["pantalla", "agua fisica escena corto escultura jaula esqueleto", "motor trazo tarjeta materiales", "particulas terreno filtro procesos vara brillos", "sonido espacio estudio", "visor versiones proyecto biblioteca revisor modulos orden servidor puente"]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - run: sh tarjeta/gpu/generar.sh
+      - run: ./construir.sh probar
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "180000"
+          PAQUETES: ${{ matrix.paquetes }}
+  # Compara maneras de simular la tela. Solo mide; no decide si el resto pasa.
+  telas:
+    if: ${{ startsWith(github.event.head_commit.message, 'Medir telas') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - run: PROBAR=ON ./simulacion/jolt/armar.sh > armar.log 2>&1 || { tail -40 armar.log; exit 1; }
+      - shell: bash
+        run: |
+          for e in grande mantel trapo; do for d in 1e3 3e4 2.5e5 1e6; do echo $e 1 3 $d 1 300 1; done; done | xargs -P 4 -L 1 ./simulacion/jolt/obra/salida/probar | sort
