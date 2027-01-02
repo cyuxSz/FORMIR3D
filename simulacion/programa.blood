@@ -4,7 +4,7 @@ namespace simulacion
 const USO: str = "Uso: formir-fisica proyecto.formir [\"orden\" ...] [--simular [TOMA]] [--revisar] [--contactos TOMA [--json]]\nSin nada más, dice qué física tiene. Con órdenes, aplica todas o ninguna. --simular calcula y guarda el movimiento en el proyecto.\nÓrdenes:"
 const TOPE: u64 = 16777216
 
-pub struct Salida { pub codigo: u8, pub texto: str }
+pub struct Salida { pub codigo: u8, pub texto: str, pub avisos: bool = false }
 priv fn mal(t: str) -> Salida { Salida { codigo: 1, texto: t.clone() } }
 priv fn duda(t: str) -> Salida { Salida { codigo: 2, texto: "$t\n$USO\n${fisica.ORDENES}" } }
 
@@ -39,16 +39,15 @@ pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Sali
         std.sys.IoError { kind, .. } => return mal("$ruta: ${if kind is .NotFound { "ese archivo no existe" } else { proyecto.reason(kind) }}"),
         f => return mal("$ruta: ${f.texto()}"),
     }
-    let letra = motor.Letter {}
-    if p.lleva_texto() { try { letra = motor.Letter.read(std.sys.Fs.read("$letras/Barlow-SemiBold.ttf")?)? } catch { _ => {} } }
+    let letra = p.letra(letras, ruta)
     let out = ""
     try {
         let f = fisica.leer(p)?
-        for o in ordenes { try { f.ordenar(o)? } catch { x => return Salida { codigo: 2, texto: "$o: ${x.por}. No se cambió nada." } } }
+        for o in ordenes { try { f.ordenar(o)?; f.vestir(mut p)? } catch { x => return Salida { codigo: 2, texto: "$o: ${x.por}. No se cambió nada." } } }
         let armadas = if simular || revisar { armar(p, letra)? } else { std.Vec.new<Armada>() }
         if simular {
             f.en(mut p)?
-            out.push(simular_en(mut f, p, armadas, cual, biblioteca, ruta)?)
+            out.push(simular_en(mut f, p, armadas, cual, biblioteca, ruta, letra)?)
         }
         if simular || ordenes.len() > 0 {
             f.en(mut p)?
@@ -64,7 +63,7 @@ pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Sali
             for a in armadas { nombres.push(a.nombre.clone()) }
             let avisos = f.avisos(p, nombres)
             for a in avisos { out.push("$a\n") }
-            if avisos.len() > 0 { return Salida { codigo: 1, texto: out } }
+            if avisos.len() > 0 { return Salida { codigo: 1, texto: out, avisos: true } }
             out.push("Sin avisos\n")
         }
         if out.len == 0 || ordenes.len() > 0 { out.push(f.resumen()) }
@@ -77,11 +76,33 @@ pub fn atender(args: Vec<str>, biblioteca: str, letras: str, ahora: i64) -> Sali
     }
 }
 
-priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Armada>, cual: str, biblioteca: str, ruta: str) -> str needs { Puente, std.tasks.Tasks, std.sys.Fs } fails { Falla } {
-    let cajas: Vec<escena.Caja> = []
-    let pisos = escena.suelos(p)
-    for a in armadas { cajas.push(escena.Caja.de(a.nombre, a.malla, motor.v3(0.0, 0.0, 0.0), pisos)) }
-    let tomas = try { escena.leer(p, cajas, 16.0 / 9.0)? } catch { x => fail Falla { por: x.por } }
+/// Si la toma mueve una copia, entra a la física como las piezas. Un terreno que se mueve no encierra volumen.
+priv fn armadas_de_toma(p: proyecto.Proyecto, armadas: Vec<Armada>, toma: escena.Toma, letra: motor.Letter) -> Vec<Armada> fails { Falla } {
+    let out = armadas.clone()
+    let hay = std.Map.new<str, bool>()
+    for a in out { hay.insert(a.nombre.clone(), true) }
+    let todas = p.puestas()
+    let formas = proyecto.formas_de(todas)
+    for q in todas {
+        if q.copia == 0 { continue }
+        let n = p.nombre_de(q)
+        if hay.lookup(n.clone()).is_some() || !toma.se_mueve(n.clone()) { continue }
+        let (m, _, _) = try { formas.hacer(p, q, letra)? } catch { f => fail Falla { por: f.texto() } }
+        q.acomodar(mut m)
+        m.move_by(q.lugar)
+        out.push(Armada { nombre: n.clone(), malla: move m })
+        hay.insert(n, true)
+    }
+    let terrenos = try { escena.terrenos_de(p)? } catch { f => fail Falla { por: f.por.clone() } }
+    for t in terrenos {
+        if !t.activo || hay.lookup(t.nombre.clone()).is_some() || !toma.se_mueve(t.nombre.clone()) { continue }
+        fail Falla { por: "la simulación no mueve el terreno «${t.nombre}»; quita la regla que lo mueve o deja el terreno quieto" }
+    }
+    out
+}
+
+priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Armada>, cual: str, biblioteca: str, ruta: str, letra: motor.Letter) -> str needs { Puente, std.tasks.Tasks, std.sys.Fs } fails { Falla } {
+    let tomas = try { escena.de(p, 16.0 / 9.0, letra)? } catch { x => fail Falla { por: x.por } }
     let out = ""
     let hechas: u64 = 0
     for i in 0..f.simulaciones.len() {
@@ -93,7 +114,9 @@ priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Arma
         try { abrir_para(s, biblioteca)? } catch { SimError.Library(por) => fail Falla { por: "$por. Instala el módulo de física: lo ya guardado se sigue viendo sin él" }, _ => fail Falla { por: "no se abrió el motor" } }
         let m = Medida {}
         let vasos = vertidos_de(p, s.toma)?
-        let g = grabar(armadas, s, tomas[k], mut m, vasos, "$ruta.liquidos")?
+        let antes = tomas[k].sin_grabar()
+        let suyas = armadas_de_toma(p, armadas, antes.clone(), letra)?
+        let g = grabar(suyas, s, antes, mut m, vasos, "$ruta.liquidos")?
         g.huella = f.huella(p, i)
         out.push("${s.toma}: ${m.cuerpos} piezas sueltas, ${g.cuadros} cuadros en ${dos(m.segundos)} s con ${s.motor}; ${m.pasos} pasos de ${proyecto.cifra(std.f64.floor(m.dt * 1.0e6 + 0.5) / 1000.0)} ms; ${g.contactos.len()} contactos; lo más encimado ${dos(g.encimado)} mm\n")
         if m.granos > 0 {
@@ -110,7 +133,7 @@ priv fn simular_en(mut f: fisica.Fisica, p: proyecto.Proyecto, armadas: Vec<Arma
 }
 
 pub fn main() -> u8 {
-    provide { std.tasks.PoolTasks, Puente, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
+    provide { std.tasks.PoolTasks, Puente, motor.Memoria, std.sys.SystemFs, proyecto.ConMemoria, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc } {
         let windows = std.os.target() is .Windows
         let kind = if windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
         let casa = try { std.path.parent_in(kind, std.os.self_path()?)? } catch { _ => "." }

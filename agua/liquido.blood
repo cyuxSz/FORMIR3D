@@ -66,9 +66,33 @@ pub struct Liquido {
     borde: BordeMar = BordeMar {}
     residuo: f64 = 0.5
     cos_contacto: f64 = 0.0
+    /// Si el paso de ahora es más largo de lo que se puede seguir.
+    frena: bool = false
     nacidas: u64 = 0
     muros: Muros = Muros {}
     r: Red = Red {}
+    /// 2 recuerda el paso anterior para reducir la pérdida de giro. 1 es el avance simple, para piezas que responden.
+    orden: u64 = 2
+    /// Aceleración de cada partícula sin contar la gravedad y lo que duraron los dos pasos anteriores.
+    acel: Vec<Afin> = [], dt1: f64 = 0.0, dt0: f64 = 0.0
+}
+
+/// Cuánto pesa la aceleración anterior y cuánto dura la parte que resuelve la presión.
+@derive(Copy)
+struct Ritmo { segundo: bool = false, alfa: f64 = 0.0, dura: f64 = 0.0, previo: f64 = 0.0 }
+
+// La frontera de mar, el gas y las piezas acopladas intercambian impulsos del paso actual.
+fn Liquido.con_historia(l: Liquido) -> bool {
+    l.orden > 1 && !l.borde.activo && !l.atrapa && l.materias.len() == 0
+}
+
+/// Diferencia hacia atrás de segundo orden con pasos desiguales (Hairer y Wanner, 1996), seguida por cada partícula.
+/// Con w(n) la velocidad sin divergencia en el lugar de ahora: w(n) = w(n-1) + dt (g + alfa a(n-1)) + (1 - alfa) dt a(n).
+priv fn Liquido.ritmo(l: Liquido, dt: f64) -> Ritmo {
+    if !l.con_historia() || !(l.dt1 > 0.0) || l.acel.len() != l.pos.len() { return Ritmo { dura: dt } }
+    let r = if l.dt0 > 0.0 { motor.least(l.dt1 / l.dt0, 2.0) } else { 1.0 }
+    let alfa = r / (1.0 + 2.0 * r)
+    Ritmo { segundo: true, alfa, dura: (1.0 - alfa) * l.dt1, previo: l.dt1 }
 }
 
 /// La rejilla de un paso. Lo que va por cara lleva primero las de X, luego las de Y y luego las de Z.
@@ -81,9 +105,10 @@ struct Red {
     s: Sistema = Sistema {}
 }
 
-const POR_PARTICULA: f64 = 340.0
+// Incluye la aceleración afín (12 bytes) y su retorno temporal (24).
+const POR_PARTICULA: f64 = 376.0
 // Rejilla y auxiliares por celda. La matriz viscosa solo guarda filas activas.
-const POR_CUADRITO: f64 = 260.0
+const POR_CUADRITO: f64 = 268.0
 const POR_FILA: f64 = 700.0
 /// Lo más que avanza una partícula en un paso, en cuadritos.
 const AVANCE: f64 = 1.2
@@ -117,6 +142,17 @@ fn libre(piezas: Vec<Pieza>, x: motor.V3, m: f64) -> bool {
     true
 }
 
+/// Del punto al otro sin atravesar ninguna pieza. Quien ya empieza dentro de una no cuenta con ella.
+fn directo(piezas: Vec<Pieza>, x: motor.V3, y: motor.V3) -> bool {
+    for p in piezas {
+        if p.nx == 0 { continue }
+        let m = p.marco(0.0)
+        let (a, b) = (m.vuelve(x), m.vuelve(y))
+        if p.alcanza(a, b, 0.0) && p.distancia(a) >= 0.0 && p.barrido(a, b.sub(a)) is .Some(_) { return false }
+    }
+    true
+}
+
 /// Llena una pieza. Donde ya hay otra cosa no entra.
 pub fn Liquido.llenar(mut l: Liquido, forma: Pieza, piezas: Vec<Pieza>, v: motor.V3) fails { FallaLiquido } {
     let s = l.separa()
@@ -131,12 +167,15 @@ pub fn Liquido.llenar(mut l: Liquido, forma: Pieza, piezas: Vec<Pieza>, v: motor
         let mueve = motor.v3(l.suerte(0, n * 3) - 0.5, l.suerte(0, n * 3 + 1) - 0.5, l.suerte(0, n * 3 + 2) - 0.5).mul(s * 0.3)
         let fila = lo.add(motor.v3(i.to_f64() + 0.5, j.to_f64() + 0.5, k.to_f64() + 0.5).mul(s))
         if !forma.contiene_muestra(fila) || !libre(piezas, forma.ahora.va(fila), s * 0.42) { continue }
+        // Lo de arriba deja pasar formas que casi no llenan su caja; aquí ya se cuenta lo que de verdad entra.
+        if (l.pos.len() + 1).to_f64() * POR_PARTICULA > l.a.memoria { fail FallaLiquido { por: "las partículas exceden la memoria permitida" } }
         l.nacer(forma.ahora.va(fila.add(mueve)), v)
     } } }
 }
 fn Liquido.nacer(mut l: Liquido, p: motor.V3, v: motor.V3) {
     let o = motor.v3(0.0, 0.0, 0.0)
     if l.materias.len() > 0 { let m = l.base_materia(); l.materias.push(m) }
+    if l.acel.len() > 0 && l.acel.len() == l.pos.len() { l.acel.push(afin(o)) }
     l.pos.push(p); l.vel.push(v); l.cx.push(afin(o)); l.cy.push(afin(o)); l.cz.push(afin(o))
 }
 
@@ -156,6 +195,7 @@ pub fn Liquido.abrir(mut l: Liquido, forma: Pieza, v: motor.V3, desde: f64, hast
     let puntos: Vec<Vec<motor.V3>> = []
     let pi = 3.141592653589793f64
     let cantidad = std.f64.ceil(pi * r.to_f64() * r.to_f64()).to_u64()
+    if l.bocas() + 7.0 * cantidad.to_f64() * 24.0 > l.a.memoria { fail FallaLiquido { por: "la boca del chorro no cabe en la memoria permitida; sube «lado»" } }
     for k in 0..7u64 {
         let fila: Vec<motor.V3> = []
         for i in 0..cantidad {
@@ -170,27 +210,56 @@ pub fn Liquido.abrir(mut l: Liquido, forma: Pieza, v: motor.V3, desde: f64, hast
     l.chorros.push(Chorro { puntos, velocidad: v, desde, hasta })
 }
 
-/// Una capa cada vez que lo de antes ya dejó lugar.
+/// Lo que ocupan los puntos de todas las bocas, en bytes.
+priv fn Liquido.bocas(l: Liquido) -> f64 {
+    let n: u64 = 0
+    for c in l.chorros { for fila in c.puntos { n += fila.len() } }
+    n.to_f64() * 24.0
+}
+
+/// Cada punto de la boca suelta una partícula por separación recorrida, pero no todos a la vez: en capas parejas, un chorro que se
+/// estira al caer las separa y se ve con anillos. El turno i/raíz(5) deja lejos en el tiempo a los que son vecinos en la espiral.
 priv fn Liquido.manar(mut l: Liquido, dt: f64, piezas: Vec<Pieza>) {
     let s = l.separa()
     for c in 0..l.chorros.len() {
-        if l.t < l.chorros[c].desde - 1.0e-9 || l.t >= l.chorros[c].hasta { continue }
+        // Solo el pedazo del paso en que está abierto; `sigue` es lo que avanzan después de que cierra.
+        let (abre, cierra) = (motor.most(0.0, l.chorros[c].desde - l.t), motor.least(dt, l.chorros[c].hasta - l.t))
+        if !(cierra > abre) { continue }
         let v = l.chorros[c].velocidad
-        l.chorros[c].lleva += v.len() * dt
-        while l.chorros[c].lleva >= 0.0 {
-            // Ya avanzó lo que le tocaba desde que salió.
-            let va = v.unit().mul(l.chorros[c].lleva)
-            let capa = l.chorros[c].capas
-            let fila = (l.suerte(c + 1, capa) * l.chorros[c].puntos.len().to_f64()).to_u64()
-            for i in 0..l.chorros[c].puntos[fila].len() {
-                let h = (c + 1) << 40u64 | capa
-                let q = l.chorros[c].puntos[fila][i].add(va).add(motor.v3(l.suerte(h, i * 3) - 0.5, l.suerte(h, i * 3 + 1) - 0.5, l.suerte(h, i * 3 + 2) - 0.5).mul(s * 0.16))
-                if libre(piezas, q, s * 0.3) { l.nacer(q, v) }
+        let sigue = v.len() * (dt - cierra)
+        // Lo recorrido dentro de la tanda de ahora, de 0 a una separación.
+        let de = l.chorros[c].lleva + s
+        let a = de + v.len() * (cierra - abre)
+        while true {
+            if l.chorros[c].capas > 0 {
+                let capa = l.chorros[c].capas - 1
+                let fila = (l.suerte(c + 1, capa) * l.chorros[c].puntos.len().to_f64()).to_u64()
+                for i in 0..l.chorros[c].puntos[fila].len() {
+                    let turno = i.to_f64() * 0.4472135954999579
+                    let sale = s * (turno - std.f64.floor(turno))
+                    if sale < de || sale >= a { continue }
+                    let h = (c + 1) << 40u64 | capa
+                    // Ya avanzó lo que le tocaba desde que salió.
+                    let boca = l.chorros[c].puntos[fila][i].add(motor.v3(l.suerte(h, i * 3) - 0.5, l.suerte(h, i * 3 + 1) - 0.5, l.suerte(h, i * 3 + 2) - 0.5).mul(s * 0.16))
+                    let q = boca.add(v.unit().mul(a - sale + sigue))
+                    if libre(piezas, q, s * 0.3) && directo(piezas, boca, q) { l.nacer(q, v) }
+                }
             }
-            l.chorros[c].capas = capa + 1
-            l.chorros[c].lleva -= s
+            if a < s { break }
+            l.chorros[c].capas += 1
+            de = 0.0; a -= s
         }
+        l.chorros[c].lleva = a - s
     }
+}
+
+/// Lo más que puede durar un paso sin que la tensión lo descomponga, con la materia más exigente.
+fn Liquido.paso_capilar(l: Liquido) -> f64 {
+    let h = l.a.lado
+    let dt: f64 = 1.0e30
+    if l.a.tension > 0.0 { dt = 0.4 * std.f64.sqrt(l.a.densidad * h * h * h / (6.2832 * l.a.tension)) }
+    for m in l.materias { if m.tension > 0.0 { dt = motor.least(dt, 0.4 * std.f64.sqrt(m.densidad * h * h * h / (6.2832 * m.tension))) } }
+    dt
 }
 
 /// Avanza un cuadro. Las piezas van de `antes` a `ahora` mientras dura.
@@ -208,17 +277,22 @@ pub fn Liquido.avanzar(mut l: Liquido, piezas: Vec<Pieza>, dura: f64) needs { st
     let inicio = l.t
     while va < dura * (1.0 - 1.0e-9) {
         let v: f64 = 0.0
-        for x in l.vel { v = motor.most(v, x.dot(x)) }
+        let suma: f64 = 0.0
+        for x in l.vel { let vv = x.dot(x); v = motor.most(v, vv); suma += vv }
         v = std.f64.sqrt(v)
         for c in l.chorros { v = motor.most(v, c.velocidad.len()) }
         let g = l.a.gravedad.len()
+        // Fr de celda basado en la velocidad cuadrática media. Por debajo de 3
+        // la extrapolación excita la superficie en reposo. Una gota rápida
+        // aislada no debería activar el segundo orden en todo el depósito.
+        if suma <= 9.0 * g * h * l.vel.len().to_f64() { l.dt0 = 0.0; l.dt1 = 0.0 }
         // Lo que cae durante el paso también cuenta.
         let dt = AVANCE * h / (v + pared + std.f64.sqrt(g * h * AVANCE) + 1.0e-9)
-        if l.a.tension > 0.0 { dt = motor.least(dt, 0.4 * std.f64.sqrt(l.a.densidad * h * h * h / (6.2832 * l.a.tension))) }
-        for m in l.materias { if m.tension > 0.0 { dt = motor.least(dt,0.4*std.f64.sqrt(m.densidad*h*h*h/(6.2832*m.tension))) } }
+        dt = motor.least(dt, l.paso_capilar())
         let falta = dura - va
         let n = motor.most(1.0, std.f64.ceil(falta / dt - 1.0e-9))
-        if n > quedan.to_f64() { n = quedan.to_f64(); l.medido.frenados += 1 }
+        l.frena = n > quedan.to_f64()
+        if l.frena { n = quedan.to_f64(); l.medido.frenados += 1 }
         let paso_de = falta / n
         l.pasar(piezas, va / dura, (va + paso_de) / dura, dura)?
         if quedan > 1 { quedan -= 1 }
@@ -254,12 +328,14 @@ priv fn Liquido.ordenar(mut l: Liquido) {
 priv fn Liquido.limpiar(mut l: Liquido) {
     let (a, b) = (l.a.bajo, l.a.alto)
     let k: u64 = 0
+    if l.acel.len() != l.pos.len() { l.acel.clear() }
     for i in 0..l.pos.len() {
         let p = l.pos[i]
         if !(p.x > a.x && p.y > a.y && p.z > a.z && p.x < b.x && p.y < b.y && p.z < b.z) { l.medido.salieron += 1; continue }
-        if k < i { l.pos[k] = p; l.vel[k] = l.vel[i]; if l.materias.len() > 0 { l.materias[k] = l.materias[i] }; l.cx[k] = l.cx[i]; l.cy[k] = l.cy[i]; l.cz[k] = l.cz[i] }
+        if k < i { l.pos[k] = p; l.vel[k] = l.vel[i]; if l.materias.len() > 0 { l.materias[k] = l.materias[i] }; l.cx[k] = l.cx[i]; l.cy[k] = l.cy[i]; l.cz[k] = l.cz[i]; if l.acel.len() > 0 { l.acel[k] = l.acel[i] } }
         k += 1
     }
+    if l.acel.len() > 0 { l.acel.truncate(k) }
     if l.materias.len() > 0 { l.materias.truncate(k) }; l.pos.truncate(k); l.vel.truncate(k); l.cx.truncate(k); l.cy.truncate(k); l.cz.truncate(k)
 }
 
@@ -320,7 +396,7 @@ priv fn Liquido.pasar(mut l: Liquido, piezas: Vec<Pieza>, u0: f64, u1: f64, dura
     if l.pos.len() == 0 { l.r = Red {}; l.reservas.clear(); return }
     let h = l.a.lado
     // Dos de más: uno para empujar a la partícula dentro de su lado y otro para repartir.
-    let puntos = l.pos.len().to_f64() * (if l.materias.len() > 0 { POR_PARTICULA + 192.0 } else { POR_PARTICULA })
+    let puntos = l.pos.len().to_f64() * (if l.materias.len() > 0 { POR_PARTICULA + 192.0 } else { POR_PARTICULA }) + l.bocas()
     if puntos > l.a.memoria { fail FallaLiquido { por: "las partículas exceden la memoria permitida" } }
     l.r = Red {}
     let g = Cuadros.con(l.pos, h, if l.atrapa { 5.0 } else { 2.0 }, origen_muros(piezas, h), l.a.memoria - puntos, l.atrapa)?
@@ -335,30 +411,39 @@ priv fn Liquido.pasar(mut l: Liquido, piezas: Vec<Pieza>, u0: f64, u1: f64, dura
     l.r = move r
     // Solo las paredes que desplazan muestras requieren posiciones auxiliares.
     let en: Vec<motor.V3> = []
-    for i in 0..l.pos.len() {
-        let p = l.pos[i]
-        let c = l.r.g.de(p)
-        if l.r.marca[c] & (DELGADA | CERCANA) == 0u8 { l.r.cuenta[c] += 1u32; continue }
-        let x = l.acomodar(piezas, p)
-        if x != p {
-            if en.len() == 0 { en = l.pos.clone() }
-            en[i] = x
+    let sitio = std.Vec.filled<motor.V3>(std.num.min(l.pos.len(), 32768u64), l.pos[0])
+    let inicio: u64 = 0
+    while inicio < l.pos.len() {
+        sitio.truncate(std.num.min(sitio.len(), l.pos.len() - inicio))
+        std.tasks.par_for_chunks_mut<motor.V3>(mut sitio.view_of_mut(), 512, |b: u64, mut parte: [motor.V3]| -> () {
+            for j in 0..parte.len() { parte[j] = l.acomodar(piezas, l.pos[inicio + b * 512 + j]) }
+        })
+        for j in 0..sitio.len() {
+            let (i, x) = (inicio + j, sitio[j])
+            if x != l.pos[i] {
+                if en.len() == 0 { en = l.pos.clone() }
+                en[i] = x
+            }
+            l.r.cuenta[l.r.g.de(x)] += 1u32
         }
-        l.r.cuenta[l.r.g.de(x)] += 1u32
+        inicio += sitio.len()
     }
     l.lamina(mut en, dt)
     if l.materias.len() > 0 { l.difundir(en,dt)?; l.r.prop = l.propiedades(en) }
-    let original = l.a_la_red(en)
+    let ritmo = l.ritmo(dt)
+    let w = l.repartir(en)
+    let original = l.a_la_red(en, w, ritmo)
     // Un cuadrito metido en la pared y sin líquido es pared.
     for c in 0..l.r.g.len() {
         if l.r.fs[c] > 0.0f32 || l.r.cuenta[c] > 0u32 { continue }
         for e in 0..3u64 { l.r.ab[e * n + c] = 0.0f32; l.r.ab[e * n + l.r.g.sigue(c, e)] = 0.0f32 }
     }
-    let caen = l.a.gravedad.mul(dt)
+    // Con historia, la gravedad ya va en la velocidad con la que llegó cada partícula.
+    let caen = l.a.gravedad.mul(if ritmo.segundo { 0.0 } else { dt })
     for e in 0..3u64 { let v = eje_de(caen, e); if v != 0.0 { for c in e * n..(e + 1) * n { l.r.u[c] += v } } }
-    l.superficie(en)
-    if l.borde.activo { l.corte_mar(); l.flujo_mar(l.t+dt*0.5, dt) }
-    let lleno = l.ocupacion(en)
+    l.superficie(en, w)
+    if l.borde.activo { l.corte_mar(en); l.flujo_mar(l.t+dt*0.5, dt) }
+    let lleno = l.ocupacion(en, w)
     if l.atrapa { for c in 0..l.r.g.len() { if l.r.cuenta[c] <= 2u32 && lleno[c] < 0.35 { l.r.cuenta[c] = 0u32 } } }
     let filas: u64 = 0
     for c in l.r.cuenta { if c > 0u32 { filas += 1 } }
@@ -368,78 +453,19 @@ priv fn Liquido.pasar(mut l: Liquido, piezas: Vec<Pieza>, u0: f64, u1: f64, dura
     let s = if l.materias.len() > 0 { l.sistema() } else { Sistema.armar(l.r.g, l.r.ab, l.r.cuenta, l.r.fi) }
     if l.atrapa && l.materias.len() == 0 { s.detectar(l.r.g,l.r.ab,l.r.fi) }
     if l.atrapa { s.seguir(l.r.g,mut l.reservas,dt) }
-    l.espesar(s, dt)
-    l.proyectar(mut s, dt, lleno)
-    let corre = l.soltar_apretadas(s, lleno)
-    l.a_las_particulas(en, original, corre, piezas, u0, u1, dura)
+    l.espesar(s, ritmo.dura)
+    let capas = Capas.de(l.r.g, s)
+    l.proyectar(mut s, capas, ritmo.dura, lleno)
+    let corre = l.soltar_apretadas(s, capas, lleno)
+    l.a_las_particulas(en, original, corre, piezas, u0, u1, dura, ritmo)
+    l.dt0 = l.dt1
+    l.dt1 = if l.con_historia() { dt } else { 0.0 }
     l.r.s = move s
-}
-
-/// Reparte la velocidad de cada partícula entre las caras de alrededor.
-priv fn Liquido.a_la_red(mut l: Liquido, en: Vec<motor.V3>) -> Vec<f64> {
-    let n = l.r.g.todos()
-    let h = l.a.lado
-    let peso = std.Vec.filled<f64>(n * 3, 0.0)
-    for i in 0..l.pos.len() {
-        let masa = if l.materias.len() > 0 { l.materias[i].densidad } else { 1.0 }
-        let q = l.muestra(en, i).sub(l.r.g.o).mul(1.0 / h)
-        for e in 0..3u64 {
-            let o = l.r.g.rodea(q, e)
-            let c = (if e == 0 { l.cx[i] } else if e == 1 { l.cy[i] } else { l.cz[i] }).vector()
-            let v = eje_de(l.vel[i], e)
-            for k in 0..8u64 {
-                let (a, b, d) = ((k & 1u64).to_f64(), (k >> 1u64 & 1u64).to_f64(), (k >> 2u64).to_f64())
-                let w = masa * ((if a > 0.0 { o.f.x } else { 1.0 - o.f.x }) * (if b > 0.0 { o.f.y } else { 1.0 - o.f.y }) * (if d > 0.0 { o.f.z } else { 1.0 - o.f.z }))
-                let z = e * n + o.id[k]
-                l.r.u[z] += w * (v + (c.x * (a - o.f.x) + c.y * (b - o.f.y) + c.z * (d - o.f.z)) * h)
-                peso[z] += w
-            }
-        }
-    }
-    // Reutiliza los pesos para la velocidad anterior a las fuerzas (FLIP).
-    for z in 0..n * 3 {
-        if peso[z] > 0.0 { l.r.u[z] = l.r.u[z] / peso[z]; peso[z] = l.r.u[z] }
-    }
-    if l.residuo > 0.0 { move peso } else { [] }
-}
-
-/// Qué tan lejos queda la superficie de cada cuadrito de la orilla. Adentro, negativo.
-priv fn Liquido.superficie(mut l: Liquido, en: Vec<motor.V3>) {
-    let h = l.a.lado
-    let cerca = std.Vec.filled<bool>(l.r.g.todos(), false)
-    let lista: Vec<u32> = []
-    for c in 0..l.r.g.len() {
-        if l.r.cuenta[c] == 0u32 { continue }
-        l.r.fi[c] = 0.0 - h
-        for e in 0..3u64 { for v in [l.r.g.previo(c, e), l.r.g.sigue(c, e)] {
-            if l.r.cuenta[v] > 0u32 || v >= l.r.g.len() || l.r.fs[v] <= 0.0f32 { continue }
-            for x in [c, v] { if !cerca[x] { cerca[x] = true; lista.push(x.to_u32()) } }
-        } }
-    }
-    if lista.len() == 0 { return }
-    let suma = std.Vec.filled<motor.V3>(l.r.g.todos(), motor.v3(0.0, 0.0, 0.0))
-    let peso = std.Vec.filled<f64>(l.r.g.todos(), 0.0)
-    let radio: f64 = 1.5
-    for i_muestra in 0..l.pos.len() {
-        let p = l.muestra(en, i_muestra)
-        let q = p.sub(l.r.g.o).mul(1.0 / h)
-        let (i, j, k) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
-        for z in k - 1..k + 2 { for y in j - 1..j + 2 { for x in i - 1..i + 2 {
-            let c = l.r.g.id(x, y, z)
-            if !cerca[c] { continue }
-            let d = q.sub(motor.v3(x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5))
-            let t = 1.0 - d.dot(d) / (radio * radio)
-            if t <= 0.0 { continue }
-            let w = t * t * t
-            suma[c] = suma[c].add(d.mul(w))
-            peso[c] += w
-        } } }
-    }
-    for x in lista { let c = x.to_u64(); l.r.fi[c] = if peso[c] > 0.0 { (suma[c].mul(1.0 / peso[c]).len() - 0.386) * h } else { h } }
 }
 
 /// Batty y Bridson (2008). Cada término aporta w BᵀB. El índice cero
 /// representa caras fijas. Su velocidad solo entra en el residuo inicial.
+@derive(Copy)
 struct Esfuerzo { a: u32, b: u32, c: u32, d: u32, w: f64 }
 
 priv fn Esfuerzo.sumar(t: Esfuerzo, salto: f64, mut y: Vec<f64>) {
@@ -448,7 +474,7 @@ priv fn Esfuerzo.sumar(t: Esfuerzo, salto: f64, mut y: Vec<f64>) {
     y[t.c.to_u64()] += v; y[t.d.to_u64()] -= v
 }
 
-fn Liquido.espesar(mut l: Liquido, s: Sistema, dt: f64) {
+fn Liquido.espesar(mut l: Liquido, s: Sistema, dt: f64) needs { std.tasks.Tasks } {
     let g = l.r.g
     let k = l.a.viscosidad * dt / (l.a.densidad * g.h * g.h)
     if !(k > 0.0) && l.materias.len() == 0 { return }
@@ -467,44 +493,14 @@ fn Liquido.espesar(mut l: Liquido, s: Sistema, dt: f64) {
     let m = cara.len()
     let r = std.Vec.filled<f64>(m, 0.0)
     let terminos = std.Vec.with_capacity<Esfuerzo>(6 * s.filas.len())
-    let visto = std.Vec.filled<bool>(3 * n, false)
-    for x in s.filas {
-        let i = x.to_u64()
-        if l.materias.len() > 0 { k = l.r.prop.mu[i]*dt/(l.a.densidad*g.h*g.h) }
-        for e in 0..3u64 {
-            let a = e * n + g.sigue(i, e)
-            let b = e * n + i
-            let t = Esfuerzo { a: id[a], b: id[b], c: 0u32, d: 0u32, w: 2.0 * k }
-            t.sumar(l.r.u[b] - l.r.u[a], mut r)
-            terminos.push(t)
-            // du_e/dq + du_q/de en la arista compartida por cuatro celdas.
-            let q = (e + 1) % 3
-            for j in [i, g.sigue(i, e)] { for v in [j, g.sigue(j, q)] {
-                if visto[e * n + v] { continue }
-                visto[e * n + v] = true
-                let (u, w) = (g.previo(v, q), g.previo(v, e))
-                let z = [e * n + v, e * n + u, q * n + v, q * n + w]
-                let libre = false
-                let salto: f64 = 0.0
-                for h in 0..4u64 {
-                    let f = z[h]
-                    if id[f] == 0u32 && l.r.ab[f] > 0.0f32 { libre = true; break }
-                    let vel = if id[f] == 0u32 { l.r.us[f].to_f64() } else { l.r.u[f] }
-                    salto += if h % 2 == 0 { 0.0 - vel } else { vel }
-                }
-                if libre { continue }
-                let peso: f64 = 0.0
-                let media: f64 = 0.0
-                for h in [v, u, w, g.previo(u, e)] { if s.cual[h] != 0u32 { peso += 0.25; if l.materias.len() > 0 { media += 0.25*l.r.prop.mu[h] } } }
-                let arista = if l.materias.len() > 0 && peso > 0.0 { media*dt/(peso*l.a.densidad*g.h*g.h) } else { k }
-                // A media celda de una placa: doble gradiente en medio volumen.
-                if peso == 0.5 && ((id[z[0]] == 0u32 && id[z[1]] == 0u32) || (id[z[2]] == 0u32 && id[z[3]] == 0u32)) { peso = 2.0 }
-                let corte = Esfuerzo { a: id[z[0]], b: id[z[1]], c: id[z[2]], d: id[z[3]], w: peso * arista }
-                corte.sumar(salto, mut r)
-                terminos.push(corte)
-            } }
-        }
-    }
+    let tandas: Vec<u64> = []
+    for q in 0..(s.filas.len() + 1023) / 1024 { tandas.push(q) }
+    let hechos = std.tasks.par_map_dynamic<u64, Vec<(Esfuerzo, f64)>>(tandas.view_of(), 1, |q: u64| -> Vec<(Esfuerzo, f64)> {
+        let out = std.Vec.with_capacity<(Esfuerzo, f64)>(6144)
+        for f in q * 1024..std.num.min((q + 1) * 1024, s.filas.len()) { l.esfuerzos(s, id, dt, f, mut out) }
+        out
+    })
+    for lista in hechos { for (t, salto) in lista { t.sumar(salto, mut r); terminos.push(t) } }
     r[0] = 0.0
     let diag = masa.clone()
     for t in terminos { for f in [t.a, t.b, t.c, t.d] { diag[f.to_u64()] += t.w } }
@@ -528,6 +524,47 @@ fn Liquido.espesar(mut l: Liquido, s: Sistema, dt: f64) {
     }
 }
 
+/// Los esfuerzos que aporta un cuadrito. Una arista entre cuatro la pone el de número menor.
+priv fn Liquido.esfuerzos(l: Liquido, s: Sistema, id: Vec<u32>, dt: f64, fila: u64, mut out: Vec<(Esfuerzo, f64)>) {
+    let g = l.r.g
+    let n = g.todos()
+    let i = s.filas[fila].to_u64()
+    let k = (if l.materias.len() > 0 { l.r.prop.mu[i] } else { l.a.viscosidad }) * dt / (l.a.densidad * g.h * g.h)
+    for e in 0..3u64 {
+        let a = e * n + g.sigue(i, e)
+        let b = e * n + i
+        out.push((Esfuerzo { a: id[a], b: id[b], c: 0u32, d: 0u32, w: 2.0 * k }, l.r.u[b] - l.r.u[a]))
+        // du_e/dq + du_q/de en la arista compartida por cuatro celdas.
+        let q = (e + 1) % 3
+        for j in [i, g.sigue(i, e)] { for v in [j, g.sigue(j, q)] {
+            let (u, w) = (g.previo(v, q), g.previo(v, e))
+            let cruzada = g.previo(u, e)
+            let otra = false
+            for h in [v, u, w, cruzada] { let c = s.cual[h].to_u64(); if c > 0 && c < fila + 1 { otra = true } }
+            if otra { continue }
+            let z = [e * n + v, e * n + u, q * n + v, q * n + w]
+            let libre = false
+            let salto: f64 = 0.0
+            for h in 0..4u64 {
+                let f = z[h]
+                // Una pared lisa sólo impone impermeabilidad. El esfuerzo
+                // tangencial se anula igual que en una superficie libre.
+                if id[f] == 0u32 && (l.r.ab[f] > 0.0f32 || (i < l.r.marca.len() && l.r.marca[i] & (LISA | JUNTO) == LISA)) { libre = true; break }
+                let vel = if id[f] == 0u32 { l.r.us[f].to_f64() } else { l.r.u[f] }
+                salto += if h % 2 == 0 { 0.0 - vel } else { vel }
+            }
+            if libre { continue }
+            let peso: f64 = 0.0
+            let media: f64 = 0.0
+            for h in [v, u, w, cruzada] { if s.cual[h] != 0u32 { peso += 0.25; if l.materias.len() > 0 { media += 0.25*l.r.prop.mu[h] } } }
+            let arista = if l.materias.len() > 0 && peso > 0.0 { media*dt/(peso*l.a.densidad*g.h*g.h) } else { k }
+            // A media celda de una placa: doble gradiente en medio volumen.
+            if peso == 0.5 && ((id[z[0]] == 0u32 && id[z[1]] == 0u32) || (id[z[2]] == 0u32 && id[z[3]] == 0u32)) { peso = 2.0 }
+            out.push((Esfuerzo { a: id[z[0]], b: id[z[1]], c: id[z[2]], d: id[z[3]], w: peso * arista }, salto))
+        } }
+    }
+}
+
 priv fn el_mayor_vis(r: Vec<f64>) -> f64 {
     let v: f64 = 0.0
     for x in r { v = motor.most(v, std.f64.abs(x)) }
@@ -536,54 +573,132 @@ priv fn el_mayor_vis(r: Vec<f64>) -> f64 {
 
 /// Normal exterior de la fracción de líquido filtrada. En las paredes
 /// imponemos la componente normal por el coseno del ángulo de contacto.
-priv fn Liquido.capilar(l: Liquido, s: Sistema, lleno: Vec<f64>, tira: f64) -> Vec<f64> {
+priv fn Liquido.capilar(l: Liquido, s: Sistema, lleno: Vec<f64>, tira: f64) -> Vec<f64> needs { std.tasks.Tasks } {
     if !(tira > 0.0) { return [] }
     let g = l.r.g
     let n = g.todos()
     let f = lleno.clone()
     let aux = std.Vec.filled<f64>(n, 0.0)
-    for _ in 0..3u64 { for e in 0..3u64 {
-        for i in 0..g.len() {
-            let (a, b) = (g.previo(i, e), g.sigue(i, e))
-            let iz = if l.r.ab[e * n + i] > 0.0f32 { f[a] } else { f[i] }
-            let der = if l.r.ab[e * n + b] > 0.0f32 { f[b] } else { f[i] }
-            aux[i] = (iz + 2.0 * f[i] + der) * 0.25
-        }
-        let tmp = move aux; aux = move f; f = move tmp
+    // Dos pasadas bastan para la curvatura fina; una tercera ya borra las ondas de un chorro delgado.
+    let llano: Vec<f64> = []
+    for vez in 0..3u64 { if vez == 2 { llano = f.clone() }; for e in 0..3u64 {
+        let de = f
+        std.tasks.par_for_chunks_mut<f64>(mut aux.view_of_mut(), POR_BLOQUE, |q: u64, mut out: [f64]| -> () {
+            if q < g.donde.len() { for j in 0..out.len() {
+                let i = q * POR_BLOQUE + j
+                let (a, b) = (g.previo(i, e), g.sigue(i, e))
+                let iz = if l.r.ab[e * n + i] > 0.0f32 { de[a] } else { de[i] }
+                let der = if l.r.ab[e * n + b] > 0.0f32 { de[b] } else { de[i] }
+                out[j] = (iz + 2.0 * de[i] + der) * 0.25
+            } }
+        })
+        f = move aux; aux = move de
     } }
     let normal = std.Vec.filled<motor.V3>(n, motor.v3(0.0, 0.0, 0.0))
-    for i in 0..g.len() {
-        let v: [f64; 3] = [0.0, 0.0, 0.0]
-        for e in 0..3u64 {
-            let (a, b) = (g.previo(i, e), g.sigue(i, e))
-            v[e] = (if l.r.ab[e * n + i] > 0.0f32 { f[a] } else { f[i] }) - (if l.r.ab[e * n + b] > 0.0f32 { f[b] } else { f[i] })
-        }
-        let d = motor.v3(v[0], v[1], v[2])
-        if d.dot(d) > 1.0e-12 { normal[i] = d.unit() }
-    }
-    let sube = std.Vec.filled<f64>(n, 0.0)
-    let peso = std.Vec.filled<f64>(n, 0.0)
-    for x in s.filas {
-        let c = x.to_u64()
-        for eje in 0..3u64 { for v in [g.previo(c, eje), g.sigue(c, eje)] {
-            if s.cual[v] > 0u32 || v >= g.len() { continue }
-            let k: f64 = 0.0
-            for i in [c, v] { for e in 0..3u64 {
+    std.tasks.par_for_chunks_mut<motor.V3>(mut normal.view_of_mut(), POR_BLOQUE, |q: u64, mut out: [motor.V3]| -> () {
+        if q < g.donde.len() { for j in 0..out.len() {
+            let i = q * POR_BLOQUE + j
+            let v: [f64; 3] = [0.0, 0.0, 0.0]
+            for e in 0..3u64 {
                 let (a, b) = (g.previo(i, e), g.sigue(i, e))
-                let iz = if l.r.ab[e * n + i] > 0.0f32 { (eje_de(normal[a], e) + eje_de(normal[i], e)) * 0.5 } else { l.cos_contacto }
-                let der = if l.r.ab[e * n + b] > 0.0f32 { (eje_de(normal[b], e) + eje_de(normal[i], e)) * 0.5 } else { 0.0 - l.cos_contacto }
-                k += (der - iz) * 0.5
-            } }
-            sube[v] += std.f64.clamp(k, -1.0, 1.0) * tira / g.h * (if l.materias.len() > 0 { l.r.prop.sigma[c] } else { 1.0 })
-            peso[v] += 1.0
+                v[e] = (if l.r.ab[e * n + i] > 0.0f32 { f[a] } else { f[i] }) - (if l.r.ab[e * n + b] > 0.0f32 { f[b] } else { f[i] })
+            }
+            let d = motor.v3(v[0], v[1], v[2])
+            if d.dot(d) > 1.0e-12 { out[j] = d.unit() }
         } }
-    }
-    for i in 0..g.len() { if peso[i] > 0.0 { sube[i] = sube[i] / peso[i] } }
+    })
+    let sube = std.Vec.filled<f64>(n, 0.0)
+    std.tasks.par_for_chunks_mut<f64>(mut sube.view_of_mut(), POR_BLOQUE, |q: u64, mut out: [f64]| -> () {
+        if q < g.donde.len() { for j in 0..out.len() { if s.cual[q * POR_BLOQUE + j] == 0u32 { out[j] = l.capilar_en(s, llano, normal, tira, q * POR_BLOQUE + j) } } }
+    })
     sube
 }
 
+/// Cuánto sube la tensión en un cuadrito de aire: el promedio de los de líquido que lo tocan, del número menor al mayor.
+priv fn Liquido.capilar_en(l: Liquido, s: Sistema, llano: Vec<f64>, normal: Vec<motor.V3>, tira: f64, v: u64) -> f64 {
+    let g = l.r.g
+    let n = g.todos()
+    let moja = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let m: u64 = 0
+    for eje in 0..3u64 { for c in [g.previo(v, eje), g.sigue(v, eje)] {
+        if s.cual[c] == 0u32 { continue }
+        let k = m
+        while k > 0 && moja[k - 1] > c { moja[k] = moja[k - 1]; k -= 1 }
+        moja[k] = c
+        m += 1
+    } }
+    if m == 0 { return 0.0 }
+    let (fino, x1, w1) = l.curva_fina(llano, v)
+    let suma: f64 = 0.0
+    for z in 0..m {
+        let c = moja[z]
+        let k: f64 = 0.0
+        let (fina, x0, w0) = if fino { l.curva_fina(llano, c) } else { (false, 0.0f64, 0.0f64) }
+        if fina && fino { k = (x0 * w0 + x1 * w1) / (w0 + w1 + 1.0e-20) }
+        else { for i in [c, v] { for e in 0..3u64 {
+            let (a, b) = (g.previo(i, e), g.sigue(i, e))
+            let iz = if l.r.ab[e * n + i] > 0.0f32 { (eje_de(normal[a], e) + eje_de(normal[i], e)) * 0.5 } else { l.cos_contacto }
+            let der = if l.r.ab[e * n + b] > 0.0f32 { (eje_de(normal[b], e) + eje_de(normal[i], e)) * 0.5 } else { 0.0 - l.cos_contacto }
+            k += (der - iz) * 0.5
+        } } }
+        suma += std.f64.clamp(k, -1.0, 1.0) * tira / g.h * (if l.materias.len() > 0 { l.r.prop.sigma[c] } else { 1.0 })
+    }
+    suma / m.to_f64()
+}
+
+/// Curvatura por cuadrito en el lugar de la superficie, no en el centro de la celda, y su peso. Falso junto a una pared o una orilla.
+/// Derivadas de cuarto orden: las de segundo empujan distinto en los ejes que en diagonal y un chorro delgado cae con sección en cruz.
+priv fn Liquido.curva_fina(l: Liquido, f: Vec<f64>, i: u64) -> (bool, f64, f64) {
+    let g = l.r.g
+    let n = g.todos()
+    let m = g.len()
+    if f.len() == 0 || i >= m { return (false, 0.0, 0.0) }
+    // Menos dos, menos uno, uno y dos por eje.
+    let v: [[u64; 4]; 3] = [[0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64]]
+    let d: [f64; 3] = [0.0, 0.0, 0.0]
+    let h: [f64; 3] = [0.0, 0.0, 0.0]
+    for e in 0..3u64 {
+        let a = g.previo(i, e)
+        let b = g.sigue(i, e)
+        if a >= m || b >= m { return (false, 0.0, 0.0) }
+        let (aa, bb) = (g.previo(a, e), g.sigue(b, e))
+        if aa >= m || bb >= m || l.r.ab[e * n + a] <= 0.0f32 || l.r.ab[e * n + i] <= 0.0f32 || l.r.ab[e * n + b] <= 0.0f32 || l.r.ab[e * n + bb] <= 0.0f32 { return (false, 0.0, 0.0) }
+        v[e] = [aa, a, b, bb]
+        d[e] = (8.0 * (f[b] - f[a]) - f[bb] + f[aa]) / 12.0
+        h[e] = (16.0 * (f[a] + f[b]) - f[aa] - f[bb] - 30.0 * f[i]) / 12.0
+    }
+    let q: [f64; 3] = [0.0, 0.0, 0.0]
+    let peso = [1.0f64, -8.0f64, 8.0f64, -1.0f64]
+    for e in 0..3u64 {
+        // q[e] es la derivada cruzada de los otros dos ejes.
+        let (x, y) = ((e + 1) % 3, (e + 2) % 3)
+        for j in 0..4u64 {
+            let c = v[x][j]
+            let (a, b) = (g.previo(c, y), g.sigue(c, y))
+            if a >= m || b >= m { return (false, 0.0, 0.0) }
+            let (aa, bb) = (g.previo(a, y), g.sigue(b, y))
+            if aa >= m || bb >= m { return (false, 0.0, 0.0) }
+            q[e] += peso[j] * (8.0 * (f[b] - f[a]) - f[bb] + f[aa]) / 144.0
+        }
+    }
+    let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    if r2 < 1.0e-10 { return (true, 0.0, 0.0) }
+    let r = std.f64.sqrt(r2)
+    let u = motor.v3(d[0] / r, d[1] / r, d[2] / r)
+    let hu = motor.v3(h[0] * u.x + q[2] * u.y + q[1] * u.z, q[2] * u.x + h[1] * u.y + q[0] * u.z, q[1] * u.x + q[0] * u.y + h[2] * u.z)
+    let uhu = u.dot(hu)
+    // Traza y norma de la segunda forma: de ahí salen las dos curvaturas principales.
+    let k = (uhu - h[0] - h[1] - h[2]) / r
+    let norma = (h[0] * h[0] + h[1] * h[1] + h[2] * h[2] + 2.0 * (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]) - 2.0 * hu.dot(hu) + uhu * uhu) / r2
+    let raiz = std.f64.sqrt(motor.most(0.0, 2.0 * norma - k * k))
+    let hondo = std.f64.clamp((f[i] - 0.5) / r, -1.5, 1.5)
+    let suma: f64 = 0.0
+    for x in [(k + raiz) * 0.5, (k - raiz) * 0.5] { suma += x / motor.most(1.0 + x * hondo, 0.3) }
+    (true, suma, r2 * r2)
+}
+
 /// Quita lo que aprieta o abre cada cuadrito.
-priv fn Liquido.proyectar(mut l: Liquido, mut s: Sistema, dt: f64, lleno: Vec<f64>) {
+priv fn Liquido.proyectar(mut l: Liquido, mut s: Sistema, capas: Capas, dt: f64, lleno: Vec<f64>) needs { std.tasks.Tasks } {
     let n = l.r.g.todos()
     let h = l.a.lado
     let tira = (if l.materias.len() > 0 { 1.0 } else { l.a.tension }) * dt / (l.a.densidad * h)
@@ -610,7 +725,7 @@ priv fn Liquido.proyectar(mut l: Liquido, mut s: Sistema, dt: f64, lleno: Vec<f6
     if q.sobra > motor.most(rapida * 1.0e-4, 1.0e-10) { l.medido.cortos += 1 }
     l.medido.divergencia = motor.most(l.medido.divergencia, q.sobra * dt / h)
     let u = std.mem.take<Vec<f64>>(mut l.r.u)
-    l.r.u = l.empujar(s, u, q.x, sube, true)
+    l.r.u = l.empujar(s, capas, u, q.x, sube, true)
     l.r.presion = std.Vec.filled<f64>(n, 0.0)
     let escala = l.a.densidad * h / dt
     for i in 0..s.filas.len() { l.r.presion[s.filas[i].to_u64()] = q.x[i] * escala }
@@ -618,71 +733,50 @@ priv fn Liquido.proyectar(mut l: Liquido, mut s: Sistema, dt: f64, lleno: Vec<f6
 }
 
 /// Resta a cada cara lo que cambia la presión entre sus lados y prolonga lo que queda hacia el aire.
-priv fn Liquido.empujar(l: Liquido, s: Sistema, move u: Vec<f64>, x: Vec<f64>, sube: Vec<f64>, paredes: bool) -> Vec<f64> {
+priv fn Liquido.empujar(l: Liquido, s: Sistema, capas: Capas, move u: Vec<f64>, x: Vec<f64>, sube: Vec<f64>, paredes: bool) -> Vec<f64> needs { std.tasks.Tasks } {
     let n = l.r.g.todos()
-    let vale = std.Vec.filled<u8>(n * 3, 0u8)
-    let orilla: Vec<u64> = []
     let gas = std.Vec.filled<f64>(if s.gases.len() > 0 { n } else { 0 }, 0.0)
     for a in s.gases { let p = a.media(x) + (if paredes { a.flujo } else { 0.0 }); for f in a.bocas { gas[f.celda] = p } }
-    for i in 0..s.filas.len() {
-        let c = s.filas[i].to_u64()
-        for e in 0..3u64 { for lado in 0..2u64 {
-            let v = if lado == 0 { l.r.g.previo(c, e) } else { l.r.g.sigue(c, e) }
-            let z = e * n + (if lado == 0 { c } else { v })
-            if vale[z] > 0u8 { continue }
-            vale[z] = 1u8
-            orilla.push(z)
-            if l.r.ab[z] <= 0.0f32 { u[z] = if paredes { l.r.us[z].to_f64() } else { 0.0 }; continue }
-            let f = s.cual[v]
+    let por_eje = n / POR_BLOQUE
+    std.tasks.par_for_chunks_mut<f64>(mut u.view_of_mut(), POR_BLOQUE, |q: u64, mut out: [f64]| -> () {
+        for j in 0..out.len() {
+            // Entre dos con líquido la cuenta es la misma desde cualquiera de los lados.
+            let e = q / por_eje
+            let b = q % por_eje * POR_BLOQUE + j
+            let a = l.r.g.previo(b, e)
+            let (fa, fb) = (s.cual[a], s.cual[b])
+            if fa == 0u32 && fb == 0u32 { continue }
+            let z = e * n + b
+            if l.r.ab[z] <= 0.0f32 { out[j] = if paredes { l.r.us[z].to_f64() } else { 0.0 }; continue }
+            let (c, v, f, atras) = if fa > 0u32 { (a, b, fb, false) } else { (b, a, 0u32, true) }
+            let mia = x[((if atras { fb } else { fa }) - 1u32).to_u64()]
             let otra = if f > 0u32 { x[(f - 1u32).to_u64()] } else if sube.len() > 0 { sube[v] } else { 0.0 }
             if f == 0u32 && gas.len() > 0 { otra += gas[v] }
-            let baja = (otra - x[i]) / (if f > 0u32 { 1.0 } else { asoma(l.r.fi[c], l.r.fi[v]) })
+            let baja = (otra - mia) / (if f > 0u32 { 1.0 } else { asoma(l.r.fi[c], l.r.fi[v]) })
             if l.materias.len() > 0 { baja *= l.r.prop.beta[z] }
-            u[z] = u[z] - (if lado == 1 { baja } else { 0.0 - baja })
-        } }
-    }
-    let nadie = l.r.g.len()
+            out[j] = out[j] - (if atras { 0.0 - baja } else { baja })
+        }
+    })
     for capa in 1..4u64 {
-        let nuevas: Vec<u64> = []
-        for z in orilla {
-            let (e, c) = (z / n, z % n)
-            for q in 0..3u64 { for v in [l.r.g.previo(c, q), l.r.g.sigue(c, q)] {
-                let w = e * n + v
-                if v >= nadie || vale[w] > 0u8 { continue }
-                vale[w] = 200u8
-                nuevas.push(w)
-            } }
-        }
-        for z in nuevas {
-            let (e, c) = (z / n, z % n)
-            if l.r.ab[z] <= 0.0f32 && paredes && l.r.us[z] != 0.0f32 { u[z] = l.r.us[z].to_f64(); continue }
-            let (suma, cuantas) = (0.0f64, 0.0f64)
-            for q in 0..3u64 { for v in [l.r.g.previo(c, q), l.r.g.sigue(c, q)] { let w = e * n + v; if vale[w] > 0u8 && vale[w] < 200u8 { suma += u[w]; cuantas += 1.0 } } }
-            u[z] = suma / cuantas
-        }
-        for z in nuevas { vale[z] = (capa + 1).to_u8() }
-        orilla = nuevas
+        let nuevas = capas.nuevas[capa - 1]
+        let sale = std.Vec.filled<f64>(nuevas.len(), 0.0)
+        std.tasks.par_for_chunks_mut<f64>(mut sale.view_of_mut(), 1024, |k: u64, mut out: [f64]| -> () {
+            for j in 0..out.len() {
+                let z = nuevas[k * 1024 + j]
+                let (e, c) = (z / n, z % n)
+                if l.r.ab[z] <= 0.0f32 && paredes && l.r.us[z] != 0.0f32 { out[j] = l.r.us[z].to_f64(); continue }
+                let (suma, cuantas) = (0.0f64, 0.0f64)
+                for q in 0..3u64 { for v in [l.r.g.previo(c, q), l.r.g.sigue(c, q)] { let w = e * n + v; if capas.vale[w] > 0u8 && capas.vale[w].to_u64() <= capa { suma += u[w]; cuantas += 1.0 } } }
+                out[j] = suma / cuantas
+            }
+        })
+        for j in 0..nuevas.len() { u[nuevas[j]] = sale[j] }
     }
     u
 }
 
 /// Donde se juntaron de más las partículas, cuánto hay que correrlas para que vuelvan a ocupar su volumen. En metros, por cara.
-priv fn Liquido.ocupacion(l: Liquido, en: Vec<motor.V3>) -> Vec<f64> {
-    let n = l.r.g.todos()
-    let h = l.a.lado
-    let lleno = std.Vec.filled<f64>(n, 0.0)
-    for i_muestra in 0..l.pos.len() {
-        let p = l.muestra(en, i_muestra)
-        let q = p.sub(l.r.g.o).mul(1.0 / h).sub(motor.v3(0.5, 0.5, 0.5))
-        let (i, j, k) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
-        let id = l.r.g.ocho(i, j, k)
-        let (a, b, c) = (q.x - i.to_f64(), q.y - j.to_f64(), q.z - k.to_f64())
-        for m in 0..8u64 { lleno[id[m]] += (if m & 1u64 > 0 { a } else { 1.0 - a }) * (if m & 2u64 > 0 { b } else { 1.0 - b }) * (if m & 4u64 > 0 { c } else { 1.0 - c }) * 0.125 }
-    }
-    lleno
-}
-
-priv fn Liquido.soltar_apretadas(l: Liquido, s: Sistema, lleno: Vec<f64>) -> Vec<f64> {
+priv fn Liquido.soltar_apretadas(l: Liquido, s: Sistema, capas: Capas, lleno: Vec<f64>) -> Vec<f64> needs { std.tasks.Tasks } {
     let n = l.r.g.todos()
     let h = l.a.lado
     let b = std.Vec.filled<f64>(s.filas.len(), 0.0)
@@ -699,13 +793,13 @@ priv fn Liquido.soltar_apretadas(l: Liquido, s: Sistema, lleno: Vec<f64>) -> Vec
         b[i] = std.f64.clamp(if d > 0.0 { m } else { 0.0 - m }, -0.5, 0.5)
     }
     let q = s.resolver(move b, 0.002, std.num.min(l.a.vueltas, 60))
-    let u = l.empujar(s, std.Vec.filled<f64>(n * 3, 0.0), q.x, [], false)
+    let u = l.empujar(s, capas, std.Vec.filled<f64>(n * 3, 0.0), q.x, [], false)
     for z in 0..u.len() { u[z] = std.f64.clamp(u[z], -0.25, 0.25) * h }
     u
 }
 
 /// Lee la velocidad de la rejilla, avanza y choca.
-priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Vec<f64>, corre: Vec<f64>, piezas: Vec<Pieza>, u0: f64, u1: f64, dura: f64) needs { std.tasks.Tasks } {
+priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Vec<f64>, corre: Vec<f64>, piezas: Vec<Pieza>, u0: f64, u1: f64, dura: f64, ritmo: Ritmo) needs { std.tasks.Tasks } {
     let n = l.r.g.todos()
     let h = l.a.lado
     let dt = (u1 - u0) * dura
@@ -721,7 +815,9 @@ priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Ve
     let luego: Vec<Marco> = []
     for p in piezas { luego.push(p.marco(u1)) }
     let cero = motor.v3(0.0, 0.0, 0.0)
-    let salida = std.Vec.filled<Retorno>(std.num.min(l.pos.len(), 32768u64), Retorno { p: cero, v: cero, x: cero, y: cero, z: cero, detenidas: 0 })
+    let salida = std.Vec.filled<Retorno>(std.num.min(l.pos.len(), 32768u64), Retorno { p: cero, v: cero, x: cero, y: cero, z: cero, a: cero, detenidas: 0 })
+    let guarda = l.con_historia()
+    if guarda && l.acel.len() != l.pos.len() { l.acel = std.Vec.filled<Afin>(l.pos.len(), afin(cero)) }
     let inicio: u64 = 0
     while inicio < l.pos.len() {
         salida.truncate(std.num.min(salida.len(), l.pos.len() - inicio))
@@ -737,6 +833,8 @@ priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Ve
                 let mezcla = (if l.r.marca[l.r.g.de(l.muestra(en, i))] & JUNTO > 0u8 { 0.0 } else { l.residuo }) / (1.0 + 6.0 * dt * visc / (h * h * mat.densidad))
                 let v: [f64; 3] = [0.0, 0.0, 0.0]
                 let d: [f64; 3] = [0.0, 0.0, 0.0]
+                let empuja: [f64; 3] = [0.0, 0.0, 0.0]
+                let previa = if ritmo.segundo { l.acel[i].vector() } else { cero }
                 let c: [motor.V3; 3] = [motor.v3(0.0, 0.0, 0.0), motor.v3(0.0, 0.0, 0.0), motor.v3(0.0, 0.0, 0.0)]
                 for e in 0..3u64 {
                     let o = l.r.g.rodea(q, e)
@@ -748,15 +846,23 @@ priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Ve
                         let (wy, gy) = if k & 2u64 > 0 { (y, 1.0f64) } else { (1.0 - y, -1.0f64) }
                         let (wz, gz) = if k & 4u64 > 0 { (z, 1.0f64) } else { (1.0 - z, -1.0f64) }
                         let u = l.r.u[e * n + o.id[k]]
-                        if mezcla > 0.0 { viejo += wx * wy * wz * original[e * n + o.id[k]] }
+                        if mezcla > 0.0 || guarda { viejo += wx * wy * wz * original[e * n + o.id[k]] }
                         vv += wx * wy * wz * u
                         dd += wx * wy * wz * corre[e * n + o.id[k]]
                         cx += gx * wy * wz * u; cy += wx * gy * wz * u; cz += wx * wy * gz * u
                     }
-                    v[e] = vv + mezcla * (eje_de(l.vel[i], e) - viejo); d[e] = dd
+                    v[e] = vv + mezcla * (eje_de(l.vel[i], e) - ritmo.dura * eje_de(previa, e) - viejo); d[e] = dd
+                    empuja[e] = if ritmo.segundo { ritmo.alfa * eje_de(previa, e) + (vv - viejo) / ritmo.previo } else { (vv - viejo) / dt - eje_de(l.a.gravedad, e) }
                     c[e] = motor.v3(cx, cy, cz).mul(1.0 / h)
                 }
                 let va = motor.v3(v[0], v[1], v[2])
+                let acel = motor.v3(empuja[0], empuja[1], empuja[2])
+                // Un impulso de choque no es una aceleración que dure otro paso.
+                let cambio = l.a.gravedad.add(acel).len() * dt
+                let maximo = 0.3 * va.len() + l.a.gravedad.len() * dt
+                if cambio > maximo { acel = l.a.gravedad.add(acel).mul(maximo / cambio).sub(l.a.gravedad) }
+                let dobla = if ritmo.segundo { l.a.gravedad.add(acel).mul(dt) } else { cero }
+                va = va.add(dobla)
                 let r = va.len()
                 let p = l.pos[i]
                 let limite = if l.r.marca[l.r.g.de(p)] & JUNTO > 0u8 { motor.least(tope, incidente + mat.tension * dt / (mat.densidad * h * h)) } else { tope }
@@ -781,13 +887,13 @@ priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Ve
                         }
                     }
                 }
-                let a = p.add(va.mul(dt)).add(motor.v3(d[0], d[1], d[2]))
-                if l.r.marca[l.r.g.de(p)] & (JUNTO | LISA) > 0u8 || a.sub(p).dot(a.sub(p)) > 2.0 * h * h || l.medido.frenados > 0 { l.chocar(piezas, antes, luego, dura, p, mut a, mut va, mut detenidas) }
+                let a = p.add(va.sub(dobla.mul(0.5)).mul(dt)).add(motor.v3(d[0], d[1], d[2]))
+                if l.r.marca[l.r.g.de(p)] & (JUNTO | LISA) > 0u8 || a.sub(p).dot(a.sub(p)) > 2.0 * h * h || l.frena { l.chocar(piezas, antes, luego, dura, p, mut a, mut va, mut detenidas) }
                 // La parte afín no se prolonga a través de una pared.
                 let distancia = l.r.fs[l.r.g.de(p)].to_f64()
                 let factor = if l.r.marca[l.r.g.de(p)] & JUNTO == 0u8 { 1.0 } else { std.f64.clamp(distancia / h - 1.0, 0.0, 1.0) }
                 for eje in 0..3u64 { c[eje] = c[eje].mul(factor) }
-                parte[j] = Retorno { p: a, v: va, x: c[0], y: c[1], z: c[2], detenidas }
+                parte[j] = Retorno { p: a, v: va, x: c[0], y: c[1], z: c[2], a: acel, detenidas }
             }
         })
         for j in 0..salida.len() {
@@ -795,6 +901,7 @@ priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Ve
             let r = salida[j]
             l.pos[i] = r.p; l.vel[i] = r.v
             l.cx[i] = afin(r.x); l.cy[i] = afin(r.y); l.cz[i] = afin(r.z)
+            if guarda { l.acel[i] = afin(r.a) }
             l.medido.detenidas += r.detenidas
         }
         inicio += salida.len()
@@ -802,7 +909,7 @@ priv fn Liquido.a_las_particulas(mut l: Liquido, en: Vec<motor.V3>, original: Ve
 }
 
 @derive(Copy)
-struct Retorno { p: motor.V3, v: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3, detenidas: u64 }
+struct Retorno { p: motor.V3, v: motor.V3, x: motor.V3, y: motor.V3, z: motor.V3, a: motor.V3, detenidas: u64 }
 
 /// Lleva una partícula de `p` a `a` sin cruzar ninguna pieza: resbala por la pared y no se le pega.
 priv fn Liquido.chocar(l: Liquido, piezas: Vec<Pieza>, antes: Vec<Marco>, luego: Vec<Marco>, dura: f64, p: motor.V3, mut a: motor.V3, mut v: motor.V3, mut detenidas: u64) {

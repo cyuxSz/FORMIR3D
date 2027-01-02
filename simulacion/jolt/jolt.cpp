@@ -580,7 +580,7 @@ struct Cables {
     std::vector<Vec3> antes, va, vel, lugar, tope; // `tope`: hacia dónde sale del cuerpo que toca cada punto
     std::vector<float> suelta, piso;               // lo que pesa, al revés, y lo más hondo que puede quedar contra ese cuerpo
     std::vector<uint8_t> toca;
-    std::vector<uint32_t> pasan;                   // cuántas veces no se pudo evitar que un cable atravesara algo
+    std::vector<uint32_t> pasan, pasan_g;          // cuántas veces no se pudo evitar que un cable atravesara algo
     std::vector<AABox> cajas;                      // árbol sobre los tramos en su orden: los que van seguidos están juntos
     std::vector<std::pair<uint32_t, uint32_t>> pares;
     std::vector<Roce> roces;
@@ -919,7 +919,7 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
     // A qué velocidad iba lo más rápido que tocó cada trocito en este paso.
     std::vector<float> topes;
     // Qué tanto está metido cada trocito en algo fijo, en partes de su tamaño: en este paso y en el anterior.
-    std::vector<float> hunde, hundia;
+    std::vector<float> hunde, hundia, hunde_g, hundia_g;
     // Las puntas de lo prestado, desde su centro, y lo que mide la más lejana.
     std::vector<std::vector<Vec3>> puntas;
     std::vector<Vec3> sueltas; // las del último cuerpo que se puso
@@ -948,8 +948,12 @@ struct Mundo final : ContactListener, SoftBodyContactListener {
             toques.push_back({{double(a.GetUserData()), double(b.GetUserData()), double(p.GetX()), double(p.GetY()), double(p.GetZ()), q.GetX(), q.GetY(), q.GetZ(), j / dt, hondo}});
         }
     }
-    // De los trocitos contra la tela se encarga la red.
-    SoftBodyValidateResult OnSoftBodyContactValidate(const Body &, const Body &b, SoftBodyContactSettings &) override { return miga(b) > 0 ? SoftBodyValidateResult::RejectContact : SoftBodyValidateResult::AcceptContact; }
+    // De los trocitos contra la tela se encarga la red. La goma y la cuerda no tienen red: Jolt las choca.
+    SoftBodyValidateResult OnSoftBodyContactValidate(const Body &a, const Body &b, SoftBodyContactSettings &) override {
+        if (miga(b) <= 0) return SoftBodyValidateResult::AcceptContact;
+        for (const auto &red : redes) if (red.cuerpo < ids.size() && ids[red.cuerpo] == a.GetID()) return SoftBodyValidateResult::RejectContact;
+        return SoftBodyValidateResult::AcceptContact;
+    }
     // Hace chocar las caras de cada tela con lo que se mueve cerca.
     void enredar(Blando &b, Body &tela) {
         if (migas.empty() && puntas.empty()) return;
@@ -1247,6 +1251,9 @@ SALE void jf_guardar(void *h) {
     m->lados.clear();
     for (const auto &r : m->redes) m->lados.push_back(r.lado);
     m->cables.guardado = m->cables.reposo;
+    m->hunde_g = m->hunde;
+    m->hundia_g = m->hundia;
+    m->cables.pasan_g = m->cables.pasan;
 }
 SALE int32_t jf_volver(void *h) {
     auto *m = static_cast<Mundo *>(h);
@@ -1256,6 +1263,9 @@ SALE int32_t jf_volver(void *h) {
     for (size_t k = 0; k < m->redes.size() && k < m->lados.size(); k++) m->redes[k].lado = m->lados[k];
     for (auto &b : m->blandos) b.dibujo.clear(), b.toca.clear();
     m->cables.reposo = m->cables.guardado;
+    m->hunde = m->hunde_g;
+    m->hundia = m->hundia_g;
+    m->cables.pasan = m->cables.pasan_g;
     return 1;
 }
 
@@ -1361,15 +1371,18 @@ const std::vector<Vec3> &acomodar(const Mundo &m, Blando &b, const Body &yo) {
             for (size_t i = 0; i < v.size(); i++) if (v[i].mInvMass > 0) p[i] = v[i].mPosition + corre[i] / cuantos[i], movido[i] |= corre[i].LengthSq() > 1.0e-12f;
         }
         // Apartar un punto estira los hilos que lo tocan: se recupera su largo, o el que ya traía si venía más estirado. Apartar va
-        // después y tiene la última palabra, así que esto nunca deja la tela metida. Se perdona 2 %: no se nota y ahorra casi todo el costo.
-        if (b.tela && vez > 0) for (size_t h = 0; h < b.hilos.size(); h++) {
+        // después y tiene la última palabra, así que esto nunca deja la tela metida. Repite si al corregir un hilo se estiró su vecino.
+        bool estirado = false;
+        if (b.tela && vez > 0) for (int pasada = 0; pasada < 4; ++pasada) for (size_t k = 0; k < b.hilos.size(); ++k) {
+            const size_t h = pasada % 2 ? b.hilos.size() - 1 - k : k;
             const auto [i, j] = b.hilos[h];
             const float x = v[i].mInvMass, y = v[j].mInvMass, q = (p[j] - p[i]).LengthSq();
             const float cabe = std::max(b.largos[h] * 0.01f, (v[j].mPosition - v[i].mPosition).LengthSq());
-            if (q <= cabe * 1.04f || x + y <= 0) continue;
+            if (q <= cabe * 1.002f || x + y <= 0) continue;
             const Vec3 e = (p[j] - p[i]) * ((1 - std::sqrt(cabe / q)) / (x + y));
             p[i] += e * x, p[j] -= e * y;
             movido[i] = movido[j] = 1;
+            estirado = true;
         }
         bool hubo = false;
         std::fill(sigue.begin(), sigue.end(), uint8_t(0));
@@ -1380,14 +1393,15 @@ const std::vector<Vec3> &acomodar(const Mundo &m, Blando &b, const Body &yo) {
                 ClosestHitCollisionCollector<CollideShapeCollector> c;
                 m.sistema.GetNarrowPhaseQuery().CollideShape(&bola, Vec3::sOne(), RMat44::sTranslation(q), como, q, c, {}, {}, otros);
                 if (!c.HadHit() || c.mHit.mPenetrationDepth < 1.0e-5f) continue;
-                const float x = v[i].mInvMass > 0 ? 1 - u : 0, y = v[j].mInvMass > 0 ? u : 0, peso = x * x + y * y;
+                // El punto con menos tela cede más. Un agarre tiene masa inversa cero.
+                const float x = (1 - u) * v[i].mInvMass, y = u * v[j].mInvMass, peso = x * (1 - u) + y * u;
                 if (peso <= 0) continue;
                 const Vec3 e = a.Multiply3x3Transposed(-c.mHit.mPenetrationAxis.NormalizedOr(Vec3::sZero())) * (c.mHit.mPenetrationDepth / peso);
                 p[i] += e * x, p[j] += e * y;
                 sigue[i] = sigue[j] = 1, hubo = true;
             }
         }
-        if (!hubo) { if (vez == 0 || vez >= 12) break; vez = vez < 6 ? 5 : 11; }
+        if (!hubo && !estirado) { if (vez == 0 || vez >= 12) break; vez = vez < 6 ? 5 : 11; }
         movido.swap(sigue);
     }
     return p;

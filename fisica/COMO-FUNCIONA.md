@@ -106,10 +106,11 @@ formir-fisica mar.formir 'agua llega Mar olas=600 largo=9000 rumbo=20 densidad=1
 
 ## Polvo y chispas
 
-Salen del registro de contactos y se saben en cualquier instante. `restos choque modo=cine polvo=2 chispas=0` los ajusta sin volver a
-simular. En `real` el polvo es una centésima de la masa de los trocitos, se abre y se aleja derecho, y tapa menos mientras más se abre.
-Los metales sueltan chispas al golpear o tallar a más de 1 m/s; la roca solo brilla si choca a más de 2 km/s, que es cuando se derrite. Cada
-grano se apaga según su grueso: 0.1 mm en un segundo. En `cine` hay seis veces más polvo y brasas desde 2 m/s, más gruesas.
+Salen del registro de contactos y se saben en cualquier instante. `restos choque modo=cine polvo=2 chispas=0 suelo=0` los ajusta sin volver a
+simular. En `real` el polvo es una centésima de la masa de los trocitos, se abre y tapa menos mientras más se abre. Sin gravedad va derecho.
+Con gravedad cae, el aire lo frena y se queda en el suelo. Los metales sueltan chispas al golpear o tallar a más de 1 m/s; la roca solo
+brilla si choca a más de 2 km/s, que es cuando se derrite. Cada grano se apaga según su grueso: 0.1 mm en un segundo. En `cine` hay seis
+veces más polvo y brasas desde 2 m/s, más gruesas.
 
 ## Límites
 
